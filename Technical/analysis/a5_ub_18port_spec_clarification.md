@@ -93,7 +93,27 @@ H2D 指主机到 NPU 的数据通路，典型业务是权重从 CPU DDR 加载�
 - UDIE1 板内 mesh 正常时，单机 8 卡可以通过 FullMesh 路径绕开出框 CLOS；
 - 出框 CLOS 不可用的准确结论是**依赖该路径的跨刀片/跨节点 UB 传输不可用**，不能扩大为所有跨机池化都不可用，UBoE、RoCE 等后端不在该结论范围内。
 
-## 9. 相关文档
+## 9. topo 与 `plane_0` / `plane_1`
+
+默认 `device_urma` 构造端点时，需要两份配置对得上：
+
+| 文件 | 作用 |
+|---|---|
+| `/usr/local/Ascend/driver/topo/950/atlas_850_1.json` | 静态拓扑描述，说明存在哪些边，如 `PEER2NET / layer=1 / CLOS / protocols=["UB_CTP","UB_MEM"] / ports 0/1–0/8` |
+| `/etc/hccl_rootinfo.json` | 每个 rank 的 EID、所属平面和关联端口 |
+
+平面划分：
+
+| 平面 | 含义 | 关联端口 |
+|---|---|---|
+| `plane_0` | 出框 CLOS 平面（`net_layer=1` / `net_type=CLOS`） | `0/1–0/8`（UDIE0） |
+| `plane_1` | 板内 1D-mesh 平面 | `1/1–1/7`（UDIE1） |
+
+`GetPeer2NetEid` 要求 topo 中存在 CLOS 边，且 rootinfo 的 `plane_0` EID 与该边端口有交集，缺一即失败。
+
+需要注意：**topo 只是静态拓扑描述，不代表链路已使能或实际可达。** 实际顺序是「配置存在 → 端点构造成功 → 通道真正 ready」，三者不能互相替代。
+
+## 10. 相关文档
 
 - [A5 中 UB、18 个 UB Port、EID 与 URMA 的关系](a5_ub_ports_eid_urma.md)
 - [A5 UB 端口、FullMesh/CLOS 与 Scale-up/Scale-out 辨析](a5_ub_ports_scale_up_scale_out.md)

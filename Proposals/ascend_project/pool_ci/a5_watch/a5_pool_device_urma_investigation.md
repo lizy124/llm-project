@@ -329,10 +329,10 @@ PR 侧已把 `TEST_MF_TRANSPORT_FULL_MESH=1` 写进 P9 的 `@patch.dict`（commi
 /mnt/share/tmp_validation/pool_validation_20261126/   # .6 首个容器脚本与日志
 /mnt/share/tmp_validation/pool_mesh_20261126/         # .6 FULL_MESH 容器脚本、serve.log、hit_test.py
 /mnt/share/tmp_validation/pool_validation_a5_03/      # .7 两引擎池命中脚本与日志（已删除）
-本地归档：pool_ci/a5_watch/a5_03_pool_validation_20261126/   # 上述 .7 目录（16 文件，md5 已核对）
+本地归档：已于 2026-12-02 清理，.7 目录结论见本报告
 /mnt/share/tmp_validation/pool_validation_a5_01/      # .5 单/两引擎验证脚本与日志、cache
 /mnt/share/tmp_validation/pool_validation_a5_04/      # 6.3 零回放验证脚本与日志（已删除）
-本地归档：pool_ci/a5_watch/a5_04_pool_validation_20261126/ # 上述 6.3 目录（20 文件，md5 已核对）
+本地归档：已于 2026-12-02 清理，6.3 目录结论见本报告
 /usr/local/Ascend/driver/topo/950/atlas_850_1.json    # 驱动拓扑（被外部改过）
 /etc/hccl_rootinfo.json                               # rank EID 表（被外部重生成）
 ```
