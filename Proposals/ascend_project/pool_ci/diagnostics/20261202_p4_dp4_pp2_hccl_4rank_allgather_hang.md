@@ -19,6 +19,12 @@ P4 卡死与池化、DSpark、PP 收发无关，根因是 **HCCL 对 4 rank DP �
 可跑通（同环境 642.48 s 验证过）；P2 按 mooncake 后端能起服务、能推理，但写池 `PutEnd=0`、
 `TRANSFER_FAIL (-800)`，写读未打通。故障在软件选路/传输层，不在物理网络。
 
+补充（2026-12-04，双机 1P1D 实测）：27=P、28=D 的双机 mooncake 池化 1P1D，**管理网控制面
+已全部打通**（proxy→P、P/D 的池客户端注册、P prefill 返回 200），但 **KV 数据面仍被
+ub_ctp/EID 阻塞**：D 从 P 拉 KV 时 `Channel Create failed`——HIXL 使用 rootinfo 中的
+`df33/df32` EID，硬件实际端点是 `df38/df3a`，33 s 超时后 proxy 返回 500。跨机池化因此仍不可
+验证，**让 rootinfo/topo 的 EID 与实际端点对齐是跨节点池化的关键前置**（详见“双机 1P1D 实测”）。
+
 ## 时间线（容器时间 2026-12-02）
 
 | 时间 | 动作 | 结果 |
@@ -257,7 +263,7 @@ SMEM 链路全部建不起来；`TEST_MF_TRANSPORT_FULL_MESH=1` 跳过 peer2net 
 | 机器 | 状态 |
 |---|---|
 | 195.121.12.28 | 8×950DT 空闲（8/8 `No running processes`）；容器 `pr22953-dsv41` 已临时安装 mooncake 0.3.13；**2026-12-04 已用 `mindcluster-tools rootinfo` 重新生成 `/etc/hccl_rootinfo.json`（新增 `plane_uboe` 层），原文件备份在 `/root/hccl_rootinfo.json.bak.20261204043228`** |
-| 195.121.11.27 | 8 卡空闲；镜像/容器已就绪（`vllm27`，vLLM 0.34.0）；**2026-12-04 已用 `mindcluster-tools rootinfo` 重新生成 rootinfo（含 `plane_uboe`，rank0 `20.0.236.111`），备份 `/root/hccl_rootinfo.json.bak.20261203205744`**；与 28 管理网 ACL 隔离 |
+| 195.121.11.27 | 8 卡空闲；镜像/容器已就绪（`vllm27`，vLLM 0.34.0）；**2026-12-04 已用 `mindcluster-tools rootinfo` 重新生成 rootinfo（含 `plane_uboe`，rank0 `20.0.236.111`），备份 `/root/hccl_rootinfo.json.bak.20261203205744`**；**与 28 的管理网 TCP 已通（目的端口白名单，27→28 仅 30000–32000+ 段），双机 1P1D 控制面已打通，KV 数据面卡 HIXL ub_ctp EID 代差** |
 | 195.121.10.26 | 被他人占用（`VLLMWorker_DP` ~48.6 GB/卡 + 8×`spawn_main`），不可用 |
 
 **机器问题 → 阻塞用例（2026-12-03 建立，2026-12-04 更新，机器 28）**
@@ -267,7 +273,7 @@ SMEM 链路全部建不起来；`TEST_MF_TRANSPORT_FULL_MESH=1` 跳过 peer2net 
 | memcache 默认参数面选路：rootinfo 缺少 UBoE 地址层时 SMEM 建链失败（56 条 link degrade→IDLE）；2026-12-04 重新生成 rootinfo 后 **SMEM 控制面建链已通过**，但 `register_buffer`（KV cache 的 URMA 注册）挂起 >9 min，数据面仍不通 | P7、P8 的默认路径；N4/N5（memcache 类） | 有：`TEST_MF_TRANSPORT_FULL_MESH=1`（框内 full mesh），P7/P8 642.48 s PASS、N14 layerwise=0/1 通过 |
 | HCCL 4 rank / 2 rank 双链路缺陷（`AicpuAllGatherSoleMeshConcur`：4 rank 3/6、2 rank 1/2；P9 实测 `EI0006`） | P4（DP4×PP2×TP1）；**P9（TP2；28 上权重加载成功、`mfcli` 2 rank 门禁通过 19.9 s，随后卡在 TP2 `HcclAllGather`）**；N10/N11 若采用 4 rank 拓扑同样中招；**mooncake TP2/TP4（池服务可起，引擎卡在 `HcclAllGather` → `EI0006`）** | 无：只能换 DP8×TP1/DP 拓扑或等 HCCL 修复 |
 | mooncake 写池传输失败：HIXL/ub_ctp 客户端建链超时（`Channel Create failed`，devPhyId 7↔0 EID 交换 10 s 超时；`HixlCSClientConnect` 超时；`TRANSFER_FAIL (-800)`；`PutEnd=0`）；2026-12-04 重新生成 rootinfo（含 `plane_uboe`）后**默认配置仍失败**，HIXL 默认选出框口（CLOS），单机场景出框口不通 | P2；N10/N11（mooncake 后端）；TP8 池化（Qwen3.8 TP8 与 N14 GLM TP8，**默认配置** layerwise=0/1 均失败） | **有**：设置 `ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.link_priority":"PEER2PEER"}'`（改走框内 FM 口）；N14 GLM TP8 layerwise=0/1 实测写读通过 |
-| 238 面无法打流验证 + `urma_admin show topo` 失败 + rootinfo 与实际端点不一致 | 暂不阻塞现有单机用例；阻塞跨节点池化能力验证 | 无工具：需驱动/IDC 侧支持 |
+| 238 面无法打流验证 + `urma_admin show topo` 失败 + rootinfo 与实际端点不一致 | 暂不阻塞现有单机用例；**阻塞跨节点池化/双机 1P1D 数据面**：实测 HIXL 用 rootinfo 的 `df32/df33` 建 ub_ctp 通道失败，硬件实际端点是 `df38/df3a` | 无工具：需驱动/IDC 侧让 topo/rootinfo 的 EID 对齐实际端点 |
 
 注：**参数面打流通 ≠ 池化通**。URMA perftest 成功只证明数据面链路健康（且仅覆盖 236 面部分端口）；
 池化走的是 rootinfo 选路 + HIXL/ub_ctp 建链，默认会选**出框口（CLOS）**，而单机 PD 分离/池化场景出框口不通，
@@ -284,7 +290,7 @@ memcache 对应的开关是 `TEST_MF_TRANSPORT_FULL_MESH=1`。
 
 | 机器 | 问题 | 阻塞的用例 | 有无绕过 |
 |---|---|---|---|
-| 195.121.11.27 | 与 28 管理网 ACL 隔离（双向 ICMP/TCP 不通）；镜像、容器、rootinfo 均已就绪 | 双机 1P1D 池化 / 跨节点 PD 用例 | 无：需网络/IDC 放开 27↔28 的 TCP（vLLM 8000/8100/8200、kv_port 20001+、Mooncake TE RPC 16007+） |
+| 195.121.11.27 | 管理网为**目的端口白名单**：27→28 仅 `30000–32000+` 段放行（TCP 22 双向通），`8000/8100/8200/16007/20001/50051` 等被挡；28 不回任何来源 ICMP（28→27 正常）；rootinfo EID 与实际端点差一代 | 跨机监听端口必须落在 30000 段；双机 1P1D 的 KV 数据面（HIXL ub_ctp） | 端口：有（master 挪 30050、D kv_port 挪 30100 后控制面全通）；数据面：无，需 rootinfo/topo 的 EID 与实际 `df38/df3a` 对齐 |
 | 195.121.10.26 | 被他人占用（`VLLMWorker_DP` ~48.6 GB/卡 + 8×`spawn_main`） | 所有在此机执行的用例 | 无：等释放 |
 
 未出现在上表的用例（非机器阻塞）：
@@ -347,6 +353,10 @@ memcache 对应的开关是 `TEST_MF_TRANSPORT_FULL_MESH=1`。
      后 layerwise=0/1 均写读通过（N14 GLM TP8 实测，`Keys: 25`）**。
 7. 可运行性结论：A5 上 memcache 仅 `TEST_MF_TRANSPORT_FULL_MESH=1` 可跑通（P7/P8 同路径）；
    P2 按 mooncake 后端：TP2/TP4 被 HCCL 阻塞，TP8 加 HIXL `link_priority=PEER2PEER` 后池化写读打通。
+8. 双机 1P1D（27=P/28=D，mooncake）：控制面（proxy、8000/8100 服务、池 master 30050、
+   16 个 store client）已全部打通，P prefill 正常；D 拉 KV 卡在 HIXL ub_ctp `CreateChannel`
+   （33 s 超时），根因是 rootinfo EID（`df32/df33`）与实际 URMA 端点（`df38/df3a`）差一代。
+   跨机池化要通，需先对齐 EID（topo/驱动侧）；端口 ACL 不再是阻塞项（30000 段已放行）。
 
 ## 复现方法
 
@@ -488,31 +498,70 @@ mooncake 默认配置失败，设置 HIXL `link_priority=PEER2PEER`（走框内 
 - CI 继续使用框内绕过（`TEST_MF_TRANSPORT_FULL_MESH=1` / `link_priority=PEER2PEER`）。
 - 日志：`/home/pr22953-dsv41/logs/paramplane_verify.log`、`rootinfo_sanity_world8.log`
 
-## 双机 1P1D 准备与网络阻塞（2026-12-04，27 + 28）
+## 双机 1P1D 实测：控制面打通、数据面卡 EID（2026-12-04，27=P + 28=D，mooncake）
 
-**已完成**：
+**环境准备（已完成）**：
 
 - 27 rootinfo：备份 `/root/hccl_rootinfo.json.bak.20261203205744`（原 19328 B）；
   `mindcluster-tools rootinfo -t /usr/local/Ascend/driver/topo/950/atlas_850_1.json -r 8` 生成并安装
   （22440 B，含 `net_layer=2 / CLOS / plane_uboe`，rank0 为 `20.0.236.111`）。
-- 27 镜像：`swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:nightly-ci-main-a5-cann9.3.0_20261125184600-20261126-r190`（30.1 GB）拉取完成。
-- 27 容器：`vllm27`（privileged、`--ipc=host`、`--network=host`、shm 100g，挂载与 28 的 `pr22953-dsv41` 一致），
+- 27 镜像：`swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:nightly-ci-main-a5-cann9.3.0_20261125184600-20261126-r190`
+  （30.1 GB）拉取完成。
+- 27 容器：`vllm27`（privileged、`--ipc=host`、`--network=host`、shm 100g），
   8 张 950DT 可见，vLLM 0.34.0 导入正常。
-- 模型：27/28 均有 `Qwen3.8-27B-w8a8-mxfp8`（GLM-5.3-Flash 仅 28 有）。
+- 模型：27/28 均有 `Qwen3.8-27B-w8a8-mxfp8`（GLM-5.3-Flash 仅 28 有，跨机不可用）。
 
-**阻塞：27↔28 主机网络被 ACL 隔离**
+**网络复测（原“ACL 隔离”结论已更新）**：
 
 | 检查项 | 结果 |
 |---|---|
-| 双向 `ping` | 100% 丢包 |
-| 双向 TCP（22、18080） | 连接超时 |
-| ARP | 可解析到对端（同一网关 MAC） |
-| 网关 `195.121.0.1` | 双方均可 ping 通 |
-| 主机防火墙 | 28 `ARC-FW-IN` 已放行 `195.121.0.0/16`；27 iptables INPUT policy ACCEPT → 排除主机侧 |
+| 28 → 27 `ping` | 通，3/3，平均 0.07 ms |
+| 27 → 28 `ping` | 100% 丢包；tcpdump 在 28 `enp161s0f0` 抓到 request → 请求到达 28，但 28 不回任何来源的 ICMP（Windows ping 28 同样超时，SSH 正常） |
+| 27 ↔ 28 TCP 22 | 双向通 |
+| 27 → 28 目的端口 | `30000–32000+` **放行**（30000..32000 实测路径可达）；`8000/8100/8200/16007/20001/50051` **被挡**（SYN 超时） |
+| 28 → 27 目的端口 | 宽放行（8000/8100/16007/20001/20002/20101/30000 均可达） |
 
-结论：隔离发生在**交换机/ACL 层**。1P1D 的 P/D 控制面需要互通 TCP
-（vLLM 8000/8100/8200、`kv_port` 20001+ 及偏移端口、Mooncake TE RPC 16007+），
-当前无法建立，因此**双机 1P1D 暂不可跑**。
+结论：不是整机隔离，而是**交换机/安全组按目的端口白名单**。跨机用例在 28 上监听的端口
+必须落在 27→28 放行的 30000 段内（或由网络侧继续放开），否则控制面建连失败。
 
-**解决路径**：由网络/IDC 放开 27↔28 上述 TCP 端口（或提供互通的管理 IP/第三节点）；
-在此之前只能做单机两实例（4+4 卡）的 1P1D 流程验证，不能验证跨机池化。
+**实测拓扑与配置**：
+
+- 27 = P（prefill，TP8，`:8000`）；28 = D（decode，TP8，`:8100`）；proxy 在 28 `:8200`；
+  mooncake master 在 28 `:30050`（原 50051 被 ACL 挡住后迁入白名单段）。
+- 连接器：`MultiConnector` = `MooncakeConnectorV2`（P `kv_producer` / D `kv_consumer`，
+  kv_port P=20001、D=30100）+ `AscendStoreConnector`（`backend=mooncake`）。
+- 模型 `Qwen3.8-27B-w8a8-mxfp8`，`TP8`、`max_model_len=4096`、`enforce_eager`；
+  `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`；**未设** `link_priority=PEER2PEER`
+  （跨机必须走出框口 CLOS/参数面，框内 FM 绕过不适用）。
+
+**结果**：
+
+| 阶段 | 结果 |
+|---|---|
+| P/D 服务启动 | 均 `health=200`；P 的 mooncake 池客户端初始化成功（首次用 50051 时失败 `ret=-600`，迁到 30050 后通过） |
+| 池客户端注册 | master `master_active_clients 16`（8 P + 8 D） |
+| P prefill | 成功，`POST /v1/chat/completions 200 OK`（来源 `195.121.12.28`） |
+| D 拉取 KV | **失败**：`[Channel] Create failed ... EID[df330b03] ↔ EID[df320b02]`；`HixlCSClientConnect failed` 33 s 超时；`Failed to TransferSync ... operation:read` |
+| proxy 请求 | 重试 2 次后返回 500，总耗时 108 s |
+| 池写入 | `master_key_count=0`、`PutStart=0`（5 token 请求不足一个 block，未产生写池数据） |
+
+**根因：rootinfo 中的 EID 与实际 URMA 端点差一代**
+
+| 机器 | rootinfo 中的 EID | 实际 URMA 地址（`ip -br addr` 的 ipourma） |
+|---|---|---|
+| 27 | `df32xxxx`（如 `df320b02`） | `df38:4b02`（236 面）/ `df3a:4b02`（238 面） |
+| 28 | `df33xxxx`（如 `df330b03`） | `df38:6b03` / `df3a:6b03` |
+
+HIXL 用 rootinfo 的 `df32/df33` 去建 ub_ctp 通道，硬件实际端点是 `df38/df3a`，因此
+`CreateChannel` 必然失败。**重新生成 rootinfo（补 `plane_uboe`）解决的是选路/控制面，
+不解决 EID 代差**——与单机参数面复测一致：rootinfo 是必要条件，不是充分条件。
+
+**结论**：
+
+- 双机 1P1D 的**管理网控制面、proxy、池元数据面已全部打通**，P 能完成 prefill；
+- **KV 数据面（P→D 的 ub_ctp 读写，以及跨机池读写）仍被 EID 不匹配阻塞**；
+- 跨机池化要跑通，前置是让 topo/rootinfo 的 EID 与实际 URMA 端点（`df38/df3a`）对齐，
+  或由 HIXL/驱动侧在 EID 失配时回退；与 ACL 端口无关。
+- 复测物料：27/28 容器内 `/tmp/pd1p1d/`（`prefill.sh`、`decode.sh`、`proxy.sh`、`master.sh`、
+  `mooncake.json`），日志 `prefill.log` / `decode.log` / `proxy.log` / `mooncake_master.log`；
+  服务当前仍在运行，可原地复测。
