@@ -11,6 +11,8 @@
 `link_ready[3] connecting[3] total[6]`，2 rank 子组卡 `link_ready[1] connecting[1] total[2]`。
 这是 A5 + CANN 9.3.0 +「仅板内 FullMesh、无 CLOS」拓扑下的平台级 HCCL 缺陷，不是 28 独有，
 也与 rootinfo 版本无关（26 旧版 19328 B、27/28 新版 22440 B 均复现）。
+**第二路走的是 `plane_clos_0`（出框 CLOS 平面）已由 HCCL plog 直接证实**（见下文「第二路定位」），
+本机 CLOS 拓扑未配置（`found 0 peer2net edges`，`/etc/hixlep`、`/lib/route.conf` 为空）。
 所有可尝试的 HCCL 环境开关（`HCCL_ALGO`、`HCCL_DETERMINISTIC`、`HCCL_INTER_HCCS_DISABLE`、
 `HCCL_ALG_MULTIPLE_DIMENSION_SPLIT_RATIO`、`HCCL_OP_EXPANSION_MODE` 六个合法值、端口范围）均无效。
 唯一可用路径是**避免 4/2 rank 子组**（DP8×TP1/EP8），或等 CANN/HCCL 修复。
@@ -95,7 +97,9 @@ plog 计数（`algName[AicpuAllGatherSoleMeshConcur]` / `link_ready[...] total[6
 `CCU_MS_ONLY` / `CCU_SCHED_ONLY` 不是合法值；合法集合为
 `[AI_CPU, AICPU_TS, AICPU_CacheDisable, AIV, CCU_MS, CCU_SCHED]`。
 
-## Entry log 新证据（修正 12-02 的一个假设）
+## 第二路定位：`plane_clos_0`（已验证）
+
+### Entry log 建链细节（修正 12-02 的一个假设）
 
 开启 `HCCL_ENTRY_LOG_ENABLE=1` 后抓到的建链细节：
 
@@ -108,8 +112,52 @@ plog 计数（`algName[AicpuAllGatherSoleMeshConcur]` / `link_ready[...] total[6
 3. 真正卡住的是 operator 执行的 `HcclChannelAcquire`：3 条 channel ready，另 3 条永久
    `connecting`，第二路始终等不到对端握手。
 
-结合拓扑条件，更符合「Concur 算法假设每个对端存在第二条可达的 UB 链路/平面，而本机只有板内
-FullMesh、无 UB CLOS」这一解释。
+### 直接证据：第二路 = `plane_clos_0`
+
+27 的 plog 中，`RankGraphBuilder::AddPeer2NetLink` 把两路地址分别标注了 plane：
+
+```text
+level[1] netInstId[sp_0] rankId[3] planeId[plane_clos_0]
+AddrStr[IpAddress[0000:0000:003f:0300:0010:0000:df32:cb02, AF=IPv6,
+        addr=::3f:300:10:0:df32:cb02, scopeId=0x0]]
+
+level[2] netInstId[cluster] rankId[3] planeId[plane_uboe]
+AddrStr[IpAddress[0000:0000:0000:0000:0000:0000:1400:ec72, AF=IPv4,
+        addr=20.0.236.114]]
+```
+
+第二路建链时的监听地址与 `plane_clos_0` 的地址完全一致：
+
+```text
+RsSocketListenBindListen: socket bind: family 10,
+  addr ::3f:300:10:0:df32:cb02, port 16666
+```
+
+即 **Concur 的第二条链路走的是 `plane_clos_0`，即出框 CLOS 平面**。
+
+### 配套证据
+
+1. **驱动拓扑** `/usr/local/Ascend/driver/topo/950/atlas_950_1.json`：
+   - net_layer 0：`PEER2PEER / 1DMESH`（板内全连接）；
+   - net_layer 1–3：`PEER2NET / CLOS`（出框）。
+   - die 0 的板内 FM 端口：`0/0, 0/3, 0/4, 0/5, 0/6, 0/7, 0/8`；
+     CLOS 端口：`0/1, 0/2`（UDIE0）+ `1/0, 1/1, 1/2, 1/3, 1/5, 1/6`（UDIE1）。
+2. **HCCL 拓扑描述里 CLOS 边为 0**：
+
+   ```text
+   [RankGraphBuilder][AddTopoDescFabricInfo]
+     Processing rank 0 (localId: 0), found 0 peer2net edges
+   ```
+
+3. **本机没有 CLOS 配置**：`/etc/hixlep` 为空目录、`/lib/route.conf` 为空文件/空目录。
+4. 第一路地址 `::42/44/46:500:...` 不在 `plane_clos_0` 列表中，属于板内 FM 路径，因此第一路可通。
+
+### 结论边界
+
+- **已验证**：第二路 = `plane_clos_0`（出框 CLOS 平面）；本机该平面没有拓扑描述
+  （0 peer2net edges）、也没有 hixlep/route 配置，第二路握手无法完成。
+- **仍属上游/外部**：CLOS 交换机侧物理是否可用，无法只从节点侧证明；需要网络侧或
+  已完成 CLOS 配置的官方 a5-8 CI runner 佐证。但「本机这条平面不可用」已不是猜测。
 
 ## 影响
 
@@ -122,7 +170,8 @@ FullMesh、无 UB CLOS」这一解释。
 
 ## 结论与规避
 
-1. **平台级缺陷，非机器个例**：26/27/28 全部复现，与 rootinfo 版本、机器编号无关。
+1. **平台级缺陷，非机器个例**：26/27/28 全部复现，与 rootinfo 版本、机器编号无关；
+   第二路已证实走 `plane_clos_0`，本机 CLOS 拓扑未配置。
 2. **无环境变量可绕过**：HCCL 算法选择对 950 的 AICPU/CCU 路径不响应 `HCCL_ALGO`；
    强制引擎模式、确定性、端口范围、平面开关均无效。
 3. **唯一可用路径**：避免 4/2 rank 子组，使用 DP8×TP1/EP8（8 rank 整组走单链路 SoleMesh）。
@@ -150,6 +199,13 @@ grep -ho 'algName\[AicpuAllGather[A-Za-z]*\]' /root/ascend/log/run/plog/*.log | 
 # 建链状态
 grep -ho 'link_ready\[[0-9]*\] socket_ok\[[0-9]*\] connecting\[[0-9]*\] abnormal\[[0-9]*\] total\[[0-9]*\]' \
   /root/ascend/log/run/plog/*.log | sort | uniq -c
+# 第二路 plane 归属（应看到 plane_clos_0）
+grep -h 'Add Peer2NetLink' /root/ascend/log/run/plog/*.log \
+  | grep -o 'level\[[0-9]*\].*planeId\[[a-z0-9_]*\]' | sort | uniq -c
+# 第二路监听地址（::3f:300 段）
+grep -h 'RsSocketListenBindListen' /root/ascend/log/run/plog/*.log | grep '::3f:300'
+# CLOS 边数量（本机为 0）
+grep -h 'found 0 peer2net edges' /root/ascend/log/run/plog/*.log | head
 ```
 
 关联文档：
