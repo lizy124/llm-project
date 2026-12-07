@@ -1,0 +1,200 @@
+(Worker_TP7 pid=382587) INFO 12-07 06:13:03 [cpu_binding.py:663] [migrate] NPU:7 -> NUMA [1]
+(Worker_TP1 pid=382586) WARNING 12-07 06:13:03 [cpu_binding.py:347] [cpu_bind_ascend_950] uvb_poll_window_thread not found. If running in Docker, start the container with '--pid=host'.
+(Worker_TP6 pid=382589) INFO 12-07 06:13:03 [cpu_binding.py:623] The CPU allocation plan is as follows:
+(Worker_TP6 pid=382589) INFO 12-07 06:13:03 [cpu_binding.py:631] Ascend 950 NPU6: worker=[128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143]
+(Worker_TP6 pid=382589) INFO 12-07 06:13:03 [cpu_binding.py:663] [migrate] NPU:6 -> NUMA [1]
+(Worker_TP1 pid=382586) INFO 12-07 06:13:03 [cpu_binding.py:623] The CPU allocation plan is as follows:
+(Worker_TP1 pid=382586) INFO 12-07 06:13:03 [cpu_binding.py:631] Ascend 950 NPU1: worker=[304 305 306 307 308 309 310 311 312 313 314 315 316 317 318 319]
+(Worker_TP1 pid=382586) INFO 12-07 06:13:03 [cpu_binding.py:663] [migrate] NPU:1 -> NUMA [3]
+(Worker_TP2 pid=382588) INFO 12-07 06:13:04 [cpu_binding.py:695] [irq] IRQ binding skipped on Ascend 950.
+(Worker_TP4 pid=382592) INFO 12-07 06:13:05 [cpu_binding.py:695] [irq] IRQ binding skipped on Ascend 950.
+(Worker_TP6 pid=382589) INFO 12-07 06:13:06 [cpu_binding.py:695] [irq] IRQ binding skipped on Ascend 950.
+(Worker_TP3 pid=382590) INFO 12-07 06:13:06 [cpu_binding.py:695] [irq] IRQ binding skipped on Ascend 950.
+(Worker_TP0 pid=382585) INFO 12-07 06:13:06 [cpu_binding.py:695] [irq] IRQ binding skipped on Ascend 950.
+(Worker_TP1 pid=382586) INFO 12-07 06:13:06 [cpu_binding.py:695] [irq] IRQ binding skipped on Ascend 950.
+(Worker_TP7 pid=382587) INFO 12-07 06:13:07 [cpu_binding.py:695] [irq] IRQ binding skipped on Ascend 950.
+(EngineCore pid=382534) INFO 12-07 06:13:07 [core.py:458] init engine (profile, create kv cache, warmup model) took 38.70 s
+(EngineCore pid=382534) INFO 12-07 06:13:08 [factory.py:62] Creating v1 connector with name: AscendStoreConnector and engine_id: 92d268ec-e621-4386-8121-a28178d842ff-2d342af14ca04f6a9d7eeb6c2cd2a28b
+(EngineCore pid=382534) WARNING 12-07 06:13:08 [base.py:238] Initializing KVConnectorBase_V1. This API is experimental and subject to change in the future as we iterate the design.
+(EngineCore pid=382534) INFO 12-07 06:13:08 [memcache_backend.py:272] Memcache driver Innerversion=V100R001C12SPC105B200
+2026-12-07 06:13:08.652772 TRACE [382534-382534][MMC mmc_configuration.cpp:54 Setup] Try to load config from file /home/dsv41-pd/profile_runs/20261207_qwen38_27/conf/mmc-local.conf
+2026-12-07 06:13:08.653010 INFO [382534-382534][MMC mmc_configuration.cpp:159 LoadFromFile] Loaded 10 config items:
+2026-12-07 06:13:08.653015 INFO [382534-382534][MMC mmc_configuration.cpp:167 LoadFromFile]   ock.mmc.meta_service_url = tcp://127.0.0.1:5000
+2026-12-07 06:13:08.653017 INFO [382534-382534][MMC mmc_configuration.cpp:167 LoadFromFile]   ock.mmc.local_service.config_store_url = tcp://127.0.0.1:6000
+2026-12-07 06:13:08.653019 INFO [382534-382534][MMC mmc_configuration.cpp:167 LoadFromFile]   ock.mmc.local_service.world_size = 256
+2026-12-07 06:13:08.653021 INFO [382534-382534][MMC mmc_configuration.cpp:167 LoadFromFile]   ock.mmc.local_service.protocol = device_uboe
+2026-12-07 06:13:08.653023 INFO [382534-382534][MMC mmc_configuration.cpp:167 LoadFromFile]   ock.mmc.local_service.dram.size = 25GB
+2026-12-07 06:13:08.653025 INFO [382534-382534][MMC mmc_configuration.cpp:167 LoadFromFile]   ock.mmc.local_service.max.dram.size = 25GB
+2026-12-07 06:13:08.653027 INFO [382534-382534][MMC mmc_configuration.cpp:167 LoadFromFile]   ock.mmc.local_service.hbm.size = 0GB
+2026-12-07 06:13:08.653029 INFO [382534-382534][MMC mmc_configuration.cpp:167 LoadFromFile]   ock.mmc.local_service.max.hbm.size = 0GB
+2026-12-07 06:13:08.653031 INFO [382534-382534][MMC mmc_configuration.cpp:167 LoadFromFile]   ock.mmc.local_service.storage.enabled = false
+2026-12-07 06:13:08.653033 INFO [382534-382534][MMC mmc_configuration.cpp:167 LoadFromFile]   ock.mmc.log_level = error
+2026-12-07 06:13:08.653036 INFO [382534-382534][MMC mmc_configuration.cpp:783 ResolveAllUrlDomains] start resolving all URL domains.
+2026-12-07 06:13:08.653093 INFO [382534-382534][MMC mmc_configuration.h:609 ValidateLocalServiceConfig] After alignment 1GB, ock.mmc.local_service.dram.size is 26843545600, ock.mmc.local_service.max.dram.size is 26843545600
+2026-12-07 06:13:08.653097 INFO [382534-382534][MMC mmc_configuration.h:612 ValidateLocalServiceConfig] After alignment 1GB, ock.mmc.local_service.hbm.size is 0, ock.mmc.local_service.max.hbm.size is 0
+2026-12-07 06:13:08.653120 TRACE [382534-382534][MMC mmc_client_default.cpp:89 Start] Starting client mmc_client
+2026-12-07 06:13:08.653767 TRACE [382534-382534][MMC mmc_net_ctx_store.h:70 Initialize] Initialized context store, flatten capacity 65536, versionAndSeqMask 4194303, seqNoMask 65535, seqNoAndVersionIndex 1
+2026-12-07 06:13:08.653984 TRACE [382534-389492][AccLink acc_tcp_link_delay_cleanup.h:116 RunInThread] AccDelay cleanup thread thread started
+2026-12-07 06:13:08.654120 TRACE [382534-389493][AccLink acc_tcp_worker.cpp:154 RunInThread] Worker [name AccWrk, index 0, cpu -1, thread-priority 0, poll-timeout-ms 500] progress thread started
+2026-12-07 06:13:08.654247 TRACE [382534-389494][AccLink acc_tcp_worker.cpp:154 RunInThread] Worker [name AccWrk, index 1, cpu -1, thread-priority 0, poll-timeout-ms 500] progress thread started
+2026-12-07 06:13:08.655020 TRACE [382534-382534][MMC mmc_meta_net_client.cpp:85 Start] initialize meta net server success [MetaClientCommon]
+2026-12-07 06:13:08.655319 TRACE [382534-382534][AccLink acc_tcp_server_default.cpp:710 Handshake] Connect to 127.0.0.1:5000 successfully, with ssl disable
+2026-12-07 06:13:08.655335 TRACE [382534-382534][MMC mmc_periodic_task.h:85 Start] Starting periodic task scheduler, taskCount=1
+2026-12-07 06:13:08.655399 TRACE [382534-382534][MMC mmc.cpp:63 StartConfigPolling] Config polling registered, task: ProcessConfigPolling, interval: 5s, file: /home/dsv41-pd/profile_runs/20261207_qwen38_27/conf/mmc-local.conf
+(EngineCore pid=382534) WARNING 12-07 06:13:15 [vllm.py:1709] Enforce eager set, disabling torch.compile, CUDAGraphs, and JIT kernel warmup. This is equivalent to setting -cc.mode=none -cc.cudagraph_mode=none and --kernel_config.enable_jit_warmup=False
+(EngineCore pid=382534) WARNING 12-07 06:13:15 [vllm.py:1733] Inductor compilation was disabled by user settings, optimizations settings that are only active during inductor compilation will be ignored.
+(EngineCore pid=382534) INFO 12-07 06:13:15 [kernel.py:517] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['native'], fused_add_rms_norm=['native'], gelu_and_mul_sparse=['native'])
+(EngineCore pid=382534) INFO 12-07 06:13:15 [vllm.py:1917] Cudagraph is disabled under eager mode
+(EngineCore pid=382534) INFO 12-07 06:13:15 [platform.py:1263] The timeout interval of the HCCL operator is 1836s. Timeout in seconds for execute_model RPC calls in multiprocessing must be greater than 1836s, Set VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+(EngineCore pid=382534) INFO 12-07 06:13:15 [platform.py:1565] Compilation disabled, using eager mode by default
+(APIServer pid=382386) INFO 12-07 06:13:15 [wrapper.py:794] Torch profiler enabled. AsyncLLM CPU traces will be collected under /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw
+(APIServer pid=382386) INFO 12-07 06:13:15 [wrapper.py:248] Torch profiling enabled. Traces will be saved to: /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw
+(EngineCore pid=382534) WARNING 12-07 06:13:16 [patch_triton.py:69] NPU Triton causal_conv1d_update is unavailable (cannot import name 'causal_conv1d_update_npu' from 'vllm_ascend.ops.triton.mamba.causal_conv1d' (/vllm-workspace/vllm-ascend/vllm_ascend/ops/triton/mamba/causal_conv1d.py)); falling back to the PyTorch implementation, which syncs per request and therefore stalls ACL graph capture at decode-FULL.
+(EngineCore pid=382534) INFO 12-07 06:13:16 [platform.py:1917] Set PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+(EngineCore pid=382534) INFO 12-07 06:13:16 [vllm.py:2965] EC/KV consumer: pre-computed-embedding inputs may omit the embedding tensor.
+(EngineCore pid=382534) INFO 12-07 06:13:16 [compilation.py:393] Enabled custom fusions: norm_quant, act_quant
+(APIServer pid=382386) INFO 12-07 06:13:16 [entry.py:135] Supported tasks: ['generate']
+(APIServer pid=382386) WARNING 12-07 06:13:17 [api_router.py:63] Profiler with mode 'torch' is enabled in the API server. This should ONLY be used for local development!
+(APIServer pid=382386) INFO 12-07 06:13:17 [factories.py:105] Scale-out endpoints are disabled. Restart vllm serve with --enable-scale-out to enable them.
+(APIServer pid=382386) INFO 12-07 06:13:17 [hf.py:743] Detected the chat template content format to be 'openai'. You can set `--chat-template-content-format` to override this.
+(APIServer pid=382386) WARNING 12-07 06:13:17 [model.py:1931] Default vLLM sampling parameters have been overridden by the model's `generation_config.json`: `{'temperature': 1.0, 'top_k': 20, 'top_p': 0.95}`. If this is not intended, please relaunch vLLM instance with `--generation-config vllm`.
+(APIServer pid=382386) WARNING 12-07 06:13:17 [serving.py:320] The chat template requires system-first ordering, so inline system messages in /v1/messages requests (e.g. Claude Code's per-turn reminders) are merged into the leading system prompt. Each new one changes the prompt prefix, so the rest of the conversation misses the prefix cache. Pass a --chat-template that accepts non-leading system messages to avoid this.
+(APIServer pid=382386) INFO 12-07 06:13:17 [entry.py:139] Starting vLLM server on http://195.121.11.27:8000
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:188] Available routes are:
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /openapi.json, Methods: HEAD, GET
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /docs, Methods: HEAD, GET
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /docs/oauth2-redirect, Methods: HEAD, GET
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /redoc, Methods: HEAD, GET
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /load, Methods: GET
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /version, Methods: GET
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /kv_event_sources, Methods: GET
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /health, Methods: GET
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /metrics, Methods: GET
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /start_profile, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /stop_profile, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /tokenize, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /detokenize, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /set_metrics_level, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /v1/models, Methods: GET
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /v1/systemone, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /v1/decisions, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /ping, Methods: GET
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /ping, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /invocations, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /v1/chat/completions, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /v1/chat/completions/batch, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /v1/responses, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /v1/responses/{response_id}, Methods: GET
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /v1/responses/{response_id}/cancel, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /v1/completions, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /v1/messages, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /v1/messages/count_tokens, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /generative_scoring, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /scale_elastic_ep, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /is_scaling_elastic_ep, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /v1/chat/completions/render, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /v1/messages/render, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /v1/completions/render, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /v1/responses/render, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /v1/chat/completions/derender, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /v1/completions/derender, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /inference/v1/generate, Methods: POST
+(APIServer pid=382386) INFO 12-07 06:13:17 [launcher.py:197] Route: /inference/v1/abort_requests, Methods: POST
+INFO:     Started server process [382386]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+INFO:     195.121.11.27:41554 - "GET /health HTTP/1.1" 200 OK
+(APIServer pid=382386) INFO 12-07 06:13:58 [loggers.py:335] Engine 000: Avg prompt throughput: 6.7 tokens/s, Avg generation throughput: 9.5 tokens/s, Running: 1 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, External prefix cache hit rate: 0.0%
+(APIServer pid=382386) INFO 12-07 06:14:08 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 13.0 tokens/s, Running: 1 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, External prefix cache hit rate: 0.0%
+INFO:     195.121.11.27:51254 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=382386) INFO 12-07 06:14:11 [api_router.py:42] Starting profiler...
+[rank4]:[W1207 06:14:11.101916094 feature_mgr.cpp:81] Warning: Do not support features: FTRACE, log is: It not support feature: FTRACE! (function operator())
+[rank0]:[W1207 06:14:11.105890259 feature_mgr.cpp:81] Warning: Do not support features: FTRACE, log is: It not support feature: FTRACE! (function operator())
+[rank3]:[W1207 06:14:11.112886514 feature_mgr.cpp:81] Warning: Do not support features: FTRACE, log is: It not support feature: FTRACE! (function operator())
+[rank2]:[W1207 06:14:11.113349857 feature_mgr.cpp:81] Warning: Do not support features: FTRACE, log is: It not support feature: FTRACE! (function operator())
+[rank1]:[W1207 06:14:11.116710748 feature_mgr.cpp:81] Warning: Do not support features: FTRACE, log is: It not support feature: FTRACE! (function operator())
+[rank6]:[W1207 06:14:11.117427623 feature_mgr.cpp:81] Warning: Do not support features: FTRACE, log is: It not support feature: FTRACE! (function operator())
+[rank7]:[W1207 06:14:11.121785340 feature_mgr.cpp:81] Warning: Do not support features: FTRACE, log is: It not support feature: FTRACE! (function operator())
+[rank5]:[W1207 06:14:11.121787000 feature_mgr.cpp:81] Warning: Do not support features: FTRACE, log is: It not support feature: FTRACE! (function operator())
+ERROR: External init callback must run in same thread as registerClient (633336064 != -1414320000)
+(APIServer pid=382386) INFO 12-07 06:14:12 [api_router.py:47] Profiler started.
+INFO:     195.121.11.27:46844 - "POST /start_profile HTTP/1.1" 200 OK
+(APIServer pid=382386) INFO 12-07 06:14:17 [api_router.py:53] Stopping profiler...
+[2026-12-07 06:14:17] [WARNING] [382591] profiler.py: Incorrect schedule: Stop profiler while current state is RECORD which may result in incomplete parsed data.
+[2026-12-07 06:14:17] [WARNING] [382587] profiler.py: Incorrect schedule: Stop profiler while current state is RECORD which may result in incomplete parsed data.
+[2026-12-07 06:14:17] [WARNING] [382590] profiler.py: Incorrect schedule: Stop profiler while current state is RECORD which may result in incomplete parsed data.
+[2026-12-07 06:14:17] [WARNING] [382589] profiler.py: Incorrect schedule: Stop profiler while current state is RECORD which may result in incomplete parsed data.
+[2026-12-07 06:14:17] [WARNING] [382585] profiler.py: Incorrect schedule: Stop profiler while current state is RECORD which may result in incomplete parsed data.
+[2026-12-07 06:14:17] [WARNING] [382588] profiler.py: Incorrect schedule: Stop profiler while current state is RECORD which may result in incomplete parsed data.
+[2026-12-07 06:14:17] [WARNING] [382586] profiler.py: Incorrect schedule: Stop profiler while current state is RECORD which may result in incomplete parsed data.
+[2026-12-07 06:14:17] [WARNING] [382592] profiler.py: Incorrect schedule: Stop profiler while current state is RECORD which may result in incomplete parsed data.
+
+(APIServer pid=382386) INFO 12-07 06:14:17 [wrapper.py:98] Profiler stopped successfully.
+(APIServer pid=382386) INFO 12-07 06:14:18 [loggers.py:335] Engine 000: Avg prompt throughput: 26.4 tokens/s, Avg generation throughput: 19.0 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.2%, External prefix cache hit rate: 0.0%
+[2026-12-07 06:14:18] [ERROR] [382591] profiler.py: The profiling data cannot be parsed during the daemon process, it is recommended that you use an offline parsing interface to parse the collected data. 
+For example: 
+from torch_npu.profiler.profiler import analyse
+analyse("profiling_data_path")
+[2026-12-07 06:14:18] [ERROR] [382592] profiler.py: The profiling data cannot be parsed during the daemon process, it is recommended that you use an offline parsing interface to parse the collected data. 
+For example: 
+from torch_npu.profiler.profiler import analyse
+analyse("profiling_data_path")
+[2026-12-07 06:14:18] [ERROR] [382589] profiler.py: The profiling data cannot be parsed during the daemon process, it is recommended that you use an offline parsing interface to parse the collected data. 
+For example: 
+from torch_npu.profiler.profiler import analyse
+analyse("profiling_data_path")
+[2026-12-07 06:14:18] [ERROR] [382587] profiler.py: The profiling data cannot be parsed during the daemon process, it is recommended that you use an offline parsing interface to parse the collected data. 
+For example: 
+from torch_npu.profiler.profiler import analyse
+analyse("profiling_data_path")
+[2026-12-07 06:14:18] [ERROR] [382588] profiler.py: The profiling data cannot be parsed during the daemon process, it is recommended that you use an offline parsing interface to parse the collected data. 
+For example: 
+from torch_npu.profiler.profiler import analyse
+analyse("profiling_data_path")
+[2026-12-07 06:14:18] [ERROR] [382586] profiler.py: The profiling data cannot be parsed during the daemon process, it is recommended that you use an offline parsing interface to parse the collected data. 
+For example: 
+from torch_npu.profiler.profiler import analyse
+analyse("profiling_data_path")
+[2026-12-07 06:14:18] [ERROR] [382585] profiler.py: The profiling data cannot be parsed during the daemon process, it is recommended that you use an offline parsing interface to parse the collected data. 
+For example: 
+from torch_npu.profiler.profiler import analyse
+analyse("profiling_data_path")
+(Worker_TP0 pid=382585) INFO 12-07 06:14:18 [wrapper.py:98] Profiler stopped successfully.
+[2026-12-07 06:14:18] [ERROR] [382590] profiler.py: The profiling data cannot be parsed during the daemon process, it is recommended that you use an offline parsing interface to parse the collected data. 
+For example: 
+from torch_npu.profiler.profiler import analyse
+analyse("profiling_data_path")
+(APIServer pid=382386) INFO 12-07 06:14:18 [api_router.py:55] Profiler stopped.
+INFO:     195.121.11.27:42832 - "POST /stop_profile HTTP/1.1" 200 OK
+(APIServer pid=382386) INFO 12-07 06:14:28 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 44.4 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.2%, External prefix cache hit rate: 0.0%
+INFO:     195.121.11.27:46810 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.11.27:46838 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.11.27:46824 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.11.27:46842 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=382386) INFO 12-07 06:14:38 [loggers.py:335] Engine 000: Avg prompt throughput: 26.4 tokens/s, Avg generation throughput: 45.2 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.2%, External prefix cache hit rate: 0.0%
+(APIServer pid=382386) INFO 12-07 06:14:48 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 48.0 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.2%, External prefix cache hit rate: 0.0%
+(APIServer pid=382386) INFO 12-07 06:14:58 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 47.6 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.2%, External prefix cache hit rate: 0.0%
+INFO:     195.121.11.27:58866 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.11.27:58868 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.11.27:58878 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.11.27:58880 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=382386) INFO 12-07 06:15:08 [loggers.py:335] Engine 000: Avg prompt throughput: 26.6 tokens/s, Avg generation throughput: 44.4 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.2%, External prefix cache hit rate: 0.0%
+(APIServer pid=382386) INFO 12-07 06:15:18 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 46.8 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.2%, External prefix cache hit rate: 0.0%
+INFO:     195.121.11.27:35040 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.11.27:35050 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.11.27:35052 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.11.27:35066 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=382386) INFO 12-07 06:15:28 [loggers.py:335] Engine 000: Avg prompt throughput: 26.8 tokens/s, Avg generation throughput: 46.4 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.2%, External prefix cache hit rate: 0.0%
+(APIServer pid=382386) INFO 12-07 06:15:38 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 48.4 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.2%, External prefix cache hit rate: 0.0%
+INFO:     195.121.11.27:36720 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.11.27:36736 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.11.27:36744 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.11.27:36750 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=382386) INFO 12-07 06:15:48 [loggers.py:335] Engine 000: Avg prompt throughput: 26.8 tokens/s, Avg generation throughput: 47.2 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.2%, External prefix cache hit rate: 0.0%
+(APIServer pid=382386) INFO 12-07 06:15:58 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 48.4 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.2%, External prefix cache hit rate: 0.0%
+INFO:     195.121.11.27:53748 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.11.27:53752 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.11.27:53760 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.11.27:53776 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=382386) INFO 12-07 06:16:08 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 29.3 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, External prefix cache hit rate: 0.0%
+(APIServer pid=382386) INFO 12-07 06:16:18 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, External prefix cache hit rate: 0.0%

@@ -1,0 +1,300 @@
+﻿(Worker_TP1 pid=454688) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.11.self_attn.attn group=0 descriptors=8->1
+(Worker_TP1 pid=454688) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.15.self_attn.attn group=0 descriptors=8->1
+(Worker_TP1 pid=454688) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.19.self_attn.attn group=0 descriptors=8->1
+(Worker_TP1 pid=454688) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.23.self_attn.attn group=0 descriptors=8->1
+(Worker_TP1 pid=454688) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.27.self_attn.attn group=0 descriptors=8->1
+(Worker_TP1 pid=454688) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.31.self_attn.attn group=0 descriptors=8->1
+(Worker_TP1 pid=454688) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.35.self_attn.attn group=0 descriptors=8->1
+(Worker_TP1 pid=454688) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.39.self_attn.attn group=0 descriptors=8->1
+(Worker_TP1 pid=454688) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.43.self_attn.attn group=0 descriptors=8->1
+(Worker_TP1 pid=454688) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.47.self_attn.attn group=0 descriptors=8->1
+(Worker_TP1 pid=454688) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.51.self_attn.attn group=0 descriptors=8->1
+(Worker_TP1 pid=454688) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.55.self_attn.attn group=0 descriptors=8->1
+(Worker_TP1 pid=454688) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.59.self_attn.attn group=0 descriptors=8->1
+(Worker_TP1 pid=454688) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.63.self_attn.attn group=0 descriptors=8->1
+(Worker_TP2 pid=454690) INFO 12-07 03:48:23 [pool_worker.py:771] num_blocks: 9141
+(Worker_TP2 pid=454690) INFO 12-07 03:48:23 [pool_worker.py:777] block_shape: torch.Size([128, 1, 256])
+(Worker_TP2 pid=454690) INFO 12-07 03:48:23 [pool_worker.py:777] block_shape: torch.Size([128, 1, 256])
+(Worker_TP2 pid=454690) INFO 12-07 03:48:23 [pool_worker.py:800] Registering KV_Caches. use_mla: False, use_sparse: False, shape torch.Size([36564, 128, 1, 256])
+(Worker_TP2 pid=454690) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.3.self_attn.attn group=0 descriptors=8->1
+(Worker_TP2 pid=454690) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.7.self_attn.attn group=0 descriptors=8->1
+(Worker_TP2 pid=454690) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.11.self_attn.attn group=0 descriptors=8->1
+(Worker_TP2 pid=454690) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.15.self_attn.attn group=0 descriptors=8->1
+(Worker_TP2 pid=454690) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.19.self_attn.attn group=0 descriptors=8->1
+(Worker_TP2 pid=454690) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.23.self_attn.attn group=0 descriptors=8->1
+(Worker_TP2 pid=454690) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.27.self_attn.attn group=0 descriptors=8->1
+(Worker_TP2 pid=454690) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.31.self_attn.attn group=0 descriptors=8->1
+(Worker_TP2 pid=454690) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.35.self_attn.attn group=0 descriptors=8->1
+(Worker_TP2 pid=454690) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.39.self_attn.attn group=0 descriptors=8->1
+(Worker_TP2 pid=454690) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.43.self_attn.attn group=0 descriptors=8->1
+(Worker_TP2 pid=454690) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.47.self_attn.attn group=0 descriptors=8->1
+(Worker_TP2 pid=454690) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.51.self_attn.attn group=0 descriptors=8->1
+(Worker_TP2 pid=454690) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.55.self_attn.attn group=0 descriptors=8->1
+(Worker_TP2 pid=454690) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.59.self_attn.attn group=0 descriptors=8->1
+(Worker_TP2 pid=454690) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.63.self_attn.attn group=0 descriptors=8->1
+(Worker_TP0 pid=454689) INFO 12-07 03:48:23 [pool_worker.py:771] num_blocks: 9141
+(Worker_TP0 pid=454689) INFO 12-07 03:48:23 [pool_worker.py:777] block_shape: torch.Size([128, 1, 256])
+(Worker_TP0 pid=454689) INFO 12-07 03:48:23 [pool_worker.py:777] block_shape: torch.Size([128, 1, 256])
+(Worker_TP0 pid=454689) INFO 12-07 03:48:23 [pool_worker.py:800] Registering KV_Caches. use_mla: False, use_sparse: False, shape torch.Size([36564, 128, 1, 256])
+(Worker_TP0 pid=454689) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.3.self_attn.attn group=0 descriptors=8->1
+(Worker_TP0 pid=454689) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.7.self_attn.attn group=0 descriptors=8->1
+(Worker_TP0 pid=454689) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.11.self_attn.attn group=0 descriptors=8->1
+(Worker_TP0 pid=454689) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.15.self_attn.attn group=0 descriptors=8->1
+(Worker_TP0 pid=454689) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.19.self_attn.attn group=0 descriptors=8->1
+(Worker_TP0 pid=454689) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.23.self_attn.attn group=0 descriptors=8->1
+(Worker_TP0 pid=454689) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.27.self_attn.attn group=0 descriptors=8->1
+(Worker_TP0 pid=454689) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.31.self_attn.attn group=0 descriptors=8->1
+(Worker_TP0 pid=454689) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.35.self_attn.attn group=0 descriptors=8->1
+(Worker_TP0 pid=454689) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.39.self_attn.attn group=0 descriptors=8->1
+(Worker_TP0 pid=454689) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.43.self_attn.attn group=0 descriptors=8->1
+(Worker_TP0 pid=454689) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.47.self_attn.attn group=0 descriptors=8->1
+(Worker_TP0 pid=454689) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.51.self_attn.attn group=0 descriptors=8->1
+(Worker_TP0 pid=454689) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.55.self_attn.attn group=0 descriptors=8->1
+(Worker_TP0 pid=454689) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.59.self_attn.attn group=0 descriptors=8->1
+(Worker_TP0 pid=454689) INFO 12-07 03:48:23 [pool_worker.py:668] KVPool coalesced bulk cache layer=language_model.model.layers.63.self_attn.attn group=0 descriptors=8->1
+(Worker_TP3 pid=454693) INFO 12-07 03:48:23 [worker.py:1160] Free memory on device (91.01/91.75 GiB) on startup. Desired GPU memory utilization is (0.85, 77.99 GiB). Actual usage: 4.31 GiB for weights, 1.6 GiB for peak activation, 0.66 GiB for non-torch memory, 0.0 GiB for NPU graph memory. Replace gpu_memory_utilization with `--kv-cache-memory=76524145459` (71.27 GiB) to fit into requested memory, or `--kv-cache-memory=90511616000` (84.3 GiB) to fully utilize NPU free memory. Current KV cache memory: 71.42 GiB. After warmup: torch reserved memory 75.89 GiB, torch allocated memory 75.82 GiB.
+(Worker_TP0 pid=454689) INFO 12-07 03:48:23 [worker.py:1160] Free memory on device (90.73/91.75 GiB) on startup. Desired GPU memory utilization is (0.85, 77.99 GiB). Actual usage: 4.31 GiB for weights, 1.6 GiB for peak activation, 0.66 GiB for non-torch memory, 0.0 GiB for NPU graph memory. Replace gpu_memory_utilization with `--kv-cache-memory=76523903795` (71.27 GiB) to fit into requested memory, or `--kv-cache-memory=90209699840` (84.01 GiB) to fully utilize NPU free memory. Current KV cache memory: 71.41 GiB. After warmup: torch reserved memory 75.89 GiB, torch allocated memory 75.82 GiB.
+(Worker_TP2 pid=454690) INFO 12-07 03:48:23 [worker.py:1160] Free memory on device (91.0/91.75 GiB) on startup. Desired GPU memory utilization is (0.85, 77.99 GiB). Actual usage: 4.31 GiB for weights, 1.6 GiB for peak activation, 0.66 GiB for non-torch memory, 0.0 GiB for NPU graph memory. Replace gpu_memory_utilization with `--kv-cache-memory=76524247859` (71.27 GiB) to fit into requested memory, or `--kv-cache-memory=90500847616` (84.29 GiB) to fully utilize NPU free memory. Current KV cache memory: 71.42 GiB. After warmup: torch reserved memory 75.89 GiB, torch allocated memory 75.82 GiB.
+(Worker_TP5 pid=454694) INFO 12-07 03:48:23 [worker.py:1160] Free memory on device (91.01/91.75 GiB) on startup. Desired GPU memory utilization is (0.85, 77.99 GiB). Actual usage: 4.31 GiB for weights, 1.6 GiB for peak activation, 0.66 GiB for non-torch memory, 0.0 GiB for NPU graph memory. Replace gpu_memory_utilization with `--kv-cache-memory=76523698995` (71.27 GiB) to fit into requested memory, or `--kv-cache-memory=90508015616` (84.29 GiB) to fully utilize NPU free memory. Current KV cache memory: 71.41 GiB. After warmup: torch reserved memory 75.89 GiB, torch allocated memory 75.82 GiB.
+(Worker_TP6 pid=454695) INFO 12-07 03:48:23 [worker.py:1160] Free memory on device (91.01/91.75 GiB) on startup. Desired GPU memory utilization is (0.85, 77.99 GiB). Actual usage: 4.31 GiB for weights, 1.6 GiB for peak activation, 0.66 GiB for non-torch memory, 0.0 GiB for NPU graph memory. Replace gpu_memory_utilization with `--kv-cache-memory=76524419891` (71.27 GiB) to fit into requested memory, or `--kv-cache-memory=90509117440` (84.29 GiB) to fully utilize NPU free memory. Current KV cache memory: 71.42 GiB. After warmup: torch reserved memory 75.89 GiB, torch allocated memory 75.82 GiB.
+(Worker_TP4 pid=454692) INFO 12-07 03:48:23 [worker.py:1160] Free memory on device (91.02/91.75 GiB) on startup. Desired GPU memory utilization is (0.85, 77.99 GiB). Actual usage: 4.31 GiB for weights, 1.6 GiB for peak activation, 0.66 GiB for non-torch memory, 0.0 GiB for NPU graph memory. Replace gpu_memory_utilization with `--kv-cache-memory=76524301107` (71.27 GiB) to fit into requested memory, or `--kv-cache-memory=90516580352` (84.3 GiB) to fully utilize NPU free memory. Current KV cache memory: 71.42 GiB. After warmup: torch reserved memory 75.89 GiB, torch allocated memory 75.82 GiB.
+(Worker_TP7 pid=454691) INFO 12-07 03:48:23 [worker.py:1160] Free memory on device (91.01/91.75 GiB) on startup. Desired GPU memory utilization is (0.85, 77.99 GiB). Actual usage: 4.31 GiB for weights, 1.6 GiB for peak activation, 0.66 GiB for non-torch memory, 0.0 GiB for NPU graph memory. Replace gpu_memory_utilization with `--kv-cache-memory=76525456179` (71.27 GiB) to fit into requested memory, or `--kv-cache-memory=90509596672` (84.29 GiB) to fully utilize NPU free memory. Current KV cache memory: 71.42 GiB. After warmup: torch reserved memory 75.89 GiB, torch allocated memory 75.82 GiB.
+(Worker_TP1 pid=454688) INFO 12-07 03:48:23 [worker.py:1160] Free memory on device (91.02/91.75 GiB) on startup. Desired GPU memory utilization is (0.85, 77.99 GiB). Actual usage: 4.31 GiB for weights, 1.6 GiB for peak activation, 0.66 GiB for non-torch memory, 0.0 GiB for NPU graph memory. Replace gpu_memory_utilization with `--kv-cache-memory=76524161843` (71.27 GiB) to fit into requested memory, or `--kv-cache-memory=90515593216` (84.3 GiB) to fully utilize NPU free memory. Current KV cache memory: 71.42 GiB. After warmup: torch reserved memory 75.89 GiB, torch allocated memory 75.82 GiB.
+(Worker_TP3 pid=454693) INFO 12-07 03:48:25 [cpu_binding.py:539] [cpu_bind_mode] mode=topo_affinity rank=3 visible_npus=[0, 1, 2, 3, 4, 5, 6, 7]
+(Worker_TP3 pid=454693) WARNING 12-07 03:48:25 [cpu_binding.py:347] [cpu_bind_ascend_950] uvb_poll_window_thread not found. If running in Docker, start the container with '--pid=host'.
+(Worker_TP3 pid=454693) INFO 12-07 03:48:25 [cpu_binding.py:623] The CPU allocation plan is as follows:
+(Worker_TP3 pid=454693) INFO 12-07 03:48:25 [cpu_binding.py:631] Ascend 950 NPU3: worker=[336 337 338 339 340 341 342 343 344 345 346 347 348 349 350 351]
+(Worker_TP3 pid=454693) INFO 12-07 03:48:25 [cpu_binding.py:663] [migrate] NPU:3 -> NUMA [3]
+(Worker_TP0 pid=454689) INFO 12-07 03:48:26 [cpu_binding.py:539] [cpu_bind_mode] mode=topo_affinity rank=0 visible_npus=[0, 1, 2, 3, 4, 5, 6, 7]
+(Worker_TP5 pid=454694) INFO 12-07 03:48:26 [cpu_binding.py:539] [cpu_bind_mode] mode=topo_affinity rank=5 visible_npus=[0, 1, 2, 3, 4, 5, 6, 7]
+(Worker_TP0 pid=454689) WARNING 12-07 03:48:26 [cpu_binding.py:347] [cpu_bind_ascend_950] uvb_poll_window_thread not found. If running in Docker, start the container with '--pid=host'.
+(Worker_TP1 pid=454688) INFO 12-07 03:48:26 [cpu_binding.py:539] [cpu_bind_mode] mode=topo_affinity rank=1 visible_npus=[0, 1, 2, 3, 4, 5, 6, 7]
+(Worker_TP4 pid=454692) INFO 12-07 03:48:26 [cpu_binding.py:539] [cpu_bind_mode] mode=topo_affinity rank=4 visible_npus=[0, 1, 2, 3, 4, 5, 6, 7]
+(Worker_TP2 pid=454690) INFO 12-07 03:48:26 [cpu_binding.py:539] [cpu_bind_mode] mode=topo_affinity rank=2 visible_npus=[0, 1, 2, 3, 4, 5, 6, 7]
+(Worker_TP6 pid=454695) INFO 12-07 03:48:26 [cpu_binding.py:539] [cpu_bind_mode] mode=topo_affinity rank=6 visible_npus=[0, 1, 2, 3, 4, 5, 6, 7]
+(Worker_TP5 pid=454694) WARNING 12-07 03:48:26 [cpu_binding.py:347] [cpu_bind_ascend_950] uvb_poll_window_thread not found. If running in Docker, start the container with '--pid=host'.
+(Worker_TP0 pid=454689) INFO 12-07 03:48:26 [cpu_binding.py:623] The CPU allocation plan is as follows:
+(Worker_TP0 pid=454689) INFO 12-07 03:48:26 [cpu_binding.py:631] Ascend 950 NPU0: worker=[288 289 290 291 292 293 294 295 296 297 298 299 300 301 302 303]
+(Worker_TP0 pid=454689) INFO 12-07 03:48:26 [cpu_binding.py:663] [migrate] NPU:0 -> NUMA [3]
+(Worker_TP7 pid=454691) INFO 12-07 03:48:26 [cpu_binding.py:539] [cpu_bind_mode] mode=topo_affinity rank=7 visible_npus=[0, 1, 2, 3, 4, 5, 6, 7]
+(Worker_TP5 pid=454694) INFO 12-07 03:48:27 [cpu_binding.py:623] The CPU allocation plan is as follows:
+(Worker_TP5 pid=454694) INFO 12-07 03:48:27 [cpu_binding.py:631] Ascend 950 NPU5: worker=[112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127]
+(Worker_TP5 pid=454694) INFO 12-07 03:48:27 [cpu_binding.py:663] [migrate] NPU:5 -> NUMA [1]
+(Worker_TP1 pid=454688) WARNING 12-07 03:48:27 [cpu_binding.py:347] [cpu_bind_ascend_950] uvb_poll_window_thread not found. If running in Docker, start the container with '--pid=host'.
+(Worker_TP4 pid=454692) WARNING 12-07 03:48:27 [cpu_binding.py:347] [cpu_bind_ascend_950] uvb_poll_window_thread not found. If running in Docker, start the container with '--pid=host'.
+(Worker_TP1 pid=454688) INFO 12-07 03:48:27 [cpu_binding.py:623] The CPU allocation plan is as follows:
+(Worker_TP1 pid=454688) INFO 12-07 03:48:27 [cpu_binding.py:631] Ascend 950 NPU1: worker=[304 305 306 307 308 309 310 311 312 313 314 315 316 317 318 319]
+(Worker_TP1 pid=454688) INFO 12-07 03:48:27 [cpu_binding.py:663] [migrate] NPU:1 -> NUMA [3]
+(Worker_TP4 pid=454692) INFO 12-07 03:48:27 [cpu_binding.py:623] The CPU allocation plan is as follows:
+(Worker_TP4 pid=454692) INFO 12-07 03:48:27 [cpu_binding.py:631] Ascend 950 NPU4: worker=[96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111]
+(Worker_TP4 pid=454692) INFO 12-07 03:48:27 [cpu_binding.py:663] [migrate] NPU:4 -> NUMA [1]
+(Worker_TP2 pid=454690) WARNING 12-07 03:48:27 [cpu_binding.py:347] [cpu_bind_ascend_950] uvb_poll_window_thread not found. If running in Docker, start the container with '--pid=host'.
+(Worker_TP6 pid=454695) WARNING 12-07 03:48:27 [cpu_binding.py:347] [cpu_bind_ascend_950] uvb_poll_window_thread not found. If running in Docker, start the container with '--pid=host'.
+(Worker_TP7 pid=454691) WARNING 12-07 03:48:27 [cpu_binding.py:347] [cpu_bind_ascend_950] uvb_poll_window_thread not found. If running in Docker, start the container with '--pid=host'.
+(Worker_TP2 pid=454690) INFO 12-07 03:48:27 [cpu_binding.py:623] The CPU allocation plan is as follows:
+(Worker_TP2 pid=454690) INFO 12-07 03:48:27 [cpu_binding.py:631] Ascend 950 NPU2: worker=[320 321 322 323 324 325 326 327 328 329 330 331 332 333 334 335]
+(Worker_TP2 pid=454690) INFO 12-07 03:48:27 [cpu_binding.py:663] [migrate] NPU:2 -> NUMA [3]
+(Worker_TP6 pid=454695) INFO 12-07 03:48:27 [cpu_binding.py:623] The CPU allocation plan is as follows:
+(Worker_TP6 pid=454695) INFO 12-07 03:48:27 [cpu_binding.py:631] Ascend 950 NPU6: worker=[128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143]
+(Worker_TP6 pid=454695) INFO 12-07 03:48:27 [cpu_binding.py:663] [migrate] NPU:6 -> NUMA [1]
+(Worker_TP7 pid=454691) INFO 12-07 03:48:27 [cpu_binding.py:623] The CPU allocation plan is as follows:
+(Worker_TP7 pid=454691) INFO 12-07 03:48:27 [cpu_binding.py:631] Ascend 950 NPU7: worker=[144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159]
+(Worker_TP7 pid=454691) INFO 12-07 03:48:27 [cpu_binding.py:663] [migrate] NPU:7 -> NUMA [1]
+(Worker_TP2 pid=454690) INFO 12-07 03:48:27 [cpu_binding.py:695] [irq] IRQ binding skipped on Ascend 950.
+(Worker_TP0 pid=454689) INFO 12-07 03:48:28 [cpu_binding.py:695] [irq] IRQ binding skipped on Ascend 950.
+(Worker_TP3 pid=454693) INFO 12-07 03:48:31 [cpu_binding.py:695] [irq] IRQ binding skipped on Ascend 950.
+(Worker_TP1 pid=454688) INFO 12-07 03:48:31 [cpu_binding.py:695] [irq] IRQ binding skipped on Ascend 950.
+(Worker_TP7 pid=454691) INFO 12-07 03:48:33 [cpu_binding.py:695] [irq] IRQ binding skipped on Ascend 950.
+(Worker_TP4 pid=454692) INFO 12-07 03:48:33 [cpu_binding.py:695] [irq] IRQ binding skipped on Ascend 950.
+(Worker_TP6 pid=454695) INFO 12-07 03:48:33 [cpu_binding.py:695] [irq] IRQ binding skipped on Ascend 950.
+(Worker_TP5 pid=454694) INFO 12-07 03:48:35 [cpu_binding.py:695] [irq] IRQ binding skipped on Ascend 950.
+(EngineCore pid=454637) INFO 12-07 03:48:35 [core.py:458] init engine (profile, create kv cache, warmup model) took 38.45 s
+(EngineCore pid=454637) INFO 12-07 03:48:36 [factory.py:62] Creating v1 connector with name: AscendStoreConnector and engine_id: 1c409fc1-3720-42ca-92a7-8dce78ed2685-e89db094069d4679bb1c50c8cba2a220
+(EngineCore pid=454637) WARNING 12-07 03:48:36 [base.py:238] Initializing KVConnectorBase_V1. This API is experimental and subject to change in the future as we iterate the design.
+(EngineCore pid=454637) INFO 12-07 03:48:37 [memcache_backend.py:272] Memcache driver Innerversion=V100R001C12SPC105B200
+2026-12-07 03:48:37.002264 TRACE [454637-454637][MMC mmc_configuration.cpp:54 Setup] Try to load config from file /home/dsv41-pd/memcache-conf/mmc-local.conf
+2026-12-07 03:48:37.002467 INFO [454637-454637][MMC mmc_configuration.cpp:159 LoadFromFile] Loaded 10 config items:
+2026-12-07 03:48:37.002472 INFO [454637-454637][MMC mmc_configuration.cpp:167 LoadFromFile]   ock.mmc.meta_service_url = tcp://195.121.10.26:5000
+2026-12-07 03:48:37.002474 INFO [454637-454637][MMC mmc_configuration.cpp:167 LoadFromFile]   ock.mmc.local_service.config_store_url = tcp://195.121.10.26:6000
+2026-12-07 03:48:37.002477 INFO [454637-454637][MMC mmc_configuration.cpp:167 LoadFromFile]   ock.mmc.local_service.world_size = 256
+2026-12-07 03:48:37.002479 INFO [454637-454637][MMC mmc_configuration.cpp:167 LoadFromFile]   ock.mmc.local_service.protocol = device_uboe
+2026-12-07 03:48:37.002481 INFO [454637-454637][MMC mmc_configuration.cpp:167 LoadFromFile]   ock.mmc.local_service.dram.size = 25GB
+2026-12-07 03:48:37.002483 INFO [454637-454637][MMC mmc_configuration.cpp:167 LoadFromFile]   ock.mmc.local_service.max.dram.size = 25GB
+2026-12-07 03:48:37.002485 INFO [454637-454637][MMC mmc_configuration.cpp:167 LoadFromFile]   ock.mmc.local_service.hbm.size = 0GB
+2026-12-07 03:48:37.002487 INFO [454637-454637][MMC mmc_configuration.cpp:167 LoadFromFile]   ock.mmc.local_service.max.hbm.size = 0GB
+2026-12-07 03:48:37.002489 INFO [454637-454637][MMC mmc_configuration.cpp:167 LoadFromFile]   ock.mmc.local_service.storage.enabled = false
+2026-12-07 03:48:37.002491 INFO [454637-454637][MMC mmc_configuration.cpp:167 LoadFromFile]   ock.mmc.log_level = error
+2026-12-07 03:48:37.002494 INFO [454637-454637][MMC mmc_configuration.cpp:783 ResolveAllUrlDomains] start resolving all URL domains.
+2026-12-07 03:48:37.002554 INFO [454637-454637][MMC mmc_configuration.h:609 ValidateLocalServiceConfig] After alignment 1GB, ock.mmc.local_service.dram.size is 26843545600, ock.mmc.local_service.max.dram.size is 26843545600
+2026-12-07 03:48:37.002558 INFO [454637-454637][MMC mmc_configuration.h:612 ValidateLocalServiceConfig] After alignment 1GB, ock.mmc.local_service.hbm.size is 0, ock.mmc.local_service.max.hbm.size is 0
+2026-12-07 03:48:37.002583 TRACE [454637-454637][MMC mmc_client_default.cpp:89 Start] Starting client mmc_client
+2026-12-07 03:48:37.003255 TRACE [454637-454637][MMC mmc_net_ctx_store.h:70 Initialize] Initialized context store, flatten capacity 65536, versionAndSeqMask 4194303, seqNoMask 65535, seqNoAndVersionIndex 1
+2026-12-07 03:48:37.003474 TRACE [454637-461594][AccLink acc_tcp_link_delay_cleanup.h:116 RunInThread] AccDelay cleanup thread thread started
+2026-12-07 03:48:37.003608 TRACE [454637-461595][AccLink acc_tcp_worker.cpp:154 RunInThread] Worker [name AccWrk, index 0, cpu -1, thread-priority 0, poll-timeout-ms 500] progress thread started
+2026-12-07 03:48:37.003752 TRACE [454637-461596][AccLink acc_tcp_worker.cpp:154 RunInThread] Worker [name AccWrk, index 1, cpu -1, thread-priority 0, poll-timeout-ms 500] progress thread started
+2026-12-07 03:48:37.004489 TRACE [454637-454637][MMC mmc_meta_net_client.cpp:85 Start] initialize meta net server success [MetaClientCommon]
+2026-12-07 03:48:37.004796 TRACE [454637-454637][AccLink acc_tcp_server_default.cpp:710 Handshake] Connect to 195.121.10.26:5000 successfully, with ssl disable
+2026-12-07 03:48:37.004812 TRACE [454637-454637][MMC mmc_periodic_task.h:85 Start] Starting periodic task scheduler, taskCount=1
+2026-12-07 03:48:37.004868 TRACE [454637-454637][MMC mmc.cpp:63 StartConfigPolling] Config polling registered, task: ProcessConfigPolling, interval: 5s, file: /home/dsv41-pd/memcache-conf/mmc-local.conf
+(EngineCore pid=454637) WARNING 12-07 03:48:43 [vllm.py:1709] Enforce eager set, disabling torch.compile, CUDAGraphs, and JIT kernel warmup. This is equivalent to setting -cc.mode=none -cc.cudagraph_mode=none and --kernel_config.enable_jit_warmup=False
+(EngineCore pid=454637) WARNING 12-07 03:48:43 [vllm.py:1733] Inductor compilation was disabled by user settings, optimizations settings that are only active during inductor compilation will be ignored.
+(EngineCore pid=454637) INFO 12-07 03:48:43 [kernel.py:517] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['native'], fused_add_rms_norm=['native'], gelu_and_mul_sparse=['native'])
+(EngineCore pid=454637) INFO 12-07 03:48:43 [vllm.py:1917] Cudagraph is disabled under eager mode
+(EngineCore pid=454637) INFO 12-07 03:48:43 [platform.py:1263] The timeout interval of the HCCL operator is 1836s. Timeout in seconds for execute_model RPC calls in multiprocessing must be greater than 1836s, Set VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+(APIServer pid=454557) INFO 12-07 03:48:43 [wrapper.py:794] Torch profiler enabled. AsyncLLM CPU traces will be collected under /home/dsv41-pd/profile_runs/20261207_qwen38/raw
+(APIServer pid=454557) INFO 12-07 03:48:43 [wrapper.py:248] Torch profiling enabled. Traces will be saved to: /home/dsv41-pd/profile_runs/20261207_qwen38/raw
+(EngineCore pid=454637) INFO 12-07 03:48:43 [platform.py:1565] Compilation disabled, using eager mode by default
+(EngineCore pid=454637) WARNING 12-07 03:48:44 [patch_triton.py:69] NPU Triton causal_conv1d_update is unavailable (cannot import name 'causal_conv1d_update_npu' from 'vllm_ascend.ops.triton.mamba.causal_conv1d' (/vllm-workspace/vllm-ascend/vllm_ascend/ops/triton/mamba/causal_conv1d.py)); falling back to the PyTorch implementation, which syncs per request and therefore stalls ACL graph capture at decode-FULL.
+(EngineCore pid=454637) INFO 12-07 03:48:45 [platform.py:1917] Set PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+(EngineCore pid=454637) INFO 12-07 03:48:45 [vllm.py:2965] EC/KV consumer: pre-computed-embedding inputs may omit the embedding tensor.
+(EngineCore pid=454637) INFO 12-07 03:48:45 [compilation.py:393] Enabled custom fusions: norm_quant, act_quant
+(APIServer pid=454557) INFO 12-07 03:48:45 [entry.py:135] Supported tasks: ['generate']
+(APIServer pid=454557) WARNING 12-07 03:48:45 [api_router.py:63] Profiler with mode 'torch' is enabled in the API server. This should ONLY be used for local development!
+(APIServer pid=454557) INFO 12-07 03:48:45 [factories.py:105] Scale-out endpoints are disabled. Restart vllm serve with --enable-scale-out to enable them.
+(APIServer pid=454557) INFO 12-07 03:48:46 [hf.py:743] Detected the chat template content format to be 'openai'. You can set `--chat-template-content-format` to override this.
+(APIServer pid=454557) WARNING 12-07 03:48:46 [model.py:1931] Default vLLM sampling parameters have been overridden by the model's `generation_config.json`: `{'temperature': 1.0, 'top_k': 20, 'top_p': 0.95}`. If this is not intended, please relaunch vLLM instance with `--generation-config vllm`.
+(APIServer pid=454557) WARNING 12-07 03:48:46 [serving.py:320] The chat template requires system-first ordering, so inline system messages in /v1/messages requests (e.g. Claude Code's per-turn reminders) are merged into the leading system prompt. Each new one changes the prompt prefix, so the rest of the conversation misses the prefix cache. Pass a --chat-template that accepts non-leading system messages to avoid this.
+(APIServer pid=454557) INFO 12-07 03:48:46 [entry.py:139] Starting vLLM server on http://195.121.10.26:8000
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:188] Available routes are:
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /openapi.json, Methods: GET, HEAD
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /docs, Methods: GET, HEAD
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /docs/oauth2-redirect, Methods: GET, HEAD
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /redoc, Methods: GET, HEAD
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /load, Methods: GET
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /version, Methods: GET
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /kv_event_sources, Methods: GET
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /health, Methods: GET
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /metrics, Methods: GET
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /start_profile, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /stop_profile, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /tokenize, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /detokenize, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /set_metrics_level, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /v1/models, Methods: GET
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /v1/systemone, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /v1/decisions, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /ping, Methods: GET
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /ping, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /invocations, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /v1/chat/completions, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /v1/chat/completions/batch, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /v1/responses, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /v1/responses/{response_id}, Methods: GET
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /v1/responses/{response_id}/cancel, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /v1/completions, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /v1/messages, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /v1/messages/count_tokens, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /generative_scoring, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /scale_elastic_ep, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /is_scaling_elastic_ep, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /v1/chat/completions/render, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /v1/messages/render, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /v1/completions/render, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /v1/responses/render, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /v1/chat/completions/derender, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /v1/completions/derender, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /inference/v1/generate, Methods: POST
+(APIServer pid=454557) INFO 12-07 03:48:46 [launcher.py:197] Route: /inference/v1/abort_requests, Methods: POST
+INFO:     Started server process [454557]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+INFO:     195.121.10.26:38386 - "GET /health HTTP/1.1" 200 OK
+INFO:     195.121.10.26:33282 - "POST /v1/chat/completions HTTP/1.1" 400 Bad Request
+(APIServer pid=454557) INFO 12-07 03:49:46 [loggers.py:335] Engine 000: Avg prompt throughput: 6.7 tokens/s, Avg generation throughput: 8.8 tokens/s, Running: 1 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, External prefix cache hit rate: 0.0%
+(APIServer pid=454557) INFO 12-07 03:49:56 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 12.8 tokens/s, Running: 1 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, External prefix cache hit rate: 0.0%
+INFO:     195.121.10.26:45396 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=454557) INFO 12-07 03:50:06 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 4.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, External prefix cache hit rate: 0.0%
+(APIServer pid=454557) INFO 12-07 03:50:16 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, External prefix cache hit rate: 0.0%
+(APIServer pid=454557) INFO 12-07 03:50:24 [api_router.py:42] Starting profiler...
+[rank0]:[W1207 03:50:25.331339485 feature_mgr.cpp:81] Warning: Do not support features: FTRACE, log is: It not support feature: FTRACE! (function operator())
+[rank1]:[W1207 03:50:25.332275741 feature_mgr.cpp:81] Warning: Do not support features: FTRACE, log is: It not support feature: FTRACE! (function operator())
+[rank7]:[W1207 03:50:25.332310671 feature_mgr.cpp:81] Warning: Do not support features: FTRACE, log is: It not support feature: FTRACE! (function operator())
+[rank2]:[W1207 03:50:25.332679114 feature_mgr.cpp:81] Warning: Do not support features: FTRACE, log is: It not support feature: FTRACE! (function operator())
+[rank3]:[W1207 03:50:25.336795191 feature_mgr.cpp:81] Warning: Do not support features: FTRACE, log is: It not support feature: FTRACE! (function operator())
+[rank5]:[W1207 03:50:25.337779108 feature_mgr.cpp:81] Warning: Do not support features: FTRACE, log is: It not support feature: FTRACE! (function operator())
+[rank4]:[W1207 03:50:25.356514734 feature_mgr.cpp:81] Warning: Do not support features: FTRACE, log is: It not support feature: FTRACE! (function operator())
+[rank6]:[W1207 03:50:25.415405168 feature_mgr.cpp:81] Warning: Do not support features: FTRACE, log is: It not support feature: FTRACE! (function operator())
+ERROR: External init callback must run in same thread as registerClient (264237312 != -1313787776)
+(APIServer pid=454557) INFO 12-07 03:50:25 [api_router.py:47] Profiler started.
+INFO:     195.121.10.26:53832 - "POST /start_profile HTTP/1.1" 200 OK
+(APIServer pid=454557) INFO 12-07 03:50:26 [loggers.py:335] Engine 000: Avg prompt throughput: 26.4 tokens/s, Avg generation throughput: 15.4 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.2%, External prefix cache hit rate: 0.0%
+(APIServer pid=454557) INFO 12-07 03:50:30 [api_router.py:53] Stopping profiler...
+[2026-12-07 03:50:30] [WARNING] [454689] profiler.py: Incorrect schedule: Stop profiler while current state is RECORD which may result in incomplete parsed data.
+[2026-12-07 03:50:30] [WARNING] [454691] profiler.py: Incorrect schedule: Stop profiler while current state is RECORD which may result in incomplete parsed data.
+[2026-12-07 03:50:30] [WARNING] [454693] profiler.py: Incorrect schedule: Stop profiler while current state is RECORD which may result in incomplete parsed data.
+[2026-12-07 03:50:30] [WARNING] [454688] profiler.py: Incorrect schedule: Stop profiler while current state is RECORD which may result in incomplete parsed data.
+[2026-12-07 03:50:30] [WARNING] [454690] profiler.py: Incorrect schedule: Stop profiler while current state is RECORD which may result in incomplete parsed data.
+[2026-12-07 03:50:30] [WARNING] [454692] profiler.py: Incorrect schedule: Stop profiler while current state is RECORD which may result in incomplete parsed data.
+[2026-12-07 03:50:30] [WARNING] [454694] profiler.py: Incorrect schedule: Stop profiler while current state is RECORD which may result in incomplete parsed data.
+[2026-12-07 03:50:30] [WARNING] [454695] profiler.py: Incorrect schedule: Stop profiler while current state is RECORD which may result in incomplete parsed data.
+
+(APIServer pid=454557) INFO 12-07 03:50:30 [wrapper.py:98] Profiler stopped successfully.
+[2026-12-07 03:50:31] [ERROR] [454690] profiler.py: The profiling data cannot be parsed during the daemon process, it is recommended that you use an offline parsing interface to parse the collected data. 
+For example: 
+from torch_npu.profiler.profiler import analyse
+analyse("profiling_data_path")
+[2026-12-07 03:50:31] [ERROR] [454693] profiler.py: The profiling data cannot be parsed during the daemon process, it is recommended that you use an offline parsing interface to parse the collected data. 
+For example: 
+from torch_npu.profiler.profiler import analyse
+analyse("profiling_data_path")
+[2026-12-07 03:50:31] [ERROR] [454689] profiler.py: The profiling data cannot be parsed during the daemon process, it is recommended that you use an offline parsing interface to parse the collected data. 
+For example: 
+from torch_npu.profiler.profiler import analyse
+analyse("profiling_data_path")
+(Worker_TP0 pid=454689) INFO 12-07 03:50:31 [wrapper.py:98] Profiler stopped successfully.
+[2026-12-07 03:50:31] [ERROR] [454688] profiler.py: The profiling data cannot be parsed during the daemon process, it is recommended that you use an offline parsing interface to parse the collected data. 
+For example: 
+from torch_npu.profiler.profiler import analyse
+analyse("profiling_data_path")
+[2026-12-07 03:50:31] [ERROR] [454695] profiler.py: The profiling data cannot be parsed during the daemon process, it is recommended that you use an offline parsing interface to parse the collected data. 
+For example: 
+from torch_npu.profiler.profiler import analyse
+analyse("profiling_data_path")
+[2026-12-07 03:50:31] [ERROR] [454694] profiler.py: The profiling data cannot be parsed during the daemon process, it is recommended that you use an offline parsing interface to parse the collected data. 
+For example: 
+from torch_npu.profiler.profiler import analyse
+analyse("profiling_data_path")
+[2026-12-07 03:50:31] [ERROR] [454692] profiler.py: The profiling data cannot be parsed during the daemon process, it is recommended that you use an offline parsing interface to parse the collected data. 
+For example: 
+from torch_npu.profiler.profiler import analyse
+analyse("profiling_data_path")
+[2026-12-07 03:50:31] [ERROR] [454691] profiler.py: The profiling data cannot be parsed during the daemon process, it is recommended that you use an offline parsing interface to parse the collected data. 
+For example: 
+from torch_npu.profiler.profiler import analyse
+analyse("profiling_data_path")
+(APIServer pid=454557) INFO 12-07 03:50:31 [api_router.py:55] Profiler stopped.
+INFO:     195.121.10.26:53844 - "POST /stop_profile HTTP/1.1" 200 OK
+(APIServer pid=454557) INFO 12-07 03:50:36 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 32.4 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.2%, External prefix cache hit rate: 0.0%
+(APIServer pid=454557) INFO 12-07 03:50:46 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 45.2 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.2%, External prefix cache hit rate: 0.0%
+INFO:     195.121.10.26:41946 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.10.26:41930 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.10.26:41928 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.10.26:41948 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=454557) INFO 12-07 03:50:56 [loggers.py:335] Engine 000: Avg prompt throughput: 26.4 tokens/s, Avg generation throughput: 46.0 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.2%, External prefix cache hit rate: 0.0%
+(APIServer pid=454557) INFO 12-07 03:51:06 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 47.2 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.2%, External prefix cache hit rate: 0.0%
+INFO:     195.121.10.26:51288 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.10.26:51296 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.10.26:51298 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.10.26:51304 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=454557) INFO 12-07 03:51:16 [loggers.py:335] Engine 000: Avg prompt throughput: 26.6 tokens/s, Avg generation throughput: 45.2 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.2%, External prefix cache hit rate: 0.0%
+(APIServer pid=454557) INFO 12-07 03:51:26 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 45.2 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.2%, External prefix cache hit rate: 0.0%
+INFO:     195.121.10.26:34336 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.10.26:34340 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.10.26:34346 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.10.26:34352 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=454557) INFO 12-07 03:51:36 [loggers.py:335] Engine 000: Avg prompt throughput: 26.8 tokens/s, Avg generation throughput: 44.0 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.2%, External prefix cache hit rate: 0.0%
+(APIServer pid=454557) INFO 12-07 03:51:46 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 46.0 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.2%, External prefix cache hit rate: 0.0%
+INFO:     195.121.10.26:50082 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.10.26:50088 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.10.26:50100 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.10.26:50110 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=454557) INFO 12-07 03:51:56 [loggers.py:335] Engine 000: Avg prompt throughput: 26.8 tokens/s, Avg generation throughput: 45.6 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.2%, External prefix cache hit rate: 0.0%
+(APIServer pid=454557) INFO 12-07 03:52:06 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 46.0 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.2%, External prefix cache hit rate: 0.0%
+(APIServer pid=454557) INFO 12-07 03:52:16 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 44.4 tokens/s, Running: 4 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.2%, External prefix cache hit rate: 0.0%
+INFO:     195.121.10.26:37544 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.10.26:37566 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.10.26:37560 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+INFO:     195.121.10.26:37570 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+(APIServer pid=454557) INFO 12-07 03:52:26 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 9.4 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, External prefix cache hit rate: 0.0%
+(APIServer pid=454557) INFO 12-07 03:52:36 [loggers.py:335] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, NPU KV cache usage: 0.0%, External prefix cache hit rate: 0.0%
+INFO:     195.121.10.26:58922 - "GET /health HTTP/1.1" 200 OK

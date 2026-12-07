@@ -12,10 +12,12 @@
 这是 A5 + CANN 9.3.0 +「仅板内 FullMesh、无 CLOS」拓扑下的平台级 HCCL 缺陷，不是 28 独有，
 也与 rootinfo 版本无关（26 旧版 19328 B、27/28 新版 22440 B 均复现）。
 **第二路走的是 `plane_clos_0`（出框 CLOS 平面）已由 HCCL plog 直接证实**（见下文「第二路定位」），
-本机 CLOS 拓扑未配置（`found 0 peer2net edges`，`/etc/hixlep`、`/lib/route.conf` 为空）。
+本机 CLOS 拓扑未配置且出框口物理未连线（`found 0 peer2net edges`，`/etc/hixlep`、`/lib/route.conf` 为空）。
 所有可尝试的 HCCL 环境开关（`HCCL_ALGO`、`HCCL_DETERMINISTIC`、`HCCL_INTER_HCCS_DISABLE`、
 `HCCL_ALG_MULTIPLE_DIMENSION_SPLIT_RATIO`、`HCCL_OP_EXPANSION_MODE` 六个合法值、端口范围）均无效。
-唯一可用路径是**避免 4/2 rank 子组**（DP8×TP1/EP8），或等 CANN/HCCL 修复。
+唯一可用路径是**避免 4/2 rank 子组**（DP8×TP1/EP8），或换到 CLOS 已连线的机器。
+HCCL 侧的问题是：**在 CLOS 不可用（`found 0 peer2net edges`）时仍默认选 Concur、不回退也不报错**，
+需要其修复算法选择与容错（不涉及物理修复）。
 
 ## 机器状态（验证时）
 
@@ -156,8 +158,14 @@ RsSocketListenBindListen: socket bind: family 10,
 
 - **已验证**：第二路 = `plane_clos_0`（出框 CLOS 平面）；本机该平面没有拓扑描述
   （0 peer2net edges）、也没有 hixlep/route 配置，第二路握手无法完成。
-- **仍属上游/外部**：CLOS 交换机侧物理是否可用，无法只从节点侧证明；需要网络侧或
-  已完成 CLOS 配置的官方 a5-8 CI runner 佐证。但「本机这条平面不可用」已不是猜测。
+- **现场约束（已确认）**：26/27/28/29 这四台机器的 8 个出框口**物理上没有连线/配置**，
+  因此即使生成并配置 `/etc/hixlep` + `/lib/route.conf`，第二路仍然无法建立；
+  「配置 CLOS」这条绕过对这四台机器不成立。
+- **正向对照**：PR #24033 中另一台 8×Ascend950PR（CLOS 端点/路由已配置）用同一份探针，
+  4 rank / 2 rank 均 PASS（`link_ready[0] socket_ok[6] connecting[0] total[6]`），
+  证明第二路确实依赖 CLOS 平面；与本文结论不冲突。
+- **与 rootinfo / memcache 的关系**：memcache 现已不依赖 rootinfo，且 Concur 问题与
+  rootinfo 版本无关（26 旧版 19328 B、27 新版 22440 B 均复现）。
 
 ## 影响
 
@@ -170,15 +178,28 @@ RsSocketListenBindListen: socket bind: family 10,
 
 ## 结论与规避
 
+> 在 26/27/28/29 这类**出框 CLOS 物理未连线**的 A5 单机上，HCCL 对 4/2 rank 子组选择
+> `AicpuAllGatherSoleMeshConcur`，第二路走 `plane_clos_0` 但该平面无可用物理通路，导致
+> `3/6` / `1/2` 永久 connecting。该问题**无法通过配置 hixlep/route.conf 或任何环境变量绕过**；
+> 唯一可行路径是避免 4/2 rank 子组（DP8×TP1/EP8），或换到 CLOS 已连线的机器，或等 HCCL
+> 在 CLOS 不可用时回退单链路/快速报错（算法选择与容错缺陷，不涉及物理修复）。
+
 1. **平台级缺陷，非机器个例**：26/27/28 全部复现，与 rootinfo 版本、机器编号无关；
-   第二路已证实走 `plane_clos_0`，本机 CLOS 拓扑未配置。
-2. **无环境变量可绕过**：HCCL 算法选择对 950 的 AICPU/CCU 路径不响应 `HCCL_ALGO`；
+   第二路已证实走 `plane_clos_0`。
+2. **配置 CLOS 不是本机可行解**：四台机器的 8 个出框口物理没有连线/配置，
+   即使生成并配置 `/etc/hixlep` + `/lib/route.conf` 也无法建立第二路；
+   PR #24033 中 CLOS 已配置的 8×950PR 机器可作为正向对照（4/2 rank 均 PASS）。
+3. **无环境变量可绕过**：HCCL 算法选择对 950 的 AICPU/CCU 路径不响应 `HCCL_ALGO`；
    强制引擎模式、确定性、端口范围、平面开关均无效。
-3. **唯一可用路径**：避免 4/2 rank 子组，使用 DP8×TP1/EP8（8 rank 整组走单链路 SoleMesh）。
-4. `all_gather_into_tensor` 仅在小张量（走 CCU）时可用；vLLM 的大激活/KV 张量仍会落到
+4. **唯一可用路径**：避免 4/2 rank 子组，使用 DP8×TP1/EP8（8 rank 整组走单链路 SoleMesh），
+   或换到 CLOS 已连线的机器。
+5. `all_gather_into_tensor` 仅在小张量（走 CCU）时可用；vLLM 的大激活/KV 张量仍会落到
    AICPU Concur 路径，不能作为通用规避。
-5. 建议向 CANN/HCCL 反馈：为 4/2 rank 子组提供单链路算法开关，或修复 Concur 第二路建链。
-   最小复现材料即本页探针 + plog + entry log。
+6. 建议向 CANN/HCCL 反馈（算法选择与容错，不涉及物理修复）：
+   - 检测不到 CLOS/第二平面时，4/2 rank 子组应直接选单链路 `SoleMesh`，而不是 Concur；
+   - 第二路建链失败时回退单链路，或快速报错，不能永久 `connecting`；
+   - 提供强制单链路的开关作为兜底。
+   最小复现材料即本页探针 + plog + entry log + PR #24033 的正向对照数据。
 
 ## 复现物料与日志
 

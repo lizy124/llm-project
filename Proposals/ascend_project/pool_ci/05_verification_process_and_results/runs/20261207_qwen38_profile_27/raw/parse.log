@@ -1,0 +1,42 @@
+dirs: 8
+START /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank0_382585_20261207061411842_ascend_pt
+[2026-12-07 06:16:53] [INFO] [412225] profiler.py: Start parsing profiling data in sync mode at: /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank0_382585_20261207061411842_ascend_pt
+|/-\|/-\|/-\|/-\|/-\|/-[2026-12-07 06:17:19] [INFO] [412235] profiler.py: CANN profiling data parsed in a total time of 0:00:26.028358
+\|/-\|/-\|/-\|/-\|/-[2026-12-07 06:17:41] [INFO] [412225] profiler.py: All profiling data parsed in a total time of 0:00:48.315849
+DONE /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank0_382585_20261207061411842_ascend_pt 49.2
+START /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank1_382586_20261207061411855_ascend_pt
+[2026-12-07 06:17:42] [INFO] [412387] profiler.py: Start parsing profiling data in sync mode at: /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank1_382586_20261207061411855_ascend_pt
+|/-\|/-\|/-\|/-\|/-\|/-[2026-12-07 06:18:08] [INFO] [412397] profiler.py: CANN profiling data parsed in a total time of 0:00:26.029941
+\|/-\|/-\|/-\|/-\|/[2026-12-07 06:18:29] [INFO] [412387] profiler.py: All profiling data parsed in a total time of 0:00:47.617407
+DONE /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank1_382586_20261207061411855_ascend_pt 48.3
+START /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank2_382588_20261207061411852_ascend_pt
+[2026-12-07 06:18:30] [INFO] [412557] profiler.py: Start parsing profiling data in sync mode at: /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank2_382588_20261207061411852_ascend_pt
+|/-\|/-\|/-\|/-\|/-\|/-\|[2026-12-07 06:18:57] [INFO] [412567] profiler.py: CANN profiling data parsed in a total time of 0:00:27.031962
+/-\|/-\|/-\|/-\|/-\[2026-12-07 06:19:19] [INFO] [412557] profiler.py: All profiling data parsed in a total time of 0:00:49.316328
+DONE /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank2_382588_20261207061411852_ascend_pt 50.1
+START /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank3_382590_20261207061411851_ascend_pt
+[2026-12-07 06:19:20] [INFO] [412719] profiler.py: Start parsing profiling data in sync mode at: /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank3_382590_20261207061411851_ascend_pt
+|/-\|/-\|/-\|/-\|/-\|/-\|/-[2026-12-07 06:19:50] [INFO] [412729] profiler.py: CANN profiling data parsed in a total time of 0:00:30.021212
+\|/-\|/-\|/-\|/-\|[2026-12-07 06:20:10] [INFO] [412719] profiler.py: All profiling data parsed in a total time of 0:00:49.442004
+DONE /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank3_382590_20261207061411851_ascend_pt 50.6
+START /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank4_382592_20261207061411840_ascend_pt
+[2026-12-07 06:20:11] [INFO] [412881] profiler.py: Start parsing profiling data in sync mode at: /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank4_382592_20261207061411840_ascend_pt
+|/-\|/-\|/-\|/-\|/-\|/-\[2026-12-07 06:20:39] [INFO] [412891] profiler.py: CANN profiling data parsed in a total time of 0:00:28.035306
+|/-\|/-\|/-\|/-\|/-\|[2026-12-07 06:21:02] [INFO] [412881] profiler.py: All profiling data parsed in a total time of 0:00:50.945202
+DONE /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank4_382592_20261207061411840_ascend_pt 51.6
+START /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank5_382591_20261207061411860_ascend_pt
+[2026-12-07 06:21:02] [INFO] [413051] profiler.py: Start parsing profiling data in sync mode at: /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank5_382591_20261207061411860_ascend_pt
+|/-\|/-\|/-\|/-\|/-\|/-\|/-\[2026-12-07 06:21:33] [INFO] [413061] profiler.py: CANN profiling data parsed in a total time of 0:00:31.023692
+|/-\|/-\|/-\|/-\|[2026-12-07 06:21:55] [INFO] [413051] profiler.py: All profiling data parsed in a total time of 0:00:52.548003
+DONE /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank5_382591_20261207061411860_ascend_pt 52.8
+START /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank6_382589_20261207061411856_ascend_pt
+[2026-12-07 06:21:55] [INFO] [413213] profiler.py: Start parsing profiling data in sync mode at: /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank6_382589_20261207061411856_ascend_pt
+|/-\|/-\|/-\|/-\|/-\|/-[2026-12-07 06:22:21] [INFO] [413223] profiler.py: CANN profiling data parsed in a total time of 0:00:26.028146
+\|/-\|/-\|/-\|/-\|/-[2026-12-07 06:22:44] [INFO] [413213] profiler.py: All profiling data parsed in a total time of 0:00:48.431480
+DONE /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank6_382589_20261207061411856_ascend_pt 49.1
+START /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank7_382587_20261207061411860_ascend_pt
+[2026-12-07 06:22:44] [INFO] [413383] profiler.py: Start parsing profiling data in sync mode at: /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank7_382587_20261207061411860_ascend_pt
+|/-\|/-\|/-\|/-\|/-\|/-\|/-[2026-12-07 06:23:15] [INFO] [413393] profiler.py: CANN profiling data parsed in a total time of 0:00:31.023678
+\|/-\|/-\|/-\|/-\[2026-12-07 06:23:35] [INFO] [413383] profiler.py: All profiling data parsed in a total time of 0:00:50.615419
+DONE /home/dsv41-pd/profile_runs/20261207_qwen38_27/raw/rank7_382587_20261207061411860_ascend_pt 51.2
+PARSE_ALL_DONE

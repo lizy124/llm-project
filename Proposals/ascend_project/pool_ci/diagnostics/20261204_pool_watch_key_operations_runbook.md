@@ -56,7 +56,10 @@ EOF
 **重要限制**：重生成只修复“选路/控制面”，不会改变 HIXL 运行时实际使用的 URMA 端点。
 曾把 `CreateChannel` 失败归因于 rootinfo EID（`df32/df33`）与硬件端点（`df38/df3a`）不一致，
 该归因已于 2026-12-04 被推翻：真正的根因与修复见 4.1（容器内 hccn_tool shim）。
-**rootinfo 是控制面必要条件，不是数据面充分条件**。对照命令：
+**rootinfo 只影响默认 CLOS/参数面选路，既不是 HIXL/mooncake 控制面的必要条件，也不是数据面的
+充分条件**：HIXL 端点由驱动运行时动态生成，容器不映射 rootinfo 也能建链。
+memcache 现已走 MetaService + `device_uboe` 方案，不依赖 rootinfo（容器不映射 rootinfo 也能跑通）。
+对照命令：
 
 ```bash
 ip -br addr | grep ipourma          # 实际端点，如 ::3f:200:10:0:df38:6b03
@@ -175,27 +178,36 @@ master `Keys` 增长；同一 prompt 第二次生成明显加速（GLM TP8 实�
 
 ## 4. 池化走参数面（默认路径）
 
-要点：**不要**设置任何框内绕过，让 HIXL/memfabric 按 rootinfo 选 CLOS/参数面。
+要点：参数面是 Scale-out 平面；A5 上走 NPU 直出 UBoE（`20.0.236.x/238.x`），承载在出框 CLOS
+（Leaf-Spine）组网上。跨机 UBoE 池化**必须**显式声明 `protocol_desc=["uboe:device"]`——不设时
+HIXL 默认生成 `ub_ctp:device`（纯 URMA），不是 UBoE 端点。同时**不要**设置任何框内绕过。
 
 ```bash
-# 不要设置：
-#   TEST_MF_TRANSPORT_FULL_MESH
-#   ASCEND_GLOBAL_RESOURCE_CONFIG=...link_priority=PEER2PEER
+# 跨机 UBoE 池化：显式声明 UBoE ScaleOut 端点
+export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
 export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+
+# 不要设置框内绕过：
+#   TEST_MF_TRANSPORT_FULL_MESH
+#   ASCEND_GLOBAL_RESOURCE_CONFIG 中不要带 link_priority=PEER2PEER
 ```
 
-前置：`/etc/hccl_rootinfo.json` 必须已重新生成且包含 `plane_uboe`（见第 1 节）。
+前置：容器内 `hccn_tool` 可执行（否则用 4.1 的只读 shim），且能从 `/etc/hccn.conf` 读到 UBoE 地址，
+使 UBoE 端点正常生成。rootinfo 只影响默认选路，不是建链的必要条件。
+
+单机 memcache 的 `device_uboe` 不走 HIXL 这套协议描述：协议在 `mmc-local.conf` 的 `protocol`
+中指定，不需要 `ASCEND_GLOBAL_RESOURCE_CONFIG`（见 8.8）。
 
 当前实测状态（GLM TP8，28）：
 
 | 后端 | 现象 |
 |---|---|
-| memcache（`device_urma`） | SMEM 控制面 8/8 `smem_bm_init success`；随后 rank0 卡在 `MemcacheBackend.register_buffer`（>9 min），数据面不通 |
-| mooncake（默认选路） | `HixlCSClientConnect failed`（10 s）、`TRANSFER_FAIL (-800)`、`PutEnd=0` |
+| memcache（`device_urma`，单机默认选路） | SMEM 控制面 8/8 `smem_bm_init success`；随后 rank0 卡在 `MemcacheBackend.register_buffer`（>9 min），单机 peer2net/CLOS 选路不成立。现改用 `device_uboe` + 独占 MetaService（见 8.8） |
+| mooncake（UBoE 参数面） | `HixlCSClientConnect failed`（10 s）、`TRANSFER_FAIL (-800)`、`PutEnd=0`；已由 4.1 的 hccn_tool shim 修复 |
 
-结论：参数面是目标路径；此前上表中的 `TRANSFER_FAIL` / `HixlCSClientConnect failed` 已定位为
-容器内 `hccn_tool` 不可用导致 UBoE 端点生成失败，而不是 rootinfo EID 代差。部署 4.1 的只读
-shim 后参数面可正常建链，不再需要框内绕过（跨机本来也没有框内口）。
+结论：参数面是跨机池化的目标路径；上表的建链/传输失败根因是容器内 `hccn_tool` 不可用导致
+UBoE 端点生成失败，而不是 rootinfo EID 代差。部署 4.1 的只读 shim 后参数面可正常建链，
+不再需要框内绕过（跨机本来也没有框内口）。
 
 ### 4.1 关键修复（2026-12-04）：容器内 hccn_tool shim
 
@@ -204,6 +216,9 @@ shim 后参数面可正常建链，不再需要框内绕过（跨机本来也没
 不兼容、执行失败**，导致 `GenDefaultUboeEndpointConfig` 生成 UBoE 端点失败、Mooncake TE
 初始化返回 -1。`df33` 是 HIXL/驱动运行时动态生成的，和 `urma_admin show` 看到的
 `df38/df3a` 对不上只是失败的表象。
+
+失败链：`hccn_tool` 执行失败 → 拿不到 UBoE 地址 → `GenDefaultUboeEndpointConfig` 失败 →
+TE 初始化返回 -1 → `HixlCSClientConnect failed`。
 
 证据链：
 
@@ -214,6 +229,10 @@ shim 后参数面可正常建链，不再需要框内绕过（跨机本来也没
 
 **修复方式**：在容器内用只读 shim 覆盖 `hccn_tool`，数据源为挂载进容器的 `/etc/hccn.conf`；
 容器仍**不映射** rootinfo / hixlep / route.conf。
+
+**shim 是什么**：我们自己写的约 10 行 bash 脚本（非官方工具，放在宿主机），只实现 HIXL
+用到的那一种调用 `hccn_tool -g -ip -i <dev> -d bond<dev>`：从 `/etc/hccn.conf` 读取
+`address_<dev>=`，按原工具格式输出 `ipaddr:` / `netmask:`。挂在原路径上，HIXL 无感知。
 
 shim 源文件（宿主机 `/root/pd1p1d/hccn_tool_shim`，chmod 755）：
 

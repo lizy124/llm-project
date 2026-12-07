@@ -6,6 +6,7 @@
 > 编号：本文统一用 **Px**（P1–P11，与总纲 §3.2 一致）。
 > 目标：作者按本文新增 4 个测试文件 + 3 个 `__init__.py` + 改 4 个 CI 配置即可完成 PR；E2E 由我们触发和判定。
 > 2026-11-23 实测修正：4 卡 a5-4 上权重占满 119.8/123.25 GiB，P4 暂缓；权重统一改为 **`deepseek-ai/DeepSeek-V4.1-Flash-1017`（FP8）**。**P2 = DP8×TP1**（对齐 #22258），**P7/P8 = TP8**，均走 a5-8；`quantization=deepseek_v4_fp8`、`tokenizer_mode=deepseek_v41`、`engram_config` 同步调整。证据见 §10.4。
+> A5 数据面约束：不能用 `device_sdma`（A3 本地 DMA，绕过 UB）；A5 走 `device_urma`（配 `TEST_MF_TRANSPORT_FULL_MESH=1`）或 `device_uboe` + 独占 MetaService。
 
 **PR-A5 = A5 4 条池化用例（P2、P7、P8、P9）+ A5 路由/分区 + `curated_tests.a5` + A5 `estimated_times` + `models.a5`（V4.1/Qwen）；P4 暂缓。**
 
@@ -527,7 +528,7 @@ def _build_memcache_pool_config() -> MemcacheKVPoolConfig:
                 "local": {
                     "ock.mmc.log_level": "error",
                     "ock.mmc.local_service.world_size": 256,
-                    "ock.mmc.local_service.protocol": "device_sdma",
+                    "ock.mmc.local_service.protocol": "device_urma",
                     "ock.mmc.local_service.dram.size": "10GB",
                 },
             },
@@ -543,13 +544,13 @@ def _build_memcache_pool_config() -> MemcacheKVPoolConfig:
             "local": {
                 "ock.mmc.log_level": "error",
                 "ock.mmc.local_service.world_size": 256,
-                "ock.mmc.local_service.protocol": "device_sdma",
+                "ock.mmc.local_service.protocol": "device_urma",
                 "ock.mmc.local_service.dram.size": "0GB",
             },
             "standalone": {
                 "ock.mmc.log_level": "error",
                 "ock.mmc.local_service.world_size": 256,
-                "ock.mmc.local_service.protocol": "device_sdma",
+                "ock.mmc.local_service.protocol": "device_urma",
                 "ock.mmc.local_service.dram.size": "10GB",
                 "ock.mmc.local_service.storage.enabled": "true",
                 "ubsio.disk.path": SSD_DEV,
@@ -769,7 +770,7 @@ def _build_memcache_pool_config() -> MemcacheKVPoolConfig:
             "local": {
                 "ock.mmc.log_level": "error",
                 "ock.mmc.local_service.world_size": 256,
-                "ock.mmc.local_service.protocol": "device_sdma",
+                "ock.mmc.local_service.protocol": "device_urma",
                 "ock.mmc.local_service.dram.size": "10GB",
             },
         },
@@ -926,7 +927,7 @@ def _build_memcache_pool_config() -> MemcacheKVPoolConfig:
             "local": {
                 "ock.mmc.log_level": "error",
                 "ock.mmc.local_service.world_size": 256,
-                "ock.mmc.local_service.protocol": "device_sdma",
+                "ock.mmc.local_service.protocol": "device_urma",
                 "ock.mmc.local_service.dram.size": "10GB",
             },
         },

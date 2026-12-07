@@ -163,7 +163,7 @@ rankId=1 endpointCount=7 ret=-5
 3. **r181 在 950DT 上的表现**：本次 r181 实验只在 950PR 的 6.3 上做；CI 的 950DT 机器未验证。
 4. **DP8 服务的稳定性**：8 卡 DP8 启动并命中一次成功；未做多次重启统计，无法量化启动失败率。
 5. **CI 镜像对应的 r181 tag**：6.3 上的镜像是 `...-20261125-r181`，CI `runner_label` 里的 tag 对应更早构建；registry 中是否有对应的新 tag 需要确认。
-6. **mooncake（P2/P4）**：仍只确认 `urma_admin show topo` rc=1；FULL_MESH 不解决 HIXL/CLOS 依赖。
+6. **mooncake（P2/P4）**：当时只确认 `urma_admin show topo` rc=1；FULL_MESH 不解决 HIXL/CLOS 依赖。后续 P2（TP8）已用 HIXL `link_priority=PEER2PEER` 跑通，P4 受 HCCL 4 rank 缺陷阻塞（与 mooncake 无关）。
 7. **CI 快速失败的首条错误未捕获**：打点只保留关键字行 + 末尾 20 行，teardown 日志会淹没第一现场。
 
 ## 7. 影响与可选方案
@@ -176,7 +176,7 @@ rankId=1 endpointCount=7 ret=-5
 | P9 | 改 `num_npus: 8` | **已实测：仅改 8 卡不够**，2-rank gate 仍 120s 超时；需同时对齐容器命名空间 |
 | P9 | 8 卡 + `--ipc=host --shm-size=100g --net=host` | 正在验证（run `45933809788`）；若通过，说明 CI 容器隔离是主因 |
 | P9 | 接受 a5-2 skip | 等产品提供“仅对 pod 内 localId 组 mesh”的能力 |
-| mooncake（P2/P4） | 维持 skip | 依赖 plane-0 CLOS 修复，测试侧无法绕行 |
+| mooncake（P2/P4） | 后续已解 | P2（TP8）已用 HIXL `link_priority=PEER2PEER` 跑通；P4 受 HCCL 4 rank 缺陷阻塞，与 mooncake 无关（本表为 11-26/27 快照） |
 | CI 报告 | 区分 skipped / passed | 避免“没跑却显示成功” |
 
 ## 8. 附：耗时构成

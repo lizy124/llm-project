@@ -59,7 +59,7 @@ MetaService (mmc-meta.conf, 47001)
   - `ock.mmc.local_service.protocol`：`device_urma`（A5 目标）、`device_sdma`（A3 本地 DMA）、
     `device_uboe`、`device_rdma`、`host_shm/host_tcp/host_urma/host_rdma`
   - `ock.mmc.local_service.dram.size`：本地 DRAM 贡献量
-- 协议语义：A5 上只有 `device_urma` 走 UB；`device_sdma` 不经过 UB，不能作为 A5 兜底
+- 协议语义：A5 上走 UB 的池化数据面是 `device_urma` / `device_uboe`；`device_sdma` 不经过 UB，不能作为 A5 兜底
 - `mfcli` 是 memfabric 自带的传输 benchmark，用于在起池前判定数据面是否可用
 
 ### 1.3 HYBM / SMEM 调用栈

@@ -1,0 +1,69 @@
+rank0:  TOTAL_MS 9831.3
+BY_TYPE
+  hcom_allReduce_AicpuKernel 5012.91
+  HcclLaunchAicpuKernel 4568.75
+  QuantBatchMatmulV3 46.98
+  MatMulV3 40.84
+  hcom_allGather_AicpuKernel 26.27
+  DynamicMxQuant 20.71
+  Slice 20.25
+  AddRmsNorm 13.83
+  Add 11.1
+  fused_gdn_gating_kernel 10.8
+  RecurrentGatedDeltaRule 10.25
+  CausalConv1d 8.05
+  FusedInferAttentionScore 6.43
+  l2norm_fwd_kernel2 6.27
+  SwiGlu 6.07
+  _layer_norm_fwd_1pass_kernel_npu 5.39
+TOP_NAME (duration_ms, count, name)
+  4568.75 4550 HcclLaunchAicpuKernel
+  46.98 5600 aclnnQuantMatmulWeightNz_QuantBatchMatmulV3_QuantBatchMatmulV3
+  40.84 5075 aclnnMatmul_MatMulV3Common_MatMulV3
+  20.71 5600 DynamicMxQuant
+  16.14 10080 aclnnInplaceCopy_SliceAiCore_Slice
+  13.83 4480 aclnnAddRmsNorm_AddRmsNorm_AddRmsNorm
+  10.91 5635 aclnnAdds_AddAiCore_Add
+  10.8 1680 fused_gdn_gating_kernel
+  10.25 1680 aclnnRecurrentGatedDeltaRule_RecurrentGatedDeltaRule_RecurrentGatedDeltaRule
+  8.05 1680 CausalConv1d
+  7.57 1 hcom_allReduce_AicpuKernel_503_130_1
+  7.15 1 hcom_allReduce_AicpuKernel_503_3640_1
+  6.99 1 hcom_allReduce_AicpuKernel_503_260_1
+  6.96 1 hcom_allReduce_AicpuKernel_503_3900_1
+  6.95 1 hcom_allReduce_AicpuKernel_503_4290_1
+
+rank7:  TOTAL_MS 9816.3
+BY_TYPE
+  hcom_allReduce_AicpuKernel 5013.55
+  HcclLaunchAicpuKernel 4553.42
+  QuantBatchMatmulV3 46.92
+  MatMulV3 40.53
+  hcom_allGather_AicpuKernel 26.27
+  DynamicMxQuant 20.64
+  Slice 20.25
+  AddRmsNorm 13.81
+  Add 11.09
+  fused_gdn_gating_kernel 10.82
+  RecurrentGatedDeltaRule 10.22
+  CausalConv1d 8.1
+  FusedInferAttentionScore 6.42
+  l2norm_fwd_kernel2 6.19
+  SwiGlu 6.24
+  _layer_norm_fwd_1pass_kernel_npu 5.44
+TOP_NAME (duration_ms, count, name)
+  4553.42 4550 HcclLaunchAicpuKernel
+  46.92 5600 aclnnQuantMatmulWeightNz_QuantBatchMatmulV3_QuantBatchMatmulV3
+  40.53 5075 aclnnMatmul_MatMulV3Common_MatMulV3
+  20.64 5600 DynamicMxQuant
+  16.13 10080 aclnnInplaceCopy_SliceAiCore_Slice
+  13.81 4480 aclnnAddRmsNorm_AddRmsNorm_AddRmsNorm
+  10.91 5635 aclnnAdds_AddAiCore_Add
+  10.82 1680 fused_gdn_gating_kernel
+  10.22 1680 RecurrentGatedDeltaRule_RecurrentGatedDeltaRule_RecurrentGatedDeltaRule
+  8.1 1680 CausalConv1d
+  7.57 1 hcom_allReduce_AicpuKernel_503_130_1
+  7.15 1 hcom_allReduce_AicpuKernel_503_3640_1
+  6.99 1 hcom_allReduce_AicpuKernel_503_260_1
+  6.96 1 hcom_allReduce_AicpuKernel_503_3900_1
+  6.96 1 hcom_allReduce_AicpuKernel_503_4290_1

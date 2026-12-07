@@ -200,14 +200,16 @@
 
 ### 6.2 HCCL 4/2 rank 子组 Concur 建链失败（未解决）
 
-- 4 rank 子组列表版 `all_gather` → `AicpuAllGatherSoleMeshConcur`，每对端 2 条链路，第二路拿不到 jetty，`link_ready[3] connecting[3] total[6]`。
+- 4 rank 子组列表版 `all_gather` → `AicpuAllGatherSoleMeshConcur`，每对端 2 条链路，`link_ready[3] connecting[3] total[6]`。
+- 第二路 jetty 创建和 import 都成功（`RsUbCtxJettyCreate jettyCnt:2`、`RsUbCtxJettyImport import success`）；真正卡住的是 `HcclChannelAcquire`：3 条 channel ready、另 3 条永久 connecting，等不到对端握手（不是端口二次绑定冲突）。
+- 第二路已由 plog 的 `AddPeer2NetLink` 证实走 `plane_clos_0`（出框 CLOS 平面）；本机该平面无拓扑描述且出框口物理未连线（`found 0 peer2net edges`，`/etc/hixlep`、`/lib/route.conf` 为空）。
 - 2 rank 子组同理（1/2）。8 rank 整组走单链路算法，正常。
-- `all_gather_into_tensor` 在 4 rank 组可通（走 CCU）。
-- 影响 P4（DP4×PP2×TP1）、P9（TP2）、N10/N11（若 4 rank）；绕过只能改 DP8×TP1 拓扑或等 HCCL 修复。
+- `all_gather_into_tensor` 仅小张量（4096 fp16，走 CCU）在 4 rank 组可通；4096×7168 大张量会回落 AICPU Concur 并 HANG，不能作为通用规避。
+- 26/27/28 三机全部复现，与 rootinfo 版本无关，属平台级缺陷；影响 P4（DP4×PP2×TP1）、P9（TP2）、N10/N11（若 4 rank）；绕过只能改 DP8×TP1 拓扑或换 CLOS 已连线的机器。详见 [20261206_a5_hccl_4rank_concur_validation.md](pool_machine_validation/20261206_a5_hccl_4rank_concur_validation.md)。
 
-### 6.3 rootinfo 只是控制面必要条件（已澄清）
+### 6.3 rootinfo 只影响默认选路（已澄清）
 
-- `mindcluster-tools rootinfo -t /usr/local/Ascend/driver/topo/950/atlas_850_1.json -r 8` 可补 `plane_uboe` 层；但它不改变 HIXL 实际使用的 URMA 端点，不是数据面充分条件。
+- `mindcluster-tools rootinfo -t /usr/local/Ascend/driver/topo/950/atlas_850_1.json -r 8` 可补 `plane_uboe` 层，影响默认 CLOS/参数面选路；但它不是 HIXL 建链的必要条件（端点由驱动运行时动态生成，容器不映射 rootinfo 也能建链），也不是数据面充分条件。
 
 ### 6.4 单机 memcache `store.init` 挂死 = MetaService rank 域污染（已定位）
 
@@ -310,6 +312,7 @@ docker exec pd26-norootinfo bash -lc 'grep -h HandleBmRegister /var/log/memcache
 | [20261204_pool_watch_key_operations_runbook.md](diagnostics/20261204_pool_watch_key_operations_runbook.md) | **首要操作手册**：rootinfo、框内绕过、参数面、hccn_tool shim（4.1）、26/27 DSV4.1 双机（8）、单机 memcache 根因（8.8） |
 | [20261204_pool_blockers_resolved_vs_open.md](diagnostics/20261204_pool_blockers_resolved_vs_open.md) | 「已解决 / 仍阻塞」双表（阻塞、影响、绕过） |
 | [20261202_p4_dp4_pp2_hccl_4rank_allgather_hang.md](diagnostics/20261202_p4_dp4_pp2_hccl_4rank_allgather_hang.md) | HCCL 4 rank Concur 缺陷完整证据链；文首有 12-04 更正块 |
+| [20261206_a5_hccl_4rank_concur_validation.md](pool_machine_validation/20261206_a5_hccl_4rank_concur_validation.md) | **HCCL 结论最新版**：26/27/28 三机复现、第二路 `plane_clos_0` 直接证据、绕过矩阵、PR #24033 正向对照 |
 | `pool_ci/a5_watch/` | 早期 A5 池化看护记录（device_urma/full mesh 分析等） |
 | `pool_ci/pool_machine_validation/` | 机器访问/操作手册 |
 | 本文档 | 新会话交接总入口 |

@@ -1,0 +1,69 @@
+TOTAL_MS 4794.1
+BY_TYPE
+  hcom_allReduce_AicpuKernel 3915.71
+  HcclLaunchAicpuKernel 619.62
+  QuantBatchMatmulV3 49.88
+  MatMulV3 43.29
+  Slice 21.9
+  DynamicMxQuant 21.64
+  hcom_allGather_AicpuKernel 21.35
+  AddRmsNorm 14.6
+  Add 11.93
+  fused_gdn_gating_kernel 11.66
+  RecurrentGatedDeltaRule 10.81
+  CausalConv1d 8.53
+  l2norm_fwd_kernel2 6.74
+  FusedInferAttentionScore 6.6
+  SwiGlu 6.49
+  _layer_norm_fwd_1pass_kernel_npu 5.72
+  ZerosLike 3.41
+  split_qkv_rmsnorm_mrope_kernel 2.99
+  Index 1.91
+  ScatterPaKvCache 1.56
+  Mul 1.36
+  Sigmoid 1.29
+  Sub 0.4
+  Transpose 0.37
+  Cast 0.32
+  _categorical_prepare_mass_kernel 0.32
+  _categorical_sample_kernel 0.3
+  Range 0.25
+  GatherElements 0.25
+  FloorDiv 0.22
+  preprocess_mamba_align_fused_kernel 0.2
+  MaskedFill 0.18
+  ClipByValueV2 0.17
+  _compute_slot_mappings_kernel 0.17
+  _post_update_kernel 0.16
+  Fill 0.14
+  _prepare_rope_positions_kernel 0.14
+  precopy_mamba_align_fused_kernel 0.13
+  RmsNorm 0.13
+  postprocess_mamba_fused_kernel 0.13
+  _gather_block_tables_kernel 0.12
+  Embedding 0.12
+  AxpyV2 0.12
+  _prepare_pos_seq_lens_kernel 0.12
+  _get_num_sampled_and_rejected_kernel 0.11
+  _combine_sampled_and_draft_tokens_kernel 0.1
+  Less 0.09
+  GreaterEqual 0.09
+  LogicalAnd 0.08
+  _scatter_num_accepted_kernel 0.08
+  LogicalNot 0.08
+TOP_NAME
+  619.62 4810 HcclLaunchAicpuKernel
+  49.88 5920 aclnnQuantMatmulWeightNz_QuantBatchMatmulV3_QuantBatchMatmulV3
+  43.29 5365 aclnnMatmul_MatMulV3Common_MatMulV3
+  21.64 5920 DynamicMxQuant
+  17.46 10656 aclnnInplaceCopy_SliceAiCore_Slice
+  14.6 4736 aclnnAddRmsNorm_AddRmsNorm_AddRmsNorm
+  11.73 5957 aclnnAdds_AddAiCore_Add
+  11.66 1776 fused_gdn_gating_kernel
+  10.81 1776 aclnnRecurrentGatedDeltaRule_RecurrentGatedDeltaRule_RecurrentGatedDeltaRule
+  8.53 1776 CausalConv1d
+  6.74 3552 l2norm_fwd_kernel2
+  6.72 1 hcom_allReduce_AicpuKernel_503_2471_1
+  6.7 1 hcom_allReduce_AicpuKernel_503_4420_1
+  6.62 1 hcom_allReduce_AicpuKernel_503_3510_1
+  6.6 592 FusedInferAttentionScore

@@ -44,6 +44,24 @@ ub_ctp/EID 阻塞**：D 从 P 拉 KV 时 `Channel Create failed`——HIXL 使�
 > 详细步骤、数据与脚本见 `20261204_pool_watch_key_operations_runbook.md` 第 4.1、8 节；
 > 本文末「双机 1P1D 更正与 26/27 DSV4.1 复测」有摘要。
 
+> **⚠️ 2026-12-06 重要补充（第二路已定性）**
+>
+> 1. 26/27 用同一份探针复现，签名完全一致（4 rank `total[6]`，2 rank `total[2]`）。
+> 2. 第二路走的是 **`plane_clos_0`（出框 CLOS 平面）**：HCCL `RankGraphBuilder::AddPeer2NetLink`
+>    明确把 `::3f:300:10:0:df32:xxxx` 标为 `planeId[plane_clos_0]`，第二路
+>    `RsSocketListenBindListen` 用的正是这组地址。
+> 3. 旧假设「同一地址 + 16666 端口二次绑定冲突」已被推翻：第二路使用另一组本地地址
+>    （`::3f:300:...` vs `::42/44/46:500:...`），且 jetty 创建/import 均成功，
+>    卡点在 `HcclChannelAcquire` 的第二路握手。
+> 4. 26/27/28/29 的 8 个出框口**物理未连线**，配置 `/etc/hixlep` + `/lib/route.conf`
+>    也无法解决；可行路径是避免 4/2 rank 子组（DP8×TP1/EP8）、换 CLOS 已连线机器，
+>    或等 HCCL 在 CLOS 不可用时回退单链路/快速报错（算法选择与容错缺陷，不涉及物理修复）。
+> 5. 正向对照：PR #24033 中另一台 8×Ascend950PR（CLOS 端点/路由已配置）用同一份探针，
+>    4 rank / 2 rank 均 PASS（`socket_ok[6] connecting[0] total[6]`）。
+>
+> 完整实验矩阵与 plog 证据见
+> `../pool_machine_validation/20261206_a5_hccl_4rank_concur_validation.md`。
+
 ## 时间线（容器时间 2026-12-02）
 
 | 时间 | 动作 | 结果 |
@@ -169,6 +187,10 @@ Solution: ... configure the port range using HCCL_NPU_SOCKET_PORT_RANGE
 
 说明“同一地址 + 端口 16666 被二次绑定”在这套 HCCL 中确实是已知约束。
 
+> 2026-12-06 复测更正：26/27 的 entry log 显示第二路使用的是另一组本地地址
+> （`::3f:300:...`），并非上面 12-02 观察到的「同一地址二次 listen」；
+> 因此该条不再作为第二路失败的原因。
+
 ## 根因判断
 
 ### 已确定
@@ -176,18 +198,24 @@ Solution: ... configure the port range using HCCL_NPU_SOCKET_PORT_RANGE
 1. P4（DP4×PP2×TP1）当前无法启动，卡点唯一且稳定：4 rank DP 组的列表版 `all_gather` 建链。
 2. 该问题与池化（Memcache）、DSpark、PP 的 send/recv、KV 分配均无关；探针完全不启动 vLLM
    即可复现。
-3. 8 rank 整组正常、4 rank 组必现；`all_gather_into_tensor` 在 4 rank 组正常。
+3. 8 rank 整组正常、4 rank 组必现；`all_gather_into_tensor` 仅在小张量（走 CCU）时正常，
+   4096×7168 大张量仍会回落 AICPU Concur 并挂起（2026-12-06 在 27 复测）。
 4. 失败发生在 HCCL 内部（Concur 算法的第二路 channel），不是 vLLM 调用错误。
 
-### 尚未 100% 定性（需要 CANN/HCCL 侧确认）
+### 已定性（2026-12-06 更新）
 
-第二路为什么拿不到对端握手，目前有两类可能，日志还不足以二选一：
+- **第二路 = `plane_clos_0`（出框 CLOS 平面）**：HCCL `RankGraphBuilder::AddPeer2NetLink`
+  明确把 `::3f:300:10:0:df32:xxxx` 标为 `planeId[plane_clos_0]`，第二路
+  `RsSocketListenBindListen` 用的正是这组地址。
+- **旧的「同一地址 + 16666 端口冲突」假设被推翻**：26/27 的 entry log 显示第二路使用
+  与第一路不同的本地地址（`::3f:300:...` vs `::42/44/46:500:...`），且第二路 jetty
+  创建/import 均成功，卡点在 `HcclChannelAcquire` 的第二路握手。
+- **26/27/28/29 的出框 CLOS 口物理未连线**，因此即使配置 `/etc/hixlep` + `/lib/route.conf`
+  也无法建立第二路；「配置 CLOS」不是这四台机器的可行绕过。
+- **正向对照**：PR #24033 中另一台 8×Ascend950PR（CLOS 端点/路由已配置）用同一份探针，
+  4 rank / 2 rank 均 PASS（`socket_ok[6] connecting[0] total[6]`）。
 
-- **第二路监听/绑定冲突**：同一本地 UB 地址 + `16666` 被第一路占用，第二路无法再 listen；
-- **第二平面不可达**：Concur 算法假设每个对端存在第二条可达 UB 链路/平面，而本机只有板内
-  full-mesh、无 UB CLOS（同一根因也是用例必须 `TEST_MF_TRANSPORT_FULL_MESH=1` 的原因）。
-
-两者都指向 HCCL 的多链路建链在“4 rank 子组 + 本机 full-mesh-only”拓扑下不成立。
+详见 `../pool_machine_validation/20261206_a5_hccl_4rank_concur_validation.md`。
 
 ## 已尝试的规避（均无效）
 
@@ -291,7 +319,7 @@ memcache 的 SMEM/`device_urma` 建链问题另属 memfabric 选路，不受该�
 
 | 机器问题 | 阻塞的用例 | 有无绕过 |
 |---|---|---|
-| memcache 默认参数面选路：rootinfo 缺少 UBoE 地址层时 SMEM 建链失败（56 条 link degrade→IDLE）；2026-12-04 重新生成 rootinfo 后 **SMEM 控制面建链已通过**，但 `register_buffer`（KV cache 的 URMA 注册）挂起 >9 min，数据面仍不通 | P7、P8 的默认路径；N4/N5（memcache 类） | 有：`TEST_MF_TRANSPORT_FULL_MESH=1`（框内 full mesh），P7/P8 642.48 s PASS、N14 layerwise=0/1 通过 |
+| memcache 默认参数面选路：rootinfo 缺少 UBoE 地址层时 SMEM 建链失败（56 条 link degrade→IDLE）；2026-12-04 重新生成 rootinfo 后 **SMEM 控制面建链已通过**，但 `register_buffer`（KV cache 的 URMA 注册）挂起 >9 min，当时判断为数据面不通（2026-12-04 晚重新定位：MetaService rank 域污染 / `device_urma` 单机选路不成立，见 runbook 8.8） | P7、P8 的默认路径；N4/N5（memcache 类） | 有：`TEST_MF_TRANSPORT_FULL_MESH=1`（框内 full mesh），P7/P8 642.48 s PASS、N14 layerwise=0/1 通过 |
 | HCCL 4 rank / 2 rank 双链路缺陷（`AicpuAllGatherSoleMeshConcur`：4 rank 3/6、2 rank 1/2；P9 实测 `EI0006`） | P4（DP4×PP2×TP1）；**P9（TP2；28 上权重加载成功、`mfcli` 2 rank 门禁通过 19.9 s，随后卡在 TP2 `HcclAllGather`）**；N10/N11 若采用 4 rank 拓扑同样中招；**mooncake TP2/TP4（池服务可起，引擎卡在 `HcclAllGather` → `EI0006`）** | 无：只能换 DP8×TP1/DP 拓扑或等 HCCL 修复 |
 | mooncake 写池传输失败：HIXL/ub_ctp 客户端建链超时（`Channel Create failed`，devPhyId 7↔0 EID 交换 10 s 超时；`HixlCSClientConnect` 超时；`TRANSFER_FAIL (-800)`；`PutEnd=0`）；2026-12-04 重新生成 rootinfo（含 `plane_uboe`）后**默认配置仍失败**，HIXL 默认选出框口（CLOS），单机场景出框口不通 | P2；N10/N11（mooncake 后端）；TP8 池化（Qwen3.8 TP8 与 N14 GLM TP8，**默认配置** layerwise=0/1 均失败） | **有**：设置 `ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.link_priority":"PEER2PEER"}'`（改走框内 FM 口）；N14 GLM TP8 layerwise=0/1 实测写读通过 |
 | 238 面无法打流验证 + `urma_admin show topo` 失败 + rootinfo 与实际端点不一致 | 暂不阻塞现有单机用例；~~**阻塞跨节点池化/双机 1P1D 数据面**：实测 HIXL 用 rootinfo 的 `df32/df33` 建 ub_ctp 通道失败，硬件实际端点是 `df38/df3a`~~ | 【2026-12-04 晚已解决】真因是容器内 `hccn_tool` glibc 不兼容导致 UBoE 端点生成失败；部署只读 shim 后跨机池化已通（见文首更正块与 runbook 4.1） |
@@ -300,11 +328,13 @@ memcache 的 SMEM/`device_urma` 建链问题另属 memfabric 选路，不受该�
 池化走的是 rootinfo 选路 + HIXL/ub_ctp 建链，默认会选**出框口（CLOS）**，而单机 PD 分离/池化场景出框口不通，
 因此“数据面健康”不能推出“池化可用”。2026-12-04 用 `mindcluster-tools rootinfo` 重新生成 rootinfo
 （补上 `plane_uboe` 的 IPv4 层）后，memcache 的 SMEM 控制面建链已能通过，但数据面（`register_buffer`）
-和 HIXL 默认建链仍不通——**rootinfo 是必要条件，但不是充分条件**。将 HIXL 的
+和 HIXL 默认建链仍不通。当时误判为 **rootinfo 是必要条件**——2026-12-04 晚已证伪：HIXL 端点由驱动
+运行时动态生成，容器不映射 rootinfo 也能建链，rootinfo 只影响默认选路。将 HIXL 的
 `comm_resource_config.link_priority` 设为 `PEER2PEER`（走框内 FM 口）后即可绕过，
 memcache 对应的开关是 `TEST_MF_TRANSPORT_FULL_MESH=1`。
 【2026-12-04 晚更正：HIXL/mooncake 默认建链失败的真因是容器内 `hccn_tool` 不可用（runbook 4.1）；
-部署 shim 后 27/28 双机池化已通。memcache 的 SMEM `register_buffer` 结论未受该更正影响。】
+部署 shim 后 27/28 双机池化已通。memcache 的 `register_buffer` 挂起随后被分别定位为
+MetaService/ConfigStore rank 域污染与 `device_urma` 单机选路不成立（runbook 8.8），不是“数据面不通”。】
 
 注：CI 镜像未预装 mooncake **不属于阻塞项**，装入 `mooncake-transfer-engine 0.3.13`（Ascend 版）即可，
 已验证导入与 TE 初始化正常。
@@ -313,7 +343,7 @@ memcache 对应的开关是 `TEST_MF_TRANSPORT_FULL_MESH=1`。
 
 | 机器 | 问题 | 阻塞的用例 | 有无绕过 |
 |---|---|---|---|
-| 195.121.11.27 | 管理网为**目的端口白名单**：27→28 仅 `30000–32000+` 段放行（TCP 22 双向通），`8000/8100/8200/16007/20001/50051` 等被挡；28 不回任何来源 ICMP（28→27 正常）；rootinfo EID 与实际端点差一代 | 跨机监听端口必须落在 30000 段；双机 1P1D 的 KV 数据面（HIXL ub_ctp） | 端口：有（master 挪 30050、D kv_port 挪 30100 后控制面全通）；数据面：**已解决**（容器 `hccn_tool` 只读 shim，见 runbook 4.1；27/28 qwen 池化与 26/27 DSV4.1 均已通） |
+| 195.121.11.27 | 管理网为**目的端口白名单**：27→28 仅 `30000–32000+` 段放行（TCP 22 双向通），`8000/8100/8200/16007/20001/50051` 等被挡；28 不回任何来源 ICMP（28→27 正常）；~~rootinfo EID 与实际端点差一代~~（已证伪：真因是容器内 `hccn_tool`） | 跨机监听端口必须落在 30000 段；双机 1P1D 的 KV 数据面（HIXL ub_ctp） | 端口：有（master 挪 30050、D kv_port 挪 30100 后控制面全通）；数据面：**已解决**（容器 `hccn_tool` 只读 shim，见 runbook 4.1；27/28 qwen 池化与 26/27 DSV4.1 均已通） |
 | 195.121.10.26 | 【2026-12-04 晚已释放】曾被占用（`VLLMWorker_DP` ~48.6 GB/卡 + 8×`spawn_main`） | 所有在此机执行的用例 | 已释放：现用于 DSV4.1 验证（容器 `pd26-norootinfo`） |
 
 未出现在上表的用例（非机器阻塞）：
@@ -517,7 +547,7 @@ mooncake 默认配置失败，设置 HIXL `link_priority=PEER2PEER`（走框内 
 
 - 重新生成 rootinfo 修复了 memcache 的 SMEM 控制面建链，是必要进展；
 - 但参数面数据面仍不可用：memcache 卡在 KV buffer 的 URMA 注册，mooncake 卡在 HIXL ub_ctp 建链；
-- rootinfo 是**必要条件而非充分条件**，后续仍需驱动/HIXL 侧修复；
+- ~~rootinfo 是必要条件~~（2026-12-04 晚证伪：HIXL 端点由驱动动态生成，容器不映射也能建链；rootinfo 只影响默认选路），后续仍需驱动/HIXL 侧修复；
 - CI 继续使用框内绕过（`TEST_MF_TRANSPORT_FULL_MESH=1` / `link_priority=PEER2PEER`）。
 - 日志：`/home/pr22953-dsv41/logs/paramplane_verify.log`、`rootinfo_sanity_world8.log`
 
@@ -580,7 +610,7 @@ mooncake 默认配置失败，设置 HIXL `link_priority=PEER2PEER`（走框内 
 
 HIXL 用 rootinfo 的 `df32/df33` 去建 ub_ctp 通道，硬件实际端点是 `df38/df3a`，因此
 `CreateChannel` 必然失败。**重新生成 rootinfo（补 `plane_uboe`）解决的是选路/控制面，
-不解决 EID 代差**——与单机参数面复测一致：rootinfo 是必要条件，不是充分条件。
+不解决 EID 代差**——当时误判 rootinfo 是必要条件；2026-12-04 晚已证伪（真因是容器内 `hccn_tool`）。
 
 **结论**（写于 2026-12-04 下午；EID 归因当晚被推翻，见文末更正节）：
 
