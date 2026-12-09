@@ -143,11 +143,12 @@ P 侧本地 `prefix_cache_hits_total`：7100 +243,712、7101 +240,128、7102–7
 - 26/28 上的 proxy、P、D、master 已全部停止；HBM 回落到约 5.0–5.2 GB/卡，7100/8200/12321/30050/30052 无监听。
 - 容器 `pd26-norootinfo` / `pd28-norootinfo` 与 `/home/dsv41-pd/pd_26_28` 保留；当时生效模板为 `run_dp_template.{p,d}.pool.nolocal.sh`。
 
-**2026-12-09 13:40（复验结束）**
+**2026-12-09 13:55（复验结束，已停机）**
 
-- master、D（26）、P（28）、proxy（26）均在运行；生效模板为 `run_dp_template.{p,d}.nopool.sh`（B 腿口径）。
-- master `key_count=0`（P 已按 nopool 重启，池 key 随生产者实例清空）。
-- 恢复 A 腿口径：按 04 第 3.1 节切回 `pool.nolocal` 模板并重启 D/P。
+- 复验时依次经历：master、D（26）、P（28）、proxy（26）全启；B 腿结束后按 04 §6 全部停止。
+- 停机后 26/28 的 HBM 均回落至约 4.8 GB/卡，7100–7107、8200、12321、30050、30052 无监听；容器与 `/home/dsv41-pd/pd_26_28` 保留。
+- 生效模板停留在 `run_dp_template.{p,d}.nopool.sh`（B 腿口径）；恢复 A 腿需按 04 §3.1 切回 `pool.nolocal` 后重启。
+- 残留的 `Z` 僵尸进程不占 HBM、不监听端口，属已知限制（无法 kill，需父进程回收）。
 
 ## 8. 未覆盖项
 
