@@ -1,0 +1,120 @@
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]     self.model_runner._dummy_run(num_tokens, uniform_decode=True, skip_gdn_state_update=True)
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]   File "/vllm-workspace/vllm/vllm/v1/worker/gpu/eplb_utils.py", line 57, in wrapper
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]     result = fn(self, *args, **kwargs)
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]              ^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]   File "/vllm-workspace/vllm-ascend/vllm_ascend/worker/v2/model_runner.py", line 1367, in _dummy_run
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]     output = super()._dummy_run(
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]              ^^^^^^^^^^^^^^^^^^^
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]   File "/usr/local/python3.12.13/lib/python3.12/site-packages/torch/utils/_contextlib.py", line 124, in decorate_context
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]     return func(*args, **kwargs)
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]            ^^^^^^^^^^^^^^^^^^^^^
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]   File "/vllm-workspace/vllm/vllm/v1/worker/gpu/eplb_utils.py", line 55, in wrapper
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]     return fn(self, *args, **kwargs)
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]            ^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]   File "/vllm-workspace/vllm/vllm/v1/worker/gpu/model_runner.py", line 966, in _dummy_run
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]     self.execute_model(
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]   File "/usr/local/python3.12.13/lib/python3.12/site-packages/torch/utils/_contextlib.py", line 124, in decorate_context
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]     return func(*args, **kwargs)
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]            ^^^^^^^^^^^^^^^^^^^^^
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]   File "/vllm-workspace/vllm-ascend/vllm_ascend/observability/runtime_guard/hooks.py", line 78, in wrapper
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]     return execute_model_fn(self, scheduler_output, *args, **kwargs)
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]   File "/vllm-workspace/vllm-ascend/vllm_ascend/worker/v2/model_runner.py", line 799, in execute_model
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]     output = super().execute_model(
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]              ^^^^^^^^^^^^^^^^^^^^^^
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]   File "/usr/local/python3.12.13/lib/python3.12/site-packages/torch/utils/_contextlib.py", line 124, in decorate_context
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]     return func(*args, **kwargs)
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]            ^^^^^^^^^^^^^^^^^^^^^
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]   File "/vllm-workspace/vllm/vllm/v1/worker/gpu/model_runner.py", line 1894, in execute_model
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]     batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]                                 ^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]   File "/vllm-workspace/vllm-ascend/vllm_ascend/patch/worker/patch_model_runner.py", line 35, in dispatch_cg_and_sync_dp
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]     return _dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]   File "/vllm-workspace/vllm/vllm/v1/worker/gpu/dp_utils.py", line 339, in dispatch_cg_and_sync_dp
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]     return sync_cudagraph_and_dp_padding(
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]   File "/vllm-workspace/vllm/vllm/v1/worker/gpu/dp_utils.py", line 80, in sync_cudagraph_and_dp_padding
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]     get_dp_group().cpu_all_reduce_(tensor)
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]   File "/vllm-workspace/vllm/vllm/distributed/parallel_state.py", line 1387, in cpu_all_reduce_
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]     return cpu_all_reduce_(tensor, self.cpu_group, self.cpu_timeout)
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]   File "/vllm-workspace/vllm/vllm/distributed/utils.py", line 112, in cpu_all_reduce_
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223]     recv_work.wait(timeout)
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223] RuntimeError: [/pytorch/third_party/gloo/gloo/transport/tcp/pair.cc:547] Connection closed by peer [195.121.12.28]:54998
+(Worker_DP7_EP7 pid=70223) ERROR 12-08 06:36:15 [multiproc_executor.py:1223] 
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759] EngineCore encountered a fatal error.
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759] Traceback (most recent call last):
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]   File "/vllm-workspace/vllm/vllm/v1/engine/core.py", line 1743, in run_engine_core
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]     engine_core.run_busy_loop()
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]   File "/vllm-workspace/vllm/vllm/v1/fault_tolerance/engine_core_sentinel.py", line 518, in run_with_fault_tolerance
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]     busy_loop_func(self)
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]   File "/vllm-workspace/vllm/vllm/v1/engine/core.py", line 2787, in run_busy_loop
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]     self.execute_dummy_batch()
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]   File "/vllm-workspace/vllm/vllm/v1/engine/core.py", line 1215, in execute_dummy_batch
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]     self.model_executor.execute_dummy_batch()
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]   File "/vllm-workspace/vllm/vllm/v1/executor/multiproc_executor.py", line 457, in execute_dummy_batch
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]     self.collective_rpc(
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]   File "/vllm-workspace/vllm/vllm/v1/executor/multiproc_executor.py", line 590, in collective_rpc
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]     return future if non_block else future.result()
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]                                     ^^^^^^^^^^^^^^^
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]   File "/vllm-workspace/vllm/vllm/v1/executor/multiproc_executor.py", line 121, in result
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]     return super().result()
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]            ^^^^^^^^^^^^^^^^
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]   File "/usr/local/python3.12.13/lib/python3.12/concurrent/futures/_base.py", line 449, in result
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]     return self.__get_result()
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]            ^^^^^^^^^^^^^^^^^^^
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]   File "/usr/local/python3.12.13/lib/python3.12/concurrent/futures/_base.py", line 401, in __get_result
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]     raise self._exception
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]   File "/vllm-workspace/vllm/vllm/v1/executor/multiproc_executor.py", line 141, in _wait_for_response
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]     response = self.aggregate(self.get_response())
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]                               ^^^^^^^^^^^^^^^^^^^
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]   File "/vllm-workspace/vllm/vllm/v1/executor/multiproc_executor.py", line 549, in get_response
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759]     raise RuntimeError(
+(EngineCore_DP7 pid=67781) ERROR 12-08 06:36:15 [core.py:1759] RuntimeError: Worker failed with error '[/pytorch/third_party/gloo/gloo/transport/tcp/pair.cc:547] Connection closed by peer [195.121.12.28]:54998', please check the stack trace above for the root cause
+(EngineCore_DP7 pid=67781) INFO 12-08 06:36:15 [multiproc_executor.py:614] [shutdown] Executor: waiting for worker exit count=1
+(Worker_DP7_EP7 pid=70223) INFO 12-08 06:36:15 [multiproc_executor.py:978] Parent process exited, terminating worker queues
+(APIServer pid=65412) ERROR 12-08 06:36:15 [async_llm.py:957] AsyncLLM output_handler failed.
+(APIServer pid=65412) ERROR 12-08 06:36:15 [async_llm.py:957] Traceback (most recent call last):
+(APIServer pid=65412) ERROR 12-08 06:36:15 [async_llm.py:957]   File "/vllm-workspace/vllm/vllm/v1/engine/async_llm.py", line 894, in output_handler
+(APIServer pid=65412) ERROR 12-08 06:36:15 [async_llm.py:957]     outputs = await engine_core.get_output_async()
+(APIServer pid=65412) ERROR 12-08 06:36:15 [async_llm.py:957]               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(APIServer pid=65412) ERROR 12-08 06:36:15 [async_llm.py:957]   File "/vllm-workspace/vllm/vllm/v1/engine/core_client.py", line 1310, in get_output_async
+(APIServer pid=65412) ERROR 12-08 06:36:15 [async_llm.py:957]     raise self._format_exception(outputs) from None
+(APIServer pid=65412) ERROR 12-08 06:36:15 [async_llm.py:957] vllm.v1.engine.exceptions.EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.
+INFO:     195.121.10.26:32984 - "POST /v1/completions HTTP/1.1" 500 Internal Server Error
+INFO:     195.121.10.26:32996 - "POST /v1/completions HTTP/1.1" 500 Internal Server Error
+INFO:     Shutting down
+INFO:     195.121.10.26:32984 - "POST /v1/completions HTTP/1.1" 500 Internal Server Error
+INFO:     195.121.10.26:32996 - "POST /v1/completions HTTP/1.1" 500 Internal Server Error
+INFO:     Waiting for application shutdown.
+INFO:     Application shutdown complete.
+INFO:     Finished server process [65412]
+(APIServer pid=65412) INFO 12-08 06:36:15 [core_client.py:822] [shutdown] MPClient: start timeout=0s
+(APIServer pid=65412) INFO 12-08 06:36:15 [core_client.py:824] [shutdown] MPClient: stopping engine manager
+(APIServer pid=65412) INFO 12-08 06:36:15 [utils.py:628] [shutdown] Process manager: send sigterm to process EngineCore_DP7
+(APIServer pid=65412) WARNING 12-08 06:36:15 [utils.py:648] [shutdown] Process manager: force killing remaining processes count=1
+(APIServer pid=65412) WARNING 12-08 06:36:15 [utils.py:653] [shutdown] Process manager: force killing remaining process EngineCore_DP7 pid 67781
+(APIServer pid=65412) WARNING 12-08 06:36:15 [system_utils.py:251] [shutdown] force killing sub process VLLM::Worker_DP7_EP7 pid 70223
+(APIServer pid=65412) INFO 12-08 06:36:15 [core_client.py:826] [shutdown] MPClient: engine manager stopped
+(APIServer pid=65412) INFO 12-08 06:36:15 [core_client.py:827] [shutdown] MPClient: cleaning up background resources
+(APIServer pid=65412) INFO 12-08 06:36:15 [core_client.py:829] [shutdown] MPClient: complete
+/usr/local/python3.12.13/lib/python3.12/multiprocessing/resource_tracker.py:279: UserWarning: resource_tracker: There appear to be 1 leaked semaphore objects to clean up at shutdown
+  warnings.warn('resource_tracker: There appear to be %d '
+/usr/local/python3.12.13/lib/python3.12/multiprocessing/resource_tracker.py:279: UserWarning: resource_tracker: There appear to be 2 leaked shared_memory objects to clean up at shutdown
+  warnings.warn('resource_tracker: There appear to be %d '
+INFO:     195.121.10.26:33772 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     195.121.10.26:39570 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     195.121.10.26:35258 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     195.121.10.26:40662 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     195.121.10.26:54710 - "GET /metrics HTTP/1.1" 200 OK
+INFO:     195.121.10.26:36360 - "GET /metrics HTTP/1.1" 200 OK
+(EngineCore_DP2 pid=69431) INFO 12-08 06:36:51 [shm_broadcast.py:878] No available shared memory broadcast block found in 60 seconds. This typically happens when some processes are hanging or doing some time-consuming work (e.g. compilation, weight/kv cache quantization).
+(EngineCore_DP6 pid=69840) INFO 12-08 06:36:51 [shm_broadcast.py:878] No available shared memory broadcast block found in 60 seconds. This typically happens when some processes are hanging or doing some time-consuming work (e.g. compilation, weight/kv cache quantization).
+(EngineCore_DP4 pid=69439) INFO 12-08 06:36:51 [shm_broadcast.py:878] No available shared memory broadcast block found in 60 seconds. This typically happens when some processes are hanging or doing some time-consuming work (e.g. compilation, weight/kv cache quantization).
+(EngineCore_DP2 pid=69431) INFO 12-08 06:37:51 [shm_broadcast.py:878] No available shared memory broadcast block found in 60 seconds. This typically happens when some processes are hanging or doing some time-consuming work (e.g. compilation, weight/kv cache quantization).
+(EngineCore_DP6 pid=69840) INFO 12-08 06:37:51 [shm_broadcast.py:878] No available shared memory broadcast block found in 60 seconds. This typically happens when some processes are hanging or doing some time-consuming work (e.g. compilation, weight/kv cache quantization).
+(EngineCore_DP4 pid=69439) INFO 12-08 06:37:51 [shm_broadcast.py:878] No available shared memory broadcast block found in 60 seconds. This typically happens when some processes are hanging or doing some time-consuming work (e.g. compilation, weight/kv cache quantization).
+(EngineCore_DP2 pid=69431) INFO 12-08 06:38:51 [shm_broadcast.py:878] No available shared memory broadcast block found in 60 seconds. This typically happens when some processes are hanging or doing some time-consuming work (e.g. compilation, weight/kv cache quantization).
+(EngineCore_DP6 pid=69840) INFO 12-08 06:38:51 [shm_broadcast.py:878] No available shared memory broadcast block found in 60 seconds. This typically happens when some processes are hanging or doing some time-consuming work (e.g. compilation, weight/kv cache quantization).
+(EngineCore_DP4 pid=69439) INFO 12-08 06:38:51 [shm_broadcast.py:878] No available shared memory broadcast block found in 60 seconds. This typically happens when some processes are hanging or doing some time-consuming work (e.g. compilation, weight/kv cache quantization).

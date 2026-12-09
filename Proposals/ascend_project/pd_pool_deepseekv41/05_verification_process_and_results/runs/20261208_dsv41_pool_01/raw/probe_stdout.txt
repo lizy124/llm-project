@@ -1,0 +1,86 @@
+[1/7] warmup
+[2/7] cold_first
+[3/7] warm_second
+[4/7] metrics before filler
+[5/7] filler on hot rank
+[6/7] pool probe after 0.8s
+[7/7] metrics after probe
+{
+  "warmup": {
+    "latency_s": 80.999,
+    "ttft_s": null,
+    "usage": {
+      "prompt_tokens": 31,
+      "total_tokens": 39,
+      "completion_tokens": 8,
+      "completion_tokens_details": {
+        "reasoning_tokens": 8
+      },
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    }
+  },
+  "cold_first": {
+    "latency_s": 30.537,
+    "ttft_s": null,
+    "usage": {
+      "prompt_tokens": 2875,
+      "total_tokens": 2883,
+      "completion_tokens": 8,
+      "completion_tokens_details": {
+        "reasoning_tokens": 8
+      },
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    }
+  },
+  "warm_second": {
+    "latency_s": 3.03,
+    "ttft_s": null,
+    "usage": {
+      "prompt_tokens": 2875,
+      "total_tokens": 2883,
+      "completion_tokens": 8,
+      "completion_tokens_details": {
+        "reasoning_tokens": 8
+      },
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    }
+  },
+  "filler": {
+    "latency_s": 2.845,
+    "ttft_s": 2.584,
+    "usage": {
+      "prompt_tokens": 2235,
+      "total_tokens": 2400,
+      "completion_tokens": 165,
+      "completion_tokens_details": {
+        "reasoning_tokens": 118
+      },
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    }
+  },
+  "pool_probe": {
+    "latency_s": 0.408,
+    "ttft_s": null,
+    "usage": {
+      "prompt_tokens": 2875,
+      "total_tokens": 2883,
+      "completion_tokens": 8,
+      "completion_tokens_details": {
+        "reasoning_tokens": 8
+      },
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    }
+  }
+}
+delta: {"p": {"7100": {"vllm:prefix_cache_queries_total": 5108.0, "vllm:prefix_cache_hits_total": 2816.0, "vllm:external_prefix_cache_queries_total": 2292.0}, "7101": {}, "7102": {}, "7103": {}, "7104": {}, "7105": {}, "7106": {}, "7107": {}}, "d": {"7100": {"vllm:prefix_cache_queries_total": 5110.0, "vllm:prefix_cache_hits_total": 2816.0, "vllm:external_prefix_cache_queries_total": 2294.0, "vllm:external_prefix_cache_hits_total": 2292.0}, "7101": {}, "7102": {}, "7103": {}, "7104": {}, "7105": {}, "7106": {}, "7107": {}}}
+written: raw/probe.json

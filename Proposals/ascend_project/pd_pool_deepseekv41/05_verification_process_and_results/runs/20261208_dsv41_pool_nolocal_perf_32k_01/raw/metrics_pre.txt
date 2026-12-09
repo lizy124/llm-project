@@ -1,0 +1,1173 @@
+===== P 195.121.12.28:7100 =====
+# HELP vllm:ascend_store_delayed_release_requests Number of finished requests whose KV cache block release is delayed by an asynchronous AscendStore save.
+# TYPE vllm:ascend_store_delayed_release_requests gauge
+vllm:ascend_store_delayed_release_requests{engine="0",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_delayed_release_blocks Number of KV cache block references retained for finished requests while asynchronous AscendStore saves complete.
+# TYPE vllm:ascend_store_delayed_release_blocks gauge
+vllm:ascend_store_delayed_release_blocks{engine="0",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds histogram
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="0.001",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="0.005",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="0.01",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="0.05",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="0.1",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="0.2",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="0.3",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="0.4",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="0.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="0.75",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="1.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="1.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="2.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="3.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="4.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="+Inf",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_count{engine="0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_sum{engine="0",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds_created Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds_created gauge
+vllm:ascend_store_load_get_duration_seconds_created{engine="0",model_name="dsv41"} 1.796714259729326e+09
+# HELP vllm:ascend_store_load_get_keys_total Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_total counter
+vllm:ascend_store_load_get_keys_total{engine="0",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_keys_created Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_created gauge
+vllm:ascend_store_load_get_keys_created{engine="0",model_name="dsv41"} 1.7967142597293777e+09
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="0",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting Number of requests waiting to be processed.
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine="0",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting_by_reason Number of waiting requests by reason. Reason labels: 'capacity' = waiting for scheduling capacity; 'deferred' = deferred by transient constraints (LoRA budget, KV transfer, blocked status). Sum of all reasons equals vllm:num_requests_waiting.
+# TYPE vllm:num_requests_waiting_by_reason gauge
+vllm:num_requests_waiting_by_reason{engine="0",model_name="dsv41",reason="capacity"} 0.0
+vllm:num_requests_waiting_by_reason{engine="0",model_name="dsv41",reason="deferred"} 0.0
+# HELP vllm:prefix_cache_queries_total Prefix cache queries, in terms of number of queried tokens.
+# TYPE vllm:prefix_cache_queries_total counter
+vllm:prefix_cache_queries_total{engine="0",model_name="dsv41"} 0.0
+# HELP vllm:prefix_cache_hits_total Prefix cache hits, in terms of number of cached tokens.
+# TYPE vllm:prefix_cache_hits_total counter
+vllm:prefix_cache_hits_total{engine="0",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_total External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_total counter
+vllm:external_prefix_cache_queries_total{engine="0",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_created External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_created gauge
+vllm:external_prefix_cache_queries_created{engine="0",model_name="dsv41"} 1.7967142597296276e+09
+# HELP vllm:external_prefix_cache_hits_total External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_total counter
+vllm:external_prefix_cache_hits_total{engine="0",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_hits_created External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_created gauge
+vllm:external_prefix_cache_hits_created{engine="0",model_name="dsv41"} 1.796714259729642e+09
+# HELP vllm:prompt_tokens_cached_by_source_total Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+# HELP vllm:prompt_tokens_cached_by_source_created Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+===== P 195.121.12.28:7101 =====
+# HELP vllm:ascend_store_delayed_release_requests Number of finished requests whose KV cache block release is delayed by an asynchronous AscendStore save.
+# TYPE vllm:ascend_store_delayed_release_requests gauge
+vllm:ascend_store_delayed_release_requests{engine="1",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_delayed_release_blocks Number of KV cache block references retained for finished requests while asynchronous AscendStore saves complete.
+# TYPE vllm:ascend_store_delayed_release_blocks gauge
+vllm:ascend_store_delayed_release_blocks{engine="1",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds histogram
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="0.001",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="0.005",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="0.01",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="0.05",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="0.1",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="0.2",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="0.3",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="0.4",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="0.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="0.75",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="1.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="1.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="2.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="3.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="4.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="+Inf",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_count{engine="1",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_sum{engine="1",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds_created Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds_created gauge
+vllm:ascend_store_load_get_duration_seconds_created{engine="1",model_name="dsv41"} 1.7967142597238119e+09
+# HELP vllm:ascend_store_load_get_keys_total Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_total counter
+vllm:ascend_store_load_get_keys_total{engine="1",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_keys_created Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_created gauge
+vllm:ascend_store_load_get_keys_created{engine="1",model_name="dsv41"} 1.796714259723874e+09
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="1",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting Number of requests waiting to be processed.
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine="1",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting_by_reason Number of waiting requests by reason. Reason labels: 'capacity' = waiting for scheduling capacity; 'deferred' = deferred by transient constraints (LoRA budget, KV transfer, blocked status). Sum of all reasons equals vllm:num_requests_waiting.
+# TYPE vllm:num_requests_waiting_by_reason gauge
+vllm:num_requests_waiting_by_reason{engine="1",model_name="dsv41",reason="capacity"} 0.0
+vllm:num_requests_waiting_by_reason{engine="1",model_name="dsv41",reason="deferred"} 0.0
+# HELP vllm:prefix_cache_queries_total Prefix cache queries, in terms of number of queried tokens.
+# TYPE vllm:prefix_cache_queries_total counter
+vllm:prefix_cache_queries_total{engine="1",model_name="dsv41"} 0.0
+# HELP vllm:prefix_cache_hits_total Prefix cache hits, in terms of number of cached tokens.
+# TYPE vllm:prefix_cache_hits_total counter
+vllm:prefix_cache_hits_total{engine="1",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_total External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_total counter
+vllm:external_prefix_cache_queries_total{engine="1",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_created External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_created gauge
+vllm:external_prefix_cache_queries_created{engine="1",model_name="dsv41"} 1.7967142597241569e+09
+# HELP vllm:external_prefix_cache_hits_total External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_total counter
+vllm:external_prefix_cache_hits_total{engine="1",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_hits_created External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_created gauge
+vllm:external_prefix_cache_hits_created{engine="1",model_name="dsv41"} 1.796714259724171e+09
+# HELP vllm:prompt_tokens_cached_by_source_total Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+# HELP vllm:prompt_tokens_cached_by_source_created Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+===== P 195.121.12.28:7102 =====
+# HELP vllm:ascend_store_delayed_release_requests Number of finished requests whose KV cache block release is delayed by an asynchronous AscendStore save.
+# TYPE vllm:ascend_store_delayed_release_requests gauge
+vllm:ascend_store_delayed_release_requests{engine="2",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_delayed_release_blocks Number of KV cache block references retained for finished requests while asynchronous AscendStore saves complete.
+# TYPE vllm:ascend_store_delayed_release_blocks gauge
+vllm:ascend_store_delayed_release_blocks{engine="2",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds histogram
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="0.001",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="0.005",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="0.01",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="0.05",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="0.1",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="0.2",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="0.3",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="0.4",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="0.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="0.75",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="1.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="1.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="2.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="3.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="4.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="+Inf",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_count{engine="2",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_sum{engine="2",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds_created Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds_created gauge
+vllm:ascend_store_load_get_duration_seconds_created{engine="2",model_name="dsv41"} 1.7967142597226398e+09
+# HELP vllm:ascend_store_load_get_keys_total Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_total counter
+vllm:ascend_store_load_get_keys_total{engine="2",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_keys_created Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_created gauge
+vllm:ascend_store_load_get_keys_created{engine="2",model_name="dsv41"} 1.7967142597226923e+09
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="2",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting Number of requests waiting to be processed.
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine="2",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting_by_reason Number of waiting requests by reason. Reason labels: 'capacity' = waiting for scheduling capacity; 'deferred' = deferred by transient constraints (LoRA budget, KV transfer, blocked status). Sum of all reasons equals vllm:num_requests_waiting.
+# TYPE vllm:num_requests_waiting_by_reason gauge
+vllm:num_requests_waiting_by_reason{engine="2",model_name="dsv41",reason="capacity"} 0.0
+vllm:num_requests_waiting_by_reason{engine="2",model_name="dsv41",reason="deferred"} 0.0
+# HELP vllm:prefix_cache_queries_total Prefix cache queries, in terms of number of queried tokens.
+# TYPE vllm:prefix_cache_queries_total counter
+vllm:prefix_cache_queries_total{engine="2",model_name="dsv41"} 0.0
+# HELP vllm:prefix_cache_hits_total Prefix cache hits, in terms of number of cached tokens.
+# TYPE vllm:prefix_cache_hits_total counter
+vllm:prefix_cache_hits_total{engine="2",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_total External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_total counter
+vllm:external_prefix_cache_queries_total{engine="2",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_created External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_created gauge
+vllm:external_prefix_cache_queries_created{engine="2",model_name="dsv41"} 1.796714259722935e+09
+# HELP vllm:external_prefix_cache_hits_total External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_total counter
+vllm:external_prefix_cache_hits_total{engine="2",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_hits_created External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_created gauge
+vllm:external_prefix_cache_hits_created{engine="2",model_name="dsv41"} 1.796714259722948e+09
+# HELP vllm:prompt_tokens_cached_by_source_total Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+# HELP vllm:prompt_tokens_cached_by_source_created Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+===== P 195.121.12.28:7103 =====
+# HELP vllm:ascend_store_delayed_release_requests Number of finished requests whose KV cache block release is delayed by an asynchronous AscendStore save.
+# TYPE vllm:ascend_store_delayed_release_requests gauge
+vllm:ascend_store_delayed_release_requests{engine="3",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_delayed_release_blocks Number of KV cache block references retained for finished requests while asynchronous AscendStore saves complete.
+# TYPE vllm:ascend_store_delayed_release_blocks gauge
+vllm:ascend_store_delayed_release_blocks{engine="3",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds histogram
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="0.001",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="0.005",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="0.01",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="0.05",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="0.1",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="0.2",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="0.3",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="0.4",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="0.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="0.75",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="1.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="1.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="2.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="3.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="4.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="+Inf",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_count{engine="3",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_sum{engine="3",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds_created Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds_created gauge
+vllm:ascend_store_load_get_duration_seconds_created{engine="3",model_name="dsv41"} 1.7967142597226732e+09
+# HELP vllm:ascend_store_load_get_keys_total Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_total counter
+vllm:ascend_store_load_get_keys_total{engine="3",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_keys_created Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_created gauge
+vllm:ascend_store_load_get_keys_created{engine="3",model_name="dsv41"} 1.7967142597227256e+09
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="3",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting Number of requests waiting to be processed.
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine="3",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting_by_reason Number of waiting requests by reason. Reason labels: 'capacity' = waiting for scheduling capacity; 'deferred' = deferred by transient constraints (LoRA budget, KV transfer, blocked status). Sum of all reasons equals vllm:num_requests_waiting.
+# TYPE vllm:num_requests_waiting_by_reason gauge
+vllm:num_requests_waiting_by_reason{engine="3",model_name="dsv41",reason="capacity"} 0.0
+vllm:num_requests_waiting_by_reason{engine="3",model_name="dsv41",reason="deferred"} 0.0
+# HELP vllm:prefix_cache_queries_total Prefix cache queries, in terms of number of queried tokens.
+# TYPE vllm:prefix_cache_queries_total counter
+vllm:prefix_cache_queries_total{engine="3",model_name="dsv41"} 0.0
+# HELP vllm:prefix_cache_hits_total Prefix cache hits, in terms of number of cached tokens.
+# TYPE vllm:prefix_cache_hits_total counter
+vllm:prefix_cache_hits_total{engine="3",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_total External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_total counter
+vllm:external_prefix_cache_queries_total{engine="3",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_created External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_created gauge
+vllm:external_prefix_cache_queries_created{engine="3",model_name="dsv41"} 1.7967142597229636e+09
+# HELP vllm:external_prefix_cache_hits_total External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_total counter
+vllm:external_prefix_cache_hits_total{engine="3",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_hits_created External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_created gauge
+vllm:external_prefix_cache_hits_created{engine="3",model_name="dsv41"} 1.7967142597229767e+09
+# HELP vllm:prompt_tokens_cached_by_source_total Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+# HELP vllm:prompt_tokens_cached_by_source_created Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+===== P 195.121.12.28:7104 =====
+# HELP vllm:ascend_store_delayed_release_requests Number of finished requests whose KV cache block release is delayed by an asynchronous AscendStore save.
+# TYPE vllm:ascend_store_delayed_release_requests gauge
+vllm:ascend_store_delayed_release_requests{engine="4",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_delayed_release_blocks Number of KV cache block references retained for finished requests while asynchronous AscendStore saves complete.
+# TYPE vllm:ascend_store_delayed_release_blocks gauge
+vllm:ascend_store_delayed_release_blocks{engine="4",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds histogram
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="0.001",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="0.005",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="0.01",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="0.05",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="0.1",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="0.2",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="0.3",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="0.4",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="0.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="0.75",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="1.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="1.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="2.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="3.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="4.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="+Inf",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_count{engine="4",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_sum{engine="4",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds_created Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds_created gauge
+vllm:ascend_store_load_get_duration_seconds_created{engine="4",model_name="dsv41"} 1.7967142597226725e+09
+# HELP vllm:ascend_store_load_get_keys_total Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_total counter
+vllm:ascend_store_load_get_keys_total{engine="4",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_keys_created Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_created gauge
+vllm:ascend_store_load_get_keys_created{engine="4",model_name="dsv41"} 1.7967142597227244e+09
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="4",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting Number of requests waiting to be processed.
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine="4",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting_by_reason Number of waiting requests by reason. Reason labels: 'capacity' = waiting for scheduling capacity; 'deferred' = deferred by transient constraints (LoRA budget, KV transfer, blocked status). Sum of all reasons equals vllm:num_requests_waiting.
+# TYPE vllm:num_requests_waiting_by_reason gauge
+vllm:num_requests_waiting_by_reason{engine="4",model_name="dsv41",reason="capacity"} 0.0
+vllm:num_requests_waiting_by_reason{engine="4",model_name="dsv41",reason="deferred"} 0.0
+# HELP vllm:prefix_cache_queries_total Prefix cache queries, in terms of number of queried tokens.
+# TYPE vllm:prefix_cache_queries_total counter
+vllm:prefix_cache_queries_total{engine="4",model_name="dsv41"} 0.0
+# HELP vllm:prefix_cache_hits_total Prefix cache hits, in terms of number of cached tokens.
+# TYPE vllm:prefix_cache_hits_total counter
+vllm:prefix_cache_hits_total{engine="4",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_total External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_total counter
+vllm:external_prefix_cache_queries_total{engine="4",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_created External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_created gauge
+vllm:external_prefix_cache_queries_created{engine="4",model_name="dsv41"} 1.7967142597229636e+09
+# HELP vllm:external_prefix_cache_hits_total External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_total counter
+vllm:external_prefix_cache_hits_total{engine="4",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_hits_created External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_created gauge
+vllm:external_prefix_cache_hits_created{engine="4",model_name="dsv41"} 1.7967142597229764e+09
+# HELP vllm:prompt_tokens_cached_by_source_total Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+# HELP vllm:prompt_tokens_cached_by_source_created Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+===== P 195.121.12.28:7105 =====
+# HELP vllm:ascend_store_delayed_release_requests Number of finished requests whose KV cache block release is delayed by an asynchronous AscendStore save.
+# TYPE vllm:ascend_store_delayed_release_requests gauge
+vllm:ascend_store_delayed_release_requests{engine="5",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_delayed_release_blocks Number of KV cache block references retained for finished requests while asynchronous AscendStore saves complete.
+# TYPE vllm:ascend_store_delayed_release_blocks gauge
+vllm:ascend_store_delayed_release_blocks{engine="5",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds histogram
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="0.001",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="0.005",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="0.01",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="0.05",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="0.1",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="0.2",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="0.3",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="0.4",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="0.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="0.75",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="1.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="1.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="2.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="3.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="4.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="+Inf",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_count{engine="5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_sum{engine="5",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds_created Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds_created gauge
+vllm:ascend_store_load_get_duration_seconds_created{engine="5",model_name="dsv41"} 1.7967142597265968e+09
+# HELP vllm:ascend_store_load_get_keys_total Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_total counter
+vllm:ascend_store_load_get_keys_total{engine="5",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_keys_created Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_created gauge
+vllm:ascend_store_load_get_keys_created{engine="5",model_name="dsv41"} 1.796714259726648e+09
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="5",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting Number of requests waiting to be processed.
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine="5",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting_by_reason Number of waiting requests by reason. Reason labels: 'capacity' = waiting for scheduling capacity; 'deferred' = deferred by transient constraints (LoRA budget, KV transfer, blocked status). Sum of all reasons equals vllm:num_requests_waiting.
+# TYPE vllm:num_requests_waiting_by_reason gauge
+vllm:num_requests_waiting_by_reason{engine="5",model_name="dsv41",reason="capacity"} 0.0
+vllm:num_requests_waiting_by_reason{engine="5",model_name="dsv41",reason="deferred"} 0.0
+# HELP vllm:prefix_cache_queries_total Prefix cache queries, in terms of number of queried tokens.
+# TYPE vllm:prefix_cache_queries_total counter
+vllm:prefix_cache_queries_total{engine="5",model_name="dsv41"} 0.0
+# HELP vllm:prefix_cache_hits_total Prefix cache hits, in terms of number of cached tokens.
+# TYPE vllm:prefix_cache_hits_total counter
+vllm:prefix_cache_hits_total{engine="5",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_total External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_total counter
+vllm:external_prefix_cache_queries_total{engine="5",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_created External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_created gauge
+vllm:external_prefix_cache_queries_created{engine="5",model_name="dsv41"} 1.796714259726897e+09
+# HELP vllm:external_prefix_cache_hits_total External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_total counter
+vllm:external_prefix_cache_hits_total{engine="5",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_hits_created External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_created gauge
+vllm:external_prefix_cache_hits_created{engine="5",model_name="dsv41"} 1.7967142597269099e+09
+# HELP vllm:prompt_tokens_cached_by_source_total Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+# HELP vllm:prompt_tokens_cached_by_source_created Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+===== P 195.121.12.28:7106 =====
+# HELP vllm:ascend_store_delayed_release_requests Number of finished requests whose KV cache block release is delayed by an asynchronous AscendStore save.
+# TYPE vllm:ascend_store_delayed_release_requests gauge
+vllm:ascend_store_delayed_release_requests{engine="6",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_delayed_release_blocks Number of KV cache block references retained for finished requests while asynchronous AscendStore saves complete.
+# TYPE vllm:ascend_store_delayed_release_blocks gauge
+vllm:ascend_store_delayed_release_blocks{engine="6",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds histogram
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="0.001",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="0.005",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="0.01",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="0.05",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="0.1",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="0.2",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="0.3",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="0.4",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="0.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="0.75",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="1.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="1.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="2.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="3.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="4.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="+Inf",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_count{engine="6",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_sum{engine="6",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds_created Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds_created gauge
+vllm:ascend_store_load_get_duration_seconds_created{engine="6",model_name="dsv41"} 1.7967142597288184e+09
+# HELP vllm:ascend_store_load_get_keys_total Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_total counter
+vllm:ascend_store_load_get_keys_total{engine="6",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_keys_created Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_created gauge
+vllm:ascend_store_load_get_keys_created{engine="6",model_name="dsv41"} 1.7967142597288687e+09
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="6",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting Number of requests waiting to be processed.
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine="6",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting_by_reason Number of waiting requests by reason. Reason labels: 'capacity' = waiting for scheduling capacity; 'deferred' = deferred by transient constraints (LoRA budget, KV transfer, blocked status). Sum of all reasons equals vllm:num_requests_waiting.
+# TYPE vllm:num_requests_waiting_by_reason gauge
+vllm:num_requests_waiting_by_reason{engine="6",model_name="dsv41",reason="capacity"} 0.0
+vllm:num_requests_waiting_by_reason{engine="6",model_name="dsv41",reason="deferred"} 0.0
+# HELP vllm:prefix_cache_queries_total Prefix cache queries, in terms of number of queried tokens.
+# TYPE vllm:prefix_cache_queries_total counter
+vllm:prefix_cache_queries_total{engine="6",model_name="dsv41"} 0.0
+# HELP vllm:prefix_cache_hits_total Prefix cache hits, in terms of number of cached tokens.
+# TYPE vllm:prefix_cache_hits_total counter
+vllm:prefix_cache_hits_total{engine="6",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_total External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_total counter
+vllm:external_prefix_cache_queries_total{engine="6",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_created External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_created gauge
+vllm:external_prefix_cache_queries_created{engine="6",model_name="dsv41"} 1.7967142597291024e+09
+# HELP vllm:external_prefix_cache_hits_total External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_total counter
+vllm:external_prefix_cache_hits_total{engine="6",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_hits_created External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_created gauge
+vllm:external_prefix_cache_hits_created{engine="6",model_name="dsv41"} 1.7967142597291162e+09
+# HELP vllm:prompt_tokens_cached_by_source_total Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+# HELP vllm:prompt_tokens_cached_by_source_created Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+===== P 195.121.12.28:7107 =====
+# HELP vllm:ascend_store_delayed_release_requests Number of finished requests whose KV cache block release is delayed by an asynchronous AscendStore save.
+# TYPE vllm:ascend_store_delayed_release_requests gauge
+vllm:ascend_store_delayed_release_requests{engine="7",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_delayed_release_blocks Number of KV cache block references retained for finished requests while asynchronous AscendStore saves complete.
+# TYPE vllm:ascend_store_delayed_release_blocks gauge
+vllm:ascend_store_delayed_release_blocks{engine="7",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds histogram
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="0.001",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="0.005",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="0.01",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="0.05",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="0.1",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="0.2",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="0.3",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="0.4",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="0.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="0.75",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="1.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="1.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="2.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="3.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="4.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="+Inf",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_count{engine="7",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_sum{engine="7",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds_created Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds_created gauge
+vllm:ascend_store_load_get_duration_seconds_created{engine="7",model_name="dsv41"} 1.7967142597226408e+09
+# HELP vllm:ascend_store_load_get_keys_total Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_total counter
+vllm:ascend_store_load_get_keys_total{engine="7",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_keys_created Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_created gauge
+vllm:ascend_store_load_get_keys_created{engine="7",model_name="dsv41"} 1.796714259722692e+09
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="7",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting Number of requests waiting to be processed.
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine="7",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting_by_reason Number of waiting requests by reason. Reason labels: 'capacity' = waiting for scheduling capacity; 'deferred' = deferred by transient constraints (LoRA budget, KV transfer, blocked status). Sum of all reasons equals vllm:num_requests_waiting.
+# TYPE vllm:num_requests_waiting_by_reason gauge
+vllm:num_requests_waiting_by_reason{engine="7",model_name="dsv41",reason="capacity"} 0.0
+vllm:num_requests_waiting_by_reason{engine="7",model_name="dsv41",reason="deferred"} 0.0
+# HELP vllm:prefix_cache_queries_total Prefix cache queries, in terms of number of queried tokens.
+# TYPE vllm:prefix_cache_queries_total counter
+vllm:prefix_cache_queries_total{engine="7",model_name="dsv41"} 0.0
+# HELP vllm:prefix_cache_hits_total Prefix cache hits, in terms of number of cached tokens.
+# TYPE vllm:prefix_cache_hits_total counter
+vllm:prefix_cache_hits_total{engine="7",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_total External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_total counter
+vllm:external_prefix_cache_queries_total{engine="7",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_created External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_created gauge
+vllm:external_prefix_cache_queries_created{engine="7",model_name="dsv41"} 1.7967142597229316e+09
+# HELP vllm:external_prefix_cache_hits_total External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_total counter
+vllm:external_prefix_cache_hits_total{engine="7",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_hits_created External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_created gauge
+vllm:external_prefix_cache_hits_created{engine="7",model_name="dsv41"} 1.796714259722945e+09
+# HELP vllm:prompt_tokens_cached_by_source_total Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+# HELP vllm:prompt_tokens_cached_by_source_created Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+===== D 195.121.10.26:7100 =====
+# HELP vllm:ascend_store_delayed_release_requests Number of finished requests whose KV cache block release is delayed by an asynchronous AscendStore save.
+# TYPE vllm:ascend_store_delayed_release_requests gauge
+vllm:ascend_store_delayed_release_requests{engine="0",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_delayed_release_blocks Number of KV cache block references retained for finished requests while asynchronous AscendStore saves complete.
+# TYPE vllm:ascend_store_delayed_release_blocks gauge
+vllm:ascend_store_delayed_release_blocks{engine="0",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds histogram
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="0.001",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="0.005",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="0.01",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="0.05",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="0.1",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="0.2",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="0.3",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="0.4",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="0.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="0.75",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="1.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="1.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="2.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="3.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="4.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="0",le="+Inf",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_count{engine="0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_sum{engine="0",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds_created Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds_created gauge
+vllm:ascend_store_load_get_duration_seconds_created{engine="0",model_name="dsv41"} 1.796713855820582e+09
+# HELP vllm:ascend_store_load_get_keys_total Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_total counter
+vllm:ascend_store_load_get_keys_total{engine="0",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_keys_created Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_created gauge
+vllm:ascend_store_load_get_keys_created{engine="0",model_name="dsv41"} 1.7967138558206341e+09
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="0",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting Number of requests waiting to be processed.
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine="0",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting_by_reason Number of waiting requests by reason. Reason labels: 'capacity' = waiting for scheduling capacity; 'deferred' = deferred by transient constraints (LoRA budget, KV transfer, blocked status). Sum of all reasons equals vllm:num_requests_waiting.
+# TYPE vllm:num_requests_waiting_by_reason gauge
+vllm:num_requests_waiting_by_reason{engine="0",model_name="dsv41",reason="capacity"} 0.0
+vllm:num_requests_waiting_by_reason{engine="0",model_name="dsv41",reason="deferred"} 0.0
+# HELP vllm:prefix_cache_queries_total Prefix cache queries, in terms of number of queried tokens.
+# TYPE vllm:prefix_cache_queries_total counter
+vllm:prefix_cache_queries_total{engine="0",model_name="dsv41"} 0.0
+# HELP vllm:prefix_cache_hits_total Prefix cache hits, in terms of number of cached tokens.
+# TYPE vllm:prefix_cache_hits_total counter
+vllm:prefix_cache_hits_total{engine="0",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_total External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_total counter
+vllm:external_prefix_cache_queries_total{engine="0",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_created External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_created gauge
+vllm:external_prefix_cache_queries_created{engine="0",model_name="dsv41"} 1.796713855820925e+09
+# HELP vllm:external_prefix_cache_hits_total External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_total counter
+vllm:external_prefix_cache_hits_total{engine="0",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_hits_created External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_created gauge
+vllm:external_prefix_cache_hits_created{engine="0",model_name="dsv41"} 1.796713855820939e+09
+# HELP vllm:prompt_tokens_cached_by_source_total Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+# HELP vllm:prompt_tokens_cached_by_source_created Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+===== D 195.121.10.26:7101 =====
+# HELP vllm:ascend_store_delayed_release_requests Number of finished requests whose KV cache block release is delayed by an asynchronous AscendStore save.
+# TYPE vllm:ascend_store_delayed_release_requests gauge
+vllm:ascend_store_delayed_release_requests{engine="1",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_delayed_release_blocks Number of KV cache block references retained for finished requests while asynchronous AscendStore saves complete.
+# TYPE vllm:ascend_store_delayed_release_blocks gauge
+vllm:ascend_store_delayed_release_blocks{engine="1",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds histogram
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="0.001",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="0.005",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="0.01",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="0.05",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="0.1",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="0.2",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="0.3",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="0.4",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="0.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="0.75",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="1.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="1.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="2.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="3.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="4.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="1",le="+Inf",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_count{engine="1",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_sum{engine="1",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds_created Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds_created gauge
+vllm:ascend_store_load_get_duration_seconds_created{engine="1",model_name="dsv41"} 1.79671385581338e+09
+# HELP vllm:ascend_store_load_get_keys_total Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_total counter
+vllm:ascend_store_load_get_keys_total{engine="1",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_keys_created Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_created gauge
+vllm:ascend_store_load_get_keys_created{engine="1",model_name="dsv41"} 1.796713855813433e+09
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="1",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting Number of requests waiting to be processed.
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine="1",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting_by_reason Number of waiting requests by reason. Reason labels: 'capacity' = waiting for scheduling capacity; 'deferred' = deferred by transient constraints (LoRA budget, KV transfer, blocked status). Sum of all reasons equals vllm:num_requests_waiting.
+# TYPE vllm:num_requests_waiting_by_reason gauge
+vllm:num_requests_waiting_by_reason{engine="1",model_name="dsv41",reason="capacity"} 0.0
+vllm:num_requests_waiting_by_reason{engine="1",model_name="dsv41",reason="deferred"} 0.0
+# HELP vllm:prefix_cache_queries_total Prefix cache queries, in terms of number of queried tokens.
+# TYPE vllm:prefix_cache_queries_total counter
+vllm:prefix_cache_queries_total{engine="1",model_name="dsv41"} 0.0
+# HELP vllm:prefix_cache_hits_total Prefix cache hits, in terms of number of cached tokens.
+# TYPE vllm:prefix_cache_hits_total counter
+vllm:prefix_cache_hits_total{engine="1",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_total External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_total counter
+vllm:external_prefix_cache_queries_total{engine="1",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_created External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_created gauge
+vllm:external_prefix_cache_queries_created{engine="1",model_name="dsv41"} 1.7967138558136976e+09
+# HELP vllm:external_prefix_cache_hits_total External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_total counter
+vllm:external_prefix_cache_hits_total{engine="1",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_hits_created External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_created gauge
+vllm:external_prefix_cache_hits_created{engine="1",model_name="dsv41"} 1.7967138558137114e+09
+# HELP vllm:prompt_tokens_cached_by_source_total Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+# HELP vllm:prompt_tokens_cached_by_source_created Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+===== D 195.121.10.26:7102 =====
+# HELP vllm:ascend_store_delayed_release_requests Number of finished requests whose KV cache block release is delayed by an asynchronous AscendStore save.
+# TYPE vllm:ascend_store_delayed_release_requests gauge
+vllm:ascend_store_delayed_release_requests{engine="2",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_delayed_release_blocks Number of KV cache block references retained for finished requests while asynchronous AscendStore saves complete.
+# TYPE vllm:ascend_store_delayed_release_blocks gauge
+vllm:ascend_store_delayed_release_blocks{engine="2",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds histogram
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="0.001",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="0.005",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="0.01",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="0.05",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="0.1",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="0.2",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="0.3",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="0.4",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="0.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="0.75",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="1.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="1.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="2.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="3.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="4.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="2",le="+Inf",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_count{engine="2",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_sum{engine="2",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds_created Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds_created gauge
+vllm:ascend_store_load_get_duration_seconds_created{engine="2",model_name="dsv41"} 1.7967138558202107e+09
+# HELP vllm:ascend_store_load_get_keys_total Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_total counter
+vllm:ascend_store_load_get_keys_total{engine="2",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_keys_created Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_created gauge
+vllm:ascend_store_load_get_keys_created{engine="2",model_name="dsv41"} 1.7967138558202665e+09
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="2",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting Number of requests waiting to be processed.
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine="2",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting_by_reason Number of waiting requests by reason. Reason labels: 'capacity' = waiting for scheduling capacity; 'deferred' = deferred by transient constraints (LoRA budget, KV transfer, blocked status). Sum of all reasons equals vllm:num_requests_waiting.
+# TYPE vllm:num_requests_waiting_by_reason gauge
+vllm:num_requests_waiting_by_reason{engine="2",model_name="dsv41",reason="capacity"} 0.0
+vllm:num_requests_waiting_by_reason{engine="2",model_name="dsv41",reason="deferred"} 0.0
+# HELP vllm:prefix_cache_queries_total Prefix cache queries, in terms of number of queried tokens.
+# TYPE vllm:prefix_cache_queries_total counter
+vllm:prefix_cache_queries_total{engine="2",model_name="dsv41"} 0.0
+# HELP vllm:prefix_cache_hits_total Prefix cache hits, in terms of number of cached tokens.
+# TYPE vllm:prefix_cache_hits_total counter
+vllm:prefix_cache_hits_total{engine="2",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_total External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_total counter
+vllm:external_prefix_cache_queries_total{engine="2",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_created External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_created gauge
+vllm:external_prefix_cache_queries_created{engine="2",model_name="dsv41"} 1.796713855820566e+09
+# HELP vllm:external_prefix_cache_hits_total External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_total counter
+vllm:external_prefix_cache_hits_total{engine="2",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_hits_created External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_created gauge
+vllm:external_prefix_cache_hits_created{engine="2",model_name="dsv41"} 1.7967138558205802e+09
+# HELP vllm:prompt_tokens_cached_by_source_total Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+# HELP vllm:prompt_tokens_cached_by_source_created Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+===== D 195.121.10.26:7103 =====
+# HELP vllm:ascend_store_delayed_release_requests Number of finished requests whose KV cache block release is delayed by an asynchronous AscendStore save.
+# TYPE vllm:ascend_store_delayed_release_requests gauge
+vllm:ascend_store_delayed_release_requests{engine="3",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_delayed_release_blocks Number of KV cache block references retained for finished requests while asynchronous AscendStore saves complete.
+# TYPE vllm:ascend_store_delayed_release_blocks gauge
+vllm:ascend_store_delayed_release_blocks{engine="3",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds histogram
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="0.001",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="0.005",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="0.01",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="0.05",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="0.1",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="0.2",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="0.3",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="0.4",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="0.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="0.75",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="1.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="1.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="2.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="3.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="4.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="3",le="+Inf",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_count{engine="3",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_sum{engine="3",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds_created Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds_created gauge
+vllm:ascend_store_load_get_duration_seconds_created{engine="3",model_name="dsv41"} 1.7967138558133965e+09
+# HELP vllm:ascend_store_load_get_keys_total Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_total counter
+vllm:ascend_store_load_get_keys_total{engine="3",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_keys_created Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_created gauge
+vllm:ascend_store_load_get_keys_created{engine="3",model_name="dsv41"} 1.7967138558134503e+09
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="3",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting Number of requests waiting to be processed.
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine="3",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting_by_reason Number of waiting requests by reason. Reason labels: 'capacity' = waiting for scheduling capacity; 'deferred' = deferred by transient constraints (LoRA budget, KV transfer, blocked status). Sum of all reasons equals vllm:num_requests_waiting.
+# TYPE vllm:num_requests_waiting_by_reason gauge
+vllm:num_requests_waiting_by_reason{engine="3",model_name="dsv41",reason="capacity"} 0.0
+vllm:num_requests_waiting_by_reason{engine="3",model_name="dsv41",reason="deferred"} 0.0
+# HELP vllm:prefix_cache_queries_total Prefix cache queries, in terms of number of queried tokens.
+# TYPE vllm:prefix_cache_queries_total counter
+vllm:prefix_cache_queries_total{engine="3",model_name="dsv41"} 0.0
+# HELP vllm:prefix_cache_hits_total Prefix cache hits, in terms of number of cached tokens.
+# TYPE vllm:prefix_cache_hits_total counter
+vllm:prefix_cache_hits_total{engine="3",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_total External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_total counter
+vllm:external_prefix_cache_queries_total{engine="3",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_created External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_created gauge
+vllm:external_prefix_cache_queries_created{engine="3",model_name="dsv41"} 1.7967138558137314e+09
+# HELP vllm:external_prefix_cache_hits_total External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_total counter
+vllm:external_prefix_cache_hits_total{engine="3",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_hits_created External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_created gauge
+vllm:external_prefix_cache_hits_created{engine="3",model_name="dsv41"} 1.7967138558137467e+09
+# HELP vllm:prompt_tokens_cached_by_source_total Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+# HELP vllm:prompt_tokens_cached_by_source_created Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+===== D 195.121.10.26:7104 =====
+# HELP vllm:ascend_store_delayed_release_requests Number of finished requests whose KV cache block release is delayed by an asynchronous AscendStore save.
+# TYPE vllm:ascend_store_delayed_release_requests gauge
+vllm:ascend_store_delayed_release_requests{engine="4",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_delayed_release_blocks Number of KV cache block references retained for finished requests while asynchronous AscendStore saves complete.
+# TYPE vllm:ascend_store_delayed_release_blocks gauge
+vllm:ascend_store_delayed_release_blocks{engine="4",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds histogram
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="0.001",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="0.005",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="0.01",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="0.05",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="0.1",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="0.2",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="0.3",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="0.4",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="0.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="0.75",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="1.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="1.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="2.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="3.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="4.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="4",le="+Inf",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_count{engine="4",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_sum{engine="4",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds_created Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds_created gauge
+vllm:ascend_store_load_get_duration_seconds_created{engine="4",model_name="dsv41"} 1.7967138558134632e+09
+# HELP vllm:ascend_store_load_get_keys_total Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_total counter
+vllm:ascend_store_load_get_keys_total{engine="4",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_keys_created Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_created gauge
+vllm:ascend_store_load_get_keys_created{engine="4",model_name="dsv41"} 1.7967138558135152e+09
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="4",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting Number of requests waiting to be processed.
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine="4",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting_by_reason Number of waiting requests by reason. Reason labels: 'capacity' = waiting for scheduling capacity; 'deferred' = deferred by transient constraints (LoRA budget, KV transfer, blocked status). Sum of all reasons equals vllm:num_requests_waiting.
+# TYPE vllm:num_requests_waiting_by_reason gauge
+vllm:num_requests_waiting_by_reason{engine="4",model_name="dsv41",reason="capacity"} 0.0
+vllm:num_requests_waiting_by_reason{engine="4",model_name="dsv41",reason="deferred"} 0.0
+# HELP vllm:prefix_cache_queries_total Prefix cache queries, in terms of number of queried tokens.
+# TYPE vllm:prefix_cache_queries_total counter
+vllm:prefix_cache_queries_total{engine="4",model_name="dsv41"} 0.0
+# HELP vllm:prefix_cache_hits_total Prefix cache hits, in terms of number of cached tokens.
+# TYPE vllm:prefix_cache_hits_total counter
+vllm:prefix_cache_hits_total{engine="4",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_total External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_total counter
+vllm:external_prefix_cache_queries_total{engine="4",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_created External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_created gauge
+vllm:external_prefix_cache_queries_created{engine="4",model_name="dsv41"} 1.7967138558137949e+09
+# HELP vllm:external_prefix_cache_hits_total External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_total counter
+vllm:external_prefix_cache_hits_total{engine="4",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_hits_created External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_created gauge
+vllm:external_prefix_cache_hits_created{engine="4",model_name="dsv41"} 1.7967138558138092e+09
+# HELP vllm:prompt_tokens_cached_by_source_total Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+# HELP vllm:prompt_tokens_cached_by_source_created Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+===== D 195.121.10.26:7105 =====
+# HELP vllm:ascend_store_delayed_release_requests Number of finished requests whose KV cache block release is delayed by an asynchronous AscendStore save.
+# TYPE vllm:ascend_store_delayed_release_requests gauge
+vllm:ascend_store_delayed_release_requests{engine="5",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_delayed_release_blocks Number of KV cache block references retained for finished requests while asynchronous AscendStore saves complete.
+# TYPE vllm:ascend_store_delayed_release_blocks gauge
+vllm:ascend_store_delayed_release_blocks{engine="5",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds histogram
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="0.001",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="0.005",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="0.01",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="0.05",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="0.1",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="0.2",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="0.3",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="0.4",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="0.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="0.75",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="1.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="1.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="2.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="3.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="4.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="5",le="+Inf",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_count{engine="5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_sum{engine="5",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds_created Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds_created gauge
+vllm:ascend_store_load_get_duration_seconds_created{engine="5",model_name="dsv41"} 1.7967138558133593e+09
+# HELP vllm:ascend_store_load_get_keys_total Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_total counter
+vllm:ascend_store_load_get_keys_total{engine="5",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_keys_created Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_created gauge
+vllm:ascend_store_load_get_keys_created{engine="5",model_name="dsv41"} 1.7967138558134096e+09
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="5",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting Number of requests waiting to be processed.
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine="5",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting_by_reason Number of waiting requests by reason. Reason labels: 'capacity' = waiting for scheduling capacity; 'deferred' = deferred by transient constraints (LoRA budget, KV transfer, blocked status). Sum of all reasons equals vllm:num_requests_waiting.
+# TYPE vllm:num_requests_waiting_by_reason gauge
+vllm:num_requests_waiting_by_reason{engine="5",model_name="dsv41",reason="capacity"} 0.0
+vllm:num_requests_waiting_by_reason{engine="5",model_name="dsv41",reason="deferred"} 0.0
+# HELP vllm:prefix_cache_queries_total Prefix cache queries, in terms of number of queried tokens.
+# TYPE vllm:prefix_cache_queries_total counter
+vllm:prefix_cache_queries_total{engine="5",model_name="dsv41"} 0.0
+# HELP vllm:prefix_cache_hits_total Prefix cache hits, in terms of number of cached tokens.
+# TYPE vllm:prefix_cache_hits_total counter
+vllm:prefix_cache_hits_total{engine="5",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_total External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_total counter
+vllm:external_prefix_cache_queries_total{engine="5",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_created External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_created gauge
+vllm:external_prefix_cache_queries_created{engine="5",model_name="dsv41"} 1.7967138558136835e+09
+# HELP vllm:external_prefix_cache_hits_total External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_total counter
+vllm:external_prefix_cache_hits_total{engine="5",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_hits_created External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_created gauge
+vllm:external_prefix_cache_hits_created{engine="5",model_name="dsv41"} 1.796713855813697e+09
+# HELP vllm:prompt_tokens_cached_by_source_total Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+# HELP vllm:prompt_tokens_cached_by_source_created Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+===== D 195.121.10.26:7106 =====
+# HELP vllm:ascend_store_delayed_release_requests Number of finished requests whose KV cache block release is delayed by an asynchronous AscendStore save.
+# TYPE vllm:ascend_store_delayed_release_requests gauge
+vllm:ascend_store_delayed_release_requests{engine="6",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_delayed_release_blocks Number of KV cache block references retained for finished requests while asynchronous AscendStore saves complete.
+# TYPE vllm:ascend_store_delayed_release_blocks gauge
+vllm:ascend_store_delayed_release_blocks{engine="6",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds histogram
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="0.001",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="0.005",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="0.01",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="0.05",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="0.1",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="0.2",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="0.3",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="0.4",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="0.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="0.75",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="1.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="1.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="2.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="3.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="4.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="6",le="+Inf",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_count{engine="6",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_sum{engine="6",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds_created Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds_created gauge
+vllm:ascend_store_load_get_duration_seconds_created{engine="6",model_name="dsv41"} 1.7967138558134792e+09
+# HELP vllm:ascend_store_load_get_keys_total Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_total counter
+vllm:ascend_store_load_get_keys_total{engine="6",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_keys_created Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_created gauge
+vllm:ascend_store_load_get_keys_created{engine="6",model_name="dsv41"} 1.7967138558135302e+09
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="6",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting Number of requests waiting to be processed.
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine="6",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting_by_reason Number of waiting requests by reason. Reason labels: 'capacity' = waiting for scheduling capacity; 'deferred' = deferred by transient constraints (LoRA budget, KV transfer, blocked status). Sum of all reasons equals vllm:num_requests_waiting.
+# TYPE vllm:num_requests_waiting_by_reason gauge
+vllm:num_requests_waiting_by_reason{engine="6",model_name="dsv41",reason="capacity"} 0.0
+vllm:num_requests_waiting_by_reason{engine="6",model_name="dsv41",reason="deferred"} 0.0
+# HELP vllm:prefix_cache_queries_total Prefix cache queries, in terms of number of queried tokens.
+# TYPE vllm:prefix_cache_queries_total counter
+vllm:prefix_cache_queries_total{engine="6",model_name="dsv41"} 0.0
+# HELP vllm:prefix_cache_hits_total Prefix cache hits, in terms of number of cached tokens.
+# TYPE vllm:prefix_cache_hits_total counter
+vllm:prefix_cache_hits_total{engine="6",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_total External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_total counter
+vllm:external_prefix_cache_queries_total{engine="6",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_created External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_created gauge
+vllm:external_prefix_cache_queries_created{engine="6",model_name="dsv41"} 1.7967138558138013e+09
+# HELP vllm:external_prefix_cache_hits_total External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_total counter
+vllm:external_prefix_cache_hits_total{engine="6",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_hits_created External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_created gauge
+vllm:external_prefix_cache_hits_created{engine="6",model_name="dsv41"} 1.7967138558138146e+09
+# HELP vllm:prompt_tokens_cached_by_source_total Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+# HELP vllm:prompt_tokens_cached_by_source_created Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+===== D 195.121.10.26:7107 =====
+# HELP vllm:ascend_store_delayed_release_requests Number of finished requests whose KV cache block release is delayed by an asynchronous AscendStore save.
+# TYPE vllm:ascend_store_delayed_release_requests gauge
+vllm:ascend_store_delayed_release_requests{engine="7",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_delayed_release_blocks Number of KV cache block references retained for finished requests while asynchronous AscendStore saves complete.
+# TYPE vllm:ascend_store_delayed_release_blocks gauge
+vllm:ascend_store_delayed_release_blocks{engine="7",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds histogram
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="0.001",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="0.005",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="0.01",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="0.05",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="0.1",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="0.2",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="0.3",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="0.4",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="0.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="0.75",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="1.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="1.5",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="2.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="3.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="4.0",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_bucket{engine="7",le="+Inf",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_count{engine="7",model_name="dsv41"} 0.0
+vllm:ascend_store_load_get_duration_seconds_sum{engine="7",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_duration_seconds_created Histogram of per-worker non-layerwise AscendStore Backend.get duration.
+# TYPE vllm:ascend_store_load_get_duration_seconds_created gauge
+vllm:ascend_store_load_get_duration_seconds_created{engine="7",model_name="dsv41"} 1.7967138558197806e+09
+# HELP vllm:ascend_store_load_get_keys_total Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_total counter
+vllm:ascend_store_load_get_keys_total{engine="7",model_name="dsv41"} 0.0
+# HELP vllm:ascend_store_load_get_keys_created Number of keys passed to completed AscendStore Backend.get calls.
+# TYPE vllm:ascend_store_load_get_keys_created gauge
+vllm:ascend_store_load_get_keys_created{engine="7",model_name="dsv41"} 1.7967138558198335e+09
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="7",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting Number of requests waiting to be processed.
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine="7",model_name="dsv41"} 0.0
+# HELP vllm:num_requests_waiting_by_reason Number of waiting requests by reason. Reason labels: 'capacity' = waiting for scheduling capacity; 'deferred' = deferred by transient constraints (LoRA budget, KV transfer, blocked status). Sum of all reasons equals vllm:num_requests_waiting.
+# TYPE vllm:num_requests_waiting_by_reason gauge
+vllm:num_requests_waiting_by_reason{engine="7",model_name="dsv41",reason="capacity"} 0.0
+vllm:num_requests_waiting_by_reason{engine="7",model_name="dsv41",reason="deferred"} 0.0
+# HELP vllm:prefix_cache_queries_total Prefix cache queries, in terms of number of queried tokens.
+# TYPE vllm:prefix_cache_queries_total counter
+vllm:prefix_cache_queries_total{engine="7",model_name="dsv41"} 0.0
+# HELP vllm:prefix_cache_hits_total Prefix cache hits, in terms of number of cached tokens.
+# TYPE vllm:prefix_cache_hits_total counter
+vllm:prefix_cache_hits_total{engine="7",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_total External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_total counter
+vllm:external_prefix_cache_queries_total{engine="7",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_queries_created External prefix cache queries from KV connector cross-instance cache sharing, in terms of number of queried tokens.
+# TYPE vllm:external_prefix_cache_queries_created gauge
+vllm:external_prefix_cache_queries_created{engine="7",model_name="dsv41"} 1.796713855820125e+09
+# HELP vllm:external_prefix_cache_hits_total External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_total counter
+vllm:external_prefix_cache_hits_total{engine="7",model_name="dsv41"} 0.0
+# HELP vllm:external_prefix_cache_hits_created External prefix cache hits from KV connector cross-instance cache sharing, in terms of number of cached tokens.
+# TYPE vllm:external_prefix_cache_hits_created gauge
+vllm:external_prefix_cache_hits_created{engine="7",model_name="dsv41"} 1.7967138558201442e+09
+# HELP vllm:prompt_tokens_cached_by_source_total Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+# HELP vllm:prompt_tokens_cached_by_source_created Prefix-cache hit tokens by the cache tier that supplied them: device (local HBM), host (offloaded to DRAM), disk, p2p (transferred from another vLLM instance) or external_unspecified. Counted at admission; sums to vllm:prefix_cache_hits + vllm:external_prefix_cache_hits.
+===== master 195.121.10.26:30052 =====
+# HELP master_allocated_bytes Total memory bytes currently allocated across all segments
+# HELP master_total_capacity_bytes Total memory capacity across all mounted segments
+# HELP segment_allocated_bytes Total memory bytes currently allocated of the segment
+# TYPE segment_allocated_bytes gauge
+segment_allocated_bytes{segment="195.121.10.26:12455"} 0
+segment_allocated_bytes{segment="195.121.10.26:12620"} 0
+segment_allocated_bytes{segment="195.121.12.28:13221"} 0
+segment_allocated_bytes{segment="195.121.10.26:12316"} 0
+segment_allocated_bytes{segment="195.121.12.28:12662"} 0
+segment_allocated_bytes{segment="195.121.12.28:13731"} 0
+segment_allocated_bytes{segment="195.121.12.28:14002"} 0
+segment_allocated_bytes{segment="195.121.10.26:13256"} 0
+segment_allocated_bytes{segment="195.121.10.26:13901"} 0
+segment_allocated_bytes{segment="195.121.10.26:13908"} 0
+segment_allocated_bytes{segment="195.121.12.28:13762"} 0
+segment_allocated_bytes{segment="195.121.12.28:12898"} 0
+segment_allocated_bytes{segment="195.121.10.26:13780"} 0
+segment_allocated_bytes{segment="195.121.12.28:12591"} 0
+segment_allocated_bytes{segment="195.121.10.26:13798"} 0
+segment_allocated_bytes{segment="195.121.12.28:13982"} 0
+# HELP segment_total_capacity_bytes Total memory capacity of the mounted segment
+# TYPE segment_total_capacity_bytes gauge
+segment_total_capacity_bytes{segment="195.121.10.26:12455"} 4294967296
+segment_total_capacity_bytes{segment="195.121.10.26:12620"} 4294967296
+segment_total_capacity_bytes{segment="195.121.12.28:13221"} 4294967296
+segment_total_capacity_bytes{segment="195.121.10.26:12316"} 4294967296
+segment_total_capacity_bytes{segment="195.121.12.28:12662"} 4294967296
+segment_total_capacity_bytes{segment="195.121.12.28:13731"} 4294967296
+segment_total_capacity_bytes{segment="195.121.12.28:14002"} 4294967296
+segment_total_capacity_bytes{segment="195.121.10.26:13256"} 4294967296
+segment_total_capacity_bytes{segment="195.121.10.26:13901"} 4294967296
+segment_total_capacity_bytes{segment="195.121.10.26:13908"} 4294967296
+segment_total_capacity_bytes{segment="195.121.12.28:13762"} 4294967296
+segment_total_capacity_bytes{segment="195.121.12.28:12898"} 4294967296
+segment_total_capacity_bytes{segment="195.121.10.26:13780"} 4294967296
+segment_total_capacity_bytes{segment="195.121.12.28:12591"} 4294967296
+segment_total_capacity_bytes{segment="195.121.10.26:13798"} 4294967296
+segment_total_capacity_bytes{segment="195.121.12.28:13982"} 4294967296
+# HELP master_nof_allocated_bytes Total nof ssd bytes currently allocated across all segments
+# HELP master_total_nof_capacity_bytes Total nof ssd capacity across all mounted segments
+# HELP master_key_count Total number of keys managed by the master
+# TYPE master_key_count gauge
+master_key_count 0
+# HELP master_soft_pin_key_count Total number of soft-pinned keys managed by the master
+# TYPE master_soft_pin_key_count gauge
+master_soft_pin_key_count 0
+# HELP master_exist_key_requests_total Total number of ExistKey requests received
+# TYPE master_exist_key_requests_total counter
+master_exist_key_requests_total 0
+# HELP master_exist_key_failures_total Total number of failed ExistKey requests
+# TYPE master_exist_key_failures_total counter
+master_exist_key_failures_total 0
+# HELP master_mount_segment_requests_total Total number of MountSegment requests received
+# TYPE master_mount_segment_requests_total counter
+master_mount_segment_requests_total 32
+# HELP master_mount_segment_failures_total Total number of failed MountSegment requests
+# TYPE master_mount_segment_failures_total counter
+master_mount_segment_failures_total 0
+# HELP master_unmount_segment_requests_total Total number of UnmountSegment requests received
+# TYPE master_unmount_segment_requests_total counter
+master_unmount_segment_requests_total 0
+# HELP master_unmount_segment_failures_total Total number of failed UnmountSegment requests
+# TYPE master_unmount_segment_failures_total counter
+master_unmount_segment_failures_total 0
+# HELP master_remount_segment_requests_total Total number of RemountSegment requests received
+# TYPE master_remount_segment_requests_total counter
+master_remount_segment_requests_total 32
+# HELP master_remount_segment_failures_total Total number of failed RemountSegment requests
+# TYPE master_remount_segment_failures_total counter
+master_remount_segment_failures_total 0
+# HELP master_evict_disk_replica_requests_total Total number of EvictDiskReplica requests received
+# TYPE master_evict_disk_replica_requests_total counter
+master_evict_disk_replica_requests_total 0
+# HELP master_evict_disk_replica_failures_total Total number of failed EvictDiskReplica requests
+# TYPE master_evict_disk_replica_failures_total counter
+master_evict_disk_replica_failures_total 0
+# HELP master_batch_exist_key_requests_total Total number of BatchExistKey requests received
+# TYPE master_batch_exist_key_requests_total counter
+master_batch_exist_key_requests_total 157
+# HELP master_batch_exist_key_failures_total Total number of failed BatchExistKey requests
+# TYPE master_batch_exist_key_failures_total counter
+master_batch_exist_key_failures_total 0
+# HELP master_batch_exist_key_partial_successes_total Total number of partially successful BatchExistKey requests
+# TYPE master_batch_exist_key_partial_successes_total counter
+master_batch_exist_key_partial_successes_total 0
+# HELP master_batch_exist_key_items_total Total number of items processed in BatchExistKey requests
+# TYPE master_batch_exist_key_items_total counter
+master_batch_exist_key_items_total 17908
+# HELP master_batch_exist_key_failed_items_total Total number of failed items in BatchExistKey requests
+# TYPE master_batch_exist_key_failed_items_total counter
+master_batch_exist_key_failed_items_total 0
+# HELP master_successful_evictions_total Total number of successful eviction operations
+# TYPE master_successful_evictions_total counter
+master_successful_evictions_total 0
+# HELP master_attempted_evictions_total Total number of attempted eviction operations
+# TYPE master_attempted_evictions_total counter
+master_attempted_evictions_total 0
+# HELP master_evicted_key_count Total number of keys evicted
+# TYPE master_evicted_key_count counter
+master_evicted_key_count 0
+# HELP master_evicted_size_bytes Total bytes of evicted objects
+# TYPE master_evicted_size_bytes counter
+master_evicted_size_bytes 0
+# HELP master_put_start_release_cnt Total number of released PutStart operations
+# TYPE master_put_start_release_cnt counter
+master_put_start_release_cnt 0
+# HELP master_put_start_discarded_staging_size Total size of memory replicas in discarded but not yet released PutStart operations
+# HELP master_promotion_expired_total Total promotion tasks expired via the reaper (put_start_release_timeout_sec)
+# HELP master_promotion_rejected_watermark_total Promotion attempts rejected because DRAM was at or above the eviction high watermark
+# HELP master_weight_active_leases Current unexpired managed weight revision leases
+# TYPE master_weight_active_leases gauge
+master_weight_active_leases 0
+# TYPE ha_snapshot_lease_lost_total counter
+ha_snapshot_lease_lost_total 0
+ha_snapshot_skip_reason{reason="lease_busy"} 0
+ha_snapshot_skips_total{reason="lease_busy"} 0

@@ -1,0 +1,464 @@
+{
+  "started_at": "2026-12-08T11:58:49+0800",
+  "config": {
+    "proxy": "195.121.10.26:8200",
+    "p_host": "195.121.12.28",
+    "d_host": "195.121.10.26",
+    "ports": "7100-7107",
+    "master_metrics": "http://195.121.10.26:30052/metrics",
+    "probe_words": 2200,
+    "filler_words": 6000,
+    "probe_max_tokens": 8,
+    "filler_max_tokens": 8,
+    "filler_wait": 0.8,
+    "out": "raw/probe.json"
+  },
+  "phases": {
+    "warmup": {
+      "latency_s": 40.218,
+      "ttft_s": null,
+      "usage": {
+        "prompt_tokens": 31,
+        "total_tokens": 39,
+        "completion_tokens": 8,
+        "completion_tokens_details": {
+          "reasoning_tokens": 8
+        },
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      }
+    },
+    "cold_first": {
+      "latency_s": 24.253,
+      "ttft_s": null,
+      "usage": {
+        "prompt_tokens": 2875,
+        "total_tokens": 2883,
+        "completion_tokens": 8,
+        "completion_tokens_details": {
+          "reasoning_tokens": 8
+        },
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      }
+    },
+    "warm_second": {
+      "latency_s": 0.502,
+      "ttft_s": null,
+      "usage": {
+        "prompt_tokens": 2875,
+        "total_tokens": 2883,
+        "completion_tokens": 8,
+        "completion_tokens_details": {
+          "reasoning_tokens": 8
+        },
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      }
+    },
+    "pool_probe": {
+      "latency_s": 24.406,
+      "ttft_s": null,
+      "usage": {
+        "prompt_tokens": 2875,
+        "total_tokens": 2883,
+        "completion_tokens": 8,
+        "completion_tokens_details": {
+          "reasoning_tokens": 8
+        },
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      }
+    },
+    "filler": {
+      "latency_s": 25.678,
+      "ttft_s": null,
+      "usage": {
+        "prompt_tokens": 6035,
+        "total_tokens": 6043,
+        "completion_tokens": 8,
+        "completion_tokens_details": {
+          "reasoning_tokens": 8
+        },
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      }
+    }
+  },
+  "metrics": {
+    "before": {
+      "p": {
+        "7100": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 5778.0,
+          "vllm:prefix_cache_hits_total": 2816.0,
+          "vllm:external_prefix_cache_queries_total": 2962.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7101": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7102": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7103": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7104": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7105": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7106": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7107": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        }
+      },
+      "d": {
+        "7100": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 5781.0,
+          "vllm:prefix_cache_hits_total": 2816.0,
+          "vllm:external_prefix_cache_queries_total": 2965.0,
+          "vllm:external_prefix_cache_hits_total": 2962.0
+        },
+        "7101": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7102": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7103": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7104": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7105": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7106": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7107": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        }
+      },
+      "master": {
+        "lines": [
+          "master_key_count 0",
+          "master_soft_pin_key_count 0",
+          "master_exist_key_requests_total 0",
+          "master_exist_key_failures_total 0",
+          "master_mount_segment_requests_total 16",
+          "master_mount_segment_failures_total 0",
+          "master_unmount_segment_requests_total 0",
+          "master_unmount_segment_failures_total 0",
+          "master_remount_segment_requests_total 16",
+          "master_remount_segment_failures_total 0",
+          "master_evict_disk_replica_requests_total 0",
+          "master_evict_disk_replica_failures_total 0",
+          "master_batch_exist_key_requests_total 15",
+          "master_batch_exist_key_failures_total 0",
+          "master_batch_exist_key_partial_successes_total 0",
+          "master_batch_exist_key_items_total 348",
+          "master_batch_exist_key_failed_items_total 0",
+          "master_successful_evictions_total 0",
+          "master_attempted_evictions_total 0",
+          "master_evicted_key_count 0",
+          "master_evicted_size_bytes 0",
+          "master_put_start_release_cnt 0",
+          "master_weight_active_leases 0",
+          "ha_snapshot_lease_lost_total 0",
+          "ha_snapshot_skip_reason{reason=\"lease_busy\"} 0",
+          "ha_snapshot_skips_total{reason=\"lease_busy\"} 0"
+        ],
+        "line_count_total": 26
+      }
+    },
+    "after": {
+      "p": {
+        "7100": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 11812.0,
+          "vllm:prefix_cache_hits_total": 2816.0,
+          "vllm:external_prefix_cache_queries_total": 8996.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7101": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 2874.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 2874.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7102": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7103": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7104": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7105": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7106": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7107": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        }
+      },
+      "d": {
+        "7100": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 14691.0,
+          "vllm:prefix_cache_hits_total": 5632.0,
+          "vllm:external_prefix_cache_queries_total": 9059.0,
+          "vllm:external_prefix_cache_hits_total": 9054.0
+        },
+        "7101": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7102": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7103": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7104": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7105": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7106": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        },
+        "7107": {
+          "vllm:num_requests_running": 0.0,
+          "vllm:num_requests_waiting": 0.0,
+          "vllm:prefix_cache_queries_total": 0.0,
+          "vllm:prefix_cache_hits_total": 0.0,
+          "vllm:external_prefix_cache_queries_total": 0.0,
+          "vllm:external_prefix_cache_hits_total": 0.0
+        }
+      },
+      "master": {
+        "lines": [
+          "master_key_count 0",
+          "master_soft_pin_key_count 0",
+          "master_exist_key_requests_total 0",
+          "master_exist_key_failures_total 0",
+          "master_mount_segment_requests_total 16",
+          "master_mount_segment_failures_total 0",
+          "master_unmount_segment_requests_total 0",
+          "master_unmount_segment_failures_total 0",
+          "master_remount_segment_requests_total 16",
+          "master_remount_segment_failures_total 0",
+          "master_evict_disk_replica_requests_total 0",
+          "master_evict_disk_replica_failures_total 0",
+          "master_batch_exist_key_requests_total 15",
+          "master_batch_exist_key_failures_total 0",
+          "master_batch_exist_key_partial_successes_total 0",
+          "master_batch_exist_key_items_total 348",
+          "master_batch_exist_key_failed_items_total 0",
+          "master_successful_evictions_total 0",
+          "master_attempted_evictions_total 0",
+          "master_evicted_key_count 0",
+          "master_evicted_size_bytes 0",
+          "master_put_start_release_cnt 0",
+          "master_weight_active_leases 0",
+          "ha_snapshot_lease_lost_total 0",
+          "ha_snapshot_skip_reason{reason=\"lease_busy\"} 0",
+          "ha_snapshot_skips_total{reason=\"lease_busy\"} 0"
+        ],
+        "line_count_total": 26
+      }
+    },
+    "delta": {
+      "p": {
+        "7100": {
+          "vllm:prefix_cache_queries_total": 6034.0,
+          "vllm:external_prefix_cache_queries_total": 6034.0
+        },
+        "7101": {
+          "vllm:prefix_cache_queries_total": 2874.0,
+          "vllm:external_prefix_cache_queries_total": 2874.0
+        },
+        "7102": {},
+        "7103": {},
+        "7104": {},
+        "7105": {},
+        "7106": {},
+        "7107": {}
+      },
+      "d": {
+        "7100": {
+          "vllm:prefix_cache_queries_total": 8910.0,
+          "vllm:prefix_cache_hits_total": 2816.0,
+          "vllm:external_prefix_cache_queries_total": 6094.0,
+          "vllm:external_prefix_cache_hits_total": 6092.0
+        },
+        "7101": {},
+        "7102": {},
+        "7103": {},
+        "7104": {},
+        "7105": {},
+        "7106": {},
+        "7107": {}
+      }
+    }
+  },
+  "served_p_ports": [
+    7100,
+    7101
+  ],
+  "cold_rank_valid": true,
+  "finished_at": "2026-12-08T12:00:20+0800"
+}
