@@ -54,14 +54,15 @@ chmod +x /home/dsv41-pd/pd_26_28/*.sh
 
 ```text
 /home/dsv41-pd/pd_26_28/
-├── launch_online_dp.py
-├── mooncake.json
-├── start_master.sh  start_p.sh  start_d.sh  start_proxy.sh
+├── launch_online_dp.py  mooncake.json
+├── start_master.sh  start_d.sh  start_p.sh  start_proxy.sh
 ├── run_dp_template.sh                  # 当前生效模板（由 templates 拷贝）
 ├── templates/
-│   ├── run_dp_template.p.pool.sh       run_dp_template.d.pool.sh
-│   └── run_dp_template.p.nopool.sh     run_dp_template.d.nopool.sh
-└── health.sh  probe.py  collect_metrics.sh
+│   ├── run_dp_template.{p,d}.pool.nolocal.sh   # A 腿：开池 + 关本地缓存
+│   ├── run_dp_template.{p,d}.pool.sh           # 开池 + 本地缓存
+│   └── run_dp_template.{p,d}.nopool.sh         # B 腿：关池 + 开本地缓存
+├── health.sh  collect_metrics.sh  probe.py  perf_64k_32x16.py
+└── runs/                                       # 每次运行的 raw 证据
 ```
 
 ### 2.4 资源检查
@@ -79,13 +80,18 @@ df -h /home                                   # 权重与日志空间
 ### 3.1 选择场景模板
 
 ```bash
-# 开池（S1）
-cp /home/dsv41-pd/pd_26_28/templates/run_dp_template.d.pool.sh   /home/dsv41-pd/pd_26_28/run_dp_template.sh  # 26
-cp /home/dsv41-pd/pd_26_28/templates/run_dp_template.p.pool.sh   /home/dsv41-pd/pd_26_28/run_dp_template.sh  # 28
-# 关池基线（S2）
+# A 腿（开池 + 关本地缓存，N5 口径）
+cp /home/dsv41-pd/pd_26_28/templates/run_dp_template.d.pool.nolocal.sh /home/dsv41-pd/pd_26_28/run_dp_template.sh  # 26
+cp /home/dsv41-pd/pd_26_28/templates/run_dp_template.p.pool.nolocal.sh /home/dsv41-pd/pd_26_28/run_dp_template.sh  # 28
+# B 腿（关池 + 开本地缓存）
 cp /home/dsv41-pd/pd_26_28/templates/run_dp_template.d.nopool.sh /home/dsv41-pd/pd_26_28/run_dp_template.sh  # 26
 cp /home/dsv41-pd/pd_26_28/templates/run_dp_template.p.nopool.sh /home/dsv41-pd/pd_26_28/run_dp_template.sh  # 28
+# 开池 + 本地缓存（只用于探针，不用于 A/B）
+cp /home/dsv41-pd/pd_26_28/templates/run_dp_template.d.pool.sh   /home/dsv41-pd/pd_26_28/run_dp_template.sh  # 26
+cp /home/dsv41-pd/pd_26_28/templates/run_dp_template.p.pool.sh   /home/dsv41-pd/pd_26_28/run_dp_template.sh  # 28
 ```
+
+换模板后必须重启 D/P 才生效。
 
 ### 3.2 启动 master（26 宿主）
 
@@ -118,9 +124,13 @@ docker exec -d pd26-norootinfo bash -lc 'cd /home/dsv41-pd/pd_26_28 && nohup bas
 | 检查 | 判据 | 命令 |
 |---|---|---|
 | 服务可访问 | 16/16 `health=200`，`P=8/8 D=8/8` | `bash health.sh` |
+| master 就绪 | `master_key_count` 可读，`active_clients=16` | `curl -s http://127.0.0.1:30052/metrics \| grep '^master_'` |
 | proxy 就绪 | `/healthcheck` 返回 8 P + 8 D | `curl -s http://195.121.10.26:8200/healthcheck` |
 | 请求可完成 | 经 proxy 的 warmup 请求成功返回 | `probe.py` 的 warmup 阶段 |
 | 池生效 | 见 05 的有效性判据 | `probe.py` / `collect_metrics.sh` |
+
+- **最容易漏的是 proxy**：重启流程只启 master/D/P 时，8200 没有监听，所有请求立即 `connection refused`，容易被误判成 P 故障。冒烟报连接拒绝时先查 proxy。
+- 池场景还要确认 `master_key_count` 是否与预期一致：为 0 说明 P 没写入或残留 key 已被清空；长期停在旧值（如 284）说明有孤儿 key（见 6.2）。
 
 启动日志观察点：
 
@@ -144,11 +154,29 @@ python3 /home/dsv41-pd/pd_26_28/probe.py --out <run>/raw/probe.json
 bash /home/dsv41-pd/pd_26_28/collect_metrics.sh <run>/raw/metrics_post.txt
 ```
 
+32K A/B 性能采样（容器内执行，需要 transformers；参数与 05 的 N5 口径一致）：
+
+```bash
+docker exec pd26-norootinfo python3 /home/dsv41-pd/pd_26_28/perf_64k_32x16.py \
+  --base-url http://195.121.10.26:8200 \
+  --tokenizer-path /home/weight/DeepSeek-V4.1-Flash-1017 \
+  --total-tokens 36408 --shared-tokens 32768 \
+  --requests 32 --concurrency 16 --seed-concurrency 16 \
+  --warmup-rounds 2 --warmup-requests 2 --settle 1 \
+  --wait-pool-keys-min 256 --wait-pool-keys-timeout 900 \
+  --out <run>/raw/perf.json
+```
+
+- A 腿（开池）用 `--wait-pool-keys-min 256`；B 腿（关池）改为 `--wait-pool-keys-min 0`。
+- 冷池首轮 wave1 可能到 ~100 s（首次全量拉 KV），这是正常冷启动成本；A/B 结论用热池复跑那一轮。
+
 字段与判读方法见 05。
 
-## 6. 停止与恢复
+## 6. 停止与故障恢复
 
-使用 03 的 `agent/stop_services.sh`（方括号模式，避免 `pkill` 匹配到自身命令行导致只杀掉第一个进程）：
+### 6.1 正常停止
+
+优先用 03 的 `agent/stop_services.sh`（方括号模式，避免 `pkill` 匹配到自身命令行导致只杀掉第一个进程）：
 
 ```bash
 # 26：proxy + D + master
@@ -160,23 +188,60 @@ bash stop_services.sh pd26-norootinfo master
 bash stop_services.sh pd28-norootinfo p
 ```
 
-**清理必须覆盖三类进程名**（2026-12-09 实测）：
+再用 6.2 的三条 `pkill` 补一刀，确认没有残留。等 20–30 s，`npu-smi info` 的 HBM-Usage 应回落到约 4.8 GB/卡。
+停止 P 会使 `master_key_count` 归零（池 key 绑定生产者实例）。
+
+### 6.2 故障态判定与恢复（2026-12-09 实测，重点）
+
+**出现以下任一信号，直接走本流程，不要反复重试**：
+
+| 信号 | 含义 |
+|---|---|
+| `health` 不是 16/16，某 P 端口 000 | 该 rank 引擎已死 |
+| 每请求约 60 s、`-800 TRANSFER_FAIL`、`Transfer timeout`、`EE1002`、`EngineDead` | 池读走了失效副本 |
+| `master_key_count` 长期停在旧值（如 284）、`put_start_object_already_exists > 0` | master 有孤儿 key |
+| 日志反复 `No available shared memory broadcast block found in 60 seconds` | 上一代 EngineCore 卡死 |
+| 重启 P 报 `Free memory on device ... less than desired` | 残留 Worker 还占着 HBM |
+
+**恢复步骤（严格按序）**：
 
 ```bash
+# 1) 彻底清理：三类进程名都要清，否则漏掉的 EngineCore/Worker 继续占满 HBM
 docker exec <容器> pkill -9 -f 'vllm serve'
 docker exec <容器> pkill -9 -f 'VLLM::EngineCore'
 docker exec <容器> pkill -9 -f 'VLLM::Worker'
+docker exec <容器> pkill -9 -f launch_online_dp
+docker exec <容器> pkill -9 -f mooncake_master      # 仅 master 所在容器
+
+# 2) 等 20–30 s，确认 HBM 回落到 ~4.8 GB/卡、无监听端口
+
+# 3) 起 master（26），确认 key_count=0、metrics=200
+curl -s http://127.0.0.1:30052/metrics | grep -E '^master_(key_count|active_clients)'
+
+# 4) 起 D（26），等 8/8
+# 5) 起 P（28），等 8/8
+# 6) 起 proxy（26），确认 healthcheck = 8 P + 8 D
+curl -s http://195.121.10.26:8200/healthcheck
 ```
 
-- `EngineCore` / `Worker` 是 spawn 出来的子进程，进程名被改成 `VLLM::EngineCore_DPx` / `VLLM::Worker_DPx_EPx`，只按 `vllm serve` 清会漏掉，残留进程继续占满 HBM，下一次启动报 `Free memory on device ... less than desired`。
-- **不要杀容器 PID1**（`tail -f /dev/null`）：那等于停容器。只清容器内的 vllm 进程。
-- 以 `pkill -9` 硬杀 P 后，master 会残留孤儿 key（2026-12-09 为 284 个）：新 P 写入报 `already exists`，D 读取走失效副本约 60 s/次。此时需重停 master 再按 master→D→P→proxy 顺序重启。正常停 P（SIGTERM 走完注销）不会残留。
+**为什么必须这样**（今天的三个真实坑）：
 
-- 等 20–30 s 让 HBM 释放；`npu-smi info` 的 HBM-Usage 应回落到约 4.8 GB/卡。
-- 停止 P 会使 `master_key_count` 归零（池 key 绑定生产者实例）。
-- 本轮不修改宿主 rootinfo / hixlep / route.conf，无需恢复这些文件。
+1. `EngineCore` / `Worker` 是 spawn 出来的子进程，进程名被改成 `VLLM::EngineCore_DPx` / `VLLM::Worker_DPx_EPx`，只按 `vllm serve` 清会漏掉；残留进程继续占满 HBM，下一次启动必然报 `Free memory ... less than desired`。
+2. `pkill -9` 硬杀 P 后，master 会残留孤儿 key（今天 284 个）：新 P 写入报 `already exists`，D 读取走失效副本约 60 s/次。必须重启 master 清 key。正常停 P（SIGTERM 走完注销）不会残留。
+3. 重启流程容易漏 proxy：8200 没监听时所有请求立即 `connection refused`，别误判成 P 不写池。
+
+**注意**：
+- **不要杀容器 PID1**（`tail -f /dev/null`），那等于停容器；只清容器内的 vllm 进程。
+- 冷池重启后的第一轮 A 腿 wave1 可能 ~100 s（首次全量拉 KV），属正常冷启动成本；A/B 结论用紧接着的热池复跑轮。
+- 本案不改宿主 rootinfo / hixlep / route.conf，无需恢复这些文件。
 - 如需彻底清理：`docker rm -f pd26-norootinfo pd28-norootinfo`（仅在确认无其他用途时执行），并删除 `/home/dsv41-pd/pd_26_28`。
-- 当前（2026-12-08 15:45）现场已全部停止，HBM 回落约 5.0–5.2 GB/卡；容器与 `/home/dsv41-pd/pd_26_28` 保留；生效模板为 **pool.nolocal**（开池 + 关本地缓存）。恢复开池需按 3.1 选择模板后再启动。
+
+### 6.3 现场状态（2026-12-09 13:55）
+
+- 26/28 上的 proxy、D、P、master 已全部停止；HBM 回落至约 4.8 GB/卡；7100–7107、8200、12321、30050/30052 无监听。
+- 容器 `pd26-norootinfo` / `pd28-norootinfo` 与 `/home/dsv41-pd/pd_26_28` 保留；生效模板停留在 `run_dp_template.{p,d}.nopool.sh`（B 腿口径）。
+- 恢复 A 腿：按 3.1 切回 `pool.nolocal` 模板后按 3.2–3.5 启动。
+- 剩余 `Z` 僵尸进程不占 HBM、不监听端口，属已知限制（无法 kill，需父进程回收）。
 
 ## 7. 复现限制
 
