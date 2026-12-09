@@ -41,7 +41,10 @@
 | [20261208_dsv41_pool_nolocal_perf_32k_01](runs/20261208_dsv41_pool_nolocal_perf_32k_01/README.md) | 32K A 腿（本地关） | 15:19 | 有效 | 329,475 tok/s，池读真实发生 |
 | [20261209_dsv41_pool_nolocal_perf_32k_01](runs/20261209_dsv41_pool_nolocal_perf_32k_01/README.md) | 32K A 腿（本地关） | 13:24 | 有效 | 397,260 tok/s，热池；master Get≈1.4k items/s |
 | [20261209_dsv41_nopool_perf_32k_01](runs/20261209_dsv41_nopool_perf_32k_01/README.md) | 32K B 腿 | 13:38 | 有效 | 309,201 tok/s，本地命中有效 |
+| [20261209_dsv41_pool_nolocal_perf_32k_02](runs/20261209_dsv41_pool_nolocal_perf_32k_02/README.md) | 32K A 腿（seed 8） | 17:31 | 有效 | **415,081 tok/s，16 并发 PASS** |
+| [20261209_dsv41_nopool_perf_32k_02](runs/20261209_dsv41_nopool_perf_32k_02/README.md) | 32K B 腿 | 17:46 | 有效 | 329,153 tok/s，16 并发 PASS |
 | 20261209 A 腿冷池轮（远端 `..._06`） | 32K A 腿 | 13:0x | 无效 | master 刚重建，wave1 106.8 s，仅作冷启动记录 |
+| 20261209 A 腿 seed16 崩溃轮（远端 `..._08`） | 32K A 腿 | 17:0x | 无效 | P DP4 worker segfault(-11)、DP5 EngineDead；seed 降 8 后通过 |
 
 ## 3. 结果汇总
 
@@ -104,6 +107,22 @@ P 侧本地 `prefix_cache_hits_total`：7100 +243,712、7101 +240,128、7102–7
 - 同日 13:0x 的 A 腿（远端 `..._06`）无效：master 刚重启、池全冷，wave1 106.8 s、吞吐 10,739 tok/s；热池重跑（`..._07`）后恢复正常，两轮数据不混用。
 - 缺口：本轮 `metrics_pre/post.txt` 因 `collect_metrics.sh` 未传输出参数而为空，池读改用 master 侧证据；后续轮次按 `collect_metrics.sh <out>` 调用。
 
+### 3.7 2026-12-09 17:31 复现（seed 8，计时 16 并发）
+
+| 项 | A（开池，本地关） | B（关池，本地开） |
+|---|---|---|
+| wave1 | 1.266 s | 1.826 s |
+| wave2 | 1.541 s | 1.714 s |
+| 总计 | 2.807 s | 3.540 s |
+| **throughput** | **415,081.129 tok/s** | **329,153.345 tok/s** |
+| 比值 | **1.261** | 1.0 |
+| 并发 | 16 ✅ | 16 ✅ |
+
+- 口径说明：A 腿 seed 并发由 16 降为 8（seed 只灌池），计时仍为 32 条 × 并发 16，与标准口径一致；B 腿 seed 16。
+- A 池读证据：8 个 rank `load_keys +1336~1932`、`external hits +171k~247k`；master `get_replica +12,020`、`put_end +28`、keys 676→704。
+- B 控制证据：无 `ascend_store_*`；本地 `prefix_cache_hits +167,424~243,712`。
+- 同环境 seed 16 首跑失败：P DP4 `VllmWorker-0` 段错误（exit -11）、DP5 `EngineDead`；全量清理重启后 seed 8 通过（详见 6.2 与 run README）。
+
 ## 4. 验收标准对照
 
 | ID | 结论 | 证据 |
@@ -113,16 +132,17 @@ P 侧本地 `prefix_cache_hits_total`：7100 +243,712、7101 +240,128、7102–7
 | AC3 | ✅ | 冷 rank 探针 22 keys/2816 hits；32K A 腿 load_keys 1304–1872 |
 | AC4 | ✅ | 30.537 s → 3.030 s |
 | AC5 | ✅ | 69 keys 稳定 ≥10 min；停 P 后 0 |
-| AC6 | ✅ **PASS** | 32K A/B 两日复验：0.990（12-08）、1.285（12-09）均 ≥ 0.85；A 池读真实发生 |
+| AC6 | ✅ **PASS** | 32K A/B 三次复验：0.990（12-08）、1.285（12-09 13:24）、1.261（12-09 17:31）均 ≥ 0.85；末次计时 16 并发 0 error |
 | AC7 | ✅ | 全程经 proxy 发推理请求；D 侧 PD 直传与禁止直连单 rank 已记录 |
 | AC8 | ✅ | 每轮身份/命令/raw/判定/复算方法齐全 |
 
 ## 5. 结论
 
-1. **32K/N5 口径下池化性能可用**：12-08 A 329,475 vs B 332,764（0.990）、12-09 A 397,260 vs B 309,201（1.285），两天均通过 0.85 门禁；A 侧 `load_keys` / master Get/Exist 证明池读真实发生。
+1. **32K/N5 口径下池化性能可用**：12-08 A 329,475 vs B 332,764（0.990）、12-09 13:24 A 397,260 vs B 309,201（1.285）、12-09 17:31 A 415,081 vs B 329,153（1.261），三次均通过 0.85 门禁；A 侧 `load_keys` / master Get/Exist 证明池读真实发生。
 2. **64K 口径不可用**：同一负载放大到 64K（512 block/请求）会触发 P 侧 transfer/stream 同步超时并导致引擎崩溃，属新的阻塞项，需要单独定位（layerwise 或 transfer 超时参数）。
 3. **本地 prefix cache 开启时测不到池读**：A 腿 wave2 的加速来自本地缓存，池读为 0；要测池读必须按 N5 口径关闭本地缓存（或用 dev mode 在计时前清缓存）。
 4. 探针阶段结论仍成立：池写入、冷 rank 池读、key 生命周期与实例绑定行为均可复现。
+5. **16 并发稳定性有前提**：大块（284 block/请求）并发写/读池时，P worker 有段错误风险；seed 降到 8 后同一环境可稳定通过，计时 16 并发 0 error。复现时先 seed 8 再跑 16。
 
 ## 6. 偏差与意外
 
@@ -135,6 +155,7 @@ P 侧本地 `prefix_cache_hits_total`：7100 +243,712、7101 +240,128、7102–7
 | 12-09 A 腿首轮 P DP7 segfault | 余 7 个 EngineCore 卡死并占满 HBM；按 `VLLM::Worker` / `VLLM::EngineCore` 进程名清理后重启 |
 | 12-09 master 残留 284 个孤儿 key | P 被 -9 硬杀未注销，读走失效副本 ~60 s/次；master+D+P 全量重启后恢复 |
 | 12-09 冷池首轮 wave1 106.8 s | 不计入 A/B，热池重跑为 1.56 s |
+| 12-09 17:0x seed 16 首跑 P 段错误 | DP4 `VllmWorker-0` exit -11、DP5 EngineDead；三类进程名全清 + master 重启后，seed 改 8 重跑通过 |
 
 ## 7. 现场状态
 
@@ -149,6 +170,13 @@ P 侧本地 `prefix_cache_hits_total`：7100 +243,712、7101 +240,128、7102–7
 - 停机后 26/28 的 HBM 均回落至约 4.8 GB/卡，7100–7107、8200、12321、30050、30052 无监听；容器与 `/home/dsv41-pd/pd_26_28` 保留。
 - 生效模板停留在 `run_dp_template.{p,d}.nopool.sh`（B 腿口径）；恢复 A 腿需按 04 §3.1 切回 `pool.nolocal` 后重启。
 - 残留的 `Z` 僵尸进程不占 HBM、不监听端口，属已知限制（无法 kill，需父进程回收）。
+
+**2026-12-09 17:50（第二次复现完成，B 口径运行中）**
+
+- master、D（26）、P（28）、proxy（26）均在运行；生效模板为 `run_dp_template.{p,d}.nopool.sh`（B 腿口径）。
+- A/B 两腿已完成并归档（A 415,081 / B 329,153 = 1.261）。
+- master `key_count` 仍为 704（A 腿遗留；B 不写池，P 硬重启不会自动清）。恢复 A 腿前需重启 master，确保 key 从 0 开始。
+- 恢复 A 腿：按 04 §3.1 切回 `pool.nolocal`，并重启 master→D→P→proxy。
 
 ## 8. 未覆盖项
 

@@ -169,6 +169,7 @@ docker exec pd26-norootinfo python3 /home/dsv41-pd/pd_26_28/perf_64k_32x16.py \
 
 - A 腿（开池）用 `--wait-pool-keys-min 256`；B 腿（关池）改为 `--wait-pool-keys-min 0`。
 - 冷池首轮 wave1 可能到 ~100 s（首次全量拉 KV），这是正常冷启动成本；A/B 结论用热池复跑那一轮。
+- **A 腿首轮建议 `--seed-concurrency 8`**：16 并发 × 284 block 的大块池读写会让 P worker 偶发段错误（`exit -11`）；seed 只负责灌池，计时阶段仍保持 32 条 × 并发 16。
 
 字段与判读方法见 05。
 
@@ -199,8 +200,9 @@ bash stop_services.sh pd28-norootinfo p
 |---|---|
 | `health` 不是 16/16，某 P 端口 000 | 该 rank 引擎已死 |
 | 每请求约 60 s、`-800 TRANSFER_FAIL`、`Transfer timeout`、`EE1002`、`EngineDead` | 池读走了失效副本 |
-| `master_key_count` 长期停在旧值（如 284）、`put_start_object_already_exists > 0` | master 有孤儿 key |
+| `master_key_count` 长期停在旧值、`put_start_object_already_exists > 0` | master 有孤儿 key |
 | 日志反复 `No available shared memory broadcast block found in 60 seconds` | 上一代 EngineCore 卡死 |
+| `VllmWorker-0 died unexpectedly (exit code: -11)` | P worker 段错误（16 并发大块池读写时出现） |
 | 重启 P 报 `Free memory on device ... less than desired` | 残留 Worker 还占着 HBM |
 
 **恢复步骤（严格按序）**：
@@ -233,15 +235,17 @@ curl -s http://195.121.10.26:8200/healthcheck
 **注意**：
 - **不要杀容器 PID1**（`tail -f /dev/null`），那等于停容器；只清容器内的 vllm 进程。
 - 冷池重启后的第一轮 A 腿 wave1 可能 ~100 s（首次全量拉 KV），属正常冷启动成本；A/B 结论用紧接着的热池复跑轮。
+- 遇到 P worker 段错误（`exit -11`）按 6.2 全量清理；A 腿改用 `--seed-concurrency 8` 重跑，计时 16 并发不变，2026-12-09 实测可稳定通过。
 - 本案不改宿主 rootinfo / hixlep / route.conf，无需恢复这些文件。
 - 如需彻底清理：`docker rm -f pd26-norootinfo pd28-norootinfo`（仅在确认无其他用途时执行），并删除 `/home/dsv41-pd/pd_26_28`。
 
-### 6.3 现场状态（2026-12-09 13:55）
+### 6.3 现场状态（2026-12-09 17:50）
 
-- 26/28 上的 proxy、D、P、master 已全部停止；HBM 回落至约 4.8 GB/卡；7100–7107、8200、12321、30050/30052 无监听。
-- 容器 `pd26-norootinfo` / `pd28-norootinfo` 与 `/home/dsv41-pd/pd_26_28` 保留；生效模板停留在 `run_dp_template.{p,d}.nopool.sh`（B 腿口径）。
-- 恢复 A 腿：按 3.1 切回 `pool.nolocal` 模板后按 3.2–3.5 启动。
-- 剩余 `Z` 僵尸进程不占 HBM、不监听端口，属已知限制（无法 kill，需父进程回收）。
+- 26/28 上的 master、D、P、proxy 均在运行；生效模板为 `run_dp_template.{p,d}.nopool.sh`（B 腿口径）。
+- 容器 `pd26-norootinfo` / `pd28-norootinfo` 与 `/home/dsv41-pd/pd_26_28` 保留；模板已同时放在根目录和 `templates/`。
+- master `key_count` 仍为 704（A 腿遗留，B 不写池）；恢复 A 腿前先重启 master 清 key。
+- 2026-12-08 15:45 与 2026-12-09 13:55 的停机记录保留在 05 §7。
+- 需要停机按 6.1 执行；残留 `Z` 僵尸进程不占 HBM、不监听端口，属已知限制。
 
 ## 7. 复现限制
 
