@@ -39,6 +39,9 @@
 | [20261208_dsv41_pool_perf_32k_01](runs/20261208_dsv41_pool_perf_32k_01/README.md) | 32K A 腿（本地开） | 14:46 | 无效 | 池读 0，wave2 为本地缓存 |
 | [20261208_dsv41_nopool_perf_32k_01](runs/20261208_dsv41_nopool_perf_32k_01/README.md) | 32K B 腿 | 14:56 | 有效 | 332,764 tok/s，控制命中有效 |
 | [20261208_dsv41_pool_nolocal_perf_32k_01](runs/20261208_dsv41_pool_nolocal_perf_32k_01/README.md) | 32K A 腿（本地关） | 15:19 | 有效 | 329,475 tok/s，池读真实发生 |
+| [20261209_dsv41_pool_nolocal_perf_32k_01](runs/20261209_dsv41_pool_nolocal_perf_32k_01/README.md) | 32K A 腿（本地关） | 13:24 | 有效 | 397,260 tok/s，热池；master Get≈1.4k items/s |
+| [20261209_dsv41_nopool_perf_32k_01](runs/20261209_dsv41_nopool_perf_32k_01/README.md) | 32K B 腿 | 13:38 | 有效 | 309,201 tok/s，本地命中有效 |
+| 20261209 A 腿冷池轮（远端 `..._06`） | 32K A 腿 | 13:0x | 无效 | master 刚重建，wave1 106.8 s，仅作冷启动记录 |
 
 ## 3. 结果汇总
 
@@ -85,6 +88,22 @@ P 侧本地 `prefix_cache_hits_total`：7100 +243,712、7101 +240,128、7102–7
 - 28 上只剩 4 个 `vllm serve`，HBM 88–91 GB；master `failed_items 8`、`partial_successes 3`。
 - 64K A 腿无有效吞吐数据。
 
+### 3.6 2026-12-09 复验（32K/N5 同口径）
+
+| 项 | A（开池，本地关） | B（关池，本地开） |
+|---|---|---|
+| wave1 | 1.564 s | 1.844 s |
+| wave2 | 1.369 s | 1.924 s |
+| 总计 | 2.933 s | 3.768 s |
+| **throughput** | **397,259.541 tok/s** | **309,200.944 tok/s** |
+| 比值 | **1.285** | 1.0 |
+| 门禁（0.85） | ✅ PASS | — |
+
+- A 腿池读证据（master 日志，13:23–13:24）：Batch Get 435→1,418 items/s、ExistKey 767→1,505 items/s、Keys 284→592；累计 `put_end 592`、`get_replica_list 25,736 items`，失败 0。
+- B 腿控制证据：8 个 P 端口无 `ascend_store_*`；本地 `prefix_cache_hits` 每 rank +167,424～+243,712；同时段 master Keys=0、Put/Get/Exist 全 0。
+- 同日 13:0x 的 A 腿（远端 `..._06`）无效：master 刚重启、池全冷，wave1 106.8 s、吞吐 10,739 tok/s；热池重跑（`..._07`）后恢复正常，两轮数据不混用。
+- 缺口：本轮 `metrics_pre/post.txt` 因 `collect_metrics.sh` 未传输出参数而为空，池读改用 master 侧证据；后续轮次按 `collect_metrics.sh <out>` 调用。
+
 ## 4. 验收标准对照
 
 | ID | 结论 | 证据 |
@@ -94,13 +113,13 @@ P 侧本地 `prefix_cache_hits_total`：7100 +243,712、7101 +240,128、7102–7
 | AC3 | ✅ | 冷 rank 探针 22 keys/2816 hits；32K A 腿 load_keys 1304–1872 |
 | AC4 | ✅ | 30.537 s → 3.030 s |
 | AC5 | ✅ | 69 keys 稳定 ≥10 min；停 P 后 0 |
-| AC6 | ✅ **PASS** | 32K A/B = 0.990 ≥ 0.85；A 池读真实发生 |
+| AC6 | ✅ **PASS** | 32K A/B 两日复验：0.990（12-08）、1.285（12-09）均 ≥ 0.85；A 池读真实发生 |
 | AC7 | ✅ | 全程经 proxy 发推理请求；D 侧 PD 直传与禁止直连单 rank 已记录 |
 | AC8 | ✅ | 每轮身份/命令/raw/判定/复算方法齐全 |
 
 ## 5. 结论
 
-1. **32K/N5 口径下池化性能可用**：A（池读）329,475 tok/s vs B（本地命中）332,764 tok/s，比值 0.990，通过 0.85 门禁；A 侧 `load_keys` 与 `external hits` 证明池读真实发生。
+1. **32K/N5 口径下池化性能可用**：12-08 A 329,475 vs B 332,764（0.990）、12-09 A 397,260 vs B 309,201（1.285），两天均通过 0.85 门禁；A 侧 `load_keys` / master Get/Exist 证明池读真实发生。
 2. **64K 口径不可用**：同一负载放大到 64K（512 block/请求）会触发 P 侧 transfer/stream 同步超时并导致引擎崩溃，属新的阻塞项，需要单独定位（layerwise 或 transfer 超时参数）。
 3. **本地 prefix cache 开启时测不到池读**：A 腿 wave2 的加速来自本地缓存，池读为 0；要测池读必须按 N5 口径关闭本地缓存（或用 dev mode 在计时前清缓存）。
 4. 探针阶段结论仍成立：池写入、冷 rank 池读、key 生命周期与实例绑定行为均可复现。
@@ -113,12 +132,22 @@ P 侧本地 `prefix_cache_hits_total`：7100 +243,712、7101 +240,128、7102–7
 | P 重启出现前端握手 5 分钟超时 | 清理残留进程后重启成功 |
 | 本地缓存开启时 A 腿池读为 0 | 新增 nolocal 模板，A 关本地、B 开本地 |
 | 早期用单条 3k 探针替代 perf | 已补 32K/32×16 标准采样，探针结果仅作正确性证据 |
+| 12-09 A 腿首轮 P DP7 segfault | 余 7 个 EngineCore 卡死并占满 HBM；按 `VLLM::Worker` / `VLLM::EngineCore` 进程名清理后重启 |
+| 12-09 master 残留 284 个孤儿 key | P 被 -9 硬杀未注销，读走失效副本 ~60 s/次；master+D+P 全量重启后恢复 |
+| 12-09 冷池首轮 wave1 106.8 s | 不计入 A/B，热池重跑为 1.56 s |
 
-## 7. 现场状态（2026-12-08 15:45）
+## 7. 现场状态
+
+**2026-12-08 15:45（首轮结束）**
 
 - 26/28 上的 proxy、P、D、master 已全部停止；HBM 回落到约 5.0–5.2 GB/卡，7100/8200/12321/30050/30052 无监听。
-- 容器 `pd26-norootinfo` / `pd28-norootinfo` 与 `/home/dsv41-pd/pd_26_28` 保留；当前生效模板为 `run_dp_template.{p,d}.pool.nolocal.sh`（开池 + 关本地缓存）。
-- 恢复方式：按 04 第 3 节选择模板后重新启动；如需 B 腿口径，改用 `run_dp_template.{p,d}.nopool.sh`。
+- 容器 `pd26-norootinfo` / `pd28-norootinfo` 与 `/home/dsv41-pd/pd_26_28` 保留；当时生效模板为 `run_dp_template.{p,d}.pool.nolocal.sh`。
+
+**2026-12-09 13:40（复验结束）**
+
+- master、D（26）、P（28）、proxy（26）均在运行；生效模板为 `run_dp_template.{p,d}.nopool.sh`（B 腿口径）。
+- master `key_count=0`（P 已按 nopool 重启，池 key 随生产者实例清空）。
+- 恢复 A 腿口径：按 04 第 3.1 节切回 `pool.nolocal` 模板并重启 D/P。
 
 ## 8. 未覆盖项
 

@@ -135,13 +135,13 @@ docker exec pd26-norootinfo bash -lc 'tail -20 /home/dsv41-pd/pd_26_28/master.lo
 ```bash
 # 在 26 宿主，先记录端口与指标基线
 bash /home/dsv41-pd/pd_26_28/health.sh            > <run>/raw/health.txt
-bash /home/dsv41-pd/pd_26_28/collect_metrics.sh   > <run>/raw/metrics_pre.txt
+bash /home/dsv41-pd/pd_26_28/collect_metrics.sh <run>/raw/metrics_pre.txt
 
 # 冷 rank 池命中探针（probe 文本在 S1/S2 中保持一致）
 python3 /home/dsv41-pd/pd_26_28/probe.py --out <run>/raw/probe.json
 
 # 结束后再抓一次
-bash /home/dsv41-pd/pd_26_28/collect_metrics.sh   > <run>/raw/metrics_post.txt
+bash /home/dsv41-pd/pd_26_28/collect_metrics.sh <run>/raw/metrics_post.txt
 ```
 
 字段与判读方法见 05。
@@ -160,7 +160,19 @@ bash stop_services.sh pd26-norootinfo master
 bash stop_services.sh pd28-norootinfo p
 ```
 
-- 等 20–30 s 让 HBM 释放；`npu-smi info | grep '/ 98304'` 应回落到约 4.8 GB/卡。
+**清理必须覆盖三类进程名**（2026-12-09 实测）：
+
+```bash
+docker exec <容器> pkill -9 -f 'vllm serve'
+docker exec <容器> pkill -9 -f 'VLLM::EngineCore'
+docker exec <容器> pkill -9 -f 'VLLM::Worker'
+```
+
+- `EngineCore` / `Worker` 是 spawn 出来的子进程，进程名被改成 `VLLM::EngineCore_DPx` / `VLLM::Worker_DPx_EPx`，只按 `vllm serve` 清会漏掉，残留进程继续占满 HBM，下一次启动报 `Free memory on device ... less than desired`。
+- **不要杀容器 PID1**（`tail -f /dev/null`）：那等于停容器。只清容器内的 vllm 进程。
+- 以 `pkill -9` 硬杀 P 后，master 会残留孤儿 key（2026-12-09 为 284 个）：新 P 写入报 `already exists`，D 读取走失效副本约 60 s/次。此时需重停 master 再按 master→D→P→proxy 顺序重启。正常停 P（SIGTERM 走完注销）不会残留。
+
+- 等 20–30 s 让 HBM 释放；`npu-smi info` 的 HBM-Usage 应回落到约 4.8 GB/卡。
 - 停止 P 会使 `master_key_count` 归零（池 key 绑定生产者实例）。
 - 本轮不修改宿主 rootinfo / hixlep / route.conf，无需恢复这些文件。
 - 如需彻底清理：`docker rm -f pd26-norootinfo pd28-norootinfo`（仅在确认无其他用途时执行），并删除 `/home/dsv41-pd/pd_26_28`。
