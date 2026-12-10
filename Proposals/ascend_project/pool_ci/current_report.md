@@ -1,6 +1,6 @@
 # vLLM-Ascend KV Cache 池化看护进展
 
-> 更新时间：2026-12-06 ｜ 范围：A2、A3、A5
+> 更新时间：2026-12-10 ｜ 范围：A2、A3、A5
 
 ## 整体目标
 
@@ -9,7 +9,7 @@ A2/A3/A5 三平台池化看护全量落地：PR 层做合入门禁，Nightly 层
 ## 一句话进展
 
 - **A2**：8 条用例（PR 4 + Nightly 4）的代码与本地验证均已完成，全部 PASS；#21844 已于 11.28 合入 P12/P13 两条 Qwen mooncake 用例；A2-N2/N3（DSV4）已随 #24036 合入（`kv-pool-deepseek-v41-flash-a2-tp8-ab`，tier2/tier3 同文件）；P14/P15（#23289）与 A2-N1/N4（#23741）已提交，受 CI 基础设施阻塞：需统一升级 HDK、配置 SSD loop 盘与大页，完成后可直接合入，预计下周。
-- **A3**：6 条 PR 用例已全部合入（#22849：P1/P5/P6；#23589，11.30：P3/P10/P11），e2e 全 PASS；P10/P11 各有 1 个 lcm block 尾块缺口，属已知正常现象（`[kv_pool_gap]`），详见用例表；Nightly-A3 共 6 条（N1/N2/N3/N7/N12/N13）：#22099 已于 12.03 合入 3 条单机 nightly（N3/N7/N12），待首次 nightly 验证；#23069 已提交 3 条双节点 PD 128K nightly（N1/N2/N13），待合入。A3 共 12 条，预计 12.07 达成 12/12，不降低判据。
+- **A3**：7 条 PR 用例已全部合入（#22849：P1/P5/P6；#23589，11.30：P3/P10/P11；#24503，12.09：P16），e2e 全 PASS；P10/P11 各有 1 个 lcm block 尾块缺口，属已知正常现象（`[kv_pool_gap]`），详见用例表；Nightly-A3 共 6 条（N1/N2/N3/N7/N12/N13）：#22099 已于 12.03 合入 3 条单机 nightly（N3/N7/N12），待首次 nightly 验证；#23069 已提交 3 条双节点 PD 128K nightly（N1/N2/N13），待合入。A3 共 13 条，已合入 10/13。
 - **A5**：#22953 承载 P2/P4/P7/P8/P9（A5 单机 8 die）：P4（DP4×PP2×TP1，4-rank 子组）与 P9（TP2）仍被 HCCL 子组建链缺陷阻塞；P2（TP8）、P7/P8（memcache）可用 `PEER2PEER`/full-mesh 绕过默认传输选路通过。PR #24804 承载 4 条 Nightly（N5/N10/N11/N14），N10/N11/N14 已 CI 验证通过；N5：DSV4.1-Flash 双机 1P1D + mooncake 池，proxy 路径 R1–R4 CI 验证通过。Nightly-A5 由此接入 nightly harness。
 
 ## 关键风险
@@ -42,7 +42,7 @@ A2/A3/A5 三平台池化看护全量落地：PR 层做合入门禁，Nightly 层
 
 ### A3 用例
 
-共 12 条（PR 6 + Nightly 6）：
+共 13 条（PR 7 + Nightly 6）：
 
 | 编号  | 层级      | 用例 / 条目                         | 具体事项                                                             | 验证 / 最新进展                                                                                                                                                                          | 承载 PR / Issue       | 计划闭环     | 是否合入 |
 | --- | ------- | ------------------------------- | ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- | -------- | ---- |
@@ -52,6 +52,7 @@ A2/A3/A5 三平台池化看护全量落地：PR 层做合入门禁，Nightly 层
 | P3  | PR      | DP2×TP2 memcache                | DSV4-Flash DP2×TP2 + DSpark / memcache 非 layerwise               | CI E2E 通过：A/B 命中 32,768/32,768（2 副本 × 16,384），精度/性能 PASS，A/B +24.42%；已随 #23589 合入（11.30） | #23589（已合） | 11.30（已合） | √ |
 | P10 | PR      | Qwen3.8-27B PP2×TP2 hybrid      | Qwen3.8-27B PP2×TP2 + MTP / memcache 非 layerwise / align         | CI E2E 通过：hit 15,232（池 checkpoint），本地 16,128，差 1 个 lcm block（已知正常现象，`[kv_pool_gap]` 记录）；纯池 A/B -5.1%~-6.2%（计时两波 external 均 129,024），旧 0.9763 为混合口径作废 | #23589（已合） | 11.30（已合）；尾块为已知正常现象 | √ |
 | P11 | PR      | GLM-5.3-Flash dummy TP4         | GLM-5.3-Flash dummy TP4+EP / memcache 非 layerwise / hybrid       | CI E2E 通过：池命中 14,976/16,388=91.4%，本地 16,128，差 1 个 1152 lcm block（`[kv_pool_gap]` 记录）；dummy A/B +240.9%（计时两波 external 均 165,888，不作门禁），旧 +2.401 为混合口径作废；test_glm5_3_flash 9 passed | #23589（已合） | 11.30（已合） | √ |
+| P16 | PR      | Qwen3.8-27B W8A8 单机 PD pool A/B | Qwen3.8-27B W8A8 / A3 四卡单机 PD 分离（P TP2 + D TP2）/ mooncake 池（MooncakeConnectorV2 layerwise + AscendStore）/ MTP3 / 16K 精度 + 8.9K 性能 | CI E2E 通过并在 a3-4 分组实际执行（`test_qwen38_w8a8_pd_mooncake_pool_ab`，该 part 约 30 min）；A/B 口径：两腿保留本地缓存、每请求 reset P 本地缓存 + D 两侧 reset，`perf_assert_equal_hits` 保证 A 只命中池、B 只命中本地 | #24503（已合，12.09） | 12.09（已合） | √ |
 | N1  | Nightly | A3 / DSV4.1-Flash 双节点 PD-DSpark | memcache / layerwise；叠加 SSD；双节点 PD、DSpark、PCP4（当前见证为非 layerwise） | 已随 #23069 提交（`dsv41-pd-memcache-128k`：P DP4×CP4 / D DP16、DSpark、memcache、128K），待 CI/合入；此前 #23112 已取得非 layerwise 见证：P 侧 CP4 池写读、HIXL 与 P 侧复用，D 侧不加载；layerwise 口径待补 | #23069（已提交，待合入）；前置 #23112（已合） | 12.07 | X    |
 | N2  | Nightly | A3 / GLM-5.3-Flash 双节点 128k PD  | mooncake / layerwise；叠加 SSD；双节点 PD、TP8/TP2 mismatch、128K、性能      | 已随 #23069 提交（`glm53-flash-pd-mooncake-128k`：双节点 PD、mooncake、128K），待 CI/合入；真实权重 H3 不可由 P11 dummy 替代；layerwise/SSD 目标口径待补 | #23069（已提交，待合入） | 12.07 | X    |
 | N3  | Nightly | A3 / DSV4.1-Flash 单机 DP4×TP4    | memcache / layerwise；叠加 SSD；block-key、多前缀                        | 已随 #22099 合入单机首版（`dsv41-memcache-colocation-64k`：DP4×TP4、memcache 非 layerwise、64K），待首次 nightly 验证；layerwise/SSD/多前缀目标口径待补 | #22099（已合，12.03） | 12.03（首版） | √ |
@@ -59,11 +60,11 @@ A2/A3/A5 三平台池化看护全量落地：PR 层做合入门禁，Nightly 层
 | N12 | Nightly | A3 / DSV4-Flash 单机 DP4×TP4      | mooncake / layerwise；叠加 SSD；DP4×TP4、32K 多前缀、offload              | 已随 #22099 合入单机首版（`dsv4-0731-dp4-mooncake-64k`：DP4×TP4、mooncake 非 layerwise、64K/131K），待首次 nightly 验证；layerwise/offload/多前缀目标口径待补 | #22099（已合，12.03） | 12.03（首版） | √ |
 | N13 | Nightly | A3 / DSV4.1-Flash 双节点 PD        | mooncake / layerwise；叠加 SSD；双节点 PD、PCP4/TP2、HIXL                 | 已随 #23069 提交（`dsv41-pd-mooncake-128k`：双节点 PD、mooncake、128K），待 CI/合入；HIXL 跨节点传输、P 侧复用、D 侧不加载、lcm 精确命中与 H3/R4 均按目标口径验证 | #23069（已提交，待合入） | 12.07 | X    |
 
-**PR / Issue**：#22849 已合入（P1/P5/P6）；#23589 已合入（11.30，P3/P10/P11）；#22099 已合入（12.03，N3/N7/N12 单机 nightly 首版）；#23069 已提交（N1/N2/N13 双节点 PD 128K nightly），待合入；#23112 仍为 N1 前置（已合入）。
+**PR / Issue**：#22849 已合入（P1/P5/P6）；#23589 已合入（11.30，P3/P10/P11）；#24503 已合入（12.09，P16）；#22099 已合入（12.03，N3/N7/N12 单机 nightly 首版）；#23069 已提交（N1/N2/N13 双节点 PD 128K nightly），待合入；#23112 仍为 N1 前置（已合入）。
 
-**未合入原因**：A3 PR 6 条已全部合入；P10/P11 尾块为已知正常现象。N1/N2/N13 随 #23069 待合入；N3/N7/N12 已随 #22099 合入首版，layerwise/SSD/MTP/offload 目标口径待补。
+**未合入原因**：A3 PR 7 条已全部合入；P10/P11 尾块为已知正常现象。N1/N2/N13 随 #23069 待合入；N3/N7/N12 已随 #22099 合入首版，layerwise/SSD/MTP/offload 目标口径待补。
 
-**合入计划**：A3 共 12 条（PR 6 + Nightly 6）。截至 2026-12-03 已合入 9/12（PR 6 + #22099 单机 3）；N1/N2/N13 随 #23069 待合入，预计 2026-12-07 达成 12/12，不降低判据。
+**合入计划**：A3 共 13 条（PR 7 + Nightly 6）。截至 2026-12-10 已合入 10/13（PR 7 + #22099 单机 3）；N1/N2/N13 随 #23069 待合入，达成 13/13 即可闭环，不降低判据。
 
 ### A3 Nightly 用例落地记录
 
@@ -78,7 +79,7 @@ A2/A3/A5 三平台池化看护全量落地：PR 层做合入门禁，Nightly 层
 
 | 编号  | 层级      | 用例 / 条目                      | 具体事项                                                                                                              | 验证 / 最新进展                                                                                                              | 承载 PR / Issue  | 计划闭环  | 是否合入 |
 | --- | ------- | ---------------------------- | ----------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- | -------------- | ----- | ---- |
-| P2  | PR      | DSV4.1 DSpark mooncake       | DSV4.1-Flash-1017 FP8 / DP8×TP1 / DSpark5 / mooncake 非 layerwise / a5-8                                           | 默认配置写池失败（`TRANSFER_FAIL -800`、`HixlCSClientConnect` 超时）；TP8 配置 HIXL `link_priority=PEER2PEER` 后写读通过；TP2/TP4 受 HCCL 阻塞 | #22953 | 12.07（绕过参数跑通，待合入） | X    |
+| P2  | PR      | DSV4.1 DSpark mooncake       | DSV4.1-Flash-1017 FP8 / DP8×TP1 / DSpark5 / mooncake 非 layerwise / a5-8                                           | 默认配置写池失败（`TRANSFER_FAIL -800`、`HixlCSClientConnect` 超时）；TP8 表述待复核：950DT 官方只支持 DP8×TP1/EP8，2026-12-08 在 r190/r234 上 TP8 均在权重加载失败（`wo_a` scale reshape）；TP2/TP4 受 HCCL 阻塞 | #22953 | 12.07（绕过参数跑通，待合入） | X    |
 | P4  | PR      | DSV4.1 DP4×PP2×TP1 mooncake  | DSV4.1-Flash-1017 FP8 / DP4×PP2×TP1（不启用 DSpark）/ mooncake 非 layerwise / a5-8；新文件 `test_deepseek_v4_1_pool_mooncake.py` | ENV\_BLOCKED：HCCL 4-rank DP 组列表版 `all_gather` 的 Concur 双链路建链失败（`link_ready 3/6`），worker 卡在 `profile_run` 的同步点；与池化无关；无规避，需改 DP8×TP1/DP 拓扑或等 HCCL 修复 | #22953 | HCCL 修复后 | X    |
 | P7  | PR      | DSV4.1 DP8×TP1 memcache SSD    | DSV4.1-Flash-1017 / DP8×TP1 / memcache GVA / SSD tier（`KV_POOL_SSD_ENABLE` 默认关）/ a5-8                             | 默认配置下 `register_buffer` 挂起（>9 min），数据面不通；`TEST_MF_TRANSPORT_FULL_MESH=1` 下 P7/P8 642.48 s PASS；control 腿通过（本地命中 131,072 tokens、吞吐 \~1.0M tok/s） | #22953 | 12.07（绕过参数跑通，待合入） | X    |
 | P8  | PR      | DSV4.1 DP8×TP1 memcache 性能   | DSV4.1-Flash-1017 / DP8×TP1 / memcache GVA / a5-8                                                                 | 同 P7：默认配置下 `register_buffer` 挂起，`TEST_MF_TRANSPORT_FULL_MESH=1` 下 642.48 s PASS；另有 ModelScope `chat_template.jinja` 缓存竞态（runner 侧） | #22953 | 12.07（绕过参数跑通，待合入） | X    |
