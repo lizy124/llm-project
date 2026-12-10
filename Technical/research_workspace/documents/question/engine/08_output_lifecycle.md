@@ -615,7 +615,7 @@ detokenizer: IncrementalDetokenizer | None
 max_tokens_param: int | None
 arrival_time: float
 queue: RequestOutputCollector | None
-collect_stats: bool
+stats: RequestStateStats | None
 stream_interval: int
 top_p: float | None
 n: int | None

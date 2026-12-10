@@ -515,8 +515,6 @@ return EngineCoreRequest(
 )
 ```
 
-位置：`vllm/v1/engine/input_processor.py` 中的 `LLMEngine`。
-
 因此，`LLMEngine` 本身不做 tokenization / multimodal 细节，而是委托给 `InputProcessor`。
 
 ---
@@ -554,9 +552,12 @@ external_req_id: str | None = None
 reasoning_ended: bool | None = None
 reasoning_parser_kwargs: dict[str, Any] | None = None
 abort_immediately: bool = False
+session_id: str | None = None
+kv_hints: KvHintsEnvelope | None = None
+block_hashes: list[bytes] | None = None
 ```
 
-位置：`vllm/v1/engine/__init__.py` 中的 `EngineCore`。
+位置：`vllm/v1/engine/__init__.py` 中的 `EngineCoreRequest`。
 
 可以理解为：
 
@@ -776,7 +777,7 @@ PoolingParams：
 self.engine_core.add_request(request)
 ```
 
-位置：`vllm/v1/engine/llm_engine.py` 中的 `EngineCore.engine_core`。
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.add_request`。
 
 这里的 `self.engine_core` 是 `EngineCoreClient`。
 
@@ -790,7 +791,7 @@ def add_request(self, request: EngineCoreRequest) -> None:
     self.engine_core.add_request(req, request_wave)
 ```
 
-位置：`vllm/v1/engine/core_client.py` 中的 `EngineCore.add_request`。
+位置：`vllm/v1/engine/core_client.py` 中的 `InprocClient.add_request`。
 
 也就是：
 
@@ -813,7 +814,7 @@ def add_request(self, request: EngineCoreRequest) -> None:
     self._send_input(EngineCoreRequestType.ADD, request)
 ```
 
-位置：`vllm/v1/engine/core_client.py` 中的 `EngineCore.add_request`。
+位置：`vllm/v1/engine/core_client.py` 中的 `SyncMPClient.add_request`。
 
 也就是把 `EngineCoreRequest` 序列化后发给后台 EngineCoreProc。
 
