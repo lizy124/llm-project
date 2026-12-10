@@ -2,12 +2,14 @@
 
 源码位置：
 
-- `vllm/vllm/v1/worker/gpu_model_runner.py`
-- `vllm/vllm/model_executor/models/interfaces_base.py`
-- `vllm/vllm/model_executor/models/interfaces.py`
-- `vllm/vllm/model_executor/models/llama.py`
-- `vllm/vllm/model_executor/models/adapters.py`
-- `vllm/vllm/forward_context.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/pool/pooling_runner.py`
+- `vllm/v1/worker/gpu/model_states/interface.py`
+- `vllm/model_executor/models/interfaces_base.py`
+- `vllm/model_executor/models/interfaces.py`
+- `vllm/model_executor/models/llama.py`
+- `vllm/model_executor/models/adapters.py`
+- `vllm/forward_context.py`
 
 本问题关注：vLLM 里模型架构很多，为什么 `GPUModelRunner` 可以用几乎同一套调用方式执行它们；模型 class 至少要提供哪些方法；`forward()` 的显式参数和隐式上下文分别是什么；generation、pooling、Pipeline Parallel、多模态、LoRA 等能力如何挂到同一个模型对象上。
 
@@ -20,16 +22,22 @@
 主调用形态是：
 
 ```python
-self.model(
-    input_ids=input_ids,
-    positions=positions,
-    intermediate_tensors=intermediate_tensors,
-    inputs_embeds=inputs_embeds,
-    **model_kwargs,
-)
+model_output = self.model(**model_inputs)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:3834` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:3840`
+其中 `model_inputs` 至少包含：
+
+```python
+{
+    "input_ids": input_ids,
+    "positions": input_batch.positions,
+    "inputs_embeds": inputs_embeds,
+    "intermediate_tensors": None,
+    **self.model_state.prepare_inputs(input_batch, self.req_states),
+}
+```
+
+对应：`GPUModelRunner.execute_model()`，`vllm/v1/worker/gpu/model_runner.py`
 
 可以压缩成：
 
@@ -37,7 +45,7 @@ self.model(
 input_ids / inputs_embeds
 positions
 intermediate_tensors
-**model_kwargs
+**model_inputs（model_state.prepare_inputs 提供的额外参数）
 forward context(attention metadata / slot mapping / graph mode / DP metadata ...)
   → hidden_states / IntermediateTensors / (hidden_states, aux_hidden_states)
   → compute_logits() 或 pooler()
@@ -57,16 +65,23 @@ logits、pooling、sampling、Scheduler 状态更新都在 forward 外层完成�
 基础接口定义在 `interfaces_base.py`。
 
 ```python
-class VllmModel(Protocol[T_co]):
+@runtime_checkable
+class VllmModel(Protocol):
     def __init__(self, vllm_config: VllmConfig, prefix: str = "") -> None: ...
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Apply token embeddings to `input_ids`."""
         ...
 
-    def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> T_co: ...
+    def forward(
+        self, input_ids: torch.Tensor, positions: torch.Tensor
+    ) -> torch.Tensor: ...
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        ...
 ```
 
-位置：`vllm/vllm/model_executor/models/interfaces_base.py:46` 到 `vllm/vllm/model_executor/models/interfaces_base.py:56`
+对应：`VllmModel`，`vllm/model_executor/models/interfaces_base.py`
 
 因此一个能被 vLLM 识别的模型，最基础要满足：
 
@@ -85,42 +100,43 @@ is_vllm_model(model)
   → _check_vllm_model_forward()
 ```
 
-其中 `_check_vllm_model_forward()` 会检查 `forward` 是否支持 `input_ids`、`positions` 这两个 vLLM 关键字。
+其中 `_check_vllm_model_forward()` 会检查 `forward` 是否支持 `input_ids`、`positions` 这两个 vLLM 关键字。`is_unused_checkpoint_weight()` 是可选方法，用于声明哪些 checkpoint 权重不加载。
 
-位置：`vllm/vllm/model_executor/models/interfaces_base.py:76` 到 `vllm/vllm/model_executor/models/interfaces_base.py:92`
+对应：`_check_vllm_model_init()` / `_check_vllm_model_embed_input_ids()` / `_check_vllm_model_forward()` / `is_vllm_model()`
 
 ---
 
 ## 3. ModelRunner 实际调用的 forward 签名
 
-基础 `VllmModel` 只描述最小约定；真实 serving 路径中，`GPUModelRunner._model_forward()` 调用的是更宽的签名：
+基础 `VllmModel` 只描述最小约定；真实 serving 路径中，`GPUModelRunner.execute_model()` 组装的是更宽的 `model_inputs`：
 
-```python
-def _model_forward(
-    self,
-    input_ids: torch.Tensor | None = None,
-    positions: torch.Tensor | None = None,
-    intermediate_tensors: IntermediateTensors | None = None,
-    inputs_embeds: torch.Tensor | None = None,
-    **model_kwargs: dict[str, Any],
-) -> Any:
+```text
+model_inputs = {
+  "input_ids": input_ids,                 # 非 first PP rank 可能为 None
+  "positions": input_batch.positions,
+  "inputs_embeds": inputs_embeds,         # 非 first PP rank 为 None
+  "intermediate_tensors": None,           # 非 first PP rank 由 pp_handler 填充
+  **model_state.prepare_inputs(input_batch, req_states),
+}
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:3810` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:3817`
+然后按执行模式分派：
 
-它只做一件事：
+```text
+FULL cudagraph：
+  self.cudagraph_manager.run_fullgraph(batch_desc)
 
-```python
-return self.model(
-    input_ids=input_ids,
-    positions=positions,
-    intermediate_tensors=intermediate_tensors,
-    inputs_embeds=inputs_embeds,
-    **model_kwargs,
-)
+PIECEWISE cudagraph：
+  self.cudagraph_manager.run_pw_graph(self.model, model_inputs)
+
+ubatch：
+  self.ubatch_runner.run(self.model, model_inputs, ubatch_state)
+
+eager：
+  self.model(**model_inputs)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:3834` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:3840`
+对应：`GPUModelRunner.execute_model()`，`vllm/v1/worker/gpu/model_runner.py`
 
 因此模型实现最好遵守下面这个实际契约：
 
@@ -138,7 +154,7 @@ forward(
 
 ```text
 基础协议只要求 input_ids / positions；
-ModelRunner 实际会额外传 intermediate_tensors、inputs_embeds、model_kwargs；
+ModelRunner 实际会额外传 inputs_embeds、intermediate_tensors、model_state 产生的额外参数；
 支持 PP、多模态、encoder-decoder、特定架构参数的模型必须能接住这些参数。
 ```
 
@@ -146,7 +162,7 @@ ModelRunner 实际会额外传 intermediate_tensors、inputs_embeds、model_kwar
 
 ## 4. Llama 是最典型的实现例子
 
-以 `LlamaForCausalLM` 为例，它的外层 `forward()` 基本只是把参数转给内部 `LlamaModel`：
+以 `LlamaForCausalLM` 为例（`MistralForCausalLM` 等模型直接继承它），它的外层 `forward()` 基本只是把参数转给内部 `LlamaModel`：
 
 ```python
 def forward(
@@ -162,7 +178,7 @@ def forward(
     return model_output
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:516` 到 `vllm/vllm/model_executor/models/llama.py:526`
+对应：`LlamaForCausalLM.forward()`，`vllm/model_executor/models/llama.py`
 
 真正处理 PP 输入、embedding、decoder layer、最终 norm 的是 `LlamaModel.forward()`：
 
@@ -177,7 +193,7 @@ def forward(
 ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:400` 到 `vllm/vllm/model_executor/models/llama.py:407`
+对应：`LlamaModel.forward()`
 
 这就是很多 vLLM 模型的典型分层：
 
@@ -206,7 +222,7 @@ if get_pp_group().is_first_rank:
     residual = None
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:408` 到 `vllm/vllm/model_executor/models/llama.py:413`
+对应：`LlamaModel.forward()`
 
 含义是：
 
@@ -227,8 +243,6 @@ if get_pp_group().is_first_rank:
 
 `embed_input_ids()` 也是基础 `VllmModel` 的一部分。
 
-位置：`vllm/vllm/model_executor/models/interfaces_base.py:52` 到 `vllm/vllm/model_executor/models/interfaces_base.py:53`
-
 ---
 
 ## 6. positions 的约定
@@ -241,18 +255,18 @@ if get_pp_group().is_first_rank:
 hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:322`
+对应：`LlamaDecoderLayer.forward()`
 
 因此：
 
 ```text
 positions 不是模型自己从 input_ids 长度重新推导的；
-它由 runner 根据当前 batch、prefill/decode、prefix cache、chunked prefill、多模态位置等信息准备。
+它由 runner / model_state 根据当前 batch、prefill/decode、prefix cache、chunked prefill、多模态位置等信息准备。
 ```
 
 对普通 decoder-only 模型，`positions` 通常是一维 token position；对 M-RoPE / XD-RoPE / 多模态模型，位置形态可能由模型能力接口进一步定制。
 
-例如 M-RoPE 能力接口要求模型提供：
+例如 M-RoPE 能力接口 `SupportsMRoPE` 要求模型提供：
 
 ```python
 def get_mrope_input_positions(
@@ -262,7 +276,7 @@ def get_mrope_input_positions(
 ) -> tuple[torch.Tensor, int]: ...
 ```
 
-位置：`vllm/vllm/model_executor/models/interfaces.py:1480` 到 `vllm/vllm/model_executor/models/interfaces.py:1484`
+对应：`SupportsMRoPE.get_mrope_input_positions()`，`vllm/model_executor/models/interfaces.py`；是否支持可通过 `supports_mrope()` 判断。
 
 ---
 
@@ -273,36 +287,36 @@ def get_mrope_input_positions(
 `SupportsPP` 协议定义：
 
 ```python
+@runtime_checkable
 class SupportsPP(Protocol):
     supports_pp: ClassVar[Literal[True]] = True
 
-    def make_empty_intermediate_tensors(
-        self,
-        batch_size: int,
-        dtype: torch.dtype,
-        device: torch.device,
-    ) -> IntermediateTensors:
-        ...
+    make_empty_intermediate_tensors: _MakeEmptyIntermediateTensors
 
     def forward(
         self,
         input_ids: Tensor | None,
         positions: Tensor,
         *,
-        intermediate_tensors: IntermediateTensors | None,
-    ) -> IntermediateTensors | None:
+        intermediate_tensors: "IntermediateTensors | None",
+    ) -> "Tensor | IntermediateTensors | tuple[Tensor, list[Tensor]]":
         ...
 ```
 
-位置：`vllm/vllm/model_executor/models/interfaces.py:623` 到 `vllm/vllm/model_executor/models/interfaces.py:659`
+对应：`SupportsPP`，`vllm/model_executor/models/interfaces.py`
 
 检查函数不只看 `supports_pp=True`，还会检查 `forward` 是否真的支持 `intermediate_tensors` 关键字：
 
 ```python
-return supports_kw(model_forward, "intermediate_tensors")
+def _supports_pp_inspect(model: type[object] | object) -> bool:
+    model_forward = getattr(model, "forward", None)
+    if not callable(model_forward):
+        return False
+
+    return supports_kw(model_forward, "intermediate_tensors")
 ```
 
-位置：`vllm/vllm/model_executor/models/interfaces.py:735` 到 `vllm/vllm/model_executor/models/interfaces.py:740`
+对应：`_supports_pp_inspect()` / `supports_pp()`
 
 Llama 的处理方式是：
 
@@ -329,18 +343,18 @@ else:
     residual = intermediate_tensors["residual"]
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:414` 到 `vllm/vllm/model_executor/models/llama.py:417`
-
 非最后 rank 返回：
 
 ```python
 if not get_pp_group().is_last_rank:
     return IntermediateTensors(
-        {"hidden_states": hidden_states, "residual": residual}
+        {
+            "hidden_states": hidden_states,
+            "residual": residual,
+            **self.pack_local_aux_hidden_states(aux_hidden_states),
+        }
     )
 ```
-
-位置：`vllm/vllm/model_executor/models/llama.py:430` 到 `vllm/vllm/model_executor/models/llama.py:433`
 
 这说明：
 
@@ -351,40 +365,32 @@ PP 模型的 forward 返回类型不是固定 Tensor；
 
 ---
 
-## 8. model_kwargs 的约定
+## 8. model_inputs 的约定
 
-`ModelRunner` 会把 `_preprocess()` 产生的 `model_kwargs` 透传给模型：
-
-```python
-(
-    input_ids,
-    inputs_embeds,
-    positions,
-    intermediate_tensors,
-    model_kwargs,
-    ec_connector_output,
-) = self._preprocess(
-    scheduler_output, num_tokens_padded, intermediate_tensors
-)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4324` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4333`
-
-随后：
+`ModelRunner` 会合并 `model_state.prepare_inputs()` 产生的额外参数：
 
 ```python
-model_output = self._model_forward(
-    input_ids=input_ids,
-    positions=positions,
-    intermediate_tensors=intermediate_tensors,
-    inputs_embeds=inputs_embeds,
-    **model_kwargs,
-)
+model_inputs = {
+    "input_ids": input_ids,
+    "positions": input_batch.positions,
+    "inputs_embeds": inputs_embeds,
+    "intermediate_tensors": None,
+    **self.model_state.prepare_inputs(input_batch, self.req_states),
+}
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4380` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4386`
+对应：`GPUModelRunner.execute_model()`，具体状态类见 `vllm/v1/worker/gpu/model_states/`
 
-这些 `model_kwargs` 可能包括：
+非 first PP rank 会被改写为：
+
+```python
+if not requires_raw_input_tokens(self.model):
+    model_inputs["input_ids"] = None
+model_inputs["inputs_embeds"] = None
+model_inputs["intermediate_tensors"] = self.pp_handler.prepare_intermediate_tensors(...)
+```
+
+这些额外参数可能包括：
 
 ```text
 多模态相关输入；
@@ -409,7 +415,7 @@ hidden_states, residual = layer(
 )
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:423` 到 `vllm/vllm/model_executor/models/llama.py:425`
+对应：`LlamaModel.forward()`
 
 ---
 
@@ -417,31 +423,31 @@ hidden_states, residual = layer(
 
 一个容易误解的点是：attention metadata 并不是作为 `self.model(..., attn_metadata=...)` 传进去的。
 
-在 `execute_model()` 中，runner 先构造 attention metadata，然后用 `set_forward_context()` 包住模型 forward：
+在 `execute_model()` 中，runner 先准备 attention metadata 和 slot mapping，然后用 `set_forward_context()` 包住模型调用：
 
 ```python
-with (
-    set_forward_context(
-        attn_metadata,
-        self.vllm_config,
-        num_tokens=num_tokens_padded,
-        num_tokens_across_dp=num_tokens_across_dp,
-        cudagraph_runtime_mode=cudagraph_mode,
-        batch_descriptor=batch_desc,
-        ubatch_slices=ubatch_slices_padded,
-        slot_mapping=slot_mappings,
-        skip_compiled=has_encoder_input,
-    ),
-    ...
+with set_forward_context(
+    attn_metadata,
+    self.vllm_config,
+    num_tokens=input_batch.num_tokens_after_padding,
+    cudagraph_runtime_mode=batch_desc.cg_mode,
+    num_tokens_across_dp=dp_sync_state and dp_sync_state.num_tokens_across_dp,
+    batch_descriptor=batch_descriptor,
+    ubatch_slices=ubatch_slices,
+    slot_mapping=slot_mappings_by_layer,
+    skip_compiled=skip_compiled,
+    is_padding=input_batch.is_padding,
 ):
-    model_output = self._model_forward(...)
+    ...
+    model_output = self.model(**model_inputs)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4363` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4386`
+对应：`GPUModelRunner.execute_model()`
 
 `ForwardContext` 中保存的信息包括：
 
 ```text
+no_compile_layers（来自 compilation_config.static_forward_context）；
 attn_metadata；
 slot_mapping；
 dp_metadata；
@@ -450,12 +456,11 @@ batch_descriptor；
 ubatch_slices；
 is_padding；
 skip_compiled；
-no_compile_layers；
 all_moe_layers / moe_layer_index；
-平台相关 additional_kwargs。
+additional_kwargs。
 ```
 
-定义位置：`vllm/vllm/forward_context.py:131` 到 `vllm/vllm/forward_context.py:188`
+对应：`ForwardContext`，`vllm/forward_context.py`
 
 这说明：
 
@@ -481,21 +486,24 @@ hidden_states: torch.Tensor
 runner 会把它当成 hidden states：
 
 ```python
+assert isinstance(model_output, torch.Tensor)
 hidden_states = model_output
 aux_hidden_states = None
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4392` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4395`
+对应：`GPUModelRunner.execute_model()`
 
 ### 10.2 EAGLE 3 辅助 hidden states
 
 如果启用辅助 hidden state 输出：
 
 ```python
+model_output = self.pp_handler.add_upstream_aux_hidden_states(
+    model_inputs["intermediate_tensors"], model_output
+)
+assert isinstance(model_output, tuple)
 hidden_states, aux_hidden_states = model_output
 ```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4389` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4391`
 
 Llama backbone 里也能看到这种返回：
 
@@ -505,36 +513,34 @@ if len(aux_hidden_states) > 0:
 return hidden_states
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:437` 到 `vllm/vllm/model_executor/models/llama.py:439`
+对应：`LlamaModel.forward()`
 
 ### 10.3 非最后 PP rank
 
 非最后 PP rank 必须返回 `IntermediateTensors`：
 
 ```python
-if not get_pp_group().is_last_rank:
-    assert isinstance(hidden_states, IntermediateTensors)
-    self.kv_connector_output = kv_connector_output
-    return hidden_states
+else:
+    assert isinstance(model_output, IntermediateTensors)
+    hidden_states = None
+    aux_hidden_states = None
+    output_intermediate_tensors = model_output
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4397` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4403`
+随后 `execute_model()` 通过 `pp_handler` 把 `IntermediateTensors` 发给下一个 stage，并返回发送后的 positions 切片（非最后 PP rank 不产出 logits 或 pooling 结果）。
 
 ### 10.4 pooling 模型
 
-pooling 模型的 forward 通常仍返回 hidden states；runner 再调用 `_pool()`：
+pooling 模型的 forward 通常仍返回 hidden states；在 `pool()` 阶段由 `PoolingRunner` 调用 pooler：
 
 ```python
-if self.is_pooling_model:
-    return self._pool(
-        hidden_states,
-        num_scheduled_tokens,
-        num_scheduled_tokens_np,
-        kv_connector_output,
-    )
+assert self.pooling_runner is not None
+pooler_output, finished_mask = self.pooling_runner.pool(
+    hidden_states, input_batch, self.req_states
+)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4405` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4412`
+对应：`GPUModelRunner.pool()`，`PoolingRunner.pool()`，`vllm/v1/worker/gpu/pool/pooling_runner.py`
 
 ---
 
@@ -545,15 +551,17 @@ if self.is_pooling_model:
 协议定义：
 
 ```python
-class VllmModelForTextGeneration(VllmModel[T], Protocol[T]):
+@runtime_checkable
+class VllmModelForTextGeneration(VllmModel, Protocol):
     def compute_logits(
         self,
-        hidden_states: T,
-    ) -> T | None:
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Return `None` if TP rank > 0."""
         ...
 ```
 
-位置：`vllm/vllm/model_executor/models/interfaces_base.py:113` 到 `vllm/vllm/model_executor/models/interfaces_base.py:122`
+对应：`VllmModelForTextGeneration`，`vllm/model_executor/models/interfaces_base.py`
 
 Llama 的实现是：
 
@@ -566,23 +574,38 @@ def compute_logits(
     return logits
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:528` 到 `vllm/vllm/model_executor/models/llama.py:533`
+对应：`LlamaForCausalLM.compute_logits()`
 
-runner 在 forward 之后才调用它：
+runner 在采样阶段才调用它，默认路径经由 `ModelState.compute_sample_logits()`：
 
 ```python
-sample_hidden_states = hidden_states[logits_indices]
-logits = self.model.compute_logits(sample_hidden_states)
+def compute_sample_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Project the sampled hidden states to the logits fed to the sampler."""
+    return cast(Any, self.model).compute_logits(hidden_states)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4414` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4415`
+对应：`ModelState.compute_sample_logits()`，`vllm/v1/worker/gpu/model_states/interface.py`
+
+`GPUModelRunner.sample()` 中的调用：
+
+```python
+sample_hidden_states = hidden_states[input_batch.logits_indices]
+logits = self.model_state.compute_sample_logits(sample_hidden_states)
+```
+
+启用 batch-sharded sampling 时，则改用模型的 `compute_logits_local()` 计算本 rank 的部分 vocab logits：
+
+```python
+local_logits = self.model.compute_logits_local(sample_hidden_states)
+logits = all_to_all_vocab_shards(...)
+```
 
 这说明：
 
 ```text
 generation 模型的 forward 不直接返回 logits；
 forward 返回 hidden_states；
-runner 根据 logits_indices 选出需要采样/打分的位置；
+采样阶段根据 logits_indices 选出需要采样/打分的位置；
 再调用 compute_logits(hidden_states[logits_indices])。
 ```
 
@@ -604,16 +627,20 @@ pooling 模型通过 `VllmModelForPooling` 协议识别。
 关键字段是：
 
 ```python
-class VllmModelForPooling(VllmModel[T_co], Protocol[T_co]):
+@runtime_checkable
+class VllmModelForPooling(VllmModel, Protocol):
     is_pooling_model: ClassVar[Literal[True]] = True
+    default_seq_pooling_type: ClassVar[SequencePoolingType] = "LAST"
+    default_tok_pooling_type: ClassVar[TokenPoolingType] = "ALL"
+    attn_type: ClassVar[AttnTypeStr] = "decoder"
+    score_type: ClassVar[ScoreType] = "bi-encoder"
+
     pooler: Pooler
 ```
 
-位置：`vllm/vllm/model_executor/models/interfaces_base.py:147` 到 `vllm/vllm/model_executor/models/interfaces_base.py:212`
+对应：`VllmModelForPooling`，`vllm/model_executor/models/interfaces_base.py`
 
 `is_pooling_model(model)` 会先确认它是 vLLM 模型，再检查 `is_pooling_model` 标记。
-
-位置：`vllm/vllm/model_executor/models/interfaces_base.py:223` 到 `vllm/vllm/model_executor/models/interfaces_base.py:229`
 
 很多 embedding / classification 模型不是重新写一整套模型，而是通过 adapter 包装已有 causal LM class：
 
@@ -624,14 +651,15 @@ class ModelForPooling(orig_cls, VllmModelForPooling):
     self.pooler = pooler
 ```
 
-位置：`vllm/vllm/model_executor/models/adapters.py:136` 到 `vllm/vllm/model_executor/models/adapters.py:167`
+对应：`_create_pooling_model_cls()`，`vllm/model_executor/models/adapters.py`
 
 因此 pooling 路径可以记为：
 
 ```text
 model.forward(...)
   → hidden_states
-  → model.pooler(hidden_states, pooling_metadata)
+  → PoolingRunner.pool(hidden_states, input_batch, req_states)
+      → model.pooler(hidden_states, pooling_metadata)
   → ModelRunnerOutput(pooler_output=...)
 ```
 
@@ -646,18 +674,19 @@ pooling 模型仍复用 forward interface；
 
 ## 13. 多模态模型的 forward 约定
 
-多模态能力由 `SupportsMultiModal` 描述。
+多模态能力由 `SupportsMultiModal`（继承 `SupportsMultiModalEmbeddings`）描述。
 
 关键字段和方法包括：
 
 ```text
 supports_multimodal = True
+supports_multimodal_embeddings = True
 embed_multimodal(**kwargs)
 embed_input_ids(input_ids, multimodal_embeddings, is_multimodal=...)
 get_language_model()
 ```
 
-位置：`vllm/vllm/model_executor/models/interfaces.py:100` 到 `vllm/vllm/model_executor/models/interfaces.py:415`
+对应：`SupportsMultiModal` / `SupportsMultiModalEmbeddings`，`vllm/model_executor/models/interfaces.py`
 
 多模态模型通常遵守这个流程：
 
@@ -679,8 +708,6 @@ inputs_embeds = self._embed_text_input_ids(
 )
 ```
 
-位置：`vllm/vllm/model_executor/models/interfaces.py:397` 到 `vllm/vllm/model_executor/models/interfaces.py:406`
-
 然后把多模态 embedding scatter 到对应位置：
 
 ```python
@@ -691,12 +718,12 @@ return _merge_multimodal_embeddings(
 )
 ```
 
-位置：`vllm/vllm/model_executor/models/interfaces.py:411` 到 `vllm/vllm/model_executor/models/interfaces.py:415`
+对应：`SupportsMultiModal.embed_input_ids()` / `_embed_text_input_ids()`
 
 所以多模态并没有破坏 ModelRunner 的统一调用方式：
 
 ```text
-差异被吸收到 inputs_embeds / model_kwargs / embed_input_ids 中；
+差异被吸收到 inputs_embeds / model_inputs / embed_input_ids 中；
 最终进入语言模型时仍是 positions + hidden_states 的执行形态。
 ```
 
@@ -710,13 +737,15 @@ LoRA 不是通过改变 `forward()` 主签名接入的，而是通过模型能�
 
 ```text
 supports_lora = True
+is_3d_moe_weight
+is_non_gated_moe
 embedding_modules
 packed_modules_mapping
 lora_skip_prefixes
 lora_manager
 ```
 
-位置：`vllm/vllm/model_executor/models/interfaces.py:544` 到 `vllm/vllm/model_executor/models/interfaces.py:564`
+对应：`SupportsLoRA`，`vllm/model_executor/models/interfaces.py`
 
 LlamaForCausalLM 声明：
 
@@ -741,8 +770,6 @@ class LlamaForCausalLM(
     }
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:446` 到 `vllm/vllm/model_executor/models/llama.py:464`
-
 这说明：
 
 ```text
@@ -760,18 +787,15 @@ LlamaForCausalLM：
 
 ```python
 def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-    loader = AutoWeightsLoader(
-        self,
-        skip_prefixes=(["lm_head."] if self.config.tie_word_embeddings else None),
-    )
+    loader = AutoWeightsLoader(self)
     return loader.load_weights(weights)
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:535` 到 `vllm/vllm/model_executor/models/llama.py:540`
+对应：`LlamaForCausalLM.load_weights()`
 
-LlamaModel 通过类级 `hf_to_vllm_mapper = WeightsMapper(...)` 描述权重映射，例如把 HF 的 `q_proj/k_proj/v_proj` 映射到 vLLM 的 packed `qkv_proj`。
+LlamaModel 通过类级 `hf_to_vllm_mapper = WeightsMapper(...)` 描述权重映射，例如把 HF 的 `q_proj/k_proj/v_proj` 映射到 vLLM 的 packed `qkv_proj`，并在 `LlamaModel.load_weights()` 中把 mapper 交给 `AutoWeightsLoader`。
 
-位置：`vllm/vllm/model_executor/models/llama.py:345` 到 `vllm/vllm/model_executor/models/llama.py:354`
+对应：`LlamaModel.hf_to_vllm_mapper` / `LlamaModel.load_weights()`
 
 所以完整的模型接入不是只有 forward：
 
@@ -802,7 +826,7 @@ MLP 是否是 MoE；
 runner 只关心：
 
 ```text
-这个对象能不能 self.model(...统一参数...)；
+这个对象能不能 self.model(**统一 model_inputs)；
 返回值是不是当前阶段需要的类型；
 如果是 generation，能不能 compute_logits()；
 如果是 pooling，能不能 pooler()；
@@ -815,40 +839,52 @@ runner 只关心：
 
 ## 17. forward 前后完整链路
 
-结合 `execute_model()`，完整关系是：
+结合 `execute_model()` / `sample_tokens()` / `pool()`，完整关系是：
 
 ```text
 SchedulerOutput
-  → _update_states()
-  → _prepare_inputs()
-      logits_indices / spec_decode_metadata
-  → _build_attention_metadata()
-      attn_metadata / slot_mappings
-  → _preprocess()
-      input_ids / inputs_embeds / positions / model_kwargs
-  → set_forward_context(...)
-      attention / KV slot / CUDA graph / DP metadata
-  → _model_forward(...)
-      self.model(input_ids, positions, intermediate_tensors, inputs_embeds, **model_kwargs)
-  → hidden_states / IntermediateTensors
-  → compute_logits() 或 _pool()
-  → ExecuteModelState 或 ModelRunnerOutput
+  → execute_model()
+      → 更新 request state（add / update / finish / free）
+      → 生成 batch descriptor、InputBatch
+      → model_state.prepare_attn(...)
+          attn_metadata / slot_mappings
+      → 组装 model_inputs
+          input_ids / inputs_embeds / positions / intermediate_tensors / 额外参数
+      → set_forward_context(...)
+          attention / KV slot / CUDA graph / DP metadata
+      → self.model(**model_inputs)（或 cudagraph / ubatch 路径）
+      → hidden_states / IntermediateTensors
+      → ExecuteModelState(...)
+
+  → sample_tokens()
+      → hidden_states[logits_indices]
+      → model_state.compute_sample_logits(...) → model.compute_logits(...)
+      → sampler / rejection sampler
+      → ModelRunnerOutput
+
+  → pool()
+      → pooling_runner.pool(hidden_states, input_batch, req_states)
+      → model.pooler(hidden_states, pooling_metadata)
+      → AsyncPoolingOutput
 ```
 
 对应关键位置：
 
 ```text
-_prepare_inputs：
-  vllm/vllm/v1/worker/gpu_model_runner.py:4181 到 4184
+execute_model：
+  vllm/v1/worker/gpu/model_runner.py
 
-_build_attention_metadata / _preprocess：
-  vllm/vllm/v1/worker/gpu_model_runner.py:4308 到 4333
+sample_tokens / sample：
+  vllm/v1/worker/gpu/model_runner.py
 
-set_forward_context + _model_forward：
-  vllm/vllm/v1/worker/gpu_model_runner.py:4363 到 4386
+pool：
+  vllm/v1/worker/gpu/model_runner.py
 
-postprocess hidden_states / PP / pooling / logits：
-  vllm/vllm/v1/worker/gpu_model_runner.py:4388 到 4415
+PoolingRunner.pool：
+  vllm/v1/worker/gpu/pool/pooling_runner.py
+
+ModelState.compute_sample_logits / prepare_inputs / prepare_attn：
+  vllm/v1/worker/gpu/model_states/interface.py
 ```
 
 ---
@@ -921,7 +957,7 @@ generation 模型 forward 返回 hidden states，logits 由 `compute_logits(hidd
 
 ### 19.4 PP 非首 rank 还需要 input_ids 吗？
 
-通常不需要。非首 rank 从 `intermediate_tensors` 取上一 stage 的 hidden states / residual。
+通常不需要。非首 rank 从 `intermediate_tensors` 取上一 stage 的 hidden states / residual，runner 会把 `inputs_embeds` 置为 None，并对不要求 raw token 的模型把 `input_ids` 也置为 None。
 
 ### 19.5 pooling 模型是不是单独一套 forward？
 
@@ -948,7 +984,7 @@ Model class 负责：
 最终链路是：
 
 ```text
-self.model(input_ids, positions, intermediate_tensors, inputs_embeds, **model_kwargs)
+self.model(**model_inputs)
   → hidden_states / IntermediateTensors
   → generation: compute_logits(hidden_states[logits_indices])
   → pooling: pooler(hidden_states, pooling_metadata)

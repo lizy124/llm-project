@@ -2,10 +2,11 @@
 
 源码位置：
 
-- `vllm/vllm/v1/engine/llm_engine.py`
-- `vllm/vllm/v1/engine/async_llm.py`
-- `vllm/vllm/v1/engine/core_client.py`
-- `vllm/vllm/v1/engine/core.py`
+- `vllm/v1/engine/llm_engine.py`
+- `vllm/v1/engine/async_llm.py`
+- `vllm/v1/engine/core_client.py`
+- `vllm/v1/engine/core.py`
+- `vllm/v1/engine/checkpoint_resources.py`
 
 本问题关注：外层 Engine 除了 `add_request` / `step` 之外，如何接入取消请求、profile、reset、sleep、wake_up、pause、shutdown、LoRA、collective_rpc 等控制能力。
 
@@ -48,7 +49,7 @@ EngineCore 负责真正操作 Scheduler、model_executor 和资源生命周期�
 运行状态控制：
   has_unfinished_requests
   get_num_unfinished_requests
-  check_health
+  check_health / check_health_generate
   is_running / is_stopped / errored
 
 调度暂停控制：
@@ -60,6 +61,7 @@ EngineCore 负责真正操作 Scheduler、model_executor 和资源生命周期�
   sleep
   wake_up
   is_sleeping
+  release_kv_cache_memory
   reset_mm_cache
   reset_prefix_cache
   reset_encoder_cache
@@ -113,8 +115,6 @@ def get_num_unfinished_requests(self) -> int:
     return self.output_processor.get_num_unfinished_requests()
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:188` 到 `vllm/vllm/v1/engine/llm_engine.py:189`
-
 ```python
 def has_unfinished_requests(self) -> bool:
     has_unfinished = self.output_processor.has_unfinished_requests()
@@ -122,8 +122,6 @@ def has_unfinished_requests(self) -> bool:
         return has_unfinished or self.engine_core.dp_engines_running()
     return self.has_unfinished_requests_dp(has_unfinished)
 ```
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:191` 到 `vllm/vllm/v1/engine/llm_engine.py:195`
 
 同步 Engine 的 unfinished 主要看 `OutputProcessor` 是否还有外层请求状态；DP 场景还会考虑全局 engines 是否仍在运行。
 
@@ -137,62 +135,86 @@ def abort_request(self, request_ids: list[str], internal: bool = False) -> None:
     self.engine_core.abort_requests(request_ids)
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:212` 到 `vllm/vllm/v1/engine/llm_engine.py:216`
-
 ### 3.3 profile / reset / sleep / wake
 
 ```python
-def start_profile(self, profile_prefix: str | None = None):
-    self.engine_core.profile(True, profile_prefix)
+def start_profile(
+    self,
+    profile_prefix: str | None = None,
+    *,
+    delay_iterations: int | None = None,
+    max_iterations: int | None = None,
+    profiler_kwargs: dict | None = None,
+):
+    if self._profile_session_active:
+        raise ProfilerAlreadyActiveError()
+    validate_profile_prefix(profile_prefix)
+    validate_profile_iteration_bounds(delay_iterations, max_iterations)
+
+    self._profile_session_active = True
+    try:
+        self.engine_core.profile(
+            True,
+            profile_prefix,
+            delay_iterations,
+            max_iterations,
+            profiler_kwargs=profiler_kwargs,
+        )
+    except BaseException:
+        self._profile_session_active = False
+        raise
 
 def stop_profile(self):
     self.engine_core.profile(False)
+    self._profile_session_active = False
 ```
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:336` 到 `vllm/vllm/v1/engine/llm_engine.py:340`
 
 ```python
 def reset_mm_cache(self):
+    # Join the background MM warmup first: the mm_processor_cache is not
+    # safe for concurrent access with its apply/clear.
+    self.renderer._join_mm_warmup()
     self.renderer.clear_mm_cache()
     self.engine_core.reset_mm_cache()
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:342` 到 `vllm/vllm/v1/engine/llm_engine.py:344`
-
 ```python
-def sleep(self, level: int = 1, mode: PauseMode = "abort"):
+def sleep(
+    self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
+):
     if level >= 1:
         self.renderer.clear_mm_cache()
-    self.engine_core.sleep(level, mode)
-```
+    self.engine_core.sleep(level, mode, reset_connector)
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:361` 到 `vllm/vllm/v1/engine/llm_engine.py:364`
+    if self.logger_manager is not None:
+        self.logger_manager.record_sleep_state(1, level)
+```
 
 ```python
-def wake_up(self, tags: list[str] | None = None):
-    self.engine_core.wake_up(tags)
-```
+def wake_up(self, tags: list[str] | None = None) -> bool:
+    fully_awake = self.engine_core.wake_up(tags)
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:369` 到 `vllm/vllm/v1/engine/llm_engine.py:370`
+    if self.logger_manager is not None and fully_awake:
+        self.logger_manager.record_sleep_state(0, 0)
+
+    return fully_awake
+```
 
 ### 3.4 LoRA / RPC
 
 ```python
 def add_lora(self, lora_request: LoRARequest) -> bool:
     """Load a new LoRA adapter into the engine for future requests."""
+    self._register_lora(lora_request)
     return self.engine_core.add_lora(lora_request)
 ```
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:403` 到 `vllm/vllm/v1/engine/llm_engine.py:405`
 
 ```python
 def collective_rpc(...):
     return self.engine_core.collective_rpc(method, timeout, args, kwargs)
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:419` 到 `vllm/vllm/v1/engine/llm_engine.py:426`
-
-同步 `LLMEngine` 的控制接口大多是 thin wrapper。
+同步 `LLMEngine` 的控制接口大多是 thin wrapper；`add_lora` 额外在本地登记 `lora_int_id -> (lora_name, lora_path)`，用于拒绝 id 冲突。
 
 ---
 
@@ -215,8 +237,6 @@ async def abort(
     await self.engine_core.abort_requests_async(all_request_ids)
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:709` 到 `vllm/vllm/v1/engine/async_llm.py:718`
-
 ### 4.2 pause / resume
 
 ```python
@@ -224,23 +244,20 @@ async def pause_generation(
     self,
     *,
     mode: PauseMode = "abort",
-    wait_for_inflight_requests: bool | None = None,
     clear_cache: bool = True,
 ) -> None:
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:750` 到 `vllm/vllm/v1/engine/async_llm.py:756`
-
 核心转发：
 
 ```python
-if clear_cache:
+if clear_cache and mode != "keep":
     await self.renderer.clear_mm_cache_async()
-await self.engine_core.pause_scheduler_async(mode=mode, clear_cache=clear_cache)
+await self.engine_core.pause_generation_async(
+    mode=mode, clear_cache=clear_cache
+)
 await asyncio.sleep(0.02)
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:784` 到 `vllm/vllm/v1/engine/async_llm.py:793`
 
 恢复和查询：
 
@@ -254,47 +271,72 @@ async def is_paused(self) -> bool:
     return await self.engine_core.is_scheduler_paused_async()
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:795` 到 `vllm/vllm/v1/engine/async_llm.py:801`
-
 ### 4.3 profile / reset / sleep / wake
 
 ```python
-async def start_profile(self, profile_prefix: str | None = None) -> None:
-    coros = [self.engine_core.profile_async(True, profile_prefix)]
-    if self.profiler is not None:
-        coros.append(asyncio.to_thread(self.profiler.start))
-    await asyncio.gather(*coros)
-```
+async def start_profile(
+    self,
+    profile_prefix: str | None = None,
+    *,
+    delay_iterations: int | None = None,
+    max_iterations: int | None = None,
+    profiler_kwargs: dict[str, Any] | None = None,
+) -> None:
+    async with self._profile_lock:
+        if self._profile_session_guard_enabled and self._profile_session_active:
+            raise ProfilerAlreadyActiveError()
+        validate_profile_prefix(profile_prefix)
+        validate_profile_iteration_bounds(delay_iterations, max_iterations)
 
-位置：`vllm/vllm/v1/engine/async_llm.py:905` 到 `vllm/vllm/v1/engine/async_llm.py:909`
+        if self._profile_session_guard_enabled:
+            self._profile_session_active = True
+        try:
+            await self.engine_core.profile_async(
+                True,
+                profile_prefix,
+                delay_iterations,
+                max_iterations,
+                profiler_kwargs=profiler_kwargs,
+            )
+        except Exception:
+            self._profile_session_active = False
+            raise
+        if self.profiler is not None:
+            ...
+            await asyncio.to_thread(self.profiler.start)
+```
 
 ```python
 async def reset_mm_cache(self) -> None:
+    # Join the background MM warmup first: the mm_processor_cache is not
+    # safe for concurrent access with its apply/clear.
+    self.renderer._join_mm_warmup()
     await self.renderer.clear_mm_cache_async()
     await self.engine_core.reset_mm_cache_async()
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:917` 到 `vllm/vllm/v1/engine/async_llm.py:919`
-
 ```python
-async def sleep(self, level: int = 1, mode: PauseMode = "abort") -> None:
+async def sleep(
+    self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
+) -> None:
     if level >= 1:
         await self.renderer.clear_mm_cache_async()
-    await self.engine_core.sleep_async(level, mode)
-```
+    await self.engine_core.sleep_async(level, mode, reset_connector)
 
-位置：`vllm/vllm/v1/engine/async_llm.py:931` 到 `vllm/vllm/v1/engine/async_llm.py:934`
+    if self.logger_manager is not None:
+        self.logger_manager.record_sleep_state(1, level)
+```
 
 ### 4.4 health / stopped 状态
 
 ```python
 async def check_health(self) -> None:
     logger.debug("Called check_health.")
+    if get_elastic_ep_rank_retired():
+        return
     if self.errored:
         raise self.dead_error
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:900` 到 `vllm/vllm/v1/engine/async_llm.py:903`
 
 ```python
 @property
@@ -310,8 +352,6 @@ def is_stopped(self) -> bool:
 def errored(self) -> bool:
     return self.engine_core.resources.engine_dead or not self.is_running
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:1044` 到 `vllm/vllm/v1/engine/async_llm.py:1055`
 
 ---
 
@@ -337,8 +377,6 @@ request_ids = self.output_processor.abort_requests(request_ids, internal)
 self.engine_core.abort_requests(request_ids)
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:215` 到 `vllm/vllm/v1/engine/llm_engine.py:216`
-
 ### 5.2 异步 abort 主线
 
 ```text
@@ -355,8 +393,6 @@ AsyncLLM.abort(request_id, internal=False)
 all_request_ids = self.output_processor.abort_requests(request_ids, internal)
 await self.engine_core.abort_requests_async(all_request_ids)
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:717` 到 `vllm/vllm/v1/engine/async_llm.py:718`
 
 ### 5.3 为什么先经过 OutputProcessor
 
@@ -383,8 +419,6 @@ def abort_requests(self, request_ids: list[str]):
     self.scheduler.finish_requests(request_ids, RequestStatus.FINISHED_ABORTED)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:418` 到 `vllm/vllm/v1/engine/core.py:424`
-
 所以真正的请求状态迁移发生在 Scheduler：
 
 ```text
@@ -408,8 +442,6 @@ def abort_requests(self, request_ids: list[str]) -> None:
         self.engine_core.abort_requests(request_ids)
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:301` 到 `vllm/vllm/v1/engine/core_client.py:303`
-
 ### 6.2 SyncMPClient
 
 多进程同步模式发送 `ABORT` 消息：
@@ -419,8 +451,6 @@ def abort_requests(self, request_ids: list[str]) -> None:
     if request_ids and not self.resources.engine_dead:
         self._send_input(EngineCoreRequestType.ABORT, request_ids)
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:891` 到 `vllm/vllm/v1/engine/core_client.py:893`
 
 ### 6.3 AsyncMPClient
 
@@ -432,18 +462,31 @@ async def abort_requests_async(self, request_ids: list[str]) -> None:
         await self._send_input(EngineCoreRequestType.ABORT, request_ids)
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:1126` 到 `vllm/vllm/v1/engine/core_client.py:1128`
-
-DP load-balancing 场景下，`DPLBAsyncMPClient` 会覆盖该方法，按 `reqs_in_flight` 将 request id 路由到所属 `EngineIdentity`，再发送给对应 engine：
+DP load-balancing 场景下，`DPLBAsyncMPClient` 会覆盖该方法：单请求且能查到所属 engine 时走快路径；否则按 `reqs_in_flight` / `streaming_reqs` 分组，把 request id 路由到所属 `EngineIdentity`，再发送给对应 engine：
 
 ```python
 async def abort_requests_async(self, request_ids: list[str]) -> None:
     ...
-    if engine := self.reqs_in_flight.get(request_ids[0]):
+    if (
+        len(request_ids) == 1
+        and (req_id := request_ids[0]) not in self.streaming_reqs
+        and (engine := self.reqs_in_flight.get(req_id))
+    ):
+        # Fast-path common case.
         await self._abort_requests(request_ids, engine)
-```
+        return
 
-位置：`vllm/vllm/v1/engine/core_client.py:1529` 到 `vllm/vllm/v1/engine/core_client.py:1549`
+    by_engine = defaultdict[EngineIdentity, list[str]](list)
+    for req_id in request_ids:
+        if req_id in self.streaming_reqs:
+            self.streaming_reqs.discard(req_id)
+            for engine in self.core_engines:
+                by_engine[engine].append(req_id)
+        elif engine := self.reqs_in_flight.get(req_id):
+            by_engine[engine].append(req_id)
+    for engine, req_ids in by_engine.items():
+        await self._abort_requests(req_ids, engine)
+```
 
 所以 abort 的 client 层差异是：
 
@@ -471,13 +514,13 @@ aborts_queue：
 EngineCore step 在 Worker 输出回来后、`update_from_output()` 前调用：
 
 ```python
+# Before processing the model output, process any aborts that happened
+# during the model execution.
 self._process_aborts_queue()
 engine_core_outputs = self.scheduler.update_from_output(
     scheduler_output, model_output
 )
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:510` 到 `vllm/vllm/v1/engine/core.py:515`
 
 `_process_aborts_queue()`：
 
@@ -487,10 +530,9 @@ if not self.aborts_queue.empty():
     while not self.aborts_queue.empty():
         ids = self.aborts_queue.get_nowait()
         request_ids.extend((ids,) if isinstance(ids, str) else ids)
+    # More efficient to abort all as a single batch.
     self.abort_requests(request_ids)
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:643` 到 `vllm/vllm/v1/engine/core.py:651`
 
 作用是：
 
@@ -519,8 +561,6 @@ OutputProcessor.process_outputs()
 self.engine_core.abort_requests(processed_outputs.reqs_to_abort)
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:316` 到 `vllm/vllm/v1/engine/llm_engine.py:318`
-
 异步 output handler 会：
 
 ```python
@@ -529,8 +569,6 @@ if processed_outputs.reqs_to_abort:
         processed_outputs.reqs_to_abort
     )
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:685` 到 `vllm/vllm/v1/engine/async_llm.py:689`
 
 这条路径说明：
 
@@ -545,10 +583,14 @@ if processed_outputs.reqs_to_abort:
 异步 Engine 有一个特殊控制入口：
 
 ```python
-async def notify_kv_transfer_request_rejected(...):
+async def notify_kv_transfer_request_rejected(
+    self,
+    request_id: str,
+    kv_transfer_params: dict[str, Any],
+    *,
+    data_parallel_rank: int | None = None,
+) -> None:
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:723`
 
 它会构造一个 `abort_immediately=True` 的 `EngineCoreRequest`：
 
@@ -556,37 +598,39 @@ async def notify_kv_transfer_request_rejected(...):
 request = EngineCoreRequest(
     request_id=request_id,
     prompt_token_ids=[0],
-    ...
+    mm_features=None,
     sampling_params=SamplingParams(
         max_tokens=1,
         extra_args={"kv_transfer_params": dict(kv_transfer_params)},
+        watermarking=False,
     ),
-    ...
+    pooling_params=None,
+    arrival_time=time.time(),
+    lora_request=None,
+    cache_salt=None,
+    data_parallel_rank=data_parallel_rank,
     abort_immediately=True,
 )
 await self.engine_core.add_request_async(request)
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:733` 到 `vllm/vllm/v1/engine/async_llm.py:748`
-
 注释说明：
 
 ```python
 """Submit a pre-aborted request so the connector's request_finished
-hook runs to free any pre-admission KV-transfer resources ..."""
+hook runs to free any pre-admission KV-transfer resources (e.g. NIXL
+prefill blocks pinned on the P node)."""
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:730` 到 `vllm/vllm/v1/engine/async_llm.py:732`
 
 EngineCore.add_request() 中看到 `abort_immediately` 会立即 abort：
 
 ```python
 self.scheduler.add_request(request)
 if request.abort_immediately:
+    # Immediately abort so the connector's request_finished hook runs
+    # to free any pre-admission KV-transfer resources.
     self.abort_requests([request.request_id])
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:412` 到 `vllm/vllm/v1/engine/core.py:416`
 
 这类请求目的不是生成，而是：
 
@@ -604,50 +648,76 @@ if request.abort_immediately:
 同步 profile 入口：
 
 ```python
-def start_profile(self, profile_prefix: str | None = None):
-    self.engine_core.profile(True, profile_prefix)
+def start_profile(self, profile_prefix: str | None = None, *, ...):
+    if self._profile_session_active:
+        raise ProfilerAlreadyActiveError()
+    ...
+    self.engine_core.profile(
+        True,
+        profile_prefix,
+        delay_iterations,
+        max_iterations,
+        profiler_kwargs=profiler_kwargs,
+    )
 
 def stop_profile(self):
     self.engine_core.profile(False)
+    self._profile_session_active = False
 ```
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:336` 到 `vllm/vllm/v1/engine/llm_engine.py:340`
 
 ### 10.2 异步 AsyncLLM
 
 异步 profile 同时可能启动 EngineCore profile 和外层 profiler：
 
 ```python
-async def start_profile(self, profile_prefix: str | None = None) -> None:
-    coros = [self.engine_core.profile_async(True, profile_prefix)]
-    if self.profiler is not None:
-        coros.append(asyncio.to_thread(self.profiler.start))
-    await asyncio.gather(*coros)
+async def start_profile(self, profile_prefix: str | None = None, *, ...) -> None:
+    async with self._profile_lock:
+        ...
+        await self.engine_core.profile_async(
+            True,
+            profile_prefix,
+            delay_iterations,
+            max_iterations,
+            profiler_kwargs=profiler_kwargs,
+        )
+        if self.profiler is not None:
+            ...
+            await asyncio.to_thread(self.profiler.start)
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:905` 到 `vllm/vllm/v1/engine/async_llm.py:909`
 
 停止类似：
 
 ```python
-coros = [self.engine_core.profile_async(False)]
-if self.profiler is not None:
-    coros.append(asyncio.to_thread(self.profiler.stop))
-await asyncio.gather(*coros)
+async def stop_profile(self) -> None:
+    async with self._profile_lock:
+        coros = [self.engine_core.profile_async(False)]
+        if self.profiler is not None:
+            coros.append(asyncio.to_thread(self.profiler.stop))
+        await asyncio.gather(*coros)
+        self._profile_session_active = False
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:911` 到 `vllm/vllm/v1/engine/async_llm.py:915`
 
 ### 10.3 EngineCore.profile
 
 EngineCore 内部只是转给 model executor：
 
 ```python
-def profile(self, is_start: bool = True, profile_prefix: str | None = None):
-    self.model_executor.profile(is_start, profile_prefix)
+def profile(
+    self,
+    is_start: bool = True,
+    profile_prefix: str | None = None,
+    delay_iterations: int | None = None,
+    max_iterations: int | None = None,
+    profiler_kwargs: dict | None = None,
+):
+    self.model_executor.profile(
+        is_start,
+        profile_prefix,
+        delay_iterations=delay_iterations,
+        max_iterations=max_iterations,
+        profiler_kwargs=profiler_kwargs,
+    )
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:671` 到 `vllm/vllm/v1/engine/core.py:672`
 
 所以 profile 链路是：
 
@@ -668,21 +738,19 @@ LLMEngine.start_profile()
 
 ```python
 def reset_mm_cache(self):
+    self.renderer._join_mm_warmup()
     self.renderer.clear_mm_cache()
     self.engine_core.reset_mm_cache()
 ```
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:342` 到 `vllm/vllm/v1/engine/llm_engine.py:344`
 
 异步路径：
 
 ```python
 async def reset_mm_cache(self) -> None:
+    self.renderer._join_mm_warmup()
     await self.renderer.clear_mm_cache_async()
     await self.engine_core.reset_mm_cache_async()
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:917` 到 `vllm/vllm/v1/engine/async_llm.py:919`
 
 EngineCore 内部：
 
@@ -691,13 +759,12 @@ def reset_mm_cache(self):
     if self.scheduler.has_unfinished_requests():
         logger.warning(...)
 
+    # The cache either exists in EngineCore or WorkerWrapperBase
     if self.mm_receiver_cache is not None:
         self.mm_receiver_cache.clear_cache()
 
     self.model_executor.reset_mm_cache()
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:674` 到 `vllm/vllm/v1/engine/core.py:687`
 
 含义：
 
@@ -724,8 +791,6 @@ def reset_prefix_cache(
     )
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:346` 到 `vllm/vllm/v1/engine/llm_engine.py:351`
-
 异步路径：
 
 ```python
@@ -737,8 +802,6 @@ async def reset_prefix_cache(
     )
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:921` 到 `vllm/vllm/v1/engine/async_llm.py:926`
-
 EngineCore 内部：
 
 ```python
@@ -749,8 +812,6 @@ def reset_prefix_cache(
         reset_running_requests, reset_connector
     )
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:689` 到 `vllm/vllm/v1/engine/core.py:694`
 
 所以 prefix cache reset 主要由 Scheduler / KV cache manager 处理。
 
@@ -780,16 +841,12 @@ def reset_encoder_cache(self) -> None:
     self.engine_core.reset_encoder_cache()
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:353` 到 `vllm/vllm/v1/engine/llm_engine.py:359`
-
 异步路径：
 
 ```python
 async def reset_encoder_cache(self) -> None:
     await self.engine_core.reset_encoder_cache_async()
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:928` 到 `vllm/vllm/v1/engine/async_llm.py:929`
 
 EngineCore 内部：
 
@@ -798,11 +855,11 @@ def reset_encoder_cache(self) -> None:
     if self.scheduler.has_unfinished_requests():
         logger.warning(...)
 
+    # Reset the scheduler's encoder cache manager (logical state)
     self.scheduler.reset_encoder_cache()
+    # Reset the GPU model runner's encoder cache (physical storage)
     self.model_executor.reset_encoder_cache()
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:696` 到 `vllm/vllm/v1/engine/core.py:714`
 
 含义：
 
@@ -825,16 +882,17 @@ def _reset_caches(
     self,
     reset_running_requests: bool = True,
     reset_connector: bool = True,
+    reset_mm_cache: bool = True,
 ) -> None:
-    self.reset_prefix_cache(
+    if not self.reset_prefix_cache(
         reset_running_requests=reset_running_requests,
         reset_connector=reset_connector,
-    )
-    self.reset_mm_cache()
+    ):
+        raise RuntimeError("Failed to reset the KV connector cache.")
+    if reset_mm_cache:
+        self.reset_mm_cache()
     self.reset_encoder_cache()
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:716` 到 `vllm/vllm/v1/engine/core.py:729`
 
 注释说明：
 
@@ -843,7 +901,7 @@ reset_connector=True 时，外部 connector 会随本地 cache 一起清理，
 符合 pause_generation(clear_cache=True) 的语义。
 ```
 
-这个方法主要由 `pause_scheduler(clear_cache=True)` 和 sleep 相关路径使用。
+这个方法主要由 `_finish_pause()`（pause / sleep 相关路径）使用；`reset_mm_cache=False` 时用于保留多模态 processor cache 的场景（例如 `keep` 模式）。
 
 ---
 
@@ -858,12 +916,9 @@ async def pause_generation(
     self,
     *,
     mode: PauseMode = "abort",
-    wait_for_inflight_requests: bool | None = None,
     clear_cache: bool = True,
 ) -> None:
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:750` 到 `vllm/vllm/v1/engine/async_llm.py:756`
 
 注释说明三种 mode：
 
@@ -876,16 +931,13 @@ keep：冻结队列中的请求，resume 后继续。
 外层逻辑：
 
 ```python
-if wait_for_inflight_requests:
-    ...
-    mode = "wait"
-if clear_cache:
+if clear_cache and mode != "keep":
     await self.renderer.clear_mm_cache_async()
-await self.engine_core.pause_scheduler_async(mode=mode, clear_cache=clear_cache)
+await self.engine_core.pause_generation_async(
+    mode=mode, clear_cache=clear_cache
+)
 await asyncio.sleep(0.02)
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:775` 到 `vllm/vllm/v1/engine/async_llm.py:793`
 
 ### 15.2 EngineCore.pause_scheduler() 同进程版本
 
@@ -893,11 +945,13 @@ await asyncio.sleep(0.02)
 
 ```python
 def pause_scheduler(
-    self, mode: PauseMode = "abort", clear_cache: bool = True
+    self,
+    mode: PauseMode = "abort",
+    clear_cache: bool = True,
+    reset_connector: bool = True,
+    reset_mm_cache: bool = True,
 ) -> Future | None:
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:731` 到 `vllm/vllm/v1/engine/core.py:733`
 
 同进程版本不支持 wait：
 
@@ -906,8 +960,6 @@ if mode == "wait":
     raise ValueError("'wait' mode can't be used in inproc-engine mode")
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:749` 到 `vllm/vllm/v1/engine/core.py:750`
-
 abort 模式会结束所有请求：
 
 ```python
@@ -915,18 +967,23 @@ if mode == "abort":
     self.scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:752` 到 `vllm/vllm/v1/engine/core.py:753`
-
 然后设置 pause state：
 
 ```python
 pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
 self.scheduler.set_pause_state(pause_state)
-if clear_cache:
-    self._reset_caches()
+if clear_cache and not reset_connector:
+    while self.scheduler.has_requests() or self.batch_queue:
+        _, model_executed = self.step_fn()
+        self.post_step(model_executed)
+        if not model_executed:
+            time.sleep(0.001)
+self._finish_pause(clear_cache, reset_connector, reset_mm_cache)
+
+return None
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:755` 到 `vllm/vllm/v1/engine/core.py:758`
+`_finish_pause()` 负责：同步设备、按需 `_reset_caches()`、标记 KV cache reclaimable、刷新 aux output，并在 checkpoint 准备流程中调用 `checkpoint_resources.prepare()`。
 
 ### 15.3 EngineCoreProc.pause_scheduler() 多进程版本
 
@@ -934,11 +991,13 @@ if clear_cache:
 
 ```python
 def pause_scheduler(
-    self, mode: PauseMode = "abort", clear_cache: bool = True
+    self,
+    mode: PauseMode = "abort",
+    clear_cache: bool = True,
+    reset_connector: bool = True,
+    reset_mm_cache: bool = True,
 ) -> Future | None:
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:1674` 到 `vllm/vllm/v1/engine/core.py:1676`
 
 注释概括：
 
@@ -947,8 +1006,6 @@ abort：先 finish_requests(None, FINISHED_ABORTED) 并发送 abort outputs，�
 wait：设置 PAUSED_NEW，继续 step，让 in-flight 请求 drain；
 keep：设置 PAUSED_ALL，冻结请求，等 output queue 空。
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:1677` 到 `vllm/vllm/v1/engine/core.py:1689`
 
 abort 模式会发送 abort outputs：
 
@@ -960,18 +1017,13 @@ if mode == "abort":
     self._send_abort_outputs(aborted_reqs)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:1698` 到 `vllm/vllm/v1/engine/core.py:1702`
-
 如果当前已经 pause complete，则可立即 reset cache 并返回：
 
 ```python
 if self._pause_complete():
-    if clear_cache:
-        self._reset_caches()
+    self._finish_pause(clear_cache, reset_connector, reset_mm_cache)
     return None
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:1707` 到 `vllm/vllm/v1/engine/core.py:1710`
 
 否则注册 idle callback，等 EngineCore 空闲后再清 cache、resolve Future：
 
@@ -981,7 +1033,7 @@ self._idle_state_callbacks.append(partial(engine_idle_callback, future=future))
 return future
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:1712` 到 `vllm/vllm/v1/engine/core.py:1714`
+`EngineCoreProc.pause_generation()` 在 `pause_scheduler()` 之上增加 `reject_new_requests` 策略：`abort` / `wait` 期间拒绝新请求，`keep` 仍然接收；`resume_scheduler()` 会把 `reject_new_requests` 复位。
 
 ---
 
@@ -993,8 +1045,6 @@ return future
 pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
 self.scheduler.set_pause_state(pause_state)
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:755` 到 `vllm/vllm/v1/engine/core.py:756`，`vllm/vllm/v1/engine/core.py:1704` 到 `vllm/vllm/v1/engine/core.py:1705`
 
 可以理解为：
 
@@ -1026,17 +1076,21 @@ async def resume_generation(self) -> None:
     await self.engine_core.resume_scheduler_async()
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:795` 到 `vllm/vllm/v1/engine/async_llm.py:797`
-
 EngineCore 恢复：
 
 ```python
 def resume_scheduler(self) -> None:
     """Resume the scheduler and flush any requests queued while paused."""
+    if not self._checkpoint_state.is_restored:
+        raise RuntimeError(
+            f"Cannot resume scheduling while the checkpoint state is "
+            f"{self._checkpoint_state}"
+        )
+    self._set_kv_cache_reclaimable(False)
     self.scheduler.set_pause_state(PauseState.UNPAUSED)
+    if self._checkpoint_state == CheckpointState.RESTORING:
+        self._checkpoint_state = CheckpointState.RUNNING
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:762` 到 `vllm/vllm/v1/engine/core.py:764`
 
 查询 pause：
 
@@ -1046,7 +1100,7 @@ def is_scheduler_paused(self) -> bool:
     return self.scheduler.pause_state != PauseState.UNPAUSED
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:766` 到 `vllm/vllm/v1/engine/core.py:768`
+DP 场景下 `DPEngineCoreProc.resume_scheduler()` 还会检查 `pending_pause` / `ignore_start_dp_wave`，并通过 `ParallelConfig.has_unfinished_dp()` 做一次 DP 同步。
 
 ---
 
@@ -1059,78 +1113,83 @@ sleep 是更强的资源控制接口，它先 pause scheduler，再按 level 处
 同步：
 
 ```python
-def sleep(self, level: int = 1, mode: PauseMode = "abort"):
+def sleep(
+    self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
+):
     if level >= 1:
         self.renderer.clear_mm_cache()
-    self.engine_core.sleep(level, mode)
-```
+    self.engine_core.sleep(level, mode, reset_connector)
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:361` 到 `vllm/vllm/v1/engine/llm_engine.py:364`
+    if self.logger_manager is not None:
+        self.logger_manager.record_sleep_state(1, level)
+```
 
 异步：
 
 ```python
-async def sleep(self, level: int = 1, mode: PauseMode = "abort") -> None:
+async def sleep(
+    self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
+) -> None:
     if level >= 1:
         await self.renderer.clear_mm_cache_async()
-    await self.engine_core.sleep_async(level, mode)
+    await self.engine_core.sleep_async(level, mode, reset_connector)
+
+    if self.logger_manager is not None:
+        self.logger_manager.record_sleep_state(1, level)
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:931` 到 `vllm/vllm/v1/engine/async_llm.py:934`
-
-外层会记录 sleep state：
-
-```python
-self.logger_manager.record_sleep_state(1, level)
-```
-
-同步位置：`vllm/vllm/v1/engine/llm_engine.py:366` 到 `vllm/vllm/v1/engine/llm_engine.py:367`
-
-异步位置：`vllm/vllm/v1/engine/async_llm.py:936` 到 `vllm/vllm/v1/engine/async_llm.py:937`
 
 ### 18.2 EngineCore.sleep()
 
 EngineCore sleep 入口：
 
 ```python
-def sleep(self, level: int = 1, mode: PauseMode = "abort") -> None | Future:
+def sleep(
+    self,
+    level: int = 1,
+    mode: PauseMode = "abort",
+    reset_connector: bool = True,
+) -> None | Future:
     """Put the engine to sleep at the specified level.
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:770` 到 `vllm/vllm/v1/engine/core.py:771`
 
 注释说明 level：
 
 ```text
 Level 0：只暂停 scheduling，不改变 GPU memory。
 Level 1：offload model weights 到 CPU，丢弃 KV cache。
-Level 2：丢弃所有 GPU memory。
+Level 2：丢弃 model parameters 和 KV cache。
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:774` 到 `vllm/vllm/v1/engine/core.py:778`
 
 核心流程：
 
 ```python
+if self._checkpoint_state != CheckpointState.RUNNING:
+    raise RuntimeError(
+        f"Cannot sleep while the checkpoint state is {self._checkpoint_state}"
+    )
+# Pause scheduler before sleeping.
 clear_prefix_cache = level >= 1
-pause_future = self.pause_scheduler(mode=mode, clear_cache=clear_prefix_cache)
+pause_future = self.pause_scheduler(
+    mode=mode,
+    clear_cache=clear_prefix_cache,
+    reset_connector=reset_connector,
+)
 if level < 1:
     return pause_future
 
+# Level 1+: Delegate to executor for GPU memory management
 model_executor = self.model_executor
 if pause_future is None:
     model_executor.sleep(level)
     return None
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:783` 到 `vllm/vllm/v1/engine/core.py:793`
-
 如果 pause 需要异步等待，则 callback 中执行 executor sleep：
 
 ```python
 def pause_complete(f: Future):
     try:
-        f.result()
+        f.result()  # propagate any exception
         future.set_result(model_executor.sleep(level))
     except Exception as e:
         future.set_exception(e)
@@ -1138,8 +1197,6 @@ def pause_complete(f: Future):
 pause_future.add_done_callback(pause_complete)
 return future
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:795` 到 `vllm/vllm/v1/engine/core.py:806`
 
 因此 sleep 的关键公式是：
 
@@ -1157,50 +1214,63 @@ sleep(level)
 外层同步：
 
 ```python
-def wake_up(self, tags: list[str] | None = None):
-    self.engine_core.wake_up(tags)
+def wake_up(self, tags: list[str] | None = None) -> bool:
+    fully_awake = self.engine_core.wake_up(tags)
+    if self.logger_manager is not None and fully_awake:
+        self.logger_manager.record_sleep_state(0, 0)
+    return fully_awake
 ```
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:369` 到 `vllm/vllm/v1/engine/llm_engine.py:370`
 
 外层异步：
 
 ```python
-async def wake_up(self, tags: list[str] | None = None) -> None:
-    await self.engine_core.wake_up_async(tags)
+async def wake_up(self, tags: list[str] | None = None) -> bool:
+    fully_awake = await self.engine_core.wake_up_async(tags)
+    if self.logger_manager is not None and fully_awake:
+        self.logger_manager.record_sleep_state(0, 0)
+    return fully_awake
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:939` 到 `vllm/vllm/v1/engine/async_llm.py:940`
 
 EngineCore 内部：
 
 ```python
-def wake_up(self, tags: list[str] | None = None):
+def wake_up(self, tags: list[str] | None = None) -> bool:
     """Wake up the engine from sleep.
 
     Args:
         tags: Tags to wake up. Use ["scheduling"] for level 0 wake up.
+
+    Returns:
+        Whether all executor memory is resident again (fully awake).
     """
+    if not self._checkpoint_state.is_restored:
+        raise RuntimeError(
+            f"Cannot wake up while the checkpoint state is {self._checkpoint_state}"
+        )
     if tags is not None and "scheduling" in tags:
+        # Remove "scheduling" from tags if there are other tags to process.
         tags = [t for t in tags if t != "scheduling"]
 
     if tags is None or tags:
         self.model_executor.wake_up(tags)
+        if tags is None or "kv_cache" in tags:
+            # Peers must load the re-registered KV cache.
+            self._set_kv_connector_handshake_metadata()
 
     # Partial wakes intentionally keep the remaining allocations asleep.
     # Resume scheduling only once all executor memory is resident again.
-    if not self.model_executor.is_sleeping:
+    fully_awake = not self.model_executor.is_sleeping
+    if fully_awake:
         self.resume_scheduler()
+    return fully_awake
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:808` 到 `vllm/vllm/v1/engine/core.py:824`
 
 含义：
 
 ```text
 如果 tags 包含 scheduling，会先从 tags 中移除；
 如果 tags is None 或仍有其它资源 tag，则唤醒 model_executor 对应资源；
-只有当 model_executor 不再 sleeping 时才 resume_scheduler()。
+只有 model_executor 不再 sleeping 时才 resume_scheduler()。
 ```
 
 因此 `tags=["scheduling"]` 适合 level 0 的只恢复调度；level 1 / 2 的 partial wake 如果 executor 仍处于 sleeping 状态，Scheduler 仍保持 paused。
@@ -1213,8 +1283,6 @@ def is_sleeping(self) -> bool:
     return self.is_scheduler_paused() or self.model_executor.is_sleeping
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:826` 到 `vllm/vllm/v1/engine/core.py:828`
-
 ---
 
 ## 20. control API 在 EngineCoreClient 中如何转发
@@ -1222,20 +1290,20 @@ def is_sleeping(self) -> bool:
 ### 20.1 InprocClient：直接调用 EngineCore
 
 ```python
-def profile(self, is_start: bool = True, profile_prefix: str | None = None) -> None:
-    self.engine_core.profile(is_start, profile_prefix)
+def profile(self, is_start: bool = True, profile_prefix: str | None = None, ...) -> None:
+    self.engine_core.profile(...)
 
 def reset_mm_cache(self) -> None:
     self.engine_core.reset_mm_cache()
 
-def sleep(self, level: int = 1, mode: PauseMode = "abort") -> None:
+def sleep(
+    self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
+) -> None:
     if mode == "wait":
         raise ValueError("'wait' pause mode is not supported in inproc-engine mode")
-    result = self.engine_core.sleep(level, mode)
+    result = self.engine_core.sleep(level, mode, reset_connector)
     assert result is None
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:308` 到 `vllm/vllm/v1/engine/core_client.py:328`
 
 同进程模式下所有控制方法基本都是直接函数调用。
 
@@ -1253,22 +1321,18 @@ def call_utility(self, method: str, *args) -> Any:
     return future.result()
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:875` 到 `vllm/vllm/v1/engine/core_client.py:881`
-
 例如：
 
 ```python
 def profile(...):
-    self.call_utility("profile", is_start, profile_prefix)
+    self.call_utility("profile", is_start, profile_prefix, ...)
 
 def reset_prefix_cache(...):
     return self.call_utility("reset_prefix_cache", reset_running_requests, reset_connector)
 
 def sleep(...):
-    self.call_utility("sleep", level, mode)
+    self.call_utility("sleep", level, mode, reset_connector)
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:895` 到 `vllm/vllm/v1/engine/core_client.py:930`
 
 ### 20.3 AsyncMPClient：异步 UTILITY 消息
 
@@ -1285,12 +1349,10 @@ async def _call_utility_async(
         EngineCoreRequestType.UTILITY.value,
         *self.encoder.encode((self.client_index, call_id, method, args)),
     )
-    await self._send_input_message(message, engine, args)
+    await self._send_input_message(message, engine)
     self._ensure_output_queue_task()
     return await future
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:1104` 到 `vllm/vllm/v1/engine/core_client.py:1116`
 
 对应控制方法：
 
@@ -1298,14 +1360,15 @@ async def _call_utility_async(
 async def pause_scheduler_async(...):
     await self.call_utility_async("pause_scheduler", mode, clear_cache)
 
+async def pause_generation_async(...):
+    await self.call_utility_async("pause_generation", mode, clear_cache)
+
 async def resume_scheduler_async(self) -> None:
     await self.call_utility_async("resume_scheduler")
 
 async def sleep_async(...):
-    await self.call_utility_async("sleep", level, mode)
+    await self.call_utility_async("sleep", level, mode, reset_connector)
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:1130` 到 `vllm/vllm/v1/engine/core_client.py:1166`
 
 所以 MP 控制接口统一模式是：
 
@@ -1320,11 +1383,7 @@ frontend method
   → frontend Future.set_result()
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:1381` 到 `vllm/vllm/v1/engine/core.py:1408`，以及 `vllm/vllm/v1/engine/core.py:1443` 到 `vllm/vllm/v1/engine/core.py:1460`
-
-DP load-balancing 场景下，`DPLBAsyncMPClient.call_utility_async()` 会向所有 `core_engines` 并发发送 utility call，并只返回第一个结果。
-
-位置：`vllm/vllm/v1/engine/core_client.py:1449` 到 `vllm/vllm/v1/engine/core_client.py:1458`
+DP load-balancing 场景下，`DPLBAsyncMPClient.call_utility_async()` 会向所有 `core_engines` 并发发送 utility call，并只返回第一个结果；`is_scheduler_paused_async` / `is_sleeping_async` 这类查询走 `call_utility_consensus_async`，要求所有 engine 结果一致。
 
 ---
 
@@ -1336,10 +1395,14 @@ LoRA 控制接口外层只是转发。
 
 ```python
 def add_lora(self, lora_request: LoRARequest) -> bool:
+    self._register_lora(lora_request)
     return self.engine_core.add_lora(lora_request)
 
 def remove_lora(self, lora_id: int) -> bool:
-    return self.engine_core.remove_lora(lora_id)
+    removed = self.engine_core.remove_lora(lora_id)
+    if removed:
+        self._lora_adapters.pop(lora_id, None)
+    return removed
 
 def list_loras(self) -> set[int]:
     return self.engine_core.list_loras()
@@ -1348,16 +1411,12 @@ def pin_lora(self, lora_id: int) -> bool:
     return self.engine_core.pin_lora(lora_id)
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:403` 到 `vllm/vllm/v1/engine/llm_engine.py:417`
-
 异步：
 
 ```python
 async def add_lora(self, lora_request: LoRARequest) -> bool:
     return await self.engine_core.add_lora_async(lora_request)
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:948` 到 `vllm/vllm/v1/engine/async_llm.py:950`
 
 EngineCore 内部转给 model executor：
 
@@ -1375,8 +1434,6 @@ def pin_lora(self, lora_id: int) -> bool:
     return self.model_executor.pin_lora(lora_id)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:833` 到 `vllm/vllm/v1/engine/core.py:843`
-
 collective_rpc 也类似：
 
 ```python
@@ -1384,16 +1441,12 @@ def collective_rpc(...):
     return self.model_executor.collective_rpc(method, timeout, args, kwargs)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:855` 到 `vllm/vllm/v1/engine/core.py:862`
-
 同步 `LLMEngine.apply_model()` 只是 `collective_rpc("apply_model", args=(func,))` 的封装：
 
 ```python
 def apply_model(self, func: Callable[[nn.Module], _R]) -> list[_R]:
     return self.collective_rpc("apply_model", args=(func,))
 ```
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:428` 到 `vllm/vllm/v1/engine/llm_engine.py:429`
 
 所以这类控制接口的最终执行者是 `model_executor`。
 
@@ -1412,8 +1465,6 @@ def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
     return self._supported_tasks
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:205` 到 `vllm/vllm/v1/engine/llm_engine.py:210`
-
 异步 `AsyncLLM`：
 
 ```python
@@ -1424,8 +1475,6 @@ async def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
 
     return self._supported_tasks
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:273` 到 `vllm/vllm/v1/engine/async_llm.py:278`
 
 这说明 supported tasks 是从 EngineCore 查询后缓存在外层 Engine 的。
 
@@ -1442,8 +1491,6 @@ if self.dp_group is None:
 return self.has_unfinished_requests_dp(has_unfinished)
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:191` 到 `vllm/vllm/v1/engine/llm_engine.py:195`
-
 DP 场景：
 
 ```python
@@ -1454,8 +1501,6 @@ if not has_unfinished and aggregated_has_unfinished:
     self.should_execute_dummy_batch = True
 return aggregated_has_unfinished
 ```
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:197` 到 `vllm/vllm/v1/engine/llm_engine.py:203`
 
 这说明：
 
@@ -1472,8 +1517,6 @@ if self.should_execute_dummy_batch:
     self.engine_core.execute_dummy_batch()
     return []
 ```
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:297` 到 `vllm/vllm/v1/engine/llm_engine.py:300`
 
 ---
 
@@ -1497,16 +1540,12 @@ def shutdown(self, timeout: float | None = None) -> None:
         cancel_task_threadsafe(handler)
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:259` 到 `vllm/vllm/v1/engine/async_llm.py:271`
-
 析构时也会调用：
 
 ```python
 def __del__(self):
     self.shutdown()
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:256` 到 `vllm/vllm/v1/engine/async_llm.py:257`
 
 因此 AsyncLLM shutdown 会处理：
 
@@ -1527,10 +1566,11 @@ output_handler task cancel。
 
 ```python
 def shutdown(self, timeout: float | None = None) -> None:
-    self.engine_core.shutdown()
+    if self._finalizer.detach() is not None:
+        self.engine_core.shutdown()
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:305` 到 `vllm/vllm/v1/engine/core_client.py:306`
+`_finalizer` 是 `weakref.finalize(self, self.engine_core.shutdown)`，避免对象仍可达时漏掉 executor 释放。
 
 ### 25.2 MPClient.shutdown()
 
@@ -1540,13 +1580,12 @@ def shutdown(self, timeout: float | None = None) -> None:
 def shutdown(self, timeout: float | None = None) -> None:
     """Shutdown engine manager under timeout and clean up resources."""
     if self._finalizer.detach() is not None:
+        self.resources.stop_requested = not self.resources.engine_dead
         ...
         if self.resources.engine_manager is not None:
             self.resources.engine_manager.shutdown(timeout=timeout)
         self.resources()
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:651` 到 `vllm/vllm/v1/engine/core_client.py:662`
 
 `BackgroundResources.__call__()` 会：
 
@@ -1558,8 +1597,6 @@ shutdown coordinator；
 取消 async output / stats tasks；
 同步模式下通知 output thread 退出。
 ```
-
-核心位置：`vllm/vllm/v1/engine/core_client.py:392` 到 `vllm/vllm/v1/engine/core_client.py:452`
 
 所以多进程 shutdown 不只是关闭 EngineCore，还要关闭：
 
@@ -1586,12 +1623,12 @@ def shutdown(self):
     if self.scheduler:
         self.scheduler.shutdown()
 
+    # Undo the gc.freeze() from __init__ ...
     gc.unfreeze()
+    # Tear down distributed state initialized in this EngineCore process ...
     cleanup_dist_env_and_memory()
     logger.debug_once("[shutdown] EngineCore: local resource teardown complete")
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:653` 到 `vllm/vllm/v1/engine/core.py:669`
 
 它释放：
 
@@ -1612,8 +1649,6 @@ def shutdown(self):
         stateless_destroy_torch_distributed_process_group(dp_group)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:1822` 到 `vllm/vllm/v1/engine/core.py:1825`
-
 ---
 
 ## 27. EngineCoreProc 的 shutdown 状态机
@@ -1627,13 +1662,11 @@ class EngineShutdownState(IntEnum):
     SHUTTING_DOWN = 2
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:899` 到 `vllm/vllm/v1/engine/core.py:902`
-
 busy loop 中 `_handle_shutdown()` 会根据状态处理：
 
 ```text
 RUNNING：继续运行；
-REQUESTED：进入 abort 或 drain 模式；
+REQUESTED：根据 shutdown_timeout 选择 abort 或 drain 模式；
 SHUTTING_DOWN：等 has_work() 为 False 后退出。
 ```
 
@@ -1646,17 +1679,16 @@ aborted_reqs = self.scheduler.finish_requests(
 self._send_abort_outputs(aborted_reqs)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:1355` 到 `vllm/vllm/v1/engine/core.py:1358`
-
 当没有 work 时退出：
 
 ```python
 if not self.has_work():
-    logger.info(...)
+    logger.info(
+        "[shutdown] EngineCore: request processing complete; "
+        "starting resource teardown"
+    )
     return False
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:1372` 到 `vllm/vllm/v1/engine/core.py:1377`
 
 这说明后台进程 shutdown 不是简单 kill，而是可以：
 
@@ -1682,8 +1714,6 @@ def validate_alive(self, frames: Sequence[zmq.Frame]):
         raise EngineDeadError()
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:454` 到 `vllm/vllm/v1/engine/core_client.py:457`
-
 发送前检查：
 
 ```python
@@ -1692,25 +1722,22 @@ def ensure_alive(self):
         raise EngineDeadError()
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:670` 到 `vllm/vllm/v1/engine/core_client.py:672`
-
 AsyncLLM health：
 
 ```python
 async def check_health(self) -> None:
+    logger.debug("Called check_health.")
+    if get_elastic_ep_rank_retired():
+        return
     if self.errored:
         raise self.dead_error
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:900` 到 `vllm/vllm/v1/engine/async_llm.py:903`
 
 `errored` 判定：
 
 ```python
 return self.engine_core.resources.engine_dead or not self.is_running
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:1053` 到 `vllm/vllm/v1/engine/async_llm.py:1055`
 
 所以异常传播是：
 
@@ -1733,45 +1760,41 @@ EngineCoreProc dead / output task failed
 async def scale_elastic_ep(
     self, new_data_parallel_size: int, drain_timeout: int = 300
 ):
+    """Scale the elastic EP data parallel size."""
+    async with self._elastic_ep_lock:
+        await self._scale_elastic_ep(new_data_parallel_size, drain_timeout)
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:994` 到 `vllm/vllm/v1/engine/async_llm.py:996`
-
-如果设置了 drain，会先等待请求 drain：
+如果新旧 DP size 相同，会直接跳过；如果是 scale up 且启用了 `log_stats`，会先重建 `StatLoggerManager`、更新 `_logger_ref` 并记录 engine initialized；然后进入 prepare → drain → commit 流程：
 
 ```python
-if envs.VLLM_ELASTIC_EP_DRAIN_REQUESTS:
-    await self.wait_for_requests_to_drain(drain_timeout)
-```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:1013` 到 `vllm/vllm/v1/engine/async_llm.py:1018`
-
-如果是 scale up 且启用了 `log_stats`，会先重建 `StatLoggerManager`、更新 `_logger_ref` 并记录 engine initialized；然后进入 scaling 状态，调用 client，最后恢复 scaling 标记：
-
-```python
-if new_data_parallel_size > old_data_parallel_size and self.log_stats:
-    self.logger_manager = StatLoggerManager(...)
-    if hasattr(self, "_logger_ref"):
-        self._logger_ref[0] = self.logger_manager
-    self.logger_manager.log_engine_initialized()
+await self.engine_core.prepare_elastic_ep(new_data_parallel_size)
 
 set_scaling_elastic_ep(True)
+if envs.VLLM_ELASTIC_EP_DRAIN_REQUESTS:
+    await self._drain_requests_for_elastic_ep(drain_timeout)
+...
+commit_succeeded = False
 try:
-    await self.engine_core.scale_elastic_ep(new_data_parallel_size)
-    self.vllm_config.parallel_config.data_parallel_size = new_data_parallel_size
+    await self.engine_core.commit_elastic_ep()
+    parallel_config.data_parallel_size = new_data_parallel_size
+    commit_succeeded = True
+    ...
 finally:
-    set_scaling_elastic_ep(False)
+    ...
+    if commit_succeeded:
+        set_scaling_elastic_ep(False)
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:1020` 到 `vllm/vllm/v1/engine/async_llm.py:1042`
-
-`DPLBAsyncMPClient.scale_elastic_ep()` 负责真正扩缩 engine cores：
+`DPLBAsyncMPClient` 负责真正扩缩 engine cores：
 
 ```python
-async def scale_elastic_ep(self, new_data_parallel_size: int) -> None:
-```
+async def prepare_elastic_ep(self, new_data_parallel_size: int) -> None:
+    ...
 
-位置：`vllm/vllm/v1/engine/core_client.py:1551`
+async def commit_elastic_ep(self) -> None:
+    ...
+```
 
 这类接口属于多进程 / DP 高级生命周期控制。
 
@@ -1803,9 +1826,9 @@ async def scale_elastic_ep(self, new_data_parallel_size: int) -> None:
 
 ```text
 AsyncLLM.pause_generation(mode, clear_cache)
-  ├─ renderer.clear_mm_cache_async()  # clear_cache=True
-  └─ EngineCoreClient.pause_scheduler_async()
-       └─ UTILITY pause_scheduler(mode, clear_cache)
+  ├─ renderer.clear_mm_cache_async()  # clear_cache and mode != "keep"
+  └─ EngineCoreClient.pause_generation_async()
+       └─ UTILITY pause_generation(mode, clear_cache)
             └─ EngineCoreProc.pause_scheduler()
                  ├─ mode=abort: Scheduler.finish_requests(..., ABORTED)
                  ├─ set_pause_state(PAUSED_NEW / PAUSED_ALL)
@@ -1962,7 +1985,7 @@ level 1：
   offload model weights 到 CPU，丢弃 KV cache。
 
 level 2：
-  丢弃所有 GPU memory。
+  丢弃 model parameters 和 KV cache。
 ```
 
 ### 34.5 为什么 inproc 不支持 wait pause mode？
@@ -1973,8 +1996,6 @@ level 2：
 if mode == "wait":
     raise ValueError("'wait' mode can't be used in inproc-engine mode")
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:749` 到 `vllm/vllm/v1/engine/core.py:750`
 
 多进程 `EngineCoreProc` 有 busy loop 和 idle callback，因此可以支持 wait / Future 完成。
 
@@ -2019,7 +2040,7 @@ engine_core.resources.engine_dead
 或 output_handler 是否已经结束。
 ```
 
-任何一个异常都会让 `check_health()` 抛 `EngineDeadError`。
+任何一个异常都会让 `check_health()` 抛 `EngineDeadError`；elastic EP 已退休的 rank 直接返回。
 
 ### 34.10 OutputProcessor 清理和 Scheduler 清理是一回事吗？
 

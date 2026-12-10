@@ -2,14 +2,14 @@
 
 源码位置：
 
-- `code/vllm/vllm/engine/arg_utils.py`
-- `code/vllm/vllm/config/model.py`
-- `code/vllm/vllm/config/model_arch.py`
-- `code/vllm/vllm/transformers_utils/config.py`
-- `code/vllm/vllm/transformers_utils/model_arch_config_convertor.py`
-- `code/vllm/vllm/transformers_utils/configs/`
-- `code/vllm/vllm/model_executor/models/registry.py`
-- `code/vllm/vllm/model_executor/models/config.py`
+- `vllm/engine/arg_utils.py`
+- `vllm/config/model.py`
+- `vllm/config/model_arch.py`
+- `vllm/transformers_utils/config.py`
+- `vllm/transformers_utils/model_arch_config_convertor.py`
+- `vllm/transformers_utils/configs/`
+- `vllm/model_executor/models/registry.py`
+- `vllm/model_executor/models/config.py`
 
 本问题关注：`ModelConfig` 如何读取 Hugging Face config、tokenizer config、generation config，并将它们转换为 vLLM 运行时需要的模型身份、模型能力、长度上限、dtype、runner 类型、architecture 解析结果和后续加载模型所需信息。
 
@@ -149,7 +149,7 @@ return ModelConfig(
 )
 ```
 
-位置：`code/vllm/vllm/engine/arg_utils.py:1619` 到 `code/vllm/vllm/engine/arg_utils.py:1693`
+方法：`EngineArgs.create_model_config`
 
 这说明：
 
@@ -213,7 +213,7 @@ HF 加载：
   enforce_eager
   enable_sleep_mode
   enable_cumem_allocator
-  override_attention_dtype
+  model_class_overrides
 
 生成默认值：
   generation_config
@@ -239,26 +239,24 @@ OpenAI serving 层默认 sampling 参数；
 
 `ModelConfig` 使用 pydantic dataclass，初始化后的主要工作在 `__post_init__()`。
 
-入口位置：`code/vllm/vllm/config/model.py:478`
-
 主流程可以概括为：
 
 ```text
 1. served_model_name 先根据原始 model 决定；
-2. model / tokenizer / hf_config_path 做 maybe_model_redirect；
-3. tokenizer 默认跟 model 一致；
-4. tokenizer_revision 默认跟 revision 一致；
-5. 分离 hf_overrides 中的扁平字段和嵌套 dict 字段；
-6. 处理 runai object storage 场景；
-7. 校验 sleep mode / cumem allocator / attention dtype；
+2. model / tokenizer / hf_config_path 做 maybe_model_redirect，tokenizer 默认跟 model 一致，tokenizer_revision 默认跟 revision 一致；
+3. 分离 hf_overrides 中的扁平字段、嵌套 dict 字段和 callable；
+4. 处理 runai object storage 场景；
+5. 解析 model / hf_config_path 的 revision，配置来自其他 repo 时单独记录 _hf_config_revision；
+6. 解析 tokenizer_revision；
+7. 校验 checkpoint_prepare_on_startup / sleep mode / cumem allocator；
 8. 调用 get_config() 读取 HF config；
 9. 应用 dict overrides；
 10. 提取 hf_text_config；
 11. 生成 model_arch_config；
-12. 读取 attention_chunk_size / encoder_config / image_processor_config；
+12. 读取 attention_chunk_size / encoder_config，初始化空 hf_image_processor_config；
 13. 使用 ModelRegistry 判断 generation / pooling 能力；
-14. 推导 runner_type / convert_type；
-15. inspect_model_cls() 确定实际 architecture 和模型能力；
+14. 推导 runner_type / renderer_num_workers / convert_type，并校验 runner 与能力是否匹配；
+15. inspect_model_cls() 确定实际 architecture 和模型能力，判断是否走 Transformers backend；
 16. 根据 architecture 修正 tokenizer_mode 默认值；
 17. 初始化 pooler_config；
 18. 推导 dtype；
@@ -266,8 +264,8 @@ OpenAI serving 层默认 sampling 参数；
 20. 推导 max_model_len；
 21. encoder-decoder 场景禁用 mm processor cache；
 22. 初始化 multimodal_config；
-23. 运行模型特定 verify/update；
-24. 校验 quantization、CUDA graph、bitsandbytes。
+23. 再次处理 disable_sliding_window；
+24. 运行模型特定 verify/update、quantization、CUDA graph、masked token ids 校验。
 ```
 
 关键代码起点：
@@ -276,7 +274,7 @@ OpenAI serving 层默认 sampling 参数；
 hf_config = get_config(
     self.hf_config_path or self.model,
     self.trust_remote_code,
-    self.revision,
+    self._hf_config_revision or self.revision,
     self.code_revision,
     self.config_format,
     hf_overrides_kw=hf_overrides_kw,
@@ -286,7 +284,7 @@ hf_config = get_config(
 self.hf_config = hf_config
 ```
 
-位置：`code/vllm/vllm/config/model.py:555` 到 `code/vllm/vllm/config/model.py:564`
+方法：`ModelConfig.__post_init__`
 
 这一段是 HF config 进入 `ModelConfig` 的核心入口。
 
@@ -300,15 +298,19 @@ self.hf_config = hf_config
 self.served_model_name = get_served_model_name(
     self.model, self.served_model_name
 )
+requested_revision = self.revision
 self.model = maybe_model_redirect(self.model)
 if self.tokenizer is None:
     self.tokenizer = self.model
 if self.tokenizer_revision is None:
     self.tokenizer_revision = self.revision
 self.tokenizer = maybe_model_redirect(self.tokenizer)
+
+if isinstance(self.hf_config_path, str):
+    self.hf_config_path = maybe_model_redirect(self.hf_config_path)
 ```
 
-位置：`code/vllm/vllm/config/model.py:502` 到 `code/vllm/vllm/config/model.py:512`
+方法：`ModelConfig.__post_init__`
 
 这里有几个重要点：
 
@@ -316,7 +318,7 @@ self.tokenizer = maybe_model_redirect(self.tokenizer)
 served_model_name 要先于 maybe_model_redirect 决定；
 tokenizer 默认使用 model；
 tokenizer_revision 默认使用 revision；
-model 和 tokenizer 都可能被 redirect 成实际路径或替代名称。
+model、tokenizer 和 hf_config_path 都可能被 redirect 成实际路径或替代名称。
 ```
 
 `served_model_name` 的规则很简单：
@@ -329,7 +331,7 @@ if isinstance(served_model_name, list):
 return served_model_name
 ```
 
-位置：`code/vllm/vllm/config/model.py:1922` 到 `code/vllm/vllm/config/model.py:1934`
+函数：`get_served_model_name`
 
 因此：
 
@@ -365,7 +367,7 @@ for key, value in self.hf_overrides.items():
         hf_overrides_kw[key] = value
 ```
 
-位置：`code/vllm/vllm/config/model.py:517` 到 `code/vllm/vllm/config/model.py:531`
+方法：`ModelConfig.__post_init__`
 
 扁平字段会传给 `get_config()`，让它参与 config 加载和 `model_type` 判断。
 
@@ -376,42 +378,41 @@ if dict_overrides:
     self._apply_dict_overrides(hf_config, dict_overrides)
 ```
 
-位置：`code/vllm/vllm/config/model.py:566` 到 `code/vllm/vllm/config/model.py:567`
+方法：`ModelConfig._apply_dict_overrides`
 
 `_apply_dict_overrides()` 会处理 nested config：
 
 ```python
 attr = getattr(config, key, None)
-if attr is not None and isinstance(attr, PretrainedConfig):
+if attr is not None and isinstance(attr, PreTrainedConfig):
     self._update_nested(attr, value)
 else:
     setattr(config, key, value)
 ```
 
-位置：`code/vllm/vllm/config/model.py:441` 到 `code/vllm/vllm/config/model.py:456`
+方法：`ModelConfig._apply_dict_overrides`、`ModelConfig._update_nested`
 
-所以 `hf_overrides` 不是只做简单 `config.update()`，它还支持对 `text_config` 这类嵌套 `PretrainedConfig` 做递归更新。
+所以 `hf_overrides` 不是只做简单 `config.update()`，它还支持对 `text_config` 这类嵌套 `PreTrainedConfig` / dict 做递归更新。
 
 ---
 
 ## 7. get_config() 负责读取和修正 HF config
 
-`get_config()` 定义在 `transformers_utils/config.py`。
-
-入口：`code/vllm/vllm/transformers_utils/config.py:655`
+`get_config()` 定义在 `vllm/transformers_utils/config.py`。
 
 它的主流程是：
 
 ```text
 1. 如果 config_format="auto"，先判断模型目录 / repo 里是 Mistral params.json 还是 HF config.json；
 2. 根据格式选择 ConfigParser；
-3. parser.parse() 读取原始 config_dict 和 PretrainedConfig；
+3. parser.parse() 读取原始 config_dict 和 PreTrainedConfig，并用 with_retry 容忍 HF cache 短暂刷新；
 4. 如果 architectures 缺失，尝试用 Transformers MODEL_MAPPING_NAMES 补上；
 5. 从 config.json 或 hf_quant_config.json 读取 quantization_config；
-6. 应用 hf_overrides_kw 或 hf_overrides_fn；
-7. 修正 RoPE 参数；
-8. trust_remote_code 场景注册自定义 config 的 by-value 序列化；
-9. 返回 PretrainedConfig。
+6. 如果 Sentence Transformers 记录了 activation，写入 legacy key；
+7. 应用 hf_overrides_kw 或 hf_overrides_fn；
+8. 修正根 config、text config 和所有 sub_configs 的 RoPE 参数；
+9. trust_remote_code 场景注册自定义 config 的 by-value 序列化；
+10. 返回 PreTrainedConfig。
 ```
 
 格式自动判断：
@@ -425,7 +426,7 @@ else:
     raise ValueError(...)
 ```
 
-位置：`code/vllm/vllm/transformers_utils/config.py:663` 到 `code/vllm/vllm/transformers_utils/config.py:682`
+方法：`get_config`
 
 读取 parser：
 
@@ -434,7 +435,7 @@ config_parser = get_config_parser(config_format)
 config_dict, config = config_parser.parse(...)
 ```
 
-位置：`code/vllm/vllm/transformers_utils/config.py:699` 到 `code/vllm/vllm/transformers_utils/config.py:707`
+函数：`get_config_parser`、`ConfigParserBase.parse`
 
 如果 `architectures` 缺失，vLLM 会尝试补：
 
@@ -447,8 +448,6 @@ if not config.architectures:
         config.update({"architectures": [model_type]})
 ```
 
-位置：`code/vllm/vllm/transformers_utils/config.py:709` 到 `code/vllm/vllm/transformers_utils/config.py:719`
-
 这一步很关键，因为后续 `ModelRegistry` 主要靠 `architectures` 找模型类。
 
 ---
@@ -457,20 +456,18 @@ if not config.architectures:
 
 普通 HF 格式由 `HFConfigParser.parse()` 处理。
 
-入口：`code/vllm/vllm/transformers_utils/config.py:208`
+类：`HFConfigParser`
 
-它先用 `PretrainedConfig.get_config_dict()` 读取原始 dict：
+它先用 `PreTrainedConfig.get_config_dict()` 读取原始 dict：
 
 ```python
-config_dict, _ = PretrainedConfig.get_config_dict(
+config_dict, _ = PreTrainedConfig.get_config_dict(
     model,
     revision=revision,
     code_revision=code_revision,
     **kwargs,
 )
 ```
-
-位置：`code/vllm/vllm/transformers_utils/config.py:218` 到 `code/vllm/vllm/transformers_utils/config.py:223`
 
 然后取 `model_type`，并允许 `hf_overrides` 修改 `model_type`：
 
@@ -481,7 +478,7 @@ if isinstance(hf_overrides, dict) and "model_type" in hf_overrides:
     model_type = hf_overrides["model_type"]
 ```
 
-位置：`code/vllm/vllm/transformers_utils/config.py:225` 到 `code/vllm/vllm/transformers_utils/config.py:243`
+方法：`HFConfigParser.parse`
 
 如果 `model_type` 在 vLLM 自己的 `_CONFIG_REGISTRY` 里，会先注册对应 config class：
 
@@ -492,7 +489,7 @@ if model_type in _CONFIG_REGISTRY:
     trust_remote_code = False
 ```
 
-位置：`code/vllm/vllm/transformers_utils/config.py:258` 到 `code/vllm/vllm/transformers_utils/config.py:274`
+常量：`_CONFIG_REGISTRY`；函数：`_register_config_class`
 
 然后再调用 Transformers 的 `AutoConfig.from_pretrained()`：
 
@@ -506,15 +503,15 @@ config = AutoConfig.from_pretrained(
 )
 ```
 
-位置：`code/vllm/vllm/transformers_utils/config.py:275` 到 `code/vllm/vllm/transformers_utils/config.py:283`
-
 这说明：
 
 ```text
 vLLM 会优先把自己支持的特殊 config class 注册给 AutoConfig；
 注册成功后，这类模型不再被当作 remote code config；
-真正的 PretrainedConfig 仍由 AutoConfig.from_pretrained() 构造。
+真正的 PreTrainedConfig 仍由 AutoConfig.from_pretrained() 构造。
 ```
+
+当前实现还包含若干针对特定 `model_type` 的适配分支（gemma4_text、qwen4_moe、thinker 模型、inkling、moss_transcribe_diarize 等），以及最后统一的 `_maybe_remap_hf_config_attrs()`。
 
 如果模型需要执行远程配置代码但用户没开 `trust_remote_code`，这里会抛出更明确的错误：
 
@@ -522,15 +519,13 @@ vLLM 会优先把自己支持的特殊 config class 注册给 AutoConfig；
 Failed to load the model config. If the model is a custom model not yet available in the HuggingFace transformers library, consider setting trust_remote_code=True ...
 ```
 
-位置：`code/vllm/vllm/transformers_utils/config.py:284` 到 `code/vllm/vllm/transformers_utils/config.py:298`
-
 ---
 
 ## 9. MistralConfigParser：Mistral params.json 的特殊路径
 
 如果 `config_format="mistral"`，会走 `MistralConfigParser.parse()`。
 
-入口：`code/vllm/vllm/transformers_utils/config.py:305`
+类：`MistralConfigParser`
 
 它读取的是 `params.json`：
 
@@ -538,7 +533,7 @@ Failed to load the model config. If the model is a custom model not yet availabl
 config_dict = _download_mistral_config_file(model, revision)
 ```
 
-位置：`code/vllm/vllm/transformers_utils/config.py:312` 到 `code/vllm/vllm/transformers_utils/config.py:315`
+函数：`_download_mistral_config_file`
 
 如果 `params.json` 没有 `max_position_embeddings`，会尝试从 HF config 里补：
 
@@ -548,7 +543,7 @@ if (max_position_embeddings := config_dict.get("max_position_embeddings")) is No
     config_dict["max_position_embeddings"] = max_position_embeddings
 ```
 
-位置：`code/vllm/vllm/transformers_utils/config.py:316` 到 `code/vllm/vllm/transformers_utils/config.py:321`
+函数：`_maybe_retrieve_max_pos_from_hf`
 
 它还可能从 safetensors metadata 推断 dtype：
 
@@ -558,17 +553,13 @@ if param_dtypes:
     config_dict["dtype"] = common_broadcastable_dtype(param_dtypes)
 ```
 
-位置：`code/vllm/vllm/transformers_utils/config.py:336` 到 `code/vllm/vllm/transformers_utils/config.py:353`
-
 最后调用 Mistral adapter：
 
 ```python
 config = adapt_config_dict(config_dict, defaults=hf_config_dict)
 ```
 
-位置：`code/vllm/vllm/transformers_utils/config.py:355`
-
-因此 `get_config()` 不只支持标准 `config.json`，也支持 Mistral 格式的 `params.json`，并把它适配成 `PretrainedConfig`。
+因此 `get_config()` 不只支持标准 `config.json`，也支持 Mistral 格式的 `params.json`，并把它适配成 `PreTrainedConfig`。
 
 ---
 
@@ -597,7 +588,9 @@ if quantization_config is not None:
     config.quantization_config = quantization_config
 ```
 
-位置：`code/vllm/vllm/transformers_utils/config.py:721` 到 `code/vllm/vllm/transformers_utils/config.py:735`
+方法：`get_config`
+
+如果 `quantization_config.scale_fmt == "ue8m0"`，还会自动打开 `VLLM_USE_DEEP_GEMM_E8M0`。
 
 这一步只是把 quantization 信息挂到 HF config 上。后续 `ModelConfig._verify_quantization()` 才会把它和用户传入的 `quantization` 参数对齐、校验。
 
@@ -610,30 +603,22 @@ config 加载后会统一修正 RoPE：
 ```python
 patch_rope_parameters(config)
 patch_rope_parameters(config.get_text_config())
+for sub_config in sub_configs:
+    patch_rope_parameters(getattr(config, sub_config))
 ```
 
-位置：`code/vllm/vllm/transformers_utils/config.py:768` 到 `code/vllm/vllm/transformers_utils/config.py:770`
+函数：`patch_rope_parameters`
 
-`patch_rope_parameters()` 做几类兼容：
+`patch_rope_parameters()` 会按 `iter_rope_parameters()` 遍历所有可能承载 RoPE 的层级，做几类兼容：
 
 ```text
 把非标准字段 rope_theta / rotary_emb_base 归一；
 把 partial_rotary_factor / rotary_pct / rotary_emb_fraction 归一；
-修正 legacy rope_type 字段；
+修正 legacy rope_type 字段（type → rope_type，su → longrope，mrope → default 但要求 mrope_section 存在）；
 调用 Transformers 的 standardize_rope_params() 和 validate_rope()。
 ```
 
-关键位置：`code/vllm/vllm/transformers_utils/config.py:490` 到 `code/vllm/vllm/transformers_utils/config.py:509`
-
-legacy rope type 修正包括：
-
-```text
-type → rope_type；
-su → longrope；
-mrope → default，但要求 mrope_section 存在。
-```
-
-位置：`code/vllm/vllm/transformers_utils/config.py:439` 到 `code/vllm/vllm/transformers_utils/config.py:487`
+函数：`set_default_rope_theta`、`patch_legacy_rope_type`、`iter_rope_parameters`
 
 这一步会影响后续 `max_model_len` 推导，因为 `_get_and_verify_max_len()` 会读取标准化后的 `rope_parameters`。
 
@@ -648,8 +633,6 @@ self.hf_config = hf_config
 self.hf_text_config = get_hf_text_config(self.hf_config)
 ```
 
-位置：`code/vllm/vllm/config/model.py:565` 到 `code/vllm/vllm/config/model.py:568`
-
 `hf_config` 是模型根 config。
 
 `hf_text_config` 是和语言模型部分相关的 config：
@@ -663,7 +646,7 @@ if text_config is not config and not hasattr(text_config, "num_attention_heads")
 return text_config
 ```
 
-位置：`code/vllm/vllm/transformers_utils/config.py:1020` 到 `code/vllm/vllm/transformers_utils/config.py:1034`
+函数：`get_hf_text_config`
 
 为什么需要拆？
 
@@ -711,7 +694,7 @@ quantization_config；
 self.model_arch_config = self.get_model_arch_config()
 ```
 
-位置：`code/vllm/vllm/config/model.py:569`
+方法：`ModelConfig.get_model_arch_config`
 
 `get_model_arch_config()` 根据 `hf_config.model_type` 选择 convertor：
 
@@ -719,11 +702,18 @@ self.model_arch_config = self.get_model_arch_config()
 convertor_cls = MODEL_ARCH_CONFIG_CONVERTORS.get(
     self.hf_config.model_type, ModelArchConfigConvertorBase
 )
-convertor = convertor_cls(self.hf_config, self.hf_text_config)
-return convertor.convert()
+convertor = convertor_cls(
+    self.hf_config,
+    self.hf_text_config,
+    revision=getattr(self, "revision", None),
+)
+convertor.transformers_backend = getattr(self, "_transformers_backend", False)
+return convertor.convert(
+    supports_multimodal=self._supports_multimodal_for_mm_prefix()
+)
 ```
 
-位置：`code/vllm/vllm/config/model.py:748` 到 `code/vllm/vllm/config/model.py:755`
+常量：`MODEL_ARCH_CONFIG_CONVERTORS`
 
 `ModelArchitectureConfig` 定义的是 vLLM runtime 真正需要的一组结构化字段：
 
@@ -740,13 +730,18 @@ class ModelArchitectureConfig:
     vocab_size: int
     total_num_kv_heads: int
     num_experts: int
+    num_experts_per_token: int
     quantization_config: dict[str, Any] | None
     is_deepseek_mla: bool
     is_mm_prefix_lm: bool
+    rswa_window: int | None
     derived_max_model_len_and_key: tuple[float, str | None]
+    per_layer_overrides: list[dict[str, Any]] | None = None
 ```
 
-位置：`code/vllm/vllm/config/model_arch.py:13` 到 `code/vllm/vllm/config/model_arch.py:60`
+类：`ModelArchitectureConfig`
+
+`per_layer_overrides` 支持逐层不同的字段值，通过 `ModelArchitectureConfig.__getitem__()` 读取某一层。
 
 这一步的作用是：
 
@@ -761,7 +756,7 @@ ModelArchitectureConfig 把它们归一成 vLLM 后续模块稳定读取的字�
 return self.model_arch_config.vocab_size
 ```
 
-位置：`code/vllm/vllm/config/model.py:1227` 到 `code/vllm/vllm/config/model.py:1228`
+方法：`ModelConfig.get_vocab_size`
 
 ---
 
@@ -769,7 +764,9 @@ return self.model_arch_config.vocab_size
 
 默认 convertor 是 `ModelArchConfigConvertorBase`。
 
-入口：`code/vllm/vllm/transformers_utils/model_arch_config_convertor.py:25`
+入口：`vllm/transformers_utils/model_arch_config_convertor.py`
+
+类：`ModelArchConfigConvertorBase`
 
 它从 HF config 抽取：
 
@@ -781,12 +778,15 @@ vocab_size：来自 hf_text_config.vocab_size；
 hidden_size：来自 hf_text_config.hidden_size；
 head_size：优先 head_dim / hidden_size_per_head，否则 hidden_size / num_attention_heads；
 KV heads：按 n_head_kv / num_kv_heads / num_key_value_heads / multi_query_group_num 等字段尝试；
-num_experts：按 num_experts / moe_num_experts / n_routed_experts / num_local_experts 等字段尝试；
+num_experts / num_experts_per_token：按多组 MoE 字段尝试；
 quantization_config：从 hf_config 或 text_config 归一；
+rswa_window：来自 hf_config.rswa_window；
 max_model_len：从多个长度字段中取。
 ```
 
-`convert()` 汇总成 `ModelArchitectureConfig`：
+`convert()` 支持逐层异构配置：没有 per-layer 差异时直接走 `convert_layer()`；有差异时对每层调用 `convert_layer()`，再用 `ModelArchitectureConfig.from_layers()` 汇总。
+
+`convert_layer()` 汇总成 `ModelArchitectureConfig`：
 
 ```python
 model_arch_config = ModelArchitectureConfig(
@@ -800,27 +800,28 @@ model_arch_config = ModelArchitectureConfig(
     vocab_size=self.get_vocab_size(),
     total_num_kv_heads=self.get_total_num_kv_heads(),
     num_experts=self.get_num_experts(),
+    num_experts_per_token=self.get_num_experts_per_token(),
     quantization_config=self.get_quantization_config(),
     is_deepseek_mla=self.is_deepseek_mla(),
-    is_mm_prefix_lm=self.is_mm_prefix_lm(),
+    is_mm_prefix_lm=self.is_mm_prefix_lm(supports_multimodal),
+    rswa_window=self.rswa_window(),
     derived_max_model_len_and_key=self.derive_max_model_len_and_key(),
 )
 ```
 
-位置：`code/vllm/vllm/transformers_utils/model_arch_config_convertor.py:356` 到 `code/vllm/vllm/transformers_utils/model_arch_config_convertor.py:372`
+方法：`ModelArchConfigConvertorBase.convert`、`ModelArchConfigConvertorBase.convert_layer`
 
 一些模型有特殊 convertor：
 
 ```text
 falcon：特殊 KV head 规则；
-mpt：从 attn_config 读取 kv_n_heads；
-dbrx：从 attn_config 读取 kv_n_heads；
-mamba / falcon_mamba / medusa / terratorch：head_size 和 KV heads 可能为 0；
-deepseek_mtp / qwen3_next_mtp / step3p5_mtp 等：使用 next-token prediction 层数；
-gemma4：特殊 head_dim / global_head_dim 逻辑。
+mamba / terratorch / zamba2：head_size 和 KV heads 可能为 0 或特殊规则；
+nemotron-nas：特殊 KV heads；
+deepseek_mtp / mimo_mtp / qwen3_next_mtp / glm4_moe_mtp / ernie_mtp / qwen4_exp_mtp / bailing_hybrid_mtp / qwen3_5_mtp / step3p5_mtp / pangu_ultra_moe_mtp / longcat_flash_mtp / gemma4_mtp 等：使用 next-token prediction 层数；
+deepseek_v4 / mimo_v2 / qwen3_5 / qwen3_omni_moe_thinker / gemma4 / moss_audio / cohere_asr：有各自的字段来源。
 ```
 
-注册表位置：`code/vllm/vllm/transformers_utils/model_arch_config_convertor.py:642` 到 `code/vllm/vllm/transformers_utils/model_arch_config_convertor.py:684`
+注册表：`MODEL_ARCH_CONFIG_CONVERTORS`
 
 ---
 
@@ -834,14 +835,14 @@ def architectures(self) -> list[str]:
     return self.model_arch_config.architectures
 ```
 
-位置：`code/vllm/vllm/config/model.py:857` 到 `code/vllm/vllm/config/model.py:858`
+属性：`ModelConfig.architectures`
 
 来源通常是 HF `config.json` 的：
 
 ```json
 {
-  "architectures": ["LlamaForCausalLM"],
-  "model_type": "llama"
+  "architectures": ["Qwen3ForCausalLM"],
+  "model_type": "qwen3"
 }
 ```
 
@@ -876,33 +877,32 @@ is_generative_model = registry.is_text_generation_model(architectures, self)
 is_pooling_model = registry.is_pooling_model(architectures, self)
 ```
 
-位置：`code/vllm/vllm/config/model.py:578` 到 `code/vllm/vllm/config/model.py:581`
-
 `registry` property 指向：
 
 ```python
+self._maybe_register_model_class_overrides()
 return me_models.ModelRegistry
 ```
 
-位置：`code/vllm/vllm/config/model.py:826` 到 `code/vllm/vllm/config/model.py:829`
+属性：`ModelConfig.registry`；方法：`ModelConfig._maybe_register_model_class_overrides`
 
 `ModelRegistry.is_text_generation_model()` 本质是先 inspect 模型类，再读模型能力：
 
 ```python
-model_cls, _ = self.inspect_model_cls(architectures, model_config)
-return model_cls.is_text_generation_model
+model_info, _ = self.inspect_model_cls(architectures, model_config)
+return model_info.is_text_generation_model
 ```
 
-位置：`code/vllm/vllm/model_executor/models/registry.py:1280` 到 `code/vllm/vllm/model_executor/models/registry.py:1286`
+方法：`_ModelRegistry.is_text_generation_model`
 
 `is_pooling_model()` 类似：
 
 ```python
-model_cls, _ = self.inspect_model_cls(architectures, model_config)
-return model_cls.is_pooling_model
+model_info, _ = self.inspect_model_cls(architectures, model_config)
+return model_info.is_pooling_model
 ```
 
-位置：`code/vllm/vllm/model_executor/models/registry.py:1288` 到 `code/vllm/vllm/model_executor/models/registry.py:1294`
+方法：`_ModelRegistry.is_pooling_model`
 
 因此，`ModelConfig` 不是只看 HF config 字符串来判断模型能力，而是通过 vLLM 的模型 registry 检查实际模型类声明的接口能力。
 
@@ -926,7 +926,6 @@ auto
 none
 embed
 classify
-...
 ```
 
 `ModelConfig.__post_init__()` 调用：
@@ -940,7 +939,7 @@ self.convert_type = self._get_convert_type(
 )
 ```
 
-位置：`code/vllm/vllm/config/model.py:583` 到 `code/vllm/vllm/config/model.py:588`
+方法：`ModelConfig._get_runner_type`、`ModelConfig._get_convert_type`
 
 默认 runner 的推导逻辑：
 
@@ -963,7 +962,7 @@ for arch in architectures:
 return "generate"
 ```
 
-位置：`code/vllm/vllm/config/model.py:916` 到 `code/vllm/vllm/config/model.py:938`
+方法：`ModelConfig._get_default_runner_type`
 
 这里有三层判断：
 
@@ -978,14 +977,16 @@ return "generate"
 ```text
 ForCausalLM / ForConditionalGeneration / ChatModel / LMHeadModel → generate
 ForTextEncoding / EmbeddingModel → pooling + embed
-ForSequenceClassification / ForTokenClassification / ClassificationModel → pooling + classify
+ForSequenceClassification / ForTokenClassification / ForAudioClassification / ForImageClassification / ForVideoClassification / ClassificationModel → pooling + classify
 ForRewardModeling / RewardModel → pooling + embed
 Model → pooling + embed
 ```
 
-位置：`code/vllm/vllm/config/model.py:1887` 到 `code/vllm/vllm/config/model.py:1907`
+常量：`_SUFFIX_TO_DEFAULTS`；函数：`try_match_architecture_defaults`
 
 这就是为什么某些 HF 模型即使没有 vLLM 原生 registry 项，也可能被识别为 pooling 或 generate。
+
+另外，`runner == "auto"` 且 `convert` 不是 `auto`/`none` 时，`_get_runner_type()` 会直接返回 `pooling`。
 
 ---
 
@@ -1007,8 +1008,6 @@ if (
     )
 ```
 
-位置：`code/vllm/vllm/config/model.py:590` 到 `code/vllm/vllm/config/model.py:598`
-
 如果用户要求 generate，但模型不是 generation 模型且没有 converter：
 
 ```python
@@ -1017,8 +1016,6 @@ if self.runner_type == "generate" and not is_generative_model:
     if self.convert_type not in generate_converts:
         raise ValueError("This model does not support `--runner generate`.")
 ```
-
-位置：`code/vllm/vllm/config/model.py:599` 到 `code/vllm/vllm/config/model.py:603`
 
 如果用户要求 pooling，但模型不是 pooling 模型且没有 converter：
 
@@ -1029,7 +1026,7 @@ if self.runner_type == "pooling" and not is_pooling_model:
         raise ValueError(...)
 ```
 
-位置：`code/vllm/vllm/config/model.py:604` 到 `code/vllm/vllm/config/model.py:612`
+常量：`_RUNNER_CONVERTS`（`generate` 和 `draft` 没有 converter，`pooling` 支持 `embed` / `classify`）
 
 所以 `runner_type` 不是单纯接受用户输入，它会和 registry 能力、converter 能力一起校验。
 
@@ -1044,22 +1041,26 @@ model_info, arch = registry.inspect_model_cls(architectures, self)
 self._model_info = model_info
 self._architecture = arch
 logger.info("Resolved architecture: %s", arch)
+
+self._transformers_backend = self.using_transformers_backend()
+if self._transformers_backend:
+    self.model_arch_config = self.get_model_arch_config()
 ```
 
-位置：`code/vllm/vllm/config/model.py:593` 到 `code/vllm/vllm/config/model.py:598`
+方法：`ModelConfig.__post_init__`、`ModelConfig.using_transformers_backend`
 
 `ModelRegistry.inspect_model_cls()` 的关键逻辑：
 
 ```text
 1. 如果 model_impl="transformers"，优先解析 Transformers backend；
 2. 如果 model_impl="terratorch"，使用 Terratorch；
-3. 如果 architecture 不在 vLLM registry 且 model_impl="auto"，可 fallback 到 Transformers backend；
+3. 如果 architecture 不在 vLLM registry 且 model_impl="auto"、convert_type="none"，可 fallback 到 Transformers backend；
 4. 遍历 architectures，normalize arch 后尝试 inspect；
 5. 仍失败则再尝试 Transformers backend；
 6. 最后报 unsupported architecture。
 ```
 
-关键位置：`code/vllm/vllm/model_executor/models/registry.py:1174` 到 `code/vllm/vllm/model_executor/models/registry.py:1224`
+方法：`_ModelRegistry.inspect_model_cls`
 
 inspect 的结果 `_ModelInfo` 会包含：
 
@@ -1067,12 +1068,15 @@ inspect 的结果 `_ModelInfo` 会包含：
 是否是 text generation model；
 是否是 pooling model；
 是否支持 multimodal；
-是否支持 PP；
+是否支持 PP / LoRA；
 是否 hybrid / attention free / noops；
+是否支持 KV cache grouping / replayssm；
 默认 pooling 类型；
 score type；
 是否需要 raw input tokens；
-是否支持 transcription。
+是否支持 transcription；
+speculator config class；
+draft 是否可以复用 target embedding。
 ```
 
 `ModelConfig` 后续很多 property 都来自 `_model_info`，例如：
@@ -1083,6 +1087,10 @@ def is_pp_supported(self) -> bool:
     return self._model_info.supports_pp
 
 @property
+def is_lora_supported(self) -> bool:
+    return self._model_info.supports_lora
+
+@property
 def is_attention_free(self) -> bool:
     return self._model_info.is_attention_free
 
@@ -1090,10 +1098,13 @@ def is_attention_free(self) -> bool:
 def is_hybrid(self) -> bool:
     if not self._model_info.is_hybrid:
         return False
-    ...
+    layer_types = getattr(self.hf_config, "layer_types", None)
+    return layer_types is None or not all(
+        layer in ("attention", "full_attention") for layer in layer_types
+    )
 ```
 
-位置：`code/vllm/vllm/config/model.py:1593` 到 `code/vllm/vllm/config/model.py:1614`
+属性：`ModelConfig.is_pp_supported`、`ModelConfig.is_lora_supported`、`ModelConfig.is_attention_free`、`ModelConfig.is_hybrid`
 
 因此：
 
@@ -1108,21 +1119,24 @@ ModelRegistry 告诉 vLLM “这个架构在 vLLM 中实际支持哪些能力”
 
 用户如果传 `tokenizer_mode="auto"`，`ModelConfig` 会根据解析出的 architecture 设置默认 tokenizer mode。
 
-代码：
+代码形态：
 
 ```python
 if self.tokenizer_mode == "auto":
     if self.model_impl == "terratorch":
         self.tokenizer_mode = "terratorch"
+    elif arch == "Alpamayo2Super":
+        self.tokenizer_mode = "alpamayo2_super"
     elif arch == "MoonshotKimiaForCausalLM":
         self.tokenizer_mode = "kimi_audio"
     elif arch == "DeepseekV32ForCausalLM":
         self.tokenizer_mode = "deepseek_v32"
-    elif arch == "DeepseekV4ForCausalLM":
+    elif arch in ("DeepseekV4ForCausalLM", "DeepseekV4ForConditionalGeneration"):
         self.tokenizer_mode = "deepseek_v4"
+    ...
 ```
 
-位置：`code/vllm/vllm/config/model.py:621` 到 `code/vllm/vllm/config/model.py:637`
+方法：`ModelConfig.__post_init__`
 
 这说明 tokenizer config 并不完全由 `tokenizer` 路径决定，某些模型架构会强制使用特殊 tokenizer backend。
 
@@ -1136,6 +1150,7 @@ if self.tokenizer_mode == "auto":
 if self.runner_type == "pooling":
     if self.pooler_config is None:
         self.pooler_config = PoolerConfig()
+        pooler_config_sources = {}
 
     base_config = get_pooling_config(self.model, self.revision)
     if base_config is not None:
@@ -1148,7 +1163,7 @@ if self.runner_type == "pooling":
         self.pooler_config.seq_pooling_type = default_seq_pooling_type
 ```
 
-位置：`code/vllm/vllm/config/model.py:639` 到 `code/vllm/vllm/config/model.py:656`
+方法：`ModelConfig.__post_init__`
 
 `get_pooling_config()` 会读取 sentence-transformers 的 `modules.json` 和 pooling module 的 `config.json`：
 
@@ -1160,7 +1175,7 @@ modules.json
   → 转成 seq_pooling_type / tok_pooling_type / use_activation
 ```
 
-位置：`code/vllm/vllm/transformers_utils/config.py:781` 到 `code/vllm/vllm/transformers_utils/config.py:853`
+函数：`get_pooling_config`
 
 因此 pooling 模型的配置来源有三层：
 
@@ -1169,6 +1184,8 @@ modules.json
 sentence-transformers 配置文件；
 vLLM 模型类声明的默认 pooling 类型。
 ```
+
+当前实现还会在 `_pooler_config_sources` 中记录每个字段的来源，便于日志排查。
 
 ---
 
@@ -1187,7 +1204,7 @@ self.dtype: torch.dtype = _get_and_verify_dtype(
 )
 ```
 
-位置：`code/vllm/vllm/config/model.py:658` 到 `code/vllm/vllm/config/model.py:665`
+方法：`ModelConfig.__post_init__`；函数：`_get_and_verify_dtype`
 
 `_get_and_verify_dtype()` 的第一步是拿 config dtype：
 
@@ -1197,7 +1214,7 @@ config_dtype = ModelArchConfigConvertorBase.get_torch_dtype(
 )
 ```
 
-位置：`code/vllm/vllm/config/model.py:2089` 到 `code/vllm/vllm/config/model.py:2099`
+方法：`ModelArchConfigConvertorBase.get_torch_dtype`
 
 `get_torch_dtype()` 的来源顺序：
 
@@ -1210,8 +1227,6 @@ config_dtype = ModelArchConfigConvertorBase.get_torch_dtype(
 6. 默认 torch.float32。
 ```
 
-位置：`code/vllm/vllm/transformers_utils/model_arch_config_convertor.py:169` 到 `code/vllm/vllm/transformers_utils/model_arch_config_convertor.py:216`
-
 如果用户传 `dtype="auto"`，会调用 `_resolve_auto_dtype()`：
 
 ```python
@@ -1223,7 +1238,7 @@ if dtype == "auto":
     )
 ```
 
-位置：`code/vllm/vllm/config/model.py:2102` 到 `code/vllm/vllm/config/model.py:2110`
+函数：`_resolve_auto_dtype`
 
 自动 dtype 的规则：
 
@@ -1236,7 +1251,7 @@ pooling 模型优先 float16；
 如果 config_dtype 当前设备不支持，则 fallback 到 preferred dtype 并 warning。
 ```
 
-位置：`code/vllm/vllm/config/model.py:1974` 到 `code/vllm/vllm/config/model.py:2015`
+在 POWERPC CPU 上，float16 / float32 还会被改成 bfloat16。
 
 支持的字符串 dtype：
 
@@ -1246,7 +1261,7 @@ float / float32 → torch.float32
 bfloat16 → torch.bfloat16
 ```
 
-位置：`code/vllm/vllm/config/model.py:1934` 到 `code/vllm/vllm/config/model.py:1944`
+常量：`_STR_DTYPE_TO_TORCH_DTYPE`；函数：`str_dtype_to_torch_dtype`
 
 模型类型还可能禁止 float16：
 
@@ -1254,11 +1269,11 @@ bfloat16 → torch.bfloat16
 gemma2
 gemma3
 gemma3_text
-plamo2
 glm4
+shieldgemma2
 ```
 
-位置：`code/vllm/vllm/config/model.py:1947` 到 `code/vllm/vllm/config/model.py:1971`
+常量：`_FLOAT16_NOT_SUPPORTED_MODELS`
 
 最后如果用户 dtype 和 config dtype 不同，会按情况记录：
 
@@ -1268,7 +1283,7 @@ float32 downcast 到 fp16/bf16：允许，info；
 fp16 和 bf16 之间转换：允许，但 warning。
 ```
 
-位置：`code/vllm/vllm/config/model.py:2050` 到 `code/vllm/vllm/config/model.py:2063`
+另外 `head_dtype` property 会通过 `_get_head_dtype()` 单独决定输出头 dtype。
 
 ---
 
@@ -1281,7 +1296,7 @@ self.original_max_model_len = self.max_model_len
 self.max_model_len = self.get_and_verify_max_len(self.max_model_len)
 ```
 
-位置：`code/vllm/vllm/config/model.py:675` 到 `code/vllm/vllm/config/model.py:676`
+方法：`ModelConfig.__post_init__`、`ModelConfig.get_and_verify_max_len`
 
 `get_and_verify_max_len()` 会在特定 pooling 模型下读取 tokenizer config：
 
@@ -1296,8 +1311,6 @@ if (
         revision=self.tokenizer_revision,
     )
 ```
-
-位置：`code/vllm/vllm/config/model.py:1754` 到 `code/vllm/vllm/config/model.py:1766`
 
 随后调用 `_get_and_verify_max_len()`：
 
@@ -1314,7 +1327,7 @@ max_model_len = _get_and_verify_max_len(
 )
 ```
 
-位置：`code/vllm/vllm/config/model.py:1767` 到 `code/vllm/vllm/config/model.py:1776`
+函数：`_get_and_verify_max_len`
 
 `_get_and_verify_max_len()` 的基础长度来自 `model_arch_config.derived_max_model_len_and_key`：
 
@@ -1323,8 +1336,6 @@ max_model_len = _get_and_verify_max_len(
     model_arch_config.derived_max_model_len_and_key
 )
 ```
-
-位置：`code/vllm/vllm/config/model.py:2145` 到 `code/vllm/vllm/config/model.py:2148`
 
 这个字段由 `ModelArchConfigConvertorBase.derive_max_model_len_and_key()` 生成。
 
@@ -1342,7 +1353,7 @@ max_seq_length
 seq_len
 ```
 
-位置：`code/vllm/vllm/transformers_utils/model_arch_config_convertor.py:321` 到 `code/vllm/vllm/transformers_utils/model_arch_config_convertor.py:354`
+方法：`ModelArchConfigConvertorBase.derive_max_model_len_and_key`
 
 ---
 
@@ -1364,8 +1375,6 @@ if (
     derived_max_model_len = sliding_window
 ```
 
-位置：`code/vllm/vllm/config/model.py:2150` 到 `code/vllm/vllm/config/model.py:2159`
-
 另外，有些 checkpoint 用 `sliding_window=0` 表示禁用，vLLM 会转成 `None`：
 
 ```python
@@ -1374,7 +1383,7 @@ if self.get_sliding_window() == 0:
     self.hf_text_config.sliding_window = None
 ```
 
-位置：`code/vllm/vllm/config/model.py:667` 到 `code/vllm/vllm/config/model.py:673`
+方法：`ModelConfig.__post_init__`
 
 ### 24.2 tokenizer_config
 
@@ -1387,8 +1396,6 @@ tokenizer_model_max_length = tokenizer_config.get(
 derived_max_model_len = min(derived_max_model_len, tokenizer_model_max_length)
 ```
 
-位置：`code/vllm/vllm/config/model.py:2165` 到 `code/vllm/vllm/config/model.py:2170`
-
 ### 24.3 没有任何长度字段
 
 如果模型 config 没有可用于判断长度的字段：
@@ -1399,25 +1406,32 @@ spec draft model 有 target max len：用 target；
 否则默认 2048，并 warning。
 ```
 
-位置：`code/vllm/vllm/config/model.py:2172` 到 `code/vllm/vllm/config/model.py:2191`
-
 ### 24.4 RoPE scaling
 
 如果有 `rope_parameters`，会根据 scaling factor 放大 derived max len：
 
 ```python
-if rope_parameters is not None and "gemma3" not in hf_config.model_type:
+rope_parameters = list(iter_rope_parameters(hf_config))
+
+if rope_parameters and "gemma3" not in hf_config.model_type:
     scaling_factor = 1.0
-    for rp in rope_parameters.values():
+    for rp in rope_parameters:
         rope_type = rp["rope_type"]
-        if rope_type not in ("su", "longrope", "llama3"):
+        if rope_type not in (
+            "su",
+            "longrope",
+            "llama3",
+            "yarn",
+            "deepseek_yarn",
+            "deepseek_llama_scaling",
+        ):
             scaling_factor = rp.get("factor", scaling_factor)
-            if rope_type == "yarn":
-                derived_max_model_len = rp["original_max_position_embeddings"]
+    if scaling_factor is None:
+        scaling_factor = 1.0
     derived_max_model_len *= scaling_factor
 ```
 
-位置：`code/vllm/vllm/config/model.py:2193` 到 `code/vllm/vllm/config/model.py:2225`
+注意 YaRN 系列不会再次乘以 factor，因为它们的 `max_position_embeddings` 已经按 YaRN 规则放大过。
 
 ### 24.5 sentence-transformers encoder config
 
@@ -1428,17 +1442,13 @@ if encoder_config and "max_seq_length" in encoder_config:
     derived_max_model_len = encoder_config["max_seq_length"]
 ```
 
-位置：`code/vllm/vllm/config/model.py:2227` 到 `code/vllm/vllm/config/model.py:2228`
-
 ### 24.6 用户不传 max_model_len
 
-如果用户没传，或传 `-1`：
+`max_model_len == -1` 会先被转成 `None`。如果用户没传：
 
 ```python
-if max_model_len is None or max_model_len == -1:
-    if rope_parameters is not None and any(
-        rp["rope_type"] == "longrope" for rp in rope_parameters.values()
-    ):
+if max_model_len is None:
+    if any(rp["rope_type"] == "longrope" for rp in rope_parameters):
         max_model_len = int(getattr(
             hf_config, "original_max_position_embeddings", derived_max_model_len
         ))
@@ -1446,8 +1456,6 @@ if max_model_len is None or max_model_len == -1:
         max_model_len = int(derived_max_model_len)
     max_model_len = current_platform.check_max_model_len(max_model_len)
 ```
-
-位置：`code/vllm/vllm/config/model.py:2230` 到 `code/vllm/vllm/config/model.py:2246`
 
 ### 24.7 用户传的 max_model_len 太大
 
@@ -1463,15 +1471,7 @@ elif max_model_len > derived_max_model_len:
             raise ValueError(...)
 ```
 
-位置：`code/vllm/vllm/config/model.py:2248` 到 `code/vllm/vllm/config/model.py:2277`
-
-最终返回 int：
-
-```python
-return int(max_model_len)
-```
-
-位置：`code/vllm/vllm/config/model.py:2277`
+最终返回 int。
 
 ---
 
@@ -1485,7 +1485,7 @@ return int(max_model_len)
 def try_get_generation_config(self) -> dict[str, Any]:
 ```
 
-位置：`code/vllm/vllm/config/model.py:1451`
+方法：`ModelConfig.try_get_generation_config`
 
 规则：
 
@@ -1494,7 +1494,8 @@ if self.generation_config in {"auto", "vllm"}:
     config = try_get_generation_config(
         self.hf_config_path or self.model,
         trust_remote_code=self.trust_remote_code,
-        revision=self.revision,
+        revision=self._hf_config_revision or self.revision,
+        code_revision=self.code_revision,
         config_format=self.config_format,
         hf_token=self.hf_token,
     )
@@ -1502,12 +1503,11 @@ else:
     config = try_get_generation_config(
         self.generation_config,
         trust_remote_code=self.trust_remote_code,
+        code_revision=self.code_revision,
         config_format=self.config_format,
         hf_token=self.hf_token,
     )
 ```
-
-位置：`code/vllm/vllm/config/model.py:1463` 到 `code/vllm/vllm/config/model.py:1477`
 
 底层 `try_get_generation_config()` 先尝试读取 `generation_config.json`：
 
@@ -1526,15 +1526,15 @@ config = get_config(...)
 return GenerationConfig.from_model_config(config)
 ```
 
-位置：`code/vllm/vllm/transformers_utils/config.py:1037` 到 `code/vllm/vllm/transformers_utils/config.py:1061`
+函数：`try_get_generation_config`
 
 `ModelConfig.try_get_generation_config()` 最后返回：
 
 ```python
+if config is None:
+    return {}
 return config.to_diff_dict()
 ```
-
-位置：`code/vllm/vllm/config/model.py:1479` 到 `code/vllm/vllm/config/model.py:1482`
 
 也就是只返回非默认字段。
 
@@ -1548,7 +1548,7 @@ return config.to_diff_dict()
 def get_diff_sampling_param(self) -> dict[str, Any]:
 ```
 
-位置：`code/vllm/vllm/config/model.py:1484`
+方法：`ModelConfig.get_diff_sampling_param`
 
 它的规则是：
 
@@ -1558,20 +1558,19 @@ config = {} if src == "vllm" else self.try_get_generation_config()
 config.update(self.override_generation_config)
 ```
 
-位置：`code/vllm/vllm/config/model.py:1499` 到 `code/vllm/vllm/config/model.py:1504`
-
 只抽取这些字段作为 sampling 参数：
 
 ```text
 repetition_penalty
+presence_penalty
+frequency_penalty
 temperature
 top_k
 top_p
 min_p
 max_new_tokens
+skip_special_tokens
 ```
-
-位置：`code/vllm/vllm/config/model.py:1506` 到 `code/vllm/vllm/config/model.py:1513`
 
 其中 HF 的 `max_new_tokens` 会映射成 vLLM 的 `max_tokens`：
 
@@ -1582,15 +1581,11 @@ if "max_new_tokens" in diff_sampling_param:
     )
 ```
 
-位置：`code/vllm/vllm/config/model.py:1520` 到 `code/vllm/vllm/config/model.py:1523`
-
 如果这些参数来自模型自己的 generation config，而不是 `generation_config="vllm"`，vLLM 会 warning：
 
 ```text
 Default vLLM sampling parameters have been overridden by the model's generation_config.json ...
 ```
-
-位置：`code/vllm/vllm/config/model.py:1527` 到 `code/vllm/vllm/config/model.py:1537`
 
 这些默认 sampling 参数会被多个 serving 入口使用，例如：
 
@@ -1598,12 +1593,13 @@ Default vLLM sampling parameters have been overridden by the model's generation_
 self.default_sampling_params = self.model_config.get_diff_sampling_param()
 ```
 
-位置示例：
+使用位置示例：
 
-- `code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:168`
-- `code/vllm/vllm/entrypoints/openai/completion/serving.py:78`
-- `code/vllm/vllm/entrypoints/llm.py:415` 到 `code/vllm/vllm/entrypoints/llm.py:417`
-- `code/vllm/vllm/v1/engine/input_processor.py:54`
+- `vllm/entrypoints/openai/chat_completion/serving.py`
+- `vllm/entrypoints/openai/completion/serving.py`
+- `vllm/entrypoints/openai/responses/serving.py`
+- `vllm/entrypoints/llm.py`
+- `vllm/entrypoints/speech_to_text/base/serving.py`
 
 所以：
 
@@ -1639,7 +1635,7 @@ def try_get_tokenizer_config(
         return None
 ```
 
-位置：`code/vllm/vllm/transformers_utils/config.py:1081` 到 `code/vllm/vllm/transformers_utils/config.py:1093`
+函数：`try_get_tokenizer_config`
 
 注意：
 
@@ -1660,7 +1656,7 @@ if self._model_info.supports_multimodal:
     self.multimodal_config = MultiModalConfig(**mm_config_kwargs)
 ```
 
-位置：`code/vllm/vllm/config/model.py:682` 到 `code/vllm/vllm/config/model.py:721`
+方法：`ModelConfig.__post_init__`
 
 多模态参数来源于用户输入，例如：
 
@@ -1679,9 +1675,10 @@ interleave_mm_strings
 skip_mm_profiling
 video_pruning_rate
 mm_tensor_ipc
+mm_device_do_normalize
 ```
 
-它还会读取 image processor config：
+只有多模态模型才会读取 image processor config：
 
 ```python
 self.hf_image_processor_config = get_hf_image_processor_config(
@@ -1689,7 +1686,7 @@ self.hf_image_processor_config = get_hf_image_processor_config(
 )
 ```
 
-位置：`code/vllm/vllm/config/model.py:574` 到 `code/vllm/vllm/config/model.py:576`
+函数：`get_hf_image_processor_config`
 
 对于 encoder-decoder 模型，`ModelConfig` 会禁用 mm processor cache：
 
@@ -1699,8 +1696,6 @@ if self.is_encoder_decoder:
     logger.info("Encoder-decoder model detected, disabling mm processor cache.")
 ```
 
-位置：`code/vllm/vllm/config/model.py:678` 到 `code/vllm/vllm/config/model.py:680`
-
 判断 encoder-decoder 的 property：
 
 ```python
@@ -1709,15 +1704,11 @@ def is_encoder_decoder(self) -> bool:
     return is_encoder_decoder(self.hf_config)
 ```
 
-位置：`code/vllm/vllm/config/model.py:1521` 到 `code/vllm/vllm/config/model.py:1524`
+属性：`ModelConfig.is_encoder_decoder`；函数：`is_encoder_decoder`
 
-底层会检查根 config 和 text config 的 `is_encoder_decoder`：
+底层会检查根 config 和 text config 的 `is_encoder_decoder`。
 
-```python
-return _is_encoder_decoder(config) or _is_encoder_decoder(config.get_text_config())
-```
-
-位置：`code/vllm/vllm/transformers_utils/config.py:559` 到 `code/vllm/vllm/transformers_utils/config.py:565`
+创建 `MultiModalConfig` 后，`ModelConfig` 还会校验视频剪枝方法是否在 `_model_info.supported_video_pruning_methods` 中，并在多模态 pooling 模型上禁止 `renderer_num_workers > 1` 与 mm processor cache 同时开启。
 
 ---
 
@@ -1729,12 +1720,12 @@ return _is_encoder_decoder(config) or _is_encoder_decoder(config.get_text_config
 self._verify_quantization()
 ```
 
-位置：`code/vllm/vllm/config/model.py:743` 到 `code/vllm/vllm/config/model.py:744`
+方法：`ModelConfig._verify_quantization`
 
 `_verify_quantization()` 的输入主要是：
 
 ```text
-用户传入的 self.quantization；
+用户传入的 self.quantization / self.quantization_config；
 model_arch_config.quantization_config；
 当前平台支持的 quantization 方法；
 各 quantization backend 的 override_quantization_method()。
@@ -1747,8 +1738,7 @@ quant_cfg = self.model_arch_config.quantization_config
 
 if quant_cfg is not None:
     quant_method = quant_cfg["quant_method"]
-    ...
-    for name in quantization_methods:
+    for name in overrides:
         method = me_quant.get_quantization_config(name)
         quantization_override = method.override_quantization_method(
             quant_cfg, self.quantization, hf_config=self.hf_config
@@ -1759,7 +1749,7 @@ if quant_cfg is not None:
             break
 ```
 
-位置：`code/vllm/vllm/config/model.py:1016` 到 `code/vllm/vllm/config/model.py:1083`
+其中 `overrides` 是一份按优先级排列的量化方法列表（例如 `inkling2`、`auto_gptq`、`gptq`、`gptq_marlin`、`auto_awq`、`awq`、`awq_marlin`、`modelopt` 系列、`mxfp8`、`mxfp4` 等），避免重后端在 override 探测时被不必要地导入。
 
 如果用户没传 quantization，则使用 config 中解析出的量化方法：
 
@@ -1770,8 +1760,6 @@ elif self.quantization != quant_method:
     raise ValueError(...)
 ```
 
-位置：`code/vllm/vllm/config/model.py:1085` 到 `code/vllm/vllm/config/model.py:1095`
-
 然后检查平台支持：
 
 ```python
@@ -1779,8 +1767,6 @@ if self.quantization not in supported_quantization:
     raise ValueError(...)
 current_platform.verify_quantization(self.quantization)
 ```
-
-位置：`code/vllm/vllm/config/model.py:1097` 到 `code/vllm/vllm/config/model.py:1103`
 
 因此：
 
@@ -1797,10 +1783,11 @@ ModelConfig._verify_quantization() 负责最终决定 self.quantization 并校�
 `ModelConfig` 初始化末尾调用：
 
 ```python
+self.config_updated = False
 self._try_verify_and_update_model_config()
 ```
 
-位置：`code/vllm/vllm/config/model.py:741` 到 `code/vllm/vllm/config/model.py:743`
+方法：`ModelConfig._try_verify_and_update_model_config`
 
 逻辑：
 
@@ -1813,7 +1800,7 @@ if cls is not None:
     cls.verify_and_update_model_config(self)
 ```
 
-位置：`code/vllm/vllm/config/model.py:1166` 到 `code/vllm/vllm/config/model.py:1181`
+常量：`MODELS_CONFIG_MAP`
 
 这一步给具体模型一个机会修正 `ModelConfig`。
 
@@ -1829,7 +1816,7 @@ if cls is not None:
 对应实现集中在：
 
 ```text
-code/vllm/vllm/model_executor/models/config.py
+vllm/model_executor/models/config.py
 ```
 
 所以 `ModelConfig` 的最终形态不只来自 HF config，也可能被 vLLM 模型实现自己的 hook 修正。
@@ -1849,16 +1836,18 @@ def verify_with_parallel_config(
 ) -> None:
 ```
 
-位置：`code/vllm/vllm/config/model.py:1206`
+方法：`ModelConfig.verify_with_parallel_config`
 
 核心校验包括：
 
 ```text
+--enable-hc-sp 需要 CUDA/ROCm、模型支持 HC SP，且 PP=1；
 attention heads 必须能被 tensor_parallel_size 整除；
 expert parallel 要求模型是 MoE；
-pipeline parallel 要求模型支持 SupportsPP；
+会调用 verify_eplb_config()；
+pipeline parallel 要求模型支持 PP；
 decode context parallel 对 KV heads / q per kv 有额外整除约束；
-多模态 torch_shm IPC 不支持跨 DP world size。
+多模态 torch_shm IPC 不支持跨 DP / TP / PP world size。
 ```
 
 例如 attention heads 校验：
@@ -1870,8 +1859,6 @@ if total_num_attention_heads % tensor_parallel_size != 0:
     raise ValueError(...)
 ```
 
-位置：`code/vllm/vllm/config/model.py:1210` 到 `code/vllm/vllm/config/model.py:1217`
-
 PP 支持校验：
 
 ```python
@@ -1880,8 +1867,6 @@ if pipeline_parallel_size > 1 and not self.registry.is_pp_supported_model(
 ):
     raise NotImplementedError(...)
 ```
-
-位置：`code/vllm/vllm/config/model.py:1222` 到 `code/vllm/vllm/config/model.py:1229`
 
 这说明：
 
@@ -1901,13 +1886,13 @@ VllmConfig 聚合后，还要用 ParallelConfig 检查这些能力是否满足�
 `GPUModelRunner.load_model()` 中：
 
 ```python
-model_loader = get_model_loader(self.load_config)
-self.model = model_loader.load_model(
-    vllm_config=self.vllm_config, model_config=self.model_config
+model_loader = get_model_loader(self.vllm_config.load_config)
+self.model = model or model_loader.load_model(
+    vllm_config=self.vllm_config, model_config=self.vllm_config.model_config
 )
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5163` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:5166`
+方法：`vllm/v1/worker/gpu/model_runner.py` 的 `GPUModelRunner.load_model`
 
 ### 32.2 ModelRunner
 
@@ -1917,15 +1902,13 @@ self.model = model_loader.load_model(
 self.model_config = vllm_config.model_config
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:426` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:430`
-
 然后使用：
 
 ```text
 max_model_len：InputBatch 和 buffer 大小；
 get_num_attention_heads()：attention metadata；
 get_inputs_embeds_size()：inputs_embeds buffer；
-uses_alibi / uses_mrope / uses_xdrope_dim：position 和 attention 处理；
+uses_alibi / uses_mrope / mrope_num_dims：position 和 attention 处理；
 runner_type：generation vs pooling 分支；
 multimodal_config：多模态输入处理。
 ```
@@ -1961,19 +1944,19 @@ self.model_config.get_diff_sampling_param()
 
 ---
 
-## 33. 一个完整例子：普通 LlamaForCausalLM
+## 33. 一个完整例子：普通 Qwen3ForCausalLM
 
 假设用户启动：
 
 ```text
-vllm serve meta-llama/...
+vllm serve Qwen/Qwen3-0.6B
 ```
 
 主链路大致是：
 
 ```text
 1. EngineArgs.create_model_config()
-   → ModelConfig(model="meta-llama/...", runner="auto", dtype="auto", ...)
+   → ModelConfig(model="Qwen/Qwen3-0.6B", runner="auto", dtype="auto", ...)
 
 2. ModelConfig.__post_init__()
    → tokenizer 默认等于 model
@@ -1989,8 +1972,8 @@ vllm serve meta-llama/...
    → 纯文本模型下 hf_text_config == hf_config
 
 5. get_model_arch_config()
-   → architectures = ["LlamaForCausalLM"]
-   → model_type = "llama"
+   → architectures = ["Qwen3ForCausalLM"]
+   → model_type = "qwen3"
    → hidden_size / num_hidden_layers / heads / kv heads / vocab_size
    → derived_max_model_len_and_key
 
@@ -1999,7 +1982,7 @@ vllm serve meta-llama/...
    → is_pooling_model=False
    → runner_type="generate"
    → convert_type="none"
-   → architecture="LlamaForCausalLM"
+   → architecture="Qwen3ForCausalLM"
 
 7. dtype
    → 从 config.dtype 或 safetensors metadata 推导
@@ -2009,7 +1992,7 @@ vllm serve meta-llama/...
    → 从 max_position_embeddings / model_max_length / RoPE scaling 推导
    → 用户没传时使用推导值
 
-9. quantization / CUDA graph / model hook 校验
+9. quantization / CUDA graph / model hook / masked token ids 校验
 
 10. 后续 Worker / ModelRunner / ModelLoader 使用这个 ModelConfig 加载和执行模型
 ```
@@ -2023,6 +2006,8 @@ vllm serve meta-llama/...
 它用什么 dtype；
 它有没有 RoPE/sliding window/MLA/MoE/多模态等特殊能力。
 ```
+
+补充：如果 architecture 是 `LlamaForCausalLM`，registry 当前会把它映射到 `_TRANSFORMERS_SUPPORTED_MODELS` 的 `TransformersForCausalLM` wrapper，而不是 vLLM 自己的 Llama 实现；但 `ModelConfig` 层的 config 读取、能力判断、dtype 和 max_model_len 推导流程与上面一致。
 
 ---
 
@@ -2101,7 +2086,9 @@ hf_config_path：如果指定，则 config 从这个路径 / repo 读取；
 
 `ModelConfig` 调用 `get_config(self.hf_config_path or self.model, ...)`。
 
-位置：`code/vllm/vllm/config/model.py:555` 到 `code/vllm/vllm/config/model.py:556`
+如果 `hf_config_path` 指向另一个 repo，`__post_init__` 会单独解析 revision 并存入 `_hf_config_revision`，避免用 `model` 的 revision 去 pin 另一个 repo。
+
+方法：`ModelConfig.__post_init__`
 
 ### 36.2 hf_config 和 model_arch_config 有什么区别？
 
@@ -2121,13 +2108,13 @@ architecture：ModelRegistry 最终解析出的实际使用 architecture。
 
 `architecture` property 返回 `self._architecture`。
 
-位置：`code/vllm/vllm/config/model.py:860` 到 `code/vllm/vllm/config/model.py:863`
+属性：`ModelConfig.architecture`
 
 ### 36.4 model_type 和 architecture 有什么区别？
 
 ```text
-model_type：配置类型，例如 llama、qwen2、mpt；
-architecture：模型类名，例如 LlamaForCausalLM、Qwen2ForCausalLM。
+model_type：配置类型，例如 llama、qwen3、mpt；
+architecture：模型类名，例如 LlamaForCausalLM、Qwen3ForCausalLM。
 ```
 
 `model_type` 更多影响 config class 和字段解释；`architecture` 更多影响模型实现类和能力判断。
@@ -2149,8 +2136,6 @@ generation_config 主要影响默认 sampling 参数，例如 temperature、top_
 只有 runner_type="pooling" 且 position_embedding_type="absolute" 的路径下，ModelConfig 才会读取 tokenizer_config 来参与 max_model_len 推导。
 ```
 
-位置：`code/vllm/vllm/config/model.py:1754` 到 `code/vllm/vllm/config/model.py:1766`
-
 ### 36.7 trust_remote_code 影响什么？
 
 ```text
@@ -2159,11 +2144,11 @@ generation_config 主要影响默认 sampling 参数，例如 temperature、top_
 如果开启，还会尝试注册 custom config 的 by-value 序列化，避免 worker 进程无法 import 自定义 config class。
 ```
 
-相关位置：
+相关函数：
 
-- `code/vllm/vllm/transformers_utils/config.py:275` 到 `code/vllm/vllm/transformers_utils/config.py:283`
-- `code/vllm/vllm/transformers_utils/config.py:775` 到 `code/vllm/vllm/transformers_utils/config.py:777`
-- `code/vllm/vllm/transformers_utils/config.py:930` 到 `code/vllm/vllm/transformers_utils/config.py:1003`
+- `HFConfigParser.parse`
+- `maybe_register_config_serialize_by_value`
+- `try_get_generation_config`
 
 ---
 
@@ -2185,7 +2170,7 @@ get_config() 会选择 config parser、注册 vLLM 自带 config class、补齐 
 拿到 hf_config 后，ModelConfig 通过 get_hf_text_config() 提取语言模型子配置，再通过 ModelArchConfigConvertorBase 或特殊 convertor 生成 ModelArchitectureConfig，把 hidden size、层数、attention heads、KV heads、vocab size、quantization_config 和 derived max length 等字段归一化。
 
 随后 ModelConfig 使用 ModelRegistry 根据 architectures inspect 实际模型类，判断 generation / pooling / multimodal / PP / hybrid 等能力，并推导 runner_type、convert_type 和最终 architecture。
-最后它根据 HF config、权重 metadata、用户 dtype 和当前平台推导 dtype，根据 HF 长度字段、tokenizer config、RoPE scaling、sliding window 和用户 max_model_len 推导 max_model_len，并完成 pooler、多模态、量化、CUDA graph 和模型特定 hook 校验。
+最后它根据 HF config、权重 metadata、用户 dtype 和当前平台推导 dtype，根据 HF 长度字段、tokenizer config、RoPE scaling、sliding window 和用户 max_model_len 推导 max_model_len，并完成 pooler、多模态、量化、CUDA graph、masked token ids 和模型特定 hook 校验。
 ```
 
 职责关系可以概括为：
@@ -2215,7 +2200,11 @@ EngineArgs.create_model_config()
       │
       ├─ split hf_overrides
       │    ├─ hf_overrides_kw
-      │    └─ dict_overrides
+      │    ├─ dict_overrides
+      │    └─ hf_overrides_fn
+      │
+      ├─ resolve_revision(model / hf_config_path / tokenizer)
+      ├─ check sleep mode / cumem allocator
       │
       ├─ get_config(hf_config_path or model)
       │    ├─ detect config_format
@@ -2253,6 +2242,7 @@ EngineArgs.create_model_config()
       ├─ model_info, arch = registry.inspect_model_cls(...)
       ├─ self._model_info = model_info
       ├─ self._architecture = arch
+      ├─ self._transformers_backend = using_transformers_backend()
       │
       ├─ maybe adjust tokenizer_mode by arch
       ├─ maybe initialize pooler_config
@@ -2276,7 +2266,7 @@ EngineArgs.create_model_config()
       ├─ _try_verify_and_update_model_config()
       ├─ _verify_quantization()
       ├─ _verify_cuda_graph()
-      └─ _verify_bnb_config()
+      └─ _verify_masked_token_ids()
 ```
 
 ---
@@ -2291,7 +2281,7 @@ ModelConfig
   模型配置解析和归一化中心。
 
 hf_config
-  Transformers PretrainedConfig 根配置。
+  Transformers PreTrainedConfig 根配置。
 
 hf_text_config
   语言模型子配置；纯文本模型下通常等于 hf_config。

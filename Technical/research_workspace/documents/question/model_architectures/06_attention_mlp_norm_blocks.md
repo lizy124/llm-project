@@ -2,14 +2,15 @@
 
 源码位置：
 
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\layers\attention\attention.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\layers\linear.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\layers\layernorm.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\layers\activation.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\layers\rotary_embedding\__init__.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\models\llama.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\models\gemma2.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\models\deepseek_v2.py`
+- `vllm/model_executor/layers/attention/attention.py`
+- `vllm/model_executor/layers/linear.py`
+- `vllm/model_executor/layers/layernorm.py`
+- `vllm/model_executor/layers/activation.py`
+- `vllm/model_executor/layers/rotary_embedding/__init__.py`
+- `vllm/model_executor/layers/vocab_parallel_embedding.py`
+- `vllm/model_executor/models/llama.py`
+- `vllm/model_executor/models/gemma2.py`
+- `vllm/model_executor/models/deepseek_v2.py`
 
 本问题关注：vLLM 里不同模型文件为什么看起来都在重复写 `Attention / MLP / DecoderLayer`，但底层并没有重复实现矩阵并行、量化、KV cache、RoPE、RMSNorm、激活函数等算子；这些基础 blocks 分别封装在哪些 layer 组件里；标准 decoder block 的执行顺序是什么；Llama / Gemma / DeepSeek 这类模型如何在同一套底座上组合出不同架构。
 
@@ -27,7 +28,7 @@ MLP block：
   MergedColumnParallelLinear / activation / RowParallelLinear
 
 Norm block：
-  RMSNorm / GemmaRMSNorm / LayerNorm，以及 fused add + norm
+  RMSNorm / GemmaRMSNorm / LayerNorm / RMSNormGated，以及 fused add + norm
 
 Position block：
   get_rope() 根据 rope_parameters 选择 RoPE / YaRN / M-RoPE / XD-RoPE 等实现
@@ -61,9 +62,9 @@ residual / norm 的排列方式。
 
 ## 2. 先看标准 Llama block 如何拼出来
 
-Llama 是最典型的“标准 decoder-only block”例子。
+Llama 是最典型的“标准 decoder-only block”例子（`Mistral` 直接继承并替换了 attention / decoder layer 子类）。
 
-位置：`vllm/model_executor/models/llama.py:79`
+对应：`vllm/model_executor/models/llama.py`
 
 ### 2.1 LlamaMLP
 
@@ -75,24 +76,27 @@ self.down_proj = RowParallelLinear(...)
 self.act_fn = SiluAndMul()
 ```
 
-位置：`llama.py:92` 到 `llama.py:113`
+对应：`LlamaMLP.__init__()`
 
 forward 很短：
 
 ```python
-x, _ = self.gate_up_proj(x)
-x = self.act_fn(x)
-x, _ = self.down_proj(x)
+def forward(self, x):
+    x, _ = self.gate_up_proj(x)
+    x = maybe_fused_act_quant(self.act_fn, x, self.down_proj)
+    x, _ = self.down_proj(x)
+    return x
 ```
 
-位置：`llama.py:115` 到 `llama.py:119`
+对应：`LlamaMLP.forward()`
 
 这说明：
 
 ```text
 gate_proj + up_proj 被融合成一个 column-parallel 投影；
 SwiGLU 的 silu(gate) * up 由 SiluAndMul 处理；
-down_proj 使用 row-parallel，并在需要时做 TP all-reduce。
+down_proj 使用 row-parallel，并在需要时做 TP all-reduce；
+maybe_fused_act_quant 允许把激活与下游量化融合。
 ```
 
 ### 2.2 LlamaAttention
@@ -103,10 +107,10 @@ Llama attention 也是“组合式”：
 self.qkv_proj = QKVParallelLinear(...)
 self.o_proj = RowParallelLinear(...)
 self.rotary_emb = get_rope(...)
-self.attn = Attention(...)
+self.attn = Attention(...)   # attn_type == ENCODER_ONLY 时用 EncoderOnlyAttention
 ```
 
-位置：`llama.py:162` 到 `llama.py:219`
+对应：`LlamaAttention.__init__()` / `_init_rotary_emb()`
 
 forward 链路是：
 
@@ -118,7 +122,7 @@ attn_output = self.attn(q, k, v)
 output, _ = self.o_proj(attn_output)
 ```
 
-位置：`llama.py:221` 到 `llama.py:231`
+对应：`LlamaAttention.forward()`
 
 也就是说：
 
@@ -132,13 +136,13 @@ output, _ = self.o_proj(attn_output)
 标准 decoder layer 的组合：
 
 ```python
-self.self_attn = LlamaAttention(...)
+self.self_attn = attn_layer_type(...)
 self.mlp = LlamaMLP(...)
 self.input_layernorm = RMSNorm(...)
 self.post_attention_layernorm = RMSNorm(...)
 ```
 
-位置：`llama.py:282` 到 `llama.py:308`
+对应：`LlamaDecoderLayer.__init__()`
 
 forward 中 residual 和 norm 的组织方式是：
 
@@ -155,7 +159,7 @@ attention 后：
   hidden_states = mlp(hidden_states)
 ```
 
-位置：`llama.py:310` 到 `llama.py:327`
+对应：`LlamaDecoderLayer.forward()`
 
 这里的重点是：
 
@@ -181,9 +185,9 @@ hidden_states
 
 ### 3.1 QKVParallelLinear：q/k/v 的融合投影和 TP 切分
 
-定义位置：`vllm/model_executor/layers/linear.py:942`
+对应：`QKVParallelLinear`，`vllm/model_executor/layers/linear.py`
 
-`QKVParallelLinear` 的作用是把 attention 的 Q、K、V 三个投影合并成一个 column-parallel linear。
+`QKVParallelLinear` 继承 `StackedColumnParallelLinear`，作用是把 attention 的 Q、K、V 三个投影合并成一个 column-parallel linear。
 
 它的关键输入包括：
 
@@ -193,10 +197,10 @@ head_size
 total_num_heads
 total_num_kv_heads
 v_head_size
+bias
 quant_config
+prefix
 ```
-
-位置：`linear.py:970` 到 `linear.py:985`
 
 它会根据 tensor parallel size 计算本 rank 的：
 
@@ -206,8 +210,6 @@ num_kv_heads：本 rank 的 key/value heads
 num_kv_head_replicas：当 KV heads 少于 TP size 时的复制倍数
 output_sizes：[q_proj_size, k_proj_size, v_proj_size]
 ```
-
-位置：`linear.py:993` 到 `linear.py:1008`
 
 这就是为什么 GQA / MQA 能复用同一个 linear：
 
@@ -219,7 +221,7 @@ KV heads 在数量不足时可以跨 rank 复制。
 
 ### 3.2 Attention：统一入口，后端可替换
 
-定义位置：`vllm/model_executor/layers/attention/attention.py:221`
+对应：`Attention`，`vllm/model_executor/layers/attention/attention.py`
 
 `Attention` 的注释直接说明它负责三件事：
 
@@ -229,17 +231,17 @@ KV heads 在数量不足时可以跨 rank 复制。
 3. 返回 attention output。
 ```
 
-位置：`attention.py:221` 到 `attention.py:231`
-
 初始化时会根据 head size、dtype、KV cache dtype、attention type 等选择 backend：
 
 ```python
-self.attn_backend = get_attn_backend(...)
+if attn_backend is None:
+    self.attn_backend = get_attn_backend(...)
+else:
+    self.attn_backend = attn_backend
+...
 impl_cls = self.attn_backend.get_impl_cls()
 self.impl = impl_cls(...)
 ```
-
-位置：`attention.py:348` 到 `attention.py:430`
 
 因此模型文件里写的是：
 
@@ -260,10 +262,15 @@ FlashAttention / FlashInfer / Triton attention / Flex attention / 其他平台 b
 `Attention.forward()` 的显式参数是 q/k/v 和输出形状 / dtype，不把 attention metadata 放进模型 forward 参数：
 
 ```python
-def forward(self, query, key, value, output_shape=None, output_dtype=None)
+def forward(
+    self,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    output_shape: torch.Size | None = None,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor
 ```
-
-位置：`attention.py:485` 到 `attention.py:495`
 
 但注释说明 attention metadata 来自 forward context：
 
@@ -272,20 +279,19 @@ attn_metadata 由 ModelRunner.execute_model() 外层的 set_forward_context 设�
 Attention 通过 get_forward_context().attn_metadata 读取。
 ```
 
-位置：`attention.py:496` 到 `attention.py:504`
-
 真正取 context 的辅助函数是 `get_attention_context()`：
 
 ```python
 forward_context = get_forward_context()
 attn_metadata_raw = forward_context.attn_metadata
+...
 attn_layer = forward_context.no_compile_layers[layer_name]
 kv_cache = attn_layer.kv_cache
 slot_mapping = forward_context.slot_mapping
 layer_slot_mapping = slot_mapping.get(layer_name)
 ```
 
-位置：`attention.py:726` 到 `attention.py:766`
+对应：`get_attention_context()`
 
 所以 attention block 的隐式依赖是：
 
@@ -311,11 +317,9 @@ unified_kv_cache_update(key, value, layer_name)
 unified_attention_with_output(query, key, value, output, layer_name)
 ```
 
-位置：`attention.py:540` 到 `attention.py:579`
+对应：`Attention.forward()` / `unified_kv_cache_update()` / `unified_attention_with_output()`
 
 `unified_kv_cache_update()` 内部会拿到当前 layer 的 slot mapping，然后调用 backend 的 `do_kv_cache_update()`。
-
-位置：`attention.py:769` 到 `attention.py:792`
 
 `unified_attention_with_output()` 则调用：
 
@@ -333,8 +337,6 @@ self.impl.forward(
 )
 ```
 
-位置：`attention.py:813` 到 `attention.py:840`
-
 这说明：
 
 ```text
@@ -350,9 +352,7 @@ attention output 最后通常走：
 output, _ = self.o_proj(attn_output)
 ```
 
-Llama 位置：`llama.py:229` 到 `llama.py:231`
-
-`o_proj` 是 `RowParallelLinear`，定义位置：`linear.py:1537`。
+`o_proj` 是 `RowParallelLinear`。
 
 它的语义是：
 
@@ -362,7 +362,7 @@ Llama 位置：`llama.py:229` 到 `llama.py:231`
 需要时通过 tensor_model_parallel_all_reduce 合并结果。
 ```
 
-核心 all-reduce 位置：`linear.py:1690` 到 `linear.py:1693`
+对应：`RowParallelLinear`，`vllm/model_executor/layers/linear.py`
 
 ---
 
@@ -379,9 +379,9 @@ x
 
 ### 4.1 MergedColumnParallelLinear：融合 gate_proj 和 up_proj
 
-定义位置：`vllm/model_executor/layers/linear.py:580`
+对应：`MergedColumnParallelLinear`，`vllm/model_executor/layers/linear.py`
 
-`MergedColumnParallelLinear` 的作用是把多个 column-parallel linear 沿输出维度拼起来。
+`MergedColumnParallelLinear` 继承 `StackedColumnParallelLinear`，作用是把多个 column-parallel linear 沿输出维度拼起来。
 
 Llama 用它表示：
 
@@ -389,7 +389,7 @@ Llama 用它表示：
 gate_proj + up_proj
 ```
 
-位置：`llama.py:92` 到 `llama.py:99`
+对应：`LlamaMLP.gate_up_proj`
 
 对应权重加载时，Llama 通过 `WeightsMapper` 把 HF checkpoint 的两个名字映射到一个 fused 参数：
 
@@ -398,7 +398,7 @@ gate_proj + up_proj
 ".up_proj": (".gate_up_proj", 1),
 ```
 
-位置：`llama.py:345` 到 `llama.py:354`
+对应：`LlamaModel.hf_to_vllm_mapper`
 
 因此文档里看到的：
 
@@ -416,9 +416,9 @@ Llama 使用：
 self.act_fn = SiluAndMul()
 ```
 
-位置：`llama.py:109` 到 `llama.py:113`
+对应：`LlamaMLP.__init__()`
 
-`SiluAndMul` 定义位置：`activation.py:116`。
+`SiluAndMul` 定义在 `vllm/model_executor/layers/activation.py`，是 `CustomOp`。
 
 它做的是：
 
@@ -428,7 +428,7 @@ x[..., d:] = up
 return silu(gate) * up
 ```
 
-位置：`activation.py:140` 到 `activation.py:149`
+对应：`SiluAndMul.forward_native()`
 
 Gemma2 则使用：
 
@@ -436,7 +436,7 @@ Gemma2 则使用：
 self.act_fn = GeluAndMul(approximate="tanh")
 ```
 
-位置：`gemma2.py:81` 到 `gemma2.py:92`
+对应：`Gemma2MLP.__init__()`
 
 这说明 MLP 的底层组织可以复用，只替换 activation 就能适配不同模型。
 
@@ -448,11 +448,16 @@ MLP 的 down projection 通常是：
 self.down_proj = RowParallelLinear(...)
 ```
 
-Llama 位置：`llama.py:100` 到 `llama.py:108`
+它会根据 `reduce_results` 决定是否 all-reduce：
 
-它会根据 `reduce_results` 决定是否 all-reduce。
+```python
+if self.reduce_results and self.tp_size > 1:
+    output = tensor_model_parallel_all_reduce(output_parallel)
+else:
+    output = output_parallel
+```
 
-位置：`linear.py:1535` 到 `linear.py:1538`，`linear.py:1690` 到 `linear.py:1693`
+对应：`RowParallelLinear.forward()`
 
 因此 dense MLP 在 TP 下可以记成：
 
@@ -474,28 +479,32 @@ SiluAndMul
 RowParallelLinear
 ```
 
-位置：`deepseek_v2.py:229` 到 `deepseek_v2.py:273`
+对应：`DeepseekV2MLP`，`vllm/model_executor/models/deepseek_v2.py`
 
 MoE block 则用：
 
 ```python
 self.gate = GateLinear(...)
 self.shared_experts = DeepseekV2MLP(...)  # 可选
-self.experts = FusedMoE(shared_experts=self.shared_experts, gate=self.gate, ...)
+self.experts = FusedMoEFactory(
+    shared_experts=self.shared_experts,
+    gate=self.gate,
+    ...
+)
 ```
 
-位置：`deepseek_v2.py:276` 到 `deepseek_v2.py:386`
+对应：`DeepseekV2MoE.__init__()`
 
 forward 里：
 
 ```text
 hidden_states
-  → gate 产生 router_logits
-  → FusedMoE(hidden_states, router_logits)
-  → 必要时 sequence_parallel all_gather
+  → 可选 sequence_parallel_chunk
+  → FusedMoEFactory 生成的 experts(hidden_states, router_logits=hidden_states)
+  → 可选 tensor_model_parallel_all_gather
 ```
 
-位置：`deepseek_v2.py:396` 到 `deepseek_v2.py:425`
+对应：`DeepseekV2MoE.forward()`
 
 所以 MoE 可以理解为：
 
@@ -512,7 +521,7 @@ vLLM 的 norm 组件在：`vllm/model_executor/layers/layernorm.py`。
 
 ### 5.1 RMSNorm
 
-定义位置：`layernorm.py:37`
+对应：`RMSNorm`，`vllm/model_executor/layers/layernorm.py`
 
 核心语义是：
 
@@ -520,26 +529,26 @@ vLLM 的 norm 组件在：`vllm/model_executor/layers/layernorm.py`。
 x -> weight * x / sqrt(mean(x^2) + eps)
 ```
 
-位置：`layernorm.py:38` 到 `layernorm.py:42`
-
 但它的 forward 支持：
 
 ```python
-def forward_native(self, x, residual=None)
+def forward_native(
+    self,
+    x: torch.Tensor,
+    residual: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
 ```
-
-位置：`layernorm.py:74` 到 `layernorm.py:94`
 
 如果没有 residual：
 
 ```text
-rms_norm(x)
+ir.ops.rms_norm(x, weight, eps, ...)
 ```
 
 如果有 residual：
 
 ```text
-fused_add_rms_norm(x, residual)
+ir.ops.fused_add_rms_norm.maybe_inplace(x, residual, weight, eps, ...)
 ```
 
 这就是 LlamaDecoderLayer 能写成：
@@ -548,7 +557,7 @@ fused_add_rms_norm(x, residual)
 hidden_states, residual = self.input_layernorm(hidden_states, residual)
 ```
 
-位置：`llama.py:320` 到 `llama.py:321`
+对应：`LlamaDecoderLayer.forward()`
 
 而不是显式写：
 
@@ -560,7 +569,7 @@ hidden_states = rms_norm(hidden_states)
 
 ### 5.2 GemmaRMSNorm
 
-Gemma 系列用 `GemmaRMSNorm`，定义位置：`layernorm.py:127`。
+Gemma 系列用 `GemmaRMSNorm`。
 
 它和普通 RMSNorm 的区别写在注释里：
 
@@ -569,7 +578,7 @@ Gemma 系列用 `GemmaRMSNorm`，定义位置：`layernorm.py:127`。
 2. dtype 转换顺序不同。
 ```
 
-位置：`layernorm.py:129` 到 `layernorm.py:135`
+对应：`GemmaRMSNorm`，`vllm/model_executor/layers/layernorm.py`
 
 Gemma2DecoderLayer 里使用了四个 norm：
 
@@ -580,7 +589,7 @@ pre_feedforward_layernorm
 post_feedforward_layernorm
 ```
 
-位置：`gemma2.py:213` 到 `gemma2.py:222`
+对应：`Gemma2DecoderLayer.__init__()`
 
 forward 顺序也和 Llama 不完全一样：
 
@@ -593,7 +602,7 @@ input norm
   → post_feedforward norm
 ```
 
-位置：`gemma2.py:224` 到 `gemma2.py:246`
+对应：`Gemma2DecoderLayer.forward()`
 
 这说明：
 
@@ -604,31 +613,38 @@ input norm
 
 ### 5.3 LayerNorm
 
-`LayerNorm` 定义位置：`layernorm.py:305`。
-
-它是更传统的：
+`LayerNorm` 是更传统的 mean-centered norm，内部使用 `F.layer_norm`，但会按输入与参数 dtype 中较宽者做规约，再转回输入 dtype：
 
 ```python
-F.layer_norm(x.float(), (self.dim,), self.weight, self.bias, self.eps).type_as(x)
+compute_dtype = self._compute_dtype(x)
+if compute_dtype != x.dtype:
+    return F.layer_norm(
+        x.to(compute_dtype),
+        self.normalized_shape,
+        self.weight,
+        self.bias,
+        self.eps,
+    ).type_as(x)
+return F.layer_norm(x, self.normalized_shape, self.weight, self.bias, self.eps)
 ```
 
-位置：`layernorm.py:317` 到 `layernorm.py:320`
+对应：`LayerNorm.forward_native()`，`vllm/model_executor/layers/layernorm.py`
 
-DeepSeekV2 的 MLA 相关路径里会用到 `LayerNorm`，例如：
+DeepSeekV2 的 MLA 相关路径里会用到 `LayerNorm`，例如 indexer 中的：
 
 ```python
-self.k_norm = LayerNorm(self.head_dim, eps=1e-6)
+self.k_norm = LayerNorm(self.head_dim, eps=1e-6, dtype=torch.float32)
 ```
 
-位置：`deepseek_v2.py:683`
+对应：`Indexer.__init__()`，`vllm/model_executor/models/deepseek_v2.py`
 
-所以 norm block 不是只有 RMSNorm；模型可以选择 RMSNorm、GemmaRMSNorm、LayerNorm 或 gated norm。
+所以 norm block 不是只有 RMSNorm；模型可以选择 RMSNorm、GemmaRMSNorm、LayerNorm 或 `RMSNormGated`。
 
 ---
 
 ## 6. RoPE / position block 如何复用
 
-RoPE 入口在：`vllm/model_executor/layers/rotary_embedding/__init__.py:33`
+RoPE 入口在：`vllm/model_executor/layers/rotary_embedding/__init__.py`。
 
 模型通常不直接实例化某个具体 RoPE 类，而是调用：
 
@@ -636,9 +652,7 @@ RoPE 入口在：`vllm/model_executor/layers/rotary_embedding/__init__.py:33`
 self.rotary_emb = get_rope(...)
 ```
 
-Llama 位置：`llama.py:240` 到 `llama.py:245`
-
-Gemma2 位置：`gemma2.py:147` 到 `gemma2.py:152`
+Llama 对应：`LlamaAttention._init_rotary_emb()`；Gemma2 对应：`Gemma2Attention.__init__()`。
 
 ### 6.1 get_rope() 的输入
 
@@ -650,20 +664,18 @@ max_position
 is_neox_style
 rope_parameters
 dtype
-dual_chunk_attention_config
+mrope_positions_factor
 ```
 
-位置：`rotary_embedding/__init__.py:33` 到 `rotary_embedding/__init__.py:40`
+对应：`get_rope()`，`vllm/model_executor/layers/rotary_embedding/__init__.py`
 
 它会先计算：
 
 ```text
-base = rope_theta 或默认 10000
-scaling_type = rope_type 或 default
-rotary_dim = rope_dim 或 head_size * partial_rotary_factor
+base = rope_parameters["rope_theta"] 或默认 10000
+scaling_type = rope_parameters["rope_type"] 或 "default"
+rotary_dim = rope_parameters["rope_dim"] 或 int(head_size * partial_rotary_factor)
 ```
-
-位置：`rotary_embedding/__init__.py:63` 到 `rotary_embedding/__init__.py:72`
 
 ### 6.2 get_rope() 会缓存 RoPE 实例
 
@@ -674,12 +686,12 @@ head_size
 rotary_dim
 max_position
 is_neox_style
-rope_parameters
-dual_chunk_attention_config
+rope_parameters（转成可哈希的 tuple）
 dtype
+mrope_positions_factor
 ```
 
-位置：`rotary_embedding/__init__.py:74` 到 `rotary_embedding/__init__.py:84`
+对应：`_ROPE_DICT` / `get_rope()`
 
 因此相同配置下不会反复创建 RoPE 对象。
 
@@ -688,21 +700,20 @@ dtype
 `get_rope()` 会根据 `rope_type` 选择：
 
 ```text
-default：RotaryEmbedding / MRotaryEmbedding，或 FOPE 分支的 FourierRotaryEmbedding
+bailing_mrope：BailingMRotaryEmbedding
+default：RotaryEmbedding / MRotaryEmbedding（含 mrope_section 时）/ FourierRotaryEmbedding（use_fope 时）
 proportional：Gemma4RotaryEmbedding
 llama3：Llama3RotaryEmbedding
 mllama4：Llama4VisionRotaryEmbedding
 linear：LinearScalingRotaryEmbedding
-ntk / dynamic：NTK scaling 相关实现
-yarn：YaRNScalingRotaryEmbedding 或 MRotaryEmbedding
+ntk：NTKScalingRotaryEmbedding
+dynamic：DynamicNTKAlphaRotaryEmbedding 或 DynamicNTKScalingRotaryEmbedding
+yarn / bailing_mrope_yarn：YaRNScalingRotaryEmbedding / MRotaryEmbedding / BailingMRotaryEmbedding
 deepseek_yarn / deepseek_llama_scaling：DeepseekScalingRotaryEmbedding 或 DeepseekV4ScalingRotaryEmbedding
 longrope：Phi3LongRoPEScaledRotaryEmbedding
-xdrope：XDRotaryEmbedding
-openpangu：MRotaryEmbeddingInterleaved
-telechat3-yarn：TeleChat3RoPEScaledRotaryEmbedding
 ```
 
-位置：`rotary_embedding/__init__.py:101` 到 `rotary_embedding/__init__.py:384`
+未知的 `rope_type` 会直接抛出 `ValueError`。
 
 所以模型 attention 里只需要：
 
@@ -710,9 +721,7 @@ telechat3-yarn：TeleChat3RoPEScaledRotaryEmbedding
 q, k = self.rotary_emb(positions, q, k)
 ```
 
-Llama 位置：`llama.py:231`
-
-具体是普通 RoPE、M-RoPE、XD-RoPE、YaRN 还是长上下文缩放，由 config 的 `rope_parameters` 决定。
+具体是普通 RoPE、M-RoPE、YaRN 还是长上下文缩放，由 config 的 `rope_parameters` 决定。
 
 ---
 
@@ -732,20 +741,18 @@ ReplicatedLinear
 
 ### 7.1 LinearBase 统一处理 quant_method
 
-`LinearBase` 定义位置：`linear.py:231`。
+`LinearBase` 定义在 `vllm/model_executor/layers/linear.py`。
 
 初始化时会选择量化方法：
 
 ```python
 if quant_config is None:
     self.quant_method = UnquantizedLinearMethod()
-elif quant_method := quant_config.get_quant_method(self, prefix=prefix):
+elif quant_method := resolve_quant_method(quant_config, self, prefix=prefix):
     self.quant_method = quant_method
 else:
-    raise ValueError(...)
+    raise ValueError("All linear layers should support quant method.")
 ```
-
-位置：`linear.py:271` 到 `linear.py:277`
 
 也就是说，模型文件只传：
 
@@ -757,7 +764,7 @@ quant_config=quant_config
 
 ### 7.2 ColumnParallelLinear
 
-定义位置：`linear.py:397`
+对应：`ColumnParallelLinear`，`vllm/model_executor/layers/linear.py`
 
 语义：
 
@@ -770,20 +777,20 @@ quant_config=quant_config
 核心 forward：
 
 ```python
-output_parallel = self.quant_method.apply(self, input_, bias)
+output_parallel = apply_flattened(apply, input_)
 if self.gather_output and self.tp_size > 1:
     output = tensor_model_parallel_all_gather(output_parallel)
 else:
     output = output_parallel
 ```
 
-位置：`linear.py:551` 到 `linear.py:569`
+对应：`ColumnParallelLinear.forward()`
 
 QKV 和 gate_up 都是 column-parallel 的特化。
 
 ### 7.3 RowParallelLinear
 
-定义位置：`linear.py:1537`
+对应：`RowParallelLinear`，`vllm/model_executor/layers/linear.py`
 
 语义：
 
@@ -796,17 +803,15 @@ QKV 和 gate_up 都是 column-parallel 的特化。
 
 核心 forward：
 
-```python
+```text
 if self.input_is_parallel:
     input_parallel = input_
 else:
     input_parallel = split_tensor_along_last_dim(...)
-output_parallel = self.quant_method.apply(...)
+output_parallel = apply_flattened(apply, input_parallel)
 if self.reduce_results and self.tp_size > 1:
     output = tensor_model_parallel_all_reduce(output_parallel)
 ```
-
-位置：`linear.py:1672` 到 `linear.py:1698`
 
 attention 的 `o_proj` 和 MLP 的 `down_proj` 通常都使用它。
 
@@ -821,16 +826,16 @@ packed_modules_mapping = {
 }
 ```
 
-位置：`llama.py:457` 到 `llama.py:460`
+对应：`LlamaForCausalLM.packed_modules_mapping`
 
-LlamaModel 的 `hf_to_vllm_mapper` 也会把 HF 权重名映射到 fused 参数，`load_weights()` 交给 `AutoWeightsLoader` 使用该 mapper：
+LlamaModel 的 `hf_to_vllm_mapper` 也会把 HF 权重名映射到 fused 参数，`LlamaModel.load_weights()` 交给 `AutoWeightsLoader` 使用该 mapper：
 
 ```text
 q_proj / k_proj / v_proj → qkv_proj
 gate_proj / up_proj → gate_up_proj
 ```
 
-位置：`llama.py:345` 到 `llama.py:354`，`llama.py:441` 到 `llama.py:443`
+对应：`LlamaModel.hf_to_vllm_mapper` / `LlamaModel.load_weights()`
 
 这说明模型结构看起来是 vLLM 自己的 fused 形态，但仍能加载 HuggingFace 原始 checkpoint。
 
@@ -867,9 +872,9 @@ gate_proj / up_proj → gate_up_proj
 
 对应源码：
 
-- `LlamaAttention.forward()`：`llama.py:221`
-- `LlamaMLP.forward()`：`llama.py:115`
-- `LlamaDecoderLayer.forward()`：`llama.py:310`
+- `LlamaAttention.forward()`：`vllm/model_executor/models/llama.py`
+- `LlamaMLP.forward()`：`vllm/model_executor/models/llama.py`
+- `LlamaDecoderLayer.forward()`：`vllm/model_executor/models/llama.py`
 
 如果再放到整个 model 里：
 
@@ -878,10 +883,10 @@ embed_tokens(input_ids)
   → layers[start_layer:end_layer]
   → final norm
   → hidden_states
-  → compute_logits(hidden_states)  # 在 ModelRunner 后处理阶段调用
+  → compute_logits(hidden_states)  # 在 ModelRunner 采样阶段调用
 ```
 
-LlamaModel forward 位置：`llama.py:400` 到 `llama.py:439`
+LlamaModel forward 对应：`LlamaModel.forward()`
 
 ---
 
@@ -893,32 +898,37 @@ LlamaModel forward 位置：`llama.py:400` 到 `llama.py:439`
 self.start_layer, self.end_layer, self.layers = make_layers(...)
 ```
 
-位置：`llama.py:383` 到 `llama.py:387`
+对应：`LlamaModel.__init__()` / `make_layers()`，`vllm/model_executor/models/utils.py`
 
 forward 时只执行当前 PP rank 负责的切片：
 
 ```python
-for idx, layer in enumerate(islice(self.layers, self.start_layer, self.end_layer)):
+for idx, layer in enumerate(
+    islice(self.layers, self.start_layer, self.end_layer),
+    start=self.start_layer,
+):
     hidden_states, residual = layer(...)
 ```
 
-位置：`llama.py:420` 到 `llama.py:428`
+对应：`LlamaModel.forward()`
 
 非最后 PP rank 返回：
 
 ```python
-IntermediateTensors({"hidden_states": hidden_states, "residual": residual})
+IntermediateTensors(
+    {
+        "hidden_states": hidden_states,
+        "residual": residual,
+        **self.pack_local_aux_hidden_states(aux_hidden_states),
+    }
+)
 ```
-
-位置：`llama.py:430` 到 `llama.py:433`
 
 最后 PP rank 才执行 final norm：
 
 ```python
 hidden_states, _ = self.norm(hidden_states, residual)
 ```
-
-位置：`llama.py:435`
 
 所以 block 复用和 PP 的关系是：
 
@@ -941,24 +951,18 @@ Attention
 RowParallelLinear
 ```
 
-位置：`gemma2.py:95` 到 `gemma2.py:180`
+对应：`Gemma2Attention`，`vllm/model_executor/models/gemma2.py`
 
 但它的差异包括：
 
 ```text
 scaling = config.query_pre_attn_scalar ** -0.5；
-attention 可带 logits_soft_cap；
+attention 可带 attn_logits_soft_cap；
 根据 config.layer_types 决定每层是否 sliding_attention；
 MLP 使用 GeluAndMul(approximate="tanh")；
 norm 使用 GemmaRMSNorm；
 DecoderLayer 有 input / post_attention / pre_feedforward / post_feedforward 四个 norm。
 ```
-
-对应位置：
-
-- attention scaling / sliding：`gemma2.py:129`、`gemma2.py:154` 到 `gemma2.py:168`
-- MLP activation：`gemma2.py:81` 到 `gemma2.py:92`
-- norm 排列：`gemma2.py:213` 到 `gemma2.py:246`
 
 这说明：
 
@@ -983,7 +987,7 @@ SiluAndMul
 RowParallelLinear
 ```
 
-位置：`deepseek_v2.py:229` 到 `deepseek_v2.py:273`
+对应：`DeepseekV2MLP`，`vllm/model_executor/models/deepseek_v2.py`
 
 区别是它额外支持：
 
@@ -994,48 +998,50 @@ reduce_results
 
 用于 MoE / sequence parallel 场景。
 
-### 11.2 MoE block 使用 FusedMoE
+### 11.2 MoE block 使用 FusedMoEFactory
 
 `DeepseekV2MoE` 里：
 
 ```text
 GateLinear：产生 router logits
 DeepseekV2MLP：可选 shared experts
-FusedMoE：执行 routed experts
+FusedMoEFactory：执行 routed experts
 ```
 
-位置：`deepseek_v2.py:276` 到 `deepseek_v2.py:386`
+对应：`DeepseekV2MoE.__init__()`
 
-forward 里要么内部 router，要么先 gate：
+forward 里直接复用 experts 对象：
 
 ```text
-router_logits = gate(hidden_states)
-final_hidden_states = experts(hidden_states, router_logits)
+final_hidden_states = self.experts(
+    hidden_states=hidden_states, router_logits=hidden_states
+)
 ```
 
-位置：`deepseek_v2.py:409` 到 `deepseek_v2.py:417`
+对应：`DeepseekV2MoE.forward()`
 
 因此 MoE 不是 attention block 的变体，而是 FFN / MLP block 的替换。
 
 ### 11.3 MLA attention 是 Attention block 的深度变体
 
-DeepSeekV2 文件里会根据配置选择：
+DeepSeekV2 的 decoder layer 会根据配置选择：
 
 ```text
-DeepseekAttention
-DeepseekV2MLAAttention
-DeepseekV2Attention
+use_mha：DeepseekAttention
+model_config.use_mla：DeepseekV2MLAAttention
+否则：DeepseekV2Attention
 ```
 
-位置：`deepseek_v2.py:1212` 到 `deepseek_v2.py:1217`
+对应：`DeepseekV2DecoderLayer.__init__()`
 
-MLA / sparse MLA 相关路径还会接入特殊的 KV cache spec，例如 indexer cache 返回：
+MLA / sparse MLA 相关路径还会接入特殊的 KV cache spec，例如 `DeepseekV32IndexerCache` 的 `get_kv_cache_config()` 返回：
 
 ```python
-return MLAAttentionSpec(...)
+spec = MLAAttentionSpec(...)
+return FullAttentionManager.layer_config(spec)
 ```
 
-位置：`deepseek_v2.py:628` 到 `deepseek_v2.py:634`
+对应：`DeepseekV32IndexerCache.get_kv_cache_config()`
 
 这说明：
 

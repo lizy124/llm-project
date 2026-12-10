@@ -2,23 +2,28 @@
 
 源码位置：
 
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\layers\fused_moe\layer.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\layers\fused_moe\runner\moe_runner.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\layers\fused_moe\router\fused_moe_router.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\layers\fused_moe\routed_experts.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\layers\fused_moe\fused_moe.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\layers\fused_moe\config.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\models\mixtral.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\models\qwen2_moe.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\models\deepseek_v2.py`
+- `vllm/model_executor/layers/fused_moe/layer.py`
+- `vllm/model_executor/layers/fused_moe/config.py`
+- `vllm/model_executor/layers/fused_moe/runner/moe_runner.py`
+- `vllm/model_executor/layers/fused_moe/runner/shared_experts.py`
+- `vllm/model_executor/layers/fused_moe/router/fused_moe_router.py`
+- `vllm/model_executor/layers/fused_moe/router/gate_linear.py`
+- `vllm/model_executor/layers/fused_moe/routed_experts.py`
+- `vllm/model_executor/layers/fused_moe/expert_map_manager.py`
+- `vllm/model_executor/layers/fused_moe/fused_moe.py`
+- `vllm/model_executor/models/mixtral.py`
+- `vllm/model_executor/models/qwen3_moe.py`
+- `vllm/model_executor/models/deepseek_v2.py`
+- `vllm/models/glm5next/common/model.py`
+- `vllm/models/qwen3_5/`
 
-本问题关注：MoE 模型中 router、routed experts、shared experts、fused MoE kernel、expert parallel、EPLB 和权重加载如何接入 vLLM 的模型架构；并对比 Mixtral、Qwen2-MoE、DeepSeek-V2/V3 等典型模型的组织差异。
+本问题关注：MoE 模型中 router、routed experts、shared experts、fused MoE kernel、expert parallel、EPLB 和权重加载如何接入 vLLM 的模型架构；并对比 Mixtral、Qwen3-MoE、DeepSeek-V2/V3 以及新一代模型目录下的 MoE 组织差异。
 
 ---
 
 ## 1. 一句话回答
 
-MoE 模型把普通 decoder layer 里的 dense MLP 替换成“路由器 + 多个专家 + 输出合并”的稀疏 FFN，vLLM 里这部分主要被收敛到 `FusedMoE(...)` 工厂函数创建的 `MoERunner` 执行管线中。
+MoE 模型把普通 decoder layer 里的 dense MLP 替换成“路由器 + 多个专家 + 输出合并”的稀疏 FFN，vLLM 里这部分主要被收敛到 `FusedMoEFactory(...)` 工厂函数创建的 `MoERunner` 执行管线中。
 
 主链路可以记为：
 
@@ -28,9 +33,9 @@ DecoderLayer
   → post_attention_layernorm
   → MoE block
       → gate / router logits
-      → FusedMoE(...) 返回 MoERunner
-      → Router.select_experts() 选 top-k experts
-      → RoutedExperts.forward_*() 执行专家 MLP
+      → FusedMoEFactory(...) 返回 MoERunner
+      → FusedMoERouter.select_experts() 选 top-k experts
+      → RoutedExperts.forward_modular() / forward_monolithic() 执行专家 MLP
       → fused_experts / MoE kernel
       → shared experts 输出相加
       → TP / EP / SP 归约
@@ -41,7 +46,7 @@ DecoderLayer
 
 ```text
 模型文件负责“这一层是不是 MoE、gate 怎么建、shared expert 有没有”；
-FusedMoE 工厂负责“构造 router、expert 权重容器、runner”；
+FusedMoEFactory 负责“构造 router、expert 权重容器、runner”；
 MoERunner 负责“路由、dispatch/combine、shared expert、归约”；
 fused_moe.py 负责“底层 fused kernel 的两段 expert MLP 计算”。
 ```
@@ -76,7 +81,7 @@ hidden_states
   → output
 ```
 
-在 vLLM 中，大多数 MoE 模型不会在模型文件里手写 token-expert 分组和 kernel 调度，而是调用统一的 `FusedMoE(...)`。
+在 vLLM 中，大多数 MoE 模型不会在模型文件里手写 token-expert 分组和 kernel 调度，而是调用统一的 `FusedMoEFactory(...)`。
 
 ---
 
@@ -93,7 +98,7 @@ input_layernorm
   → block_sparse_moe
 ```
 
-位置：`vllm/vllm/model_executor/models/mixtral.py:233` 到 `mixtral.py:288`
+位置：`vllm/model_executor/models/mixtral.py` 中 `MixtralDecoderLayer.forward`
 
 核心代码形态：
 
@@ -102,9 +107,7 @@ hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
 hidden_states = self.block_sparse_moe(hidden_states)
 ```
 
-位置：`mixtral.py:285` 到 `mixtral.py:288`
-
-Qwen2-MoE 和 DeepSeek 也是同样的 block 位置：
+Qwen3-MoE 和 DeepSeek 也是同样的 block 位置：
 
 ```text
 attention 输出
@@ -116,7 +119,7 @@ attention 输出
 
 ```text
 Mixtral：几乎每层都是 block_sparse_moe；
-Qwen2-MoE：按 decoder_sparse_step / mlp_only_layers 决定 dense 还是 MoE；
+Qwen3-MoE：按 decoder_sparse_step / mlp_only_layers 决定 dense 还是 MoE；
 DeepSeek：按 first_k_dense_replace / moe_layer_freq 决定 dense 还是 MoE。
 ```
 
@@ -138,29 +141,27 @@ router_logits, _ = self.gate(hidden_states)
 final_hidden_states = self.experts(hidden_states, router_logits)
 ```
 
-位置：`mixtral.py:142` 到 `mixtral.py:149`
+位置：`vllm/model_executor/models/mixtral.py` 中 `MixtralMoE.forward`
 
-Qwen2-MoE：
+Qwen3-MoE 则由 MoERunner 内部持有 gate，因此直接把 hidden states 同时当作 router_logits 传入：
 
 ```python
-router_logits, _ = self.gate(hidden_states)
 final_hidden_states = self.experts(
-    hidden_states=hidden_states, router_logits=router_logits
+    hidden_states=hidden_states, router_logits=hidden_states
 )
 ```
 
-位置：`qwen2_moe.py:179` 到 `qwen2_moe.py:191`
+位置：`vllm/model_executor/models/qwen3_moe.py` 中 `Qwen3MoeSparseMoeBlock.forward`
 
-DeepSeek：
+DeepSeek 同样是内部 router：
 
 ```python
-router_logits, _ = self.gate(hidden_states)
 final_hidden_states = self.experts(
-    hidden_states=hidden_states, router_logits=router_logits
+    hidden_states=hidden_states, router_logits=hidden_states
 )
 ```
 
-位置：`deepseek_v2.py:396` 到 `deepseek_v2.py:425`
+位置：`vllm/model_executor/models/deepseek_v2.py` 中 `DeepseekV2MoE.forward`
 
 这说明模型文件只把 hidden states 和 router logits 交给 MoE 执行层，真正的 top-k、dispatch、kernel、combine 都在 fused MoE 层内部完成。
 
@@ -168,14 +169,14 @@ final_hidden_states = self.experts(
 
 ## 5. FusedMoE 在新版 vLLM 中是什么
 
-需要注意：当前源码里的 `FusedMoE` 不是一个传统 `class FusedMoE(nn.Module)`，而是一个工厂函数。
+需要注意：当前源码里的入口叫 `FusedMoEFactory`，它是工厂函数，不再是 `class FusedMoE(nn.Module)`。
 
-定义位置：`vllm/vllm/model_executor/layers/fused_moe/layer.py:100`
+定义位置：`vllm/model_executor/layers/fused_moe/layer.py` 中 `FusedMoEFactory`
 
 它的职责是创建完整的 MoE 执行管线：
 
 ```text
-FusedMoE(...)
+FusedMoEFactory(...)
   → make_parallel_config(...)
   → determine_expert_counts(...)
   → ExpertMapManager(...)
@@ -186,9 +187,7 @@ FusedMoE(...)
   → return runner
 ```
 
-位置：`layer.py:100` 到 `layer.py:420`
-
-源码注释也明确说它会创建：
+工厂 docstring 明确列出它会创建：
 
 ```text
 - Router：负责 token-to-expert assignment；
@@ -196,12 +195,10 @@ FusedMoE(...)
 - MoERunner：编排完整 forward pass。
 ```
 
-位置：`layer.py:147` 到 `layer.py:159`
-
 所以模型文件里的：
 
 ```python
-self.experts = FusedMoE(...)
+self.experts = FusedMoEFactory(...)
 ```
 
 实际含义是：
@@ -213,13 +210,13 @@ self.experts 是一个 MoERunner；
 
 ---
 
-## 6. FusedMoE 工厂阶段做了什么
+## 6. FusedMoEFactory 工厂阶段做了什么
 
 ### 6.1 计算 MoE parallel config
 
 入口：`make_parallel_config()`
 
-位置：`layer.py:43` 到 `layer.py:69`
+位置：`vllm/model_executor/layers/fused_moe/layer.py` 中 `make_parallel_config`
 
 它会根据：
 
@@ -228,7 +225,7 @@ tp_size
 dp_size
 pcp_size
 is_sequence_parallel
-parallel_config.enable_expert_parallel
+parallel_config
 ```
 
 生成 `FusedMoEParallelConfig`。
@@ -242,7 +239,7 @@ use_ep = (
 )
 ```
 
-位置：`config.py:1188` 到 `config.py:1191`
+位置：`vllm/model_executor/layers/fused_moe/config.py` 中 `FusedMoEParallelConfig.make`
 
 如果不启用 EP：
 
@@ -250,8 +247,6 @@ use_ep = (
 TP 会被 flatten 到 DP / PCP 维度上，用来切分 expert 权重；
 EP size = 1。
 ```
-
-位置：`config.py:1201` 到 `config.py:1215`
 
 如果启用 EP：
 
@@ -261,13 +256,9 @@ TP size 被置为 1；
 EP size 使用 flatten 后的 TP size。
 ```
 
-位置：`config.py:1216` 到 `config.py:1235`
-
 ### 6.2 计算 logical / physical experts
 
 入口：`determine_expert_counts()`
-
-位置：`layer.py:72` 到 `layer.py:99`
 
 它区分：
 
@@ -284,40 +275,36 @@ global_num_experts = num_experts + num_redundant_experts
 logical_num_experts = num_experts
 ```
 
-位置：`layer.py:78` 到 `layer.py:79`
+位置：`vllm/model_executor/layers/fused_moe/layer.py` 中 `determine_expert_counts`
 
 ### 6.3 创建 ExpertMapManager
 
-`ExpertMapManager` 由 `FusedMoE` 创建：
+`ExpertMapManager` 由 `FusedMoEFactory` 创建：
 
 ```python
 expert_map_manager = ExpertMapManager(...)
 ```
-
-位置：`layer.py:267` 到 `layer.py:278`
 
 它负责：
 
 ```text
 - 当前 rank 拥有哪些 local experts；
 - global expert id 到 local expert id 的映射；
-- EP / EPLB / round-robin placement 需要的 routing tables；
+- EP / EPLB / placement strategy 需要的 routing tables；
 - redundant experts 场景下 expert_map / expert_mask。
 ```
 
 后续 `RoutedExperts` 会把这些映射注册成 buffer。
 
-位置：`routed_experts.py:231` 到 `routed_experts.py:245`
+位置：`vllm/model_executor/layers/fused_moe/expert_map_manager.py`；`vllm/model_executor/layers/fused_moe/routed_experts.py` 中 `RoutedExperts.update_expert_map_info`
 
 ### 6.4 创建 Router
 
-如果调用者没有传入 router，`FusedMoE` 会调用：
+如果调用者没有传入 router，`FusedMoEFactory` 会调用：
 
 ```python
 router = create_fused_moe_router(...)
 ```
-
-位置：`layer.py:282` 到 `layer.py:319`
 
 传入的关键参数包括：
 
@@ -334,13 +321,13 @@ zero_expert_type
 num_logical_experts
 ```
 
-这说明不同模型的 routing 差异，大多通过 `FusedMoE(...)` 参数进入 router，而不是在 decoder layer 里分散实现。
+这说明不同模型的 routing 差异，大多通过 `FusedMoEFactory(...)` 参数进入 router，而不是在 decoder layer 里分散实现。
 
 ### 6.5 创建 RoutedExperts
 
 `RoutedExperts` 是 expert 权重容器。
 
-位置：`layer.py:367` 到 `layer.py:395`
+位置：`vllm/model_executor/layers/fused_moe/routed_experts.py` 中 `RoutedExperts`
 
 它保存：
 
@@ -352,20 +339,18 @@ expert_map / expert_mask；
 quant_method。
 ```
 
-`RoutedExperts` 的类定义位置：`routed_experts.py:43`
-
-源码注释说明它负责：
+类 docstring 说明它负责：
 
 ```text
 - loading checkpoint weights into parameters；
 - executing routed experts via quant_method.apply()。
 ```
 
-位置：`routed_experts.py:43` 到 `routed_experts.py:52`
+`RoutedExperts.__init__()` 中通过 `_get_quant_method()` 选择量化方法；没有量化方法时使用 `UnquantizedFusedMoEMethod`。
 
 ### 6.6 创建 MoERunner
 
-最后，`FusedMoE` 创建并返回：
+最后，`FusedMoEFactory` 创建并返回：
 
 ```python
 runner = runner_cls(
@@ -378,8 +363,6 @@ runner = runner_cls(
 return runner
 ```
 
-位置：`layer.py:400` 到 `layer.py:420`
-
 从这一步之后，模型层调用 `self.experts(hidden_states, router_logits)`，实际就是调用 `MoERunner.forward()`。
 
 ---
@@ -388,7 +371,7 @@ return runner
 
 `MoERunner` 是 MoE 执行的核心编排类。
 
-定义位置：`runner/moe_runner.py:221`
+定义位置：`vllm/model_executor/layers/fused_moe/runner/moe_runner.py` 中 `MoERunner`
 
 源码注释列出的职责包括：
 
@@ -401,8 +384,6 @@ return runner
 - TP / EP / DP integration。
 ```
 
-位置：`moe_runner.py:221` 到 `moe_runner.py:239`
-
 ### 7.1 forward 的入口
 
 入口：
@@ -413,10 +394,9 @@ def forward(
     hidden_states: torch.Tensor,
     router_logits: torch.Tensor,
     input_ids: torch.Tensor | None = None,
+    shared_experts_input: torch.Tensor | None = None,
 ) -> torch.Tensor:
 ```
-
-位置：`moe_runner.py:641` 到 `moe_runner.py:646`
 
 调用序列：
 
@@ -428,18 +408,19 @@ MoERunner.forward()
       → torch.ops.vllm.moe_forward / moe_forward_shared
       → _forward_impl()
   → unpack shared_output / fused_output
-  → shared_output + fused_output
-  → all-reduce / truncate / zero expert
+  → 可选：routed 输出先归约
+  → shared_output / routed_scale 处理
+  → apply_routed_output_transform()
+  → _maybe_reduce_final_output()
+  → _maybe_add_zero_expert_output()
   → return hidden_states
 ```
 
-位置：`moe_runner.py:667` 到 `moe_runner.py:729`
+位置：`vllm/model_executor/layers/fused_moe/runner/moe_runner.py` 中 `MoERunner.forward`
 
 ### 7.2 custom op 的作用
 
 `MoERunner.forward()` 不直接调用 `_forward_impl()`，而是调用 `_forward_entry`。
-
-位置：`moe_runner.py:290` 到 `moe_runner.py:311`
 
 CUDA 等平台上通常会走：
 
@@ -449,11 +430,7 @@ torch.ops.vllm.moe_forward
 torch.ops.vllm.moe_forward_shared
 ```
 
-位置：`moe_runner.py:307` 到 `moe_runner.py:311`
-
 这些 custom op 的实际实现只是从 forward context 找回 layer，然后调用 `_forward_impl()`。
-
-位置：`moe_runner.py:113` 到 `moe_runner.py:166`
 
 这样做的目的包括：
 
@@ -465,20 +442,18 @@ torch.ops.vllm.moe_forward_shared
 
 ### 7.3 _forward_impl 的核心步骤
 
-入口：`moe_runner.py:792`
-
 核心流程：
 
 ```text
 _ensure_moe_quant_config_init()
-  → sync shared expert stream
   → 如果 runner 持有 gate，则计算 router_logits
+  → 可选：shared experts 异步启动（overlap）
   → _maybe_dispatch(hidden_states, router_logits)
   → _apply_quant_method(...)
   → _maybe_combine(shared_output, hidden_states)
 ```
 
-位置：`moe_runner.py:792` 到 `moe_runner.py:846`
+位置：`vllm/model_executor/layers/fused_moe/runner/moe_runner.py` 中 `MoERunner._forward_impl`
 
 其中 `_apply_quant_method()` 是路由和专家计算的关键。
 
@@ -488,15 +463,13 @@ _ensure_moe_quant_config_init()
 
 Router 抽象类是 `FusedMoERouter`。
 
-位置：`router/fused_moe_router.py:12`
+位置：`vllm/model_executor/layers/fused_moe/router/fused_moe_router.py`
 
 它对外暴露：
 
 ```python
 def select_experts(...) -> tuple[torch.Tensor, torch.Tensor]
 ```
-
-位置：`fused_moe_router.py:45` 到 `fused_moe_router.py:81`
 
 返回的是：
 
@@ -505,8 +478,6 @@ topk_weights：每个 token 对应 top-k expert 的权重；
 topk_ids：每个 token 对应 top-k expert 的 id。
 ```
 
-位置：`fused_moe_router.py:53` 到 `fused_moe_router.py:60`
-
 兼容性细节：
 
 ```text
@@ -514,19 +485,19 @@ EPLB 未启用时，返回的 ids 等价于 global logical expert ids；
 EPLB 启用时，ids 可能经过 physical/redundant expert 映射。
 ```
 
-位置：`fused_moe_router.py:62` 到 `fused_moe_router.py:64`
+在 `MoERunner._apply_quant_method()` 中：
 
-在 `MoERunner._apply_quant_method()` 中，如果不是 monolithic kernel，会显式调用：
+```text
+monolithic kernel：
+  直接把 router_logits 交给 RoutedExperts.forward_monolithic()；
+  仅 DP>1 且支持预计算 routing 时，才先调用 select_experts()。
 
-```python
-topk_weights, topk_ids = self.router.select_experts(...)
+modular kernel：
+  显式调用 self.router.select_experts(...)，
+  再把 topk_weights / topk_ids 交给 RoutedExperts.forward_modular()。
 ```
 
-位置：`moe_runner.py:572` 到 `moe_runner.py:578`
-
-然后把 `topk_weights/topk_ids` 交给 `RoutedExperts.forward_modular()`。
-
-位置：`moe_runner.py:580` 到 `moe_runner.py:586`
+位置：`vllm/model_executor/layers/fused_moe/runner/moe_runner.py` 中 `MoERunner._apply_quant_method`
 
 ---
 
@@ -534,7 +505,7 @@ topk_weights, topk_ids = self.router.select_experts(...)
 
 `RoutedExperts` 是 routed expert 权重和执行逻辑的容器。
 
-定义位置：`routed_experts.py:43`
+定义位置：`vllm/model_executor/layers/fused_moe/routed_experts.py` 中 `RoutedExperts`
 
 它初始化时会：
 
@@ -546,8 +517,6 @@ topk_weights, topk_ids = self.router.select_experts(...)
 5. 提供 weight_loader 给 checkpoint 加载使用。
 ```
 
-位置：`routed_experts.py:54` 到 `routed_experts.py:169`
-
 关键字段包括：
 
 ```text
@@ -557,11 +526,17 @@ expert_map：global expert id 到本地 expert slot 的映射；
 quant_method：实际执行 expert 计算的量化/非量化方法。
 ```
 
-位置：`routed_experts.py:81` 到 `routed_experts.py:118`
-
 `expert_map` 属性会根据 ROCm AITER 路径选择 `_expert_map` 或 `expert_mask`。
 
-位置：`routed_experts.py:226` 到 `routed_experts.py:229`
+执行入口是：
+
+```text
+forward_modular(...)：先选专家，再走 modular kernel；
+forward_monolithic(...)：把 router_logits 直接交给 monolithic kernel；
+forward_monolithic_routed(...)：交给已经算好 top-k 的 monolithic kernel。
+```
+
+`RoutedExperts.forward()` 本身会抛断言，提示调用方使用上述三个入口。
 
 这解释了为什么模型加载 expert 权重时，不是简单按 checkpoint 名字直接塞张量，而是要通过 expert-aware `weight_loader`。
 
@@ -569,15 +544,13 @@ quant_method：实际执行 expert 计算的量化/非量化方法。
 
 ## 10. fused experts kernel 做了什么
 
-底层通用函数在 `fused_moe.py`。
+底层通用函数在 `vllm/model_executor/layers/fused_moe/fused_moe.py`。
 
 外层入口：
 
-```python
-def fused_experts(...)
+```text
+fused_experts(...)
 ```
-
-位置：`fused_moe.py:1529` 到 `fused_moe.py:1570`
 
 它把参数转给 custom op：
 
@@ -585,15 +558,11 @@ def fused_experts(...)
 torch.ops.vllm.fused_experts(...)
 ```
 
-位置：`fused_moe.py:1545` 到 `fused_moe.py:1570`
-
 真正实现：
 
-```python
-def fused_experts_impl(...)
+```text
+fused_experts_impl(...)
 ```
-
-位置：`fused_moe.py:1592` 到 `fused_moe.py:1795`
 
 ### 10.1 fused_experts_impl 的主流程
 
@@ -611,16 +580,13 @@ hidden_states + topk_ids/topk_weights
   → out_hidden_states
 ```
 
-对应位置：
+其中中间缓存布局是：
 
 ```text
-输入量化：fused_moe.py:1706 到 fused_moe.py:1712
-expert assignment：fused_moe.py:1714 到 fused_moe.py:1725
-第一段 w1 kernel：fused_moe.py:1727 到 fused_moe.py:1749
-激活：fused_moe.py:1751 到 fused_moe.py:1753
-第二段输入量化：fused_moe.py:1755 到 fused_moe.py:1761
-第二段 w2 kernel：fused_moe.py:1766 到 fused_moe.py:1788
-top-k 汇总：fused_moe.py:1790 到 fused_moe.py:1793
+intermediate_cache1：第一次 matmul 输出；
+intermediate_cache2：激活后的中间结果；
+intermediate_cache3：第二次 matmul 输出；
+cache1 与 cache3 共享同一块内存。
 ```
 
 ### 10.2 为什么是两段 expert MLP
@@ -646,8 +612,6 @@ w1 / gate_up projection
 
 入口：`_prepare_expert_assignment()`
 
-位置：`fused_moe.py:1480` 到 `fused_moe.py:1526`
-
 它有两类路径：
 
 ```text
@@ -655,7 +619,15 @@ naive_block_assignment：小 batch / 稀疏激活场景下跳过 moe_align_block
 moe_align_block_size：按 expert 对 token 排序、padding、对齐 block。
 ```
 
-位置：`fused_moe.py:1498` 到 `fused_moe.py:1526`
+naive 路径的启用条件包括：
+
+```text
+没有 expert_map；
+权重不在 host memory；
+num_tokens == 1 或不是集成 GPU；
+num_tokens * top_k * 4 <= global_num_experts；
+不是 int8/int4 且带 block_shape 的量化路径。
+```
 
 这一步的输出会喂给 Triton / CUDA kernel：
 
@@ -676,71 +648,77 @@ shared experts 是所有 token 都会走的一组 dense/shared FFN，通常和 r
 ```text
 routed expert output：按 top-k sparse routing 计算；
 shared expert output：所有 token 都计算；
-最终输出：shared_output + fused_output。
+最终输出：shared_output + routed_output。
 ```
 
 在 `MoERunner.forward()` 尾部：
 
 ```python
-if shared_output is not None:
-    result = shared_output + fused_output
+if shared_output is not None and getattr(
+    self.routed_output_transform, "accumulates_residual", False
+):
+    result = self.apply_routed_output_transform(
+        fused_output, residual=shared_output
+    )
 else:
-    result = fused_output
+    fused_output = self.apply_routed_output_transform(fused_output)
+    result = (
+        fused_output if shared_output is None else shared_output + fused_output
+    )
 ```
 
-位置：`moe_runner.py:722` 到 `moe_runner.py:725`
+位置：`vllm/model_executor/layers/fused_moe/runner/moe_runner.py` 中 `MoERunner.forward`
 
-### 11.1 Qwen2-MoE 的 shared experts
+shared experts 由 `SharedExperts` 包装，支持：
 
-`Qwen2MoeSparseMoeBlock` 总是创建 `shared_expert_gate`：
+```text
+- 独立 CUDA stream 上与 routed experts 并行；
+- 多流 overlap 时，在 _apply_quant_method() 里等待；
+- reduce_results=False 时延后归约。
+```
+
+位置：`vllm/model_executor/layers/fused_moe/runner/shared_experts.py` 中 `SharedExperts`
+
+### 11.1 Qwen3-MoE 的 shared experts
+
+`Qwen3MoeSparseMoeBlock` 在 `shared_expert_intermediate_size > 0` 时创建：
 
 ```python
 self.shared_expert_gate = ReplicatedLinear(...)
+self.shared_expert = Qwen3MoeMLP(..., expert_gate=self.shared_expert_gate)
 ```
-
-位置：`qwen2_moe.py:147` 到 `qwen2_moe.py:153`
-
-如果 `shared_expert_intermediate_size > 0`，再创建：
-
-```python
-self.shared_expert = Qwen2MoeMLP(...)
-```
-
-位置：`qwen2_moe.py:155` 到 `qwen2_moe.py:166`
 
 然后传入：
 
 ```python
-self.experts = FusedMoE(shared_experts=self.shared_expert, ...)
+self.experts = FusedMoEFactory(shared_experts=self.shared_expert, ...)
 ```
 
-位置：`qwen2_moe.py:168` 到 `qwen2_moe.py:177`
+位置：`vllm/model_executor/models/qwen3_moe.py` 中 `Qwen3MoeSparseMoeBlock.__init__`
 
-这意味着 Qwen2-MoE 的 shared expert 由 `MoERunner` 统一编排，而不是在 sparse block 里手动相加。
+这意味着 Qwen3-MoE 的 shared expert 由 `MoERunner` 统一编排，而不是在 sparse block 里手动相加。
 
 ### 11.2 DeepSeek 的 shared experts
 
 `DeepseekV2MoE` 中：
 
 ```python
-if config.n_shared_experts is None or self.is_fusion_moe_shared_experts_enabled:
+if config.n_shared_experts is None or self.is_fused_shared_expert_enabled:
     self.shared_experts = None
 else:
     self.shared_experts = DeepseekV2MLP(...)
 ```
 
-位置：`deepseek_v2.py:346` 到 `deepseek_v2.py:359`
+位置：`vllm/model_executor/models/deepseek_v2.py` 中 `DeepseekV2MoE.__init__`
 
-然后同样传给 `FusedMoE`：
+然后同样传给 `FusedMoEFactory`：
 
 ```python
-self.experts = FusedMoE(
+self.experts = FusedMoEFactory(
     shared_experts=self.shared_experts,
     ...
 )
 ```
-
-位置：`deepseek_v2.py:361` 到 `deepseek_v2.py:386`
 
 特殊点是 ROCm AITER fusion shared experts 启用时，shared experts 可能不作为普通 `DeepseekV2MLP` 存在，而是融合进 routed expert 路径。
 
@@ -775,7 +753,7 @@ In EP, each device owns a set of experts fully.
 There is no tensor parallel.
 ```
 
-位置：`config.py:1216` 到 `config.py:1220`
+位置：`vllm/model_executor/layers/fused_moe/config.py` 中 `FusedMoEParallelConfig.make`
 
 ### 12.2 MoERunner 中的 dispatch / combine
 
@@ -785,7 +763,7 @@ MoERunner 的 `_maybe_dispatch()` 会处理 naive DP/EP dispatch：
 get_ep_group().dispatch_router_logits(...)
 ```
 
-位置：`moe_runner.py:737` 到 `moe_runner.py:768`
+位置：`vllm/model_executor/layers/fused_moe/runner/moe_runner.py` 中 `MoERunner._maybe_dispatch`
 
 `_maybe_combine()` 会处理 EP combine：
 
@@ -793,26 +771,23 @@ get_ep_group().dispatch_router_logits(...)
 hidden_states = get_ep_group().combine(...)
 ```
 
-位置：`moe_runner.py:770` 到 `moe_runner.py:779`
+位置：`vllm/model_executor/layers/fused_moe/runner/moe_runner.py` 中 `MoERunner._maybe_combine`
 
 PCP 场景还会使用 all-gather / reduce-scatter。
-
-位置：`moe_runner.py:758` 到 `moe_runner.py:785`
 
 ### 12.3 EPLB 和 redundant experts
 
 EPLB 是 Expert Parallelism Load Balancer。
 
-在 `FusedMoE(...)` 中：
+在 `FusedMoEFactory(...)` 中：
 
 ```python
 if enable_eplb:
+    ...
     eplb_state = EplbLayerState()
 else:
     assert num_redundant_experts == 0
 ```
-
-位置：`layer.py:233` 到 `layer.py:248`
 
 这说明：
 
@@ -826,9 +801,9 @@ Mixtral 和 DeepSeek 都会从 parallel config 读取：
 parallel_config.eplb_config.num_redundant_experts
 ```
 
-Mixtral 位置：`mixtral.py:105` 到 `mixtral.py:109`
+Mixtral 位置：`vllm/model_executor/models/mixtral.py` 中 `MixtralMoE.__init__`
 
-DeepSeek 位置：`deepseek_v2.py:320` 到 `deepseek_v2.py:327`
+DeepSeek 位置：`vllm/model_executor/models/deepseek_v2.py` 中 `DeepseekV2MoE.__init__`
 
 当物理专家数变化时，模型的 `update_physical_experts_metadata()` 会更新各层 MoE 元数据，并调用：
 
@@ -836,29 +811,27 @@ DeepSeek 位置：`deepseek_v2.py:320` 到 `deepseek_v2.py:327`
 moe.experts.update_expert_map()
 ```
 
-Mixtral 位置：`mixtral.py:446` 到 `mixtral.py:463`
+Mixtral 位置：`vllm/model_executor/models/mixtral.py` 中 `MixtralForCausalLM.update_physical_experts_metadata`
 
-DeepSeek 位置：`deepseek_v2.py:1766` 到 `deepseek_v2.py:1779`
+DeepSeek 位置：`vllm/model_executor/models/deepseek_v2.py` 中 `DeepseekV2MixtureOfExperts.update_physical_experts_metadata`
 
 ---
 
 ## 13. quantized MoE 如何接入
 
-量化 MoE 不是模型文件单独处理，而是通过 `quant_config` 进入 `FusedMoE` / `RoutedExperts` / `quant_method`。
+量化 MoE 不是模型文件单独处理，而是通过 `quant_config` 进入 `FusedMoEFactory` / `RoutedExperts` / `quant_method`。
 
 `RoutedExperts` 初始化时：
 
 ```python
-quant_method = quant_config.get_quant_method(self, prefix)
+quant_method = self._get_quant_method(layer_name, quant_config, moe_config)
 ```
 
 如果没有量化方法，则使用：
 
-```python
+```text
 UnquantizedFusedMoEMethod
 ```
-
-位置：`routed_experts.py:186` 到 `routed_experts.py:202`
 
 底层 `fused_experts()` 支持多种量化标志：
 
@@ -872,9 +845,8 @@ block_shape
 w1_scale / w2_scale
 w1_zp / w2_zp
 a1_scale / a2_scale
+w1_bias / w2_bias
 ```
-
-位置：`fused_moe.py:1529` 到 `fused_moe.py:1570`
 
 在 `fused_experts_impl()` 中，会先对输入量化，再调用对应 kernel：
 
@@ -883,11 +855,7 @@ moe_kernel_quantize_input()
   → dispatch_fused_moe_kernel()
 ```
 
-位置：`fused_moe.py:1706` 到 `fused_moe.py:1749`
-
 第二段 `w2` 前也会再次量化中间激活。
-
-位置：`fused_moe.py:1755` 到 `fused_moe.py:1788`
 
 所以可以把量化 MoE 理解为：
 
@@ -905,16 +873,14 @@ Mixtral 是最典型、最直观的 routed MoE。
 
 ### 14.1 MixtralMoE
 
-定义位置：`mixtral.py:71`
+定义位置：`vllm/model_executor/models/mixtral.py` 中 `MixtralMoE`
 
 它创建：
 
 ```python
-self.gate = ReplicatedLinear(...)
-self.experts = FusedMoE(...)
+self.gate = GateLinear(...)
+self.experts = FusedMoEFactory(...)
 ```
-
-位置：`mixtral.py:117` 到 `mixtral.py:140`
 
 forward 中：
 
@@ -925,8 +891,6 @@ hidden_states reshape
   → reshape 回原形状
 ```
 
-位置：`mixtral.py:142` 到 `mixtral.py:149`
-
 ### 14.2 MixtralDecoderLayer
 
 `MixtralDecoderLayer` 里 MoE 字段叫：
@@ -935,15 +899,11 @@ hidden_states reshape
 self.block_sparse_moe = MixtralMoE(...)
 ```
 
-位置：`mixtral.py:254` 到 `mixtral.py:262`
-
 这层的 MLP 阶段直接调用：
 
 ```python
 hidden_states = self.block_sparse_moe(hidden_states)
 ```
-
-位置：`mixtral.py:285` 到 `mixtral.py:288`
 
 ### 14.3 MixtralForCausalLM 的 MoE 元数据
 
@@ -953,8 +913,6 @@ hidden_states = self.block_sparse_moe(hidden_states)
 self.moe_layers.append(layer.block_sparse_moe.experts)
 ```
 
-位置：`mixtral.py:420` 到 `mixtral.py:431`
-
 并记录：
 
 ```text
@@ -963,59 +921,59 @@ num_physical_experts
 num_local_physical_experts
 num_routed_experts
 num_redundant_experts
+num_expert_groups = 1
 num_shared_experts = 0
 ```
 
-位置：`mixtral.py:438` 到 `mixtral.py:444`
+位置：`vllm/model_executor/models/mixtral.py` 中 `MixtralForCausalLM.__init__`
 
 这说明 Mixtral 没有 shared experts，是纯 routed experts 模型。
 
 ---
 
-## 15. Qwen2-MoE 的组织差异
+## 15. Qwen3-MoE 的组织差异
 
-Qwen2-MoE 的特点是：不是每层都一定是 MoE，并且可能有 shared expert gate。
+Qwen3-MoE 的特点是：不是每层都一定是 MoE，并且可能有 shared expert gate。
 
 ### 15.1 SparseMoeBlock
 
-定义位置：`qwen2_moe.py:123`
+定义位置：`vllm/model_executor/models/qwen3_moe.py` 中 `Qwen3MoeSparseMoeBlock`
 
 核心组件：
 
 ```text
-gate：router logits；
+gate：router logits，由 GateLinear 实现；
 shared_expert_gate：shared expert 的 gate；
 shared_expert：可选 dense shared expert；
-experts：FusedMoE runner。
+experts：MoERunner。
 ```
-
-位置：`qwen2_moe.py:139` 到 `qwen2_moe.py:177`
 
 forward 仍然是：
 
 ```text
-gate(hidden_states)
-  → FusedMoE(hidden_states, router_logits)
+hidden_states（作为 router_logits 一并传入）
+  → MoERunner 内部 gate(hidden_states)
+  → FusedMoE 专家计算
 ```
 
-位置：`qwen2_moe.py:179` 到 `qwen2_moe.py:191`
+`Qwen3MoeSparseMoeBlock` 同时支持 sequence parallel：先 `sequence_parallel_chunk()`，最后 `tensor_model_parallel_all_gather()` 并截断回 `num_tokens`。
 
 ### 15.2 哪些层是 MoE
 
-`Qwen2MoeDecoderLayer` 根据 layer index 判断：
+`Qwen3MoeDecoderLayer` 根据 layer index 判断：
 
 ```python
 if (layer_idx not in mlp_only_layers) and (
     config.num_experts > 0 and (layer_idx + 1) % config.decoder_sparse_step == 0
 ):
-    self.mlp = Qwen2MoeSparseMoeBlock(...)
+    self.mlp = Qwen3MoeSparseMoeBlock(...)
 else:
-    self.mlp = Qwen2MoeMLP(...)
+    self.mlp = Qwen3MoeMLP(...)
 ```
 
-位置：`qwen2_moe.py:309` 到 `qwen2_moe.py:328`
+位置：`vllm/model_executor/models/qwen3_moe.py` 中 `Qwen3MoeDecoderLayer.__init__`
 
-所以 Qwen2-MoE 可能是：
+所以 Qwen3-MoE 可能是：
 
 ```text
 部分层 dense MLP；
@@ -1023,65 +981,53 @@ else:
 某些模型配置还显式指定 mlp_only_layers。
 ```
 
-### 15.3 权重加载细节
+### 15.3 Qwen2-MoE 的现状
 
-Qwen2-MoE 的 `hf_to_vllm_mapper` 明确保留一条保护：
+Qwen2-MoE 架构已不再由独立模型文件实现，而是走 Transformers 后端：
 
 ```text
-.experts.gate_up_proj 必须由 MoERunner.load_weights 处理；
-普通 dense/shared expert 的 gate/up 合并才走 mapper。
+vllm/model_executor/models/registry.py 中
+"Qwen2MoeForCausalLM": ("transformers", "TransformersMoEForCausalLM")
 ```
 
-位置：`qwen2_moe.py:422` 到 `qwen2_moe.py:433`
-
-实际加载时使用 `AutoWeightsLoader`，并在进入 loader 前处理 GGUF shared expert gate 的 1D 权重：
-
-```python
-if "mlp.shared_expert_gate" in name and loaded_weight.dim() == 1:
-    loaded_weight = loaded_weight[None, :]
-```
-
-位置：`qwen2_moe.py:494` 到 `qwen2_moe.py:507`
+因此讨论 Qwen 系列 MoE 结构时，应以 `Qwen3MoeSparseMoeBlock` 或 `vllm/models/qwen3_5/` 下的实现为准。
 
 ---
 
 ## 16. DeepSeek-V2/V3 的 MoE 组织差异
 
-DeepSeek 的 MoE 逻辑比 Mixtral / Qwen2-MoE 更复杂，主要体现在 grouped top-k、shared experts、sequence parallel、EPLB、ROCm AITER、MLA/MHA 和特殊权重加载。
+DeepSeek 的 MoE 逻辑比 Mixtral / Qwen3-MoE 更复杂，主要体现在 grouped top-k、shared experts、sequence parallel、EPLB、ROCm AITER、MLA/MHA 和特殊权重加载。
 
 ### 16.1 DeepseekV2MoE
 
-定义位置：`deepseek_v2.py:276`
+定义位置：`vllm/model_executor/models/deepseek_v2.py` 中 `DeepseekV2MoE`
 
 它创建：
 
 ```text
 GateLinear：router；
 shared_experts：可选 DeepseekV2MLP；
-FusedMoE：routed experts 执行管线。
+FusedMoEFactory：routed experts 执行管线。
 ```
 
-位置：`deepseek_v2.py:306` 到 `deepseek_v2.py:386`
-
-传给 `FusedMoE` 的关键参数包括：
+传给 `FusedMoEFactory` 的关键参数包括：
 
 ```text
 shared_experts
+gate
 use_grouped_topk=True
 num_expert_group
 topk_group
 scoring_func
 routed_scaling_factor
-apply_routed_scale_to_output
+routed_scale_mode
 e_score_correction_bias
 enable_eplb
 num_redundant_experts
 is_sequence_parallel
-n_shared_experts
+n_shared_experts / fuse_shared_experts
 router_logits_dtype
 ```
-
-位置：`deepseek_v2.py:361` 到 `deepseek_v2.py:386`
 
 这说明 DeepSeek 的 MoE 不是简单 top-k，而是把 grouped top-k、修正 bias、routing scale、SP、EPLB 等都放进统一 runner。
 
@@ -1093,15 +1039,11 @@ DeepSeek MoE 支持 sequence parallel：
 self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
 ```
 
-位置：`deepseek_v2.py:298`
-
 forward 中如果启用，会先 chunk：
 
 ```python
 hidden_states = sequence_parallel_chunk(hidden_states)
 ```
-
-位置：`deepseek_v2.py:406` 到 `deepseek_v2.py:407`
 
 MoE 输出后再 gather：
 
@@ -1110,30 +1052,25 @@ final_hidden_states = tensor_model_parallel_all_gather(final_hidden_states, 0)
 final_hidden_states = final_hidden_states[:num_tokens]
 ```
 
-位置：`deepseek_v2.py:419` 到 `deepseek_v2.py:423`
-
 ### 16.3 哪些层是 DeepSeek MoE
 
 `DeepseekV2DecoderLayer` 判断：
 
 ```python
-if (
+is_moe_layer = (
     config.n_routed_experts is not None
     and layer_idx >= config.first_k_dense_replace
     and layer_idx % moe_layer_freq == 0
-):
-    self.mlp = DeepseekV2MoE(...)
-else:
-    self.mlp = DeepseekV2MLP(...)
+)
 ```
 
-位置：`deepseek_v2.py:1218` 到 `deepseek_v2.py:1264`
+位置：`vllm/model_executor/models/deepseek_v2.py` 中 `DeepseekV2DecoderLayer.__init__`
 
 所以 DeepSeek 可能前若干层是 dense，后续按频率插入 MoE。
 
-### 16.4 DeepSeekForCausalLM 的 MoE 元数据
+### 16.4 DeepseekV2ForCausalLM 的 MoE 元数据
 
-`DeepseekV2ForCausalLM.set_moe_parameters()` 会遍历层：
+`DeepseekV2MixtureOfExperts.set_moe_parameters()` 会遍历层：
 
 ```text
 如果 layer.mlp 是 DeepseekV2MoE：
@@ -1142,7 +1079,7 @@ else:
   用 example_moe 提取 num experts 元数据。
 ```
 
-位置：`deepseek_v2.py:1846` 到 `deepseek_v2.py:1863`
+位置：`vllm/model_executor/models/deepseek_v2.py` 中 `DeepseekV2MixtureOfExperts.set_moe_parameters`
 
 提取的元数据包括：
 
@@ -1155,7 +1092,28 @@ num_shared_experts
 num_redundant_experts
 ```
 
-位置：`deepseek_v2.py:1747` 到 `deepseek_v2.py:1764`
+### 16.5 新一代模型目录中的 MoE
+
+`vllm/models/` 下新增了一批模型族，MoE 组织延续同一套 `FusedMoEFactory` 接口，但增加了平台分支与融合 kernel：
+
+```text
+vllm/models/glm5next/common/model.py 中 Glm5NextMoE：
+  GateLinear + 可选 shared_experts + FusedMoEFactory；
+  支持 ROCm AITER fused shared experts 与 NVIDIA mega MoE。
+
+vllm/models/qwen3_5/ 的平台子目录下：
+  Qwen3_5DecoderLayer 直接复用 Qwen3NextSparseMoeBlock，
+  Qwen3_5MoeForCausalLM 实现 MoE 版本的 CausalLM。
+
+vllm/models/kimi_k3/ 下：
+  KimiMoE 传入 routed_input_transform / routed_output_transform，
+  ROCm 路径使用 ROCLatentMoERunner 自定义 runner。
+
+vllm/models/deepseek_v32/ 下：
+  复用 deepseek_v2 的 MoE 组件，叠加 DSA indexer / 稀疏注意力。
+```
+
+这些模型都没有绕开 `FusedMoEFactory` / `MoERunner`，只是通过 `runner_cls`、`routed_experts_cls`、`moe_config_cls` 和 transform 参数定制执行细节。
 
 ---
 
@@ -1190,7 +1148,7 @@ w2_weight：down 参数；
 fused_moe_make_expert_params_mapping(...)
 ```
 
-位置：`layer.py:423` 到 `layer.py:441`
+位置：`vllm/model_executor/layers/fused_moe/layer.py`
 
 它最终委托给：
 
@@ -1198,7 +1156,7 @@ fused_moe_make_expert_params_mapping(...)
 RoutedExperts.make_expert_params_mapping(...)
 ```
 
-位置：`layer.py:432` 到 `layer.py:441`
+位置：`vllm/model_executor/layers/fused_moe/routed_experts.py`
 
 返回 tuple 形态：
 
@@ -1222,21 +1180,19 @@ w2：down projection；
 w3：up projection。
 ```
 
-Mixtral 在创建 `FusedMoE` 时通过 `ckpt_names` 指定 checkpoint 名称：
+Mixtral 在创建 `FusedMoEFactory` 时通过 `ckpt_names` 指定 checkpoint 名称：
 
 ```python
 ckpt_names=("w1", "w2", "w3")
 ```
 
-位置：`mixtral.py:126` 到 `mixtral.py:140`
+同时 `MixtralModel.hf_to_vllm_mapper` 把部分 checkpoint 的 `gate_proj / up_proj / down_proj` 映射成 `w1 / w3 / w2`。
 
 加载入口改为 `AutoWeightsLoader(self)`，MoE expert 权重最终由 `MoERunner.load_weights()` 转交给 `RoutedExperts.load_weights()` 的 expert-aware loader。
 
-位置：`mixtral.py:487` 到 `mixtral.py:489`，`moe_runner.py:295` 到 `moe_runner.py:298`，`routed_experts.py:869` 到 `routed_experts.py:930`
+### 17.3 Qwen3-MoE 权重映射
 
-### 17.3 Qwen2-MoE 权重映射
-
-Qwen2-MoE checkpoint 使用：
+Qwen3-MoE checkpoint 使用：
 
 ```text
 gate_proj
@@ -1244,30 +1200,24 @@ down_proj
 up_proj
 ```
 
-位置：`qwen2_moe.py:422` 到 `qwen2_moe.py:433`
-
-加载时通过 `AutoWeightsLoader` 处理普通映射，expert 权重仍由 `MoERunner` / `RoutedExperts` 的 expert-aware loader 处理。
-
-位置：`qwen2_moe.py:494` 到 `qwen2_moe.py:507`
+`Qwen3MoeModel.hf_to_vllm_mapper` 额外把 `shared_expert.gate_proj / up_proj` 合并到 `shared_expert.gate_up_proj`，普通 expert 权重仍由 `MoERunner` / `RoutedExperts` 的 expert-aware loader 处理。
 
 ### 17.4 DeepSeek 权重映射
 
 DeepSeek 的 `load_weights()` 更复杂，因为还处理 MLA/MHA、fused indexer、shared experts、FP8 kv scale 等。
 
-expert mapping 构造位置：`deepseek_v2.py:1536` 到 `deepseek_v2.py:1550`
-
-普通 expert 加载位置：`deepseek_v2.py:1671` 到 `deepseek_v2.py:1710`
-
-ROCm AITER fusion shared experts 特殊处理：
+关键点：
 
 ```text
-checkpoint 中的 mlp.shared_experts.* 可能是一个 widened tensor；
-加载时按 n_shared_experts 切成多个 chunk；
-然后伪装成 mlp.experts.{n_routed_experts + j}.*；
-再走 expert mapping 加载。
+- 通过 expert mapping 把 checkpoint expert 权重映射到 w13 / w2；
+- ROCm AITER fusion shared experts 时，
+  checkpoint 中 mlp.shared_experts.* 可能是 widened tensor，
+  按 n_shared_experts 切成多个 chunk，
+  再伪装成 mlp.experts.{n_routed_experts + j}.* 走 expert mapping；
+- fused shared expert 层数需要计入全局 expert 数。
 ```
 
-位置：`deepseek_v2.py:1626` 到 `deepseek_v2.py:1669`
+位置：`vllm/model_executor/models/deepseek_v2.py` 中 `DeepseekV2Model.load_weights`
 
 ---
 
@@ -1285,11 +1235,9 @@ first PP rank：从 input_ids / inputs_embeds 得到 hidden_states；
 last PP rank：norm 后返回 hidden_states。
 ```
 
-位置：`mixtral.py:345` 到 `mixtral.py:369`
+位置：`vllm/model_executor/models/mixtral.py` 中 `MixtralModel.forward`
 
-Qwen2-MoE 同样：`qwen2_moe.py:393` 到 `qwen2_moe.py:417`
-
-DeepSeek 同样：`deepseek_v2.py:1412` 到 `deepseek_v2.py:1500`
+Qwen3-MoE 与 DeepSeek 同样遵循该协议。
 
 这说明：
 
@@ -1309,11 +1257,11 @@ MoE 不改变 PP 的基本协议；
 
 ```text
 GPUModelRunner.execute_model()
-  → _prepare_inputs()
-  → _build_attention_metadata()
+  → 更新请求状态 / 准备 batch
+  → prepare_inputs()
+  → prepare_attn()
   → set_forward_context(...)
-  → _model_forward()
-  → model.forward()
+  → self.model(**model_inputs)
   → decoder layers
   → MoE layer inside decoder
   → hidden_states
@@ -1330,7 +1278,7 @@ ModelRunner 只调用模型 forward；
 MoE routing / dispatch / kernel 都封装在模型层里的 MoERunner。
 ```
 
-但 vLLM 的输出对象预留了 `routed_experts` 字段，用于部分场景记录 routed expert 信息。
+vLLM 还提供 routed experts 捕获机制（`routed_experts_capturer.py`），用于部分场景记录 routed expert 信息。
 
 ---
 
@@ -1342,8 +1290,8 @@ MoE routing / dispatch / kernel 都封装在模型层里的 MoERunner。
 特点：最标准 routed MoE。
 
 MoE block：MixtralMoE
-router：ReplicatedLinear
-experts：FusedMoE
+router：GateLinear
+experts：FusedMoEFactory
 shared experts：无
 routing：top-k experts per token
 权重名：w1 / w2 / w3
@@ -1352,22 +1300,22 @@ routing：top-k experts per token
 关键位置：
 
 ```text
-MixtralMoE：mixtral.py:71 到 mixtral.py:149
-MixtralDecoderLayer：mixtral.py:233 到 mixtral.py:288
-MoE 元数据：mixtral.py:420 到 mixtral.py:444
-权重加载：mixtral.py:487 到 mixtral.py:489
+MixtralMoE：vllm/model_executor/models/mixtral.py
+MixtralDecoderLayer：vllm/model_executor/models/mixtral.py
+MoE 元数据：MixtralForCausalLM.__init__
+权重加载：MixtralForCausalLM.load_weights
 ```
 
-### 20.2 Qwen2-MoE
+### 20.2 Qwen3-MoE
 
 ```text
 特点：dense 层和 sparse MoE 层混合，支持 shared expert。
 
-MoE block：Qwen2MoeSparseMoeBlock
-router：ReplicatedLinear gate
+MoE block：Qwen3MoeSparseMoeBlock
+router：GateLinear gate（runner 内部持有）
 shared expert gate：ReplicatedLinear
-shared expert：Qwen2MoeMLP，可选
-experts：FusedMoE(shared_experts=...)
+shared expert：Qwen3MoeMLP，可选
+experts：FusedMoEFactory(shared_experts=...)
 层选择：decoder_sparse_step / mlp_only_layers
 权重名：gate_proj / up_proj / down_proj
 ```
@@ -1375,10 +1323,10 @@ experts：FusedMoE(shared_experts=...)
 关键位置：
 
 ```text
-SparseMoeBlock：qwen2_moe.py:123 到 qwen2_moe.py:191
-层选择：qwen2_moe.py:309 到 qwen2_moe.py:328
-shared expert：qwen2_moe.py:147 到 qwen2_moe.py:177
-权重加载：qwen2_moe.py:494 到 qwen2_moe.py:507
+SparseMoeBlock：vllm/model_executor/models/qwen3_moe.py
+层选择：Qwen3MoeDecoderLayer.__init__
+shared expert：Qwen3MoeSparseMoeBlock.__init__
+权重加载：Qwen3MoeForCausalLM.load_weights
 ```
 
 ### 20.3 DeepSeek-V2/V3
@@ -1388,7 +1336,7 @@ shared expert：qwen2_moe.py:147 到 qwen2_moe.py:177
 
 MoE block：DeepseekV2MoE
 router：GateLinear
-experts：FusedMoE(gate=..., use_grouped_topk=True, ...)
+experts：FusedMoEFactory(gate=..., use_grouped_topk=True, ...)
 shared experts：DeepseekV2MLP 或 fused shared experts
 层选择：first_k_dense_replace / moe_layer_freq
 权重名：gate_proj / up_proj / down_proj
@@ -1398,11 +1346,11 @@ shared experts：DeepseekV2MLP 或 fused shared experts
 关键位置：
 
 ```text
-DeepseekV2MoE：deepseek_v2.py:276 到 deepseek_v2.py:425
-层选择：deepseek_v2.py:1218 到 deepseek_v2.py:1264
-SP：deepseek_v2.py:406 到 deepseek_v2.py:423
-MoE 元数据：deepseek_v2.py:1747 到 deepseek_v2.py:1863
-权重加载：deepseek_v2.py:1502 到 deepseek_v2.py:1738
+DeepseekV2MoE：vllm/model_executor/models/deepseek_v2.py
+层选择：DeepseekV2DecoderLayer.__init__
+SP：DeepseekV2MoE.forward
+MoE 元数据：DeepseekV2MixtureOfExperts.set_moe_parameters
+权重加载：DeepseekV2Model.load_weights
 ```
 
 ---
@@ -1413,35 +1361,21 @@ MoE 元数据：deepseek_v2.py:1747 到 deepseek_v2.py:1863
 
 当前源码里不是。
 
-它是工厂函数，返回 `MoERunner`。
+它是工厂函数 `FusedMoEFactory`，返回 `MoERunner`。
 
-位置：`layer.py:100` 到 `layer.py:147`
+位置：`vllm/model_executor/layers/fused_moe/layer.py` 中 `FusedMoEFactory`
 
 ### 21.2 router logits 是在哪里算的？
 
 有两种形态：
 
 ```text
-模型 block 外部先算：Mixtral / Qwen2-MoE 常见；
-MoERunner 内部持有 gate 再算：DeepSeek 传 gate 给 FusedMoE 后可走 internal router。
+模型 block 外部先算：Mixtral 常见，MixtralMoE.forward 里调 self.gate；
+MoERunner 内部持有 gate 再算：Qwen3-MoE / DeepSeek 把 gate 传给 FusedMoEFactory，
+  forward 时 router_logits 的位置直接传 hidden_states。
 ```
-
-DeepSeek forward 中会判断：
-
-```python
-if self.experts.is_internal_router:
-    final_hidden_states = self.experts(
-        hidden_states=hidden_states, router_logits=hidden_states
-    )
-else:
-    router_logits, _ = self.gate(hidden_states)
-```
-
-位置：`deepseek_v2.py:409` 到 `deepseek_v2.py:417`
 
 `MoERunner._forward_impl()` 里如果 `self.gate is not None`，会实际计算 gate。
-
-位置：`moe_runner.py:817` 到 `moe_runner.py:825`
 
 ### 21.3 expert weights 是每个 expert 一个 Linear 吗？
 
@@ -1449,26 +1383,15 @@ else:
 
 vLLM 把 experts 的权重组织成 fused 参数，由 `RoutedExperts` 持有，并通过 `quant_method` 创建参数。
 
-位置：`routed_experts.py:154` 到 `routed_experts.py:172`
-
 ### 21.4 shared expert 和 routed expert 谁先算？
 
 从语义上看最终是相加：
 
 ```text
-output = shared_output + fused_output
+output = shared_output + routed_output
 ```
 
-实际执行时，`MoERunner` 支持 overlap：shared experts 可以在独立 stream 上和 routed experts 并行。
-
-相关位置：
-
-```text
-SharedExperts 包装：moe_runner.py:277 到 moe_runner.py:285
-触发 shared experts：moe_runner.py:538 到 moe_runner.py:545
-overlap 调度：moe_runner.py:560 到 moe_runner.py:591
-输出相加：moe_runner.py:722 到 moe_runner.py:725
-```
+实际执行时，`MoERunner` 支持 overlap：shared experts 可以通过 `SharedExperts.maybe_forward_async()` 在独立 stream 上和 routed experts 并行，再在 `_apply_quant_method()` 中等待。
 
 ### 21.5 EP 和 TP 的区别是什么？
 
@@ -1478,8 +1401,6 @@ EP：不同 rank 持有不同 experts，token 需要按 expert dispatch/combine�
 ```
 
 `FusedMoEParallelConfig.make()` 中 EP 会把 TP size 置为 1，把 flatten 后的设备数作为 EP size。
-
-位置：`config.py:1216` 到 `config.py:1235`
 
 ### 21.6 为什么 MoE 权重加载这么复杂？
 
@@ -1507,8 +1428,8 @@ DecoderLayer
   → Attention
   → MoE block
       → gate / router logits
-      → FusedMoE 工厂创建 MoERunner
-      → Router.select_experts()
+      → FusedMoEFactory 创建 MoERunner
+      → FusedMoERouter.select_experts()
       → RoutedExperts 持有和加载 expert 权重
       → fused_experts_impl 两段 expert MLP kernel
       → shared experts 相加
@@ -1519,7 +1440,7 @@ DecoderLayer
 如果只记一条主线：
 
 ```text
-vLLM 把各模型不同的 MoE 写法统一收敛到 FusedMoE / MoERunner：模型层只决定“何时用 MoE、gate/shared experts 怎么配置”，通用 fused MoE 层负责“选专家、跑专家、合并输出、处理并行和量化”。
+vLLM 把各模型不同的 MoE 写法统一收敛到 FusedMoEFactory / MoERunner：模型层只决定“何时用 MoE、gate/shared experts 怎么配置”，通用 fused MoE 层负责“选专家、跑专家、合并输出、处理并行和量化”。
 ```
 
 再压缩成最小心智模型：

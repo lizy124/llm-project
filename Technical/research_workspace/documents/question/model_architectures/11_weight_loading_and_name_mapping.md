@@ -2,13 +2,13 @@
 
 源码位置：
 
-- `E:\lizy\code\vllm-project\vllm\vllm\v1\worker\gpu_model_runner.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\model_loader\`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\models\`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\models\utils.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\parameter.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\layers\linear.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\layers\fused_moe\`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/model_executor/model_loader/`
+- `vllm/model_executor/models/`
+- `vllm/model_executor/models/utils.py`
+- `vllm/model_executor/parameter.py`
+- `vllm/model_executor/layers/linear.py`
+- `vllm/model_executor/layers/fused_moe/`
 
 本问题关注：model class 如何实现 `load_weights()`，checkpoint 权重名如何映射到 vLLM 内部 fused / parallel / quantized layer，以及为什么同一个 checkpoint tensor 在 vLLM 中可能进入不同形态的参数。
 
@@ -46,17 +46,19 @@ parameter.weight_loader 负责“把这个 tensor 的正确切片写入当前 ra
 主链路可以压缩成：
 
 ```text
-GPUWorker.load_model()
+Worker.load_model()
   → GPUModelRunner.load_model()
   → get_model_loader(load_config)
   → model_loader.load_model(vllm_config, model_config)
-  → initialize_model(vllm_config)
-  → model_loader.load_weights(model, model_config)
+  → BaseModelLoader.create_model()
+  → initialize_model(vllm_config, model_config, prefix)
+  → BaseModelLoader.load_weights(model, model_config)
   → model.load_weights(weights)
   → name mapping / skip / packed mapping
   → param.weight_loader(param, loaded_weight, shard_id)
   → param.data.copy_() 或加载当前 rank shard
-  → process_weights_after_loading(model, vllm_config)
+  → finalize_layerwise_processing(model, model_config)  # online quant
+  → process_weights_after_loading(model, model_config, target_device)
 ```
 
 其中最关键的边界是：
@@ -115,32 +117,34 @@ execute_model()
 def get_model_loader(load_config: LoadConfig) -> BaseModelLoader:
 ```
 
-它会根据 `load_config.load_format` 选择不同 loader。
+它会根据 `load_config.load_format` 查 `_LOAD_FORMAT_TO_MODEL_LOADER`，实例化对应 loader。
 
-常见 loader 包括：
+常见 load_format 与 loader 的对应关系：
 
 ```text
-DefaultModelLoader：
-  默认 HF / safetensors / pt 权重加载路径。
+auto / hf / safetensors / pt / npcache / fastsafetensors / instanttensor / mistral：
+  DefaultModelLoader。
 
-BitsAndBytesModelLoader：
-  bitsandbytes 量化模型加载路径。
+dummy：
+  DummyModelLoader。
 
-ShardedStateLoader：
-  vLLM 保存的 sharded state 加载路径。
+ipc_cache：
+  IpcWeightCacheLoader（进程间权重缓存）。
 
-TensorizerLoader：
-  tensorizer 格式加载路径。
+modelexpress：
+  ModelExpressModelLoader。
 
-RunaiModelStreamerLoader：
-  流式加载路径。
+runai_streamer：
+  RunaiModelStreamerLoader。
 
-ModelExpressModelLoader：
-  ModelExpress 格式加载路径。
+runai_streamer_sharded / sharded_state：
+  ShardedStateLoader。
 
-DummyModelLoader：
-  dummy weights / profile / 测试场景。
+tensorizer：
+  TensorizerLoader。
 ```
+
+`register_model_loader(load_format)` 允许外部注册新的 `BaseModelLoader` 子类。
 
 所以 `load_format` 决定的是：
 
@@ -178,7 +182,7 @@ MoE expert 如何映射。
 简化后是：
 
 ```text
-initialize_model(vllm_config)
+initialize_model(vllm_config, model_config, prefix)
   → self.load_weights(model, model_config)
   → finalize_layerwise_processing(model, model_config)  # online quant
   → process_weights_after_loading(model, model_config, target_device)
@@ -196,11 +200,13 @@ load_weights() 才把 checkpoint tensor 写进去。
 
 ```text
 VocabParallelEmbedding
+ParallelLMHead
 QKVParallelLinear
 MergedColumnParallelLinear
+StackedColumnParallelLinear
 RowParallelLinear
 ReplicatedLinear
-RoutedExperts / FusedMoE
+RoutedExperts / MoERunner（由 FusedMoEFactory 创建）
 ```
 
 这些 layer 创建出的参数并不一定和 checkpoint 名称一一对应。
@@ -215,15 +221,17 @@ RoutedExperts / FusedMoE
 
 ```text
 DefaultModelLoader.load_weights(model, model_config)
-  → 准备 maybe_download / revision / fall_back_to_pt
-  → 初始化可选 EP weight filter
-  → get_all_weights(model_config, model)
-  → model.load_weights(weights)
-  → 记录 loaded_weights
-  → 按 enable_weights_track 决定是否检查 missing / unexpected weights
+  → _init_ep_weight_filter(model, model_config)
+  → _init_mm_encoder_only_weight_filter(model, model_config)
+  → loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
+  → 按 enable_weights_track 决定是否执行 track_weights_loading
 ```
 
-其中：
+其中 `get_all_weights()` 内部完成 `_prepare_weights()`（`revision`、`sub_folder`、`fall_back_to_pt`、下载）并选择合适的权重迭代器。
+
+`enable_weights_track` 来自 `model_loader_extra_config`，未显式设置时默认只在非量化模型上开启；`track_weights_loading()` 会把 `model.named_parameters()` 与 `loaded_weights` 对比，列出未被 checkpoint 初始化的参数并直接报错。
+
+传给 `model.load_weights()` 的 `weights` 类型是：
 
 ```text
 weights: Iterable[tuple[str, torch.Tensor]]
@@ -355,19 +363,29 @@ vLLM 这样做的原因是：
 
 ```python
 def load_weights(self, weights):
-    loader = AutoWeightsLoader(self, skip_prefixes=[...])
+    loader = AutoWeightsLoader(self)
     return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 ```
 
 `AutoWeightsLoader` 位于 `model_executor/models/utils.py`。
+
+它的构造参数是：
+
+```text
+module
+ignore_unexpected_prefixes
+ignore_unexpected_suffixes
+```
 
 它的核心思路是：
 
 ```text
 checkpoint name
   → 可选 WeightsMapper 重写，并可把 stacked shard_id 写到 tensor.shard_id
+  → 叠加 quant_config.get_cache_scale_mapper() / get_checkpoint_weight_mapper()
+  → 跳过 tied embedding 的重复 alias 参数
   → 按 . 分段递归查找 module / parameter
-  → 如果子模块有 load_weights()，下放给子模块
+  → 如果子模块有 load_weights()，下放给子模块；遇到 PPMissingLayer / StageMissingLayer 直接返回
   → 如果参数有 weight_loader，调用参数自定义 loader
   → MergedColumnParallelLinear / QKVParallelLinear 等子模块可读取 tensor.shard_id
   → 否则使用 default_weight_loader
@@ -387,13 +405,13 @@ checkpoint name
 即使用 AutoWeightsLoader，也可能通过：
 
 ```text
-skip_prefixes
-ignore_unexpected_prefixes
+ignore_unexpected_prefixes / ignore_unexpected_suffixes
 WeightsMapper
 param.weight_loader
+quant_config 提供的 mapper
 ```
 
-完成跳过、重命名和特殊加载。
+完成忽略、重命名和特殊加载。注意当前接口没有 `skip_prefixes` 参数；`load_weights()` 里额外丢弃的权重名，一般由 `WeightsMapper` 的 `orig_to_new_prefix` 映射到 `None` 实现。
 
 ---
 
@@ -406,13 +424,16 @@ param.weight_loader
 常见能力包括：
 
 ```text
-orig_to_new_prefix
-orig_to_new_substr
-orig_to_new_regex
-orig_to_new_suffix
+weights_transforms：在名称映射之前改写整条权重流
 orig_to_new_renaming
+orig_to_new_regex
+orig_to_new_substr
+orig_to_new_prefix
+orig_to_new_suffix
 orig_to_new_stacked：把原始 q/k/v 或 gate/up 名称映射到 fused 名称，并携带 shard_id
 ```
+
+字段按声明顺序应用，`orig_to_new_stacked` 最后执行，因此它看到的是最终的 vLLM 名称；映射值为 `None` 表示丢弃该权重。
 
 可以把它理解为：
 
@@ -473,9 +494,9 @@ gate_proj + up_proj → gate_up_proj
 它常被用于：
 
 ```text
-1. 量化配置识别 fused module；
-2. LoRA / adapter 相关逻辑把外部 target module 对齐到 fused module；
-3. 模型保存 / 加载 / 工具层理解 packed 模块关系；
+1. 量化配置识别 fused module：SupportsQuant 混入在模型实例化时把 packed_modules_mapping 写进 quant_config；
+2. LoRA / adapter 相关逻辑把外部 target module 对齐到 fused module：LoRAModelManager 用 process_packed_modules_mapping() 生成 packed 关系；
+3. 模型保存 / 加载 / 工具层理解 packed 模块关系：get_packed_modules_mapping() 读取模型声明；
 4. 判断某个原始 module 是否属于 fused 参数。
 ```
 
@@ -530,11 +551,22 @@ checkpoint: v_proj.weight
   → shard_id = "v"
 ```
 
-主过程是：
+主过程有两种写法。
+
+用 `WeightsMapper` 时：
 
 ```text
-name.replace("q_proj", "qkv_proj")
-param = params_dict["...qkv_proj.weight"]
+WeightsMapper(orig_to_new_stacked={".q_proj": (".qkv_proj", "q"), ...})
+name: "...self_attn.q_proj.weight"
+  → "...self_attn.qkv_proj.weight"，并把 shard_id="q" 挂到 tensor 上
+AutoWeightsLoader 递归到 qkv_proj 子模块，由 QKVParallelLinear 读取 shard_id
+```
+
+手写 `load_weights()` 时：
+
+```text
+name = name.replace("q_proj", "qkv_proj")
+param = params_dict[name]
 param.weight_loader(param, loaded_weight, "q")
 ```
 
@@ -795,7 +827,7 @@ checkpoint tensor 的维度，
 3. fused 参数中目标区域 offset；
 4. 是否需要 narrow / slice；
 5. 是否需要处理 packed factor；
-6. 是否需要处理 bitsandbytes / marlin / block quant scale。
+6. 是否需要处理 marlin tile / block quant scale。
 ```
 
 ---
@@ -878,8 +910,8 @@ ParallelLMHead
 ```text
 1. 当前 rank 对应 vocab range；
 2. padding vocab size；
-3. org_vocab_size 和 padded_vocab_size；
-4. added tokens；
+3. org_vocab_size / org_vocab_size_padded / num_embeddings_padded；
+4. num_added_embeddings（added tokens）；
 5. tied embedding 下 lm_head 是否共享 embed_tokens。
 ```
 
@@ -901,12 +933,11 @@ vLLM 中常见做法是：
 
 ```text
 1. 构造 lm_head；
-2. 调用 tie_weights 或直接令 lm_head 指向 embed_tokens；
-3. load_weights 时跳过 lm_head.weight；
-4. 避免同一份权重重复加载。
+2. 调用 self.lm_head.tie_weights(self.model.embed_tokens) 共享权重；
+3. AutoWeightsLoader 通过别名检测跳过重复参数名，避免同一份权重被写两次。
 ```
 
-所以看到 `lm_head.weight` 被 skip，不一定是 bug。
+所以看到 `lm_head.weight` 被跳过，不一定是 bug。
 
 它可能表示：
 
@@ -934,14 +965,13 @@ bias
 qweight
 scales
 zeros
-g_idx
 qzeros
 input_scale
 weight_scale
 kv_cache_scale
 ```
 
-并且这些 tensor 可能是 packed 布局。
+并且这些 tensor 可能是 packed 布局。（`g_idx` 这类 activation-order 元数据虽然会出现在 checkpoint 里，但默认由 `get_checkpoint_weight_mapper()` 丢弃。）
 
 vLLM 的处理方式是：
 
@@ -950,7 +980,8 @@ vLLM 的处理方式是：
 2. quant method 在 create_weights() 中创建特殊 Parameter；
 3. 参数带有 packed_dim / packed_factor / weight_loader；
 4. load_weights() 名称映射后仍调用 param.weight_loader；
-5. loader 根据 packed 规则加载 qweight / scales / zeros。
+5. loader 根据 packed 规则加载 qweight / scales / zeros；
+6. load 结束后 quant_method.process_weights_after_loading() 把参数整理成 kernel 布局。
 ```
 
 这意味着：
@@ -997,7 +1028,16 @@ hf_to_vllm_mapper
 packed_modules_mapping
 ```
 
-让 quant config 看到 HF 名称到 vLLM fused module 的关系。
+具体机制是：
+
+```text
+SupportsQuant.__new__ → _maybe_apply_model_mapping()
+  → quant_config.apply_vllm_mapper(hf_to_vllm_mapper.get_rename_mapper())
+  → quant_config.packed_modules_mapping.update(packed_modules_mapping)
+
+initialize_model() → configure_quant_config(quant_config, model_class)
+  → 对未继承 SupportsQuant 的模型补充同样的 apply_vllm_mapper / packed_mapping
+```
 
 这样量化后端才能理解：
 
@@ -1107,33 +1147,51 @@ checkpoint expert id
 
 ## 24. DefaultModelLoader 和 MoE expert filtering
 
-在 Expert Parallel 场景下，如果 `enable_ep_weight_filter` 开启且没有启用 EPLB，默认加载器可能会提前过滤非本 rank 的 expert 权重。
+在 Expert Parallel 场景下，如果模型是 MoE、`enable_expert_parallel` 与 `enable_ep_weight_filter` 同时开启，`DefaultModelLoader._init_ep_weight_filter()` 会提前算出本 rank 需要的 expert id 集合。
 
-原因是：
+精度条件与实现是：
+
+```text
+ep_size = dp_size * pcp_size * tp_size
+ep_rank = dp_rank * pcp_size * tp_size + pcp_rank * tp_size + tp_rank
+ep_filter_enabled = ep_size > 1 and not enable_elastic_ep
+
+不开 EPLB：
+  local_expert_ids = compute_local_expert_ids(num_experts, ep_size, ep_rank, placement)
+
+开 EPLB（非 elastic EP）：
+  只有当模型的 num_logical_experts / num_physical_experts
+  正好等于 (num_experts, num_experts + num_redundant_experts) 时才过滤，
+  且用 compute_eplb_local_expert_ids() 按初始 EPLB 布局计算；
+  布局不匹配则打印 warning 并放弃过滤。
+
+开 elastic EP：
+  容量被 padding、布局运行时会变，直接不过滤。
+```
+
+说明：
 
 ```text
 checkpoint 中包含所有 experts，
-但当前 rank 通常只需要其中一部分；
-如果启用 EPLB，冗余 physical expert slot 可能还需要其他 logical expert 权重，加载器会跳过提前过滤。
+当前 rank 只需要其中一部分；
+提前过滤可以在读盘阶段就跳过非本地 expert tensor，而不是加载后丢弃。
 ```
 
 如果不提前过滤，会导致：
 
 ```text
 1. 不必要的磁盘 / CPU / GPU 传输；
-2. params_dict 找不到当前 rank 不存在的 expert；
-3. loaded_weights 检查误判；
-4. 大 MoE 模型加载开销过高。
+2. 大 MoE 模型加载开销过高。
 ```
 
 所以 MoE 权重加载要分两层看：
 
 ```text
 ModelLoader 层：
-  在满足 EP filter 条件时，可能过滤非本地 expert checkpoint tensor。
+  在满足 EP filter 条件时，按 expert id 集合过滤 checkpoint tensor。
 
 MoE module 层：
-  把本地 expert tensor 写入 fused expert 参数。
+  把本地 expert tensor 写入 RoutedExperts 的 w13_weight / w2_weight 等参数。
 ```
 
 这也是为什么：
@@ -1229,21 +1287,30 @@ TP 决定“某一层的参数在当前 rank 上取哪一片”。
 告诉 ModelLoader 哪些 vLLM 参数已经从 checkpoint 成功加载。
 ```
 
-随后 loader 可以检查：
+`DefaultModelLoader.load_weights()` 拿到它之后，按 `enable_weights_track` 决定是否调用 `track_weights_loading()`：
 
 ```text
-1. 是否有必要参数没加载；
-2. 是否有 checkpoint 中的权重没人消费；
-3. tied / skipped / ignored 权重是否合理；
-4. quantization 相关参数是否缺失；
-5. PP / EP 下跳过的参数是否符合预期。
+weights_to_load 取 model.named_parameters()
+  → 补上 StackedColumnParallelLinear.pop_missing_shards() 记录的缺失 shard
+  → 量化模型下跳过 checkpoint 本来就不携带的参数
+    （online quant、BaseKVCacheMethod 的 KV scale、空占位参数、config 生成的参数）
+  → weights_not_loaded = weights_to_load - loaded_weights
+  → 非空则直接 raise ValueError
+```
+
+因此这个检查回答的是：
+
+```text
+1. 是否有必要参数没从 checkpoint 加载；
+2. PP / EP 下跳过的参数是否符合预期；
+3. quantization 相关参数是否缺失。
 ```
 
 但这个集合也有边界：
 
 ```text
 一个 fused 参数可能由多个 checkpoint tensor 共同加载；
-一个 checkpoint tensor 也可能因为 tied / skip 不进入 loaded_params；
+一个 checkpoint tensor 也可能因为 tied / 忽略规则不进入 loaded_params；
 量化参数可能有多个附属 tensor。
 ```
 
@@ -1258,23 +1325,27 @@ TP 决定“某一层的参数在当前 rank 上取哪一片”。
 常见原因包括：
 
 ```text
-lm_head.weight：
-  tie_word_embeddings=True 时跳过。
+tied embedding 的别名参数：
+  AutoWeightsLoader 用 _get_tied_embedding_params() 找出指向同一个 Parameter 的
+  多个 qualname，只加载先遍历到的那个，其余跳过。
 
-rotary_emb.inv_freq：
-  RoPE 频率可能运行时生成，不从 checkpoint 加载。
+rotary_emb.inv_freq / rotary_pos_emb.inv_freq：
+  AutoWeightsLoader.REMOVE_UNUSED_ROTARY_EMBEDS_MAPPER 直接映射为 None 丢弃，
+  cos_cached / sin_cached 同理。
 
 bias：
-  某些 vLLM layer 不使用 bias，或 checkpoint bias 与架构不匹配。
+  AutoWeightsLoader 默认把 ".bias" 加入 ignore_unexpected_suffixes；
+  量化配置还可以追加自己的 ignore_unexpected_suffixes。
 
-vision / projector extra keys：
-  HF checkpoint 中存在训练或 processor 相关额外权重。
+g_idx：
+  QuantizationConfig.get_checkpoint_weight_mapper() 默认把 ".g_idx" 映射为 None。
 
 PP 非本地层：
-  当前 pipeline stage 不拥有这些 layer。
+  AutoWeightsLoader._load_module() 遇到 PPMissingLayer / StageMissingLayer 直接返回；
+  手写 load_weights 用 is_pp_missing_parameter(name, model) 跳过。
 
 EP 非本地 expert：
-  当前 expert parallel rank 不拥有这些 expert。
+  当前 expert parallel rank 不拥有这些 expert，加载前已按 expert id 过滤。
 
 quant method 不需要的 tensor：
   某些 scale / zero point 由运行时重新计算或由其他参数承载。
@@ -1361,7 +1432,7 @@ vLLM sharded state：
 
 ## 31. 一个典型 decoder-only 模型的加载流程
 
-以 Llama / Qwen2 类模型为例，可以把流程理解为：
+以 Llama / Qwen3 这类 vLLM 原生实现为例，可以把流程理解为：
 
 ```text
 1. ModelLoader 创建模型结构
@@ -1551,7 +1622,7 @@ ColumnParallelLinear / RowParallelLinear / QKVParallelLinear / VocabParallelEmbe
 lm_head.weight 和 embed_tokens.weight 共享。
 ```
 
-加载 embedding 后，lm_head 已经有对应权重，不需要重复加载。
+`AutoWeightsLoader` 在构造时用 `_get_tied_embedding_params()` 找出这种别名关系，只加载遍历到的第一个名字，其余同名 Parameter 直接跳过。加载 embedding 后，lm_head 已经有对应权重，不需要重复写一次。
 
 ### 34.6 量化权重能按 fp16 规则理解吗？
 
@@ -1564,10 +1635,9 @@ packed qweight
 scales
 zeros
 block scales
-g_idx
 ```
 
-加载时要考虑 packed_dim、packed_factor、tile layout 和 quant method。
+加载时要考虑 packed_dim、packed_factor、tile layout 和 quant method。`g_idx` 这类 activation-order 元数据默认由 `get_checkpoint_weight_mapper()` 丢弃，不进入模型参数。
 
 ### 34.7 MoE expert id 等于 checkpoint 里的 id 吗？
 
@@ -1604,7 +1674,7 @@ checkpoint expert id
 
 ```text
 load_format 是什么？
-使用的是 DefaultModelLoader 还是 BitsAndBytes / ShardedState / Tensorizer？
+对应 DefaultModelLoader / ShardedStateLoader / TensorizerLoader / RunaiModelStreamerLoader 中的哪一个？
 checkpoint 是 HF 格式还是 vLLM sharded state？
 ```
 
@@ -1613,11 +1683,10 @@ checkpoint 是 HF 格式还是 vLLM sharded state？
 重点找：
 
 ```text
-stacked_params_mapping
+hf_to_vllm_mapper（WeightsMapper，含 orig_to_new_stacked）
 packed_modules_mapping
-skip_prefixes
-hf_to_vllm_mapper
-ignore_unexpected_prefixes
+AutoWeightsLoader 的 ignore_unexpected_prefixes / ignore_unexpected_suffixes
+手写 load_weights 里的 stacked_params_mapping 和 is_pp_missing_parameter
 ```
 
 判断 checkpoint name 是否应该被替换或跳过。
@@ -1629,6 +1698,8 @@ ignore_unexpected_prefixes
 ```text
 名称映射后的 vLLM 参数名不存在。
 ```
+
+如果用 `AutoWeightsLoader`，对应报错是 `There is no module or parameter named ...`。
 
 常见原因：
 
@@ -1671,10 +1742,10 @@ DP：各 DP rank 是否各自加载同样模型 shard。
 vLLM 权重加载可以压缩成：
 
 ```text
-GPUModelRunner.load_model()
+Worker.load_model()
   → get_model_loader()
   → BaseModelLoader.load_model()
-  → initialize_model()
+  → create_model() → initialize_model()
   → DefaultModelLoader.get_all_weights()
   → model.load_weights(weights)
   → name mapping / skip / packed mapping

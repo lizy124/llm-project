@@ -2,13 +2,13 @@
 
 源码位置：
 
-- `vllm/vllm/v1/engine/llm_engine.py`
-- `vllm/vllm/v1/engine/async_llm.py`
-- `vllm/vllm/v1/engine/core_client.py`
-- `vllm/vllm/v1/engine/core.py`
-- `vllm/vllm/v1/engine/utils.py`
-- `vllm/vllm/v1/engine/input_processor.py`
-- `vllm/vllm/v1/executor/abstract.py`
+- `vllm/v1/engine/llm_engine.py`
+- `vllm/v1/engine/async_llm.py`
+- `vllm/v1/engine/core_client.py`
+- `vllm/v1/engine/core.py`
+- `vllm/v1/engine/utils.py`
+- `vllm/v1/engine/input_processor.py`
+- `vllm/v1/executor/abstract.py`
 
 本问题关注：外层 Engine 初始化时如何创建 `InputProcessor`、`OutputProcessor`、`EngineCoreClient`，以及如何把配置和 executor 选择传给内部 EngineCore。
 
@@ -83,7 +83,7 @@ vllm_config = engine_args.create_engine_config(usage_context)
 executor_class = Executor.get_class(vllm_config)
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:170` 到 `vllm/vllm/v1/engine/llm_engine.py:172`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.from_engine_args`
 
 异步路径：
 
@@ -92,7 +92,9 @@ vllm_config = engine_args.create_engine_config(usage_context)
 executor_class = Executor.get_class(vllm_config)
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:241` 到 `vllm/vllm/v1/engine/async_llm.py:243`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.from_engine_args`
+
+`create_engine_config()` 定义在 `vllm/engine/arg_utils.py` 的 `EngineArgs.create_engine_config`，负责构造 `VllmConfig` 并在不兼容时抛错。
 
 ### 2.2 外层 Engine 层：LLMEngine / AsyncLLM
 
@@ -179,24 +181,25 @@ self.model_config = vllm_config.model_config
 self.observability_config = vllm_config.observability_config
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:62` 到 `vllm/vllm/v1/engine/llm_engine.py:64`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.__init__`
 
 `AsyncLLM.__init__()` 也保存：
 
 ```python
 self.vllm_config = vllm_config
 self.model_config = vllm_config.model_config
+self.scheduler_config = vllm_config.scheduler_config
 self.observability_config = vllm_config.observability_config
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:110` 到 `vllm/vllm/v1/engine/async_llm.py:112`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.__init__`
 
 外层主要用这些配置做：
 
 ```text
 renderer / tokenizer 初始化；
 InputProcessor 初始化；
-OutputProcessor 的 stream_interval / tracing 配置；
+OutputProcessor 的 stream_interval / tracing / stats 配置；
 stats logger 初始化；
 profile / tracing 设置；
 data parallel frontend 行为控制；
@@ -215,20 +218,20 @@ self.scheduler_config = vllm_config.scheduler_config
 self.speculative_config = vllm_config.speculative_config
 self.structured_outputs_config = vllm_config.structured_outputs_config
 self.observability_config = vllm_config.observability_config
-self.use_v2_model_runner = vllm_config.use_v2_model_runner
+self.diffusion_config = vllm_config.diffusion_config
 ```
 
-位置：`vllm/vllm/v1/engine/input_processor.py:44` 到 `vllm/vllm/v1/engine/input_processor.py:52`
+位置：`vllm/v1/engine/input_processor.py` 中的 `InputProcessor.__init__`
 
 它还会创建 / 保存：
 
 ```text
 renderer；
 MultiModalBudget 推导出的 mm_encoder_cache_size / skip_prompt_length_check；
-InputPreprocessor。
+validate_logits_processors_params；
+generation_config_fields；
+process_inputs_async 使用的线程池入口。
 ```
-
-位置：`vllm/vllm/v1/engine/input_processor.py:54` 到 `vllm/vllm/v1/engine/input_processor.py:73`
 
 它主要用来：
 
@@ -238,6 +241,7 @@ InputPreprocessor。
 校验 prompt 长度；
 处理多模态输入；
 根据 generation_config / tokenizer 更新 sampling params；
+解析 watermarking；
 构造 EngineCoreRequest。
 ```
 
@@ -247,9 +251,10 @@ InputPreprocessor。
 
 ```python
 self.vllm_config = vllm_config
+self.collect_stats = collect_stats
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:112`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.__init__`
 
 它使用 `vllm_config` 完成内部初始化：
 
@@ -261,10 +266,10 @@ self.vllm_config = vllm_config
 选择 Scheduler 类；
 设置 scheduler block size / hash_block_size；
 必要时禁用不适用的 chunked prefill / prefix caching；
-配置 KV connector handshake；
+配置 KV / EC connector output aggregator 与 handshake；
 配置 batch queue / step_fn；
 判断 spec decode / diffusion draft-token 检查；
-创建 request block hasher；
+创建 request block hasher / prefix hash config；
 冻结 startup heap 并启用 env cache。
 ```
 
@@ -285,7 +290,7 @@ self.speculative_config = vllm_config.speculative_config
 self.observability_config = vllm_config.observability_config
 ```
 
-位置：`vllm/vllm/v1/executor/abstract.py:94` 到 `vllm/vllm/v1/executor/abstract.py:109`
+位置：`vllm/v1/executor/abstract.py` 中的 `Executor.__init__`
 
 Executor 使用这些配置初始化 Worker / ModelRunner 执行环境。
 
@@ -302,18 +307,18 @@ Executor.get_class(vllm_config)
 同步路径：
 
 ```python
-executor_class=Executor.get_class(vllm_config)
+executor_class = Executor.get_class(vllm_config)
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:151` 到 `vllm/vllm/v1/engine/llm_engine.py:154`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.from_engine_args`
 
 异步路径：
 
 ```python
-executor_class=Executor.get_class(vllm_config)
+executor_class = Executor.get_class(vllm_config)
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:216` 到 `vllm/vllm/v1/engine/async_llm.py:220`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.from_engine_args`
 
 ### 4.1 Executor.get_class()
 
@@ -324,7 +329,7 @@ executor_class=Executor.get_class(vllm_config)
 def get_class(vllm_config: VllmConfig) -> type["Executor"]:
 ```
 
-位置：`vllm/vllm/v1/executor/abstract.py:47` 到 `vllm/vllm/v1/executor/abstract.py:48`
+位置：`vllm/v1/executor/abstract.py` 中的 `Executor.get_class`
 
 核心依据是：
 
@@ -333,15 +338,16 @@ parallel_config = vllm_config.parallel_config
 distributed_executor_backend = parallel_config.distributed_executor_backend
 ```
 
-位置：`vllm/vllm/v1/executor/abstract.py:49` 到 `vllm/vllm/v1/executor/abstract.py:51`
-
 ### 4.2 backend 到 executor_class 的映射
 
 `Executor.get_class()` 主要映射如下：
 
 ```text
+backend 是 Executor 子类
+  → 直接使用
+
 backend = "ray"
-  → RayExecutorV2 或 RayDistributedExecutor
+  → RayExecutorV2
 
 backend = "mp"
   → MultiprocExecutor
@@ -352,9 +358,6 @@ backend = "uni"
 backend = "external_launcher"
   → ExecutorWithExternalLauncher
 
-backend = 自定义 Executor 子类
-  → 直接使用
-
 backend = qualname 字符串
   → resolve_obj_by_qualname(...)
 ```
@@ -362,8 +365,12 @@ backend = qualname 字符串
 对应源码：
 
 ```python
-elif distributed_executor_backend == "ray":
+if isinstance(distributed_executor_backend, type):
     ...
+    executor_class = distributed_executor_backend
+elif distributed_executor_backend == "ray":
+    from vllm.v1.executor.ray_executor_v2 import RayExecutorV2
+    executor_class = RayExecutorV2
 elif distributed_executor_backend == "mp":
     from vllm.v1.executor.multiproc_executor import MultiprocExecutor
     executor_class = MultiprocExecutor
@@ -376,7 +383,7 @@ elif isinstance(distributed_executor_backend, str):
     executor_class = resolve_obj_by_qualname(distributed_executor_backend)
 ```
 
-位置：`vllm/vllm/v1/executor/abstract.py:60` 到 `vllm/vllm/v1/executor/abstract.py:87`
+位置：`vllm/v1/executor/abstract.py` 中的 `Executor.get_class`
 
 ### 4.3 executor_class 什么时候真正实例化
 
@@ -388,7 +395,7 @@ elif isinstance(distributed_executor_backend, str):
 self.model_executor = executor_class(vllm_config)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:122` 到 `vllm/vllm/v1/engine/core.py:123`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.__init__`
 
 所以：
 
@@ -406,14 +413,14 @@ Executor 抽象注释说明：
 
 ```python
 class Executor(ABC):
-    """Abstract base class for vLLM executors."
+    """Abstract base class for vLLM executors.
 
     An executor is responsible for executing the model on one device,
     or it can be a distributed executor that can execute the model on multiple devices.
     """
 ```
 
-位置：`vllm/vllm/v1/executor/abstract.py:37` 到 `vllm/vllm/v1/executor/abstract.py:42`
+位置：`vllm/v1/executor/abstract.py` 中的 `Executor`
 
 也就是说：
 
@@ -435,7 +442,7 @@ class LLMEngine:
     """Legacy LLMEngine for backwards compatibility."""
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:48` 到 `vllm/vllm/v1/engine/llm_engine.py:49`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine`
 
 ### 5.1 from_engine_args()
 
@@ -446,7 +453,7 @@ vllm_config = engine_args.create_engine_config(usage_context)
 executor_class = Executor.get_class(vllm_config)
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:170` 到 `vllm/vllm/v1/engine/llm_engine.py:172`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.from_engine_args`
 
 如果环境变量开启 V1 multiprocessing：
 
@@ -455,8 +462,6 @@ if envs.VLLM_ENABLE_V1_MULTIPROCESSING:
     logger.debug("Enabling multiprocessing for LLMEngine.")
     enable_multiprocessing = True
 ```
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:174` 到 `vllm/vllm/v1/engine/llm_engine.py:176`
 
 最后构造：
 
@@ -470,8 +475,6 @@ return cls(
     multiprocess_mode=enable_multiprocessing,
 )
 ```
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:178` 到 `vllm/vllm/v1/engine/llm_engine.py:186`
 
 ### 5.2 from_vllm_config()
 
@@ -488,23 +491,41 @@ return cls(
 )
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:143` 到 `vllm/vllm/v1/engine/llm_engine.py:158`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.from_vllm_config`
 
-### 5.3 LLMEngine.__init__ 保存配置
+### 5.3 LLMEngine.__init__ 保存配置并确定 stats
 
 ```python
+configure_logging_if_needed(vllm_config.logging_config)
 self.vllm_config = vllm_config
 self.model_config = vllm_config.model_config
 self.observability_config = vllm_config.observability_config
+...
+self.log_stats = log_stats
+# Tracing reads the collected stats without enabling stat logging.
+self.collect_stats = log_stats or tracing_endpoint is not None
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:62` 到 `vllm/vllm/v1/engine/llm_engine.py:64`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.__init__`
+
+这里区分了两个开关：
+
+```text
+log_stats：是否输出 stat 日志；
+collect_stats：是否收集 stats，tracing 也会用到它。
+```
 
 ### 5.4 data parallel group 初始化
 
 如果不是 multiprocess_mode，并且 data parallel size > 1，会先初始化 DP group：
 
 ```python
+self.external_launcher_dp = (
+    parallel_config.data_parallel_size > 1
+    and executor_backend == "external_launcher"
+)
+# important: init dp group before init the engine_core
+# In the decoupled engine case this is handled in EngineCoreProc.
 if (
     not multiprocess_mode
     and parallel_config.data_parallel_size > 1
@@ -515,16 +536,7 @@ else:
     self.dp_group = None
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:72` 到 `vllm/vllm/v1/engine/llm_engine.py:88`
-
-源码注释强调：
-
-```python
-# important: init dp group before init the engine_core
-# In the decoupled engine case this is handled in EngineCoreProc.
-```
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:79` 到 `vllm/vllm/v1/engine/llm_engine.py:80`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.__init__`
 
 这说明：
 
@@ -540,15 +552,13 @@ if self.external_launcher_dp:
     self.dp_group = get_dp_group().cpu_group
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:135` 到 `vllm/vllm/v1/engine/llm_engine.py:138`
-
 ### 5.5 创建 renderer
 
 ```python
 self.renderer = renderer = renderer_from_config(self.vllm_config)
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:91`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.__init__`
 
 renderer 提供 tokenizer 和多模态渲染相关能力。
 
@@ -559,21 +569,19 @@ renderer 提供 tokenizer 和多模态渲染相关能力。
 self.input_processor = InputProcessor(self.vllm_config, renderer)
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:93` 到 `vllm/vllm/v1/engine/llm_engine.py:94`
-
 ### 5.7 创建 OutputProcessor
 
 ```python
 # Converts EngineCoreOutputs --> RequestOutput.
 self.output_processor = OutputProcessor(
     renderer.tokenizer,
-    log_stats=self.log_stats,
+    collect_stats=self.collect_stats,
     stream_interval=self.vllm_config.scheduler_config.stream_interval,
     tracing_enabled=tracing_endpoint is not None,
 )
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:96` 到 `vllm/vllm/v1/engine/llm_engine.py:102`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.__init__`
 
 ### 5.8 创建 EngineCoreClient
 
@@ -584,11 +592,12 @@ self.engine_core = EngineCoreClient.make_client(
     asyncio_mode=False,
     vllm_config=vllm_config,
     executor_class=executor_class,
-    log_stats=self.log_stats,
+    collect_stats=self.collect_stats,
+    renderer=renderer,
 )
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:104` 到 `vllm/vllm/v1/engine/llm_engine.py:111`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.__init__`
 
 注意：字段名叫 `engine_core`，但类型是 `EngineCoreClient`。
 
@@ -602,12 +611,18 @@ SyncMPClient：通过 ZMQ 访问后台 EngineCoreProc。
 ### 5.9 统计日志初始化
 
 ```python
+self.logger_manager: StatLoggerManager | None = None
 if self.log_stats:
-    self.logger_manager = StatLoggerManager(...)
+    self.logger_manager = StatLoggerManager(
+        vllm_config=vllm_config,
+        custom_stat_loggers=stat_loggers,
+        enable_default_loggers=log_stats,
+        aggregate_engine_logging=aggregate_engine_logging,
+    )
     self.logger_manager.log_engine_initialized()
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:113` 到 `vllm/vllm/v1/engine/llm_engine.py:121`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.__init__`
 
 ### 5.10 in-process 兼容字段
 
@@ -617,7 +632,7 @@ if self.log_stats:
 self.model_executor = self.engine_core.engine_core.model_executor
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:123` 到 `vllm/vllm/v1/engine/llm_engine.py:125`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.__init__`
 
 这主要是为了 v0 兼容。
 
@@ -626,10 +641,10 @@ self.model_executor = self.engine_core.engine_core.model_executor
 ```python
 model = self._get_driver_model_for_cleanup()
 if model is not None:
-    self._finalizer = weakref.finalize(...)
+    self._finalizer = weakref.finalize(
+        self, LLMEngine._cleanup_instance_caches, weakref.ref(model)
+    )
 ```
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:127` 到 `vllm/vllm/v1/engine/llm_engine.py:133`
 
 它说明在 inproc 下结构是：
 
@@ -647,15 +662,13 @@ EngineCore.model_executor = executor_class(vllm_config)
 self.reset_mm_cache()
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:140` 到 `vllm/vllm/v1/engine/llm_engine.py:141`
-
 注释：
 
 ```python
 # Don't keep the dummy data in memory
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:140`
+`reset_mm_cache()` 会先 join 后台 MM warmup，再清理 renderer 和 EngineCore 两侧的 MM cache。
 
 ### 5.12 LLMEngine 初始化总图
 
@@ -666,10 +679,11 @@ LLMEngine.from_engine_args()
   → LLMEngine.__init__()
       → 保存 vllm_config / model_config
       → 初始化 tracing
+      → 计算 log_stats / collect_stats
       → 必要时初始化 DP group
       → renderer_from_config()
       → InputProcessor(vllm_config, renderer)
-      → OutputProcessor(tokenizer, stream_interval, tracing)
+      → OutputProcessor(tokenizer, collect_stats, stream_interval, tracing)
       → EngineCoreClient.make_client(...)
           → InprocClient 或 SyncMPClient
       → StatLoggerManager
@@ -689,7 +703,7 @@ class AsyncLLM(EngineClient):
     """An asynchronous wrapper for the vLLM engine."""
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:70` 到 `vllm/vllm/v1/engine/async_llm.py:71`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM`
 
 ### 6.1 from_engine_args()
 
@@ -700,7 +714,7 @@ vllm_config = engine_args.create_engine_config(usage_context)
 executor_class = Executor.get_class(vllm_config)
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:241` 到 `vllm/vllm/v1/engine/async_llm.py:243`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.from_engine_args`
 
 然后：
 
@@ -716,8 +730,6 @@ return cls(
 )
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:245` 到 `vllm/vllm/v1/engine/async_llm.py:254`
-
 ### 6.2 from_vllm_config()
 
 ```python
@@ -728,11 +740,14 @@ return cls(
     stat_loggers=stat_loggers,
     log_requests=enable_log_requests,
     log_stats=not disable_log_stats,
-    ...
+    aggregate_engine_logging=aggregate_engine_logging,
+    client_addresses=client_addresses,
+    client_count=client_count,
+    client_index=client_index,
 )
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:202` 到 `vllm/vllm/v1/engine/async_llm.py:229`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.from_vllm_config`
 
 ### 6.3 注册配置序列化
 
@@ -740,7 +755,7 @@ return cls(
 maybe_register_config_serialize_by_value()
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:107` 到 `vllm/vllm/v1/engine/async_llm.py:108`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.__init__`
 
 异步路径通常会启动后台 EngineCoreProc，因此序列化能力很重要。
 
@@ -749,10 +764,11 @@ maybe_register_config_serialize_by_value()
 ```python
 self.vllm_config = vllm_config
 self.model_config = vllm_config.model_config
+self.scheduler_config = vllm_config.scheduler_config
 self.observability_config = vllm_config.observability_config
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:110` 到 `vllm/vllm/v1/engine/async_llm.py:112`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.__init__`
 
 如果 tracing endpoint 存在：
 
@@ -760,29 +776,27 @@ self.observability_config = vllm_config.observability_config
 init_tracer("vllm.llm_engine", tracing_endpoint)
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:114` 到 `vllm/vllm/v1/engine/async_llm.py:116`
-
 ### 6.5 创建 renderer / InputProcessor / OutputProcessor
 
 ```python
 self.renderer = renderer = renderer_from_config(self.vllm_config)
-```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:132`
-
-```python
 # Convert EngineInput --> EngineCoreRequest.
 self.input_processor = InputProcessor(self.vllm_config, renderer)
-```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:134` 到 `vllm/vllm/v1/engine/async_llm.py:135`
-
-```python
 # Converts EngineCoreOutputs --> RequestOutput.
-self.output_processor = OutputProcessor(...)
+self.output_processor = OutputProcessor(
+    renderer.tokenizer,
+    collect_stats=self.collect_stats,
+    stream_interval=self.vllm_config.scheduler_config.stream_interval,
+    tracing_enabled=tracing_endpoint is not None,
+    admission_stats=self.admission_stats,
+)
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:137` 到 `vllm/vllm/v1/engine/async_llm.py:143`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.__init__`
+
+`admission_stats` 只在多前端共享 admission 计数时创建。
 
 ### 6.6 创建异步 EngineCoreClient
 
@@ -791,14 +805,15 @@ self.output_processor = OutputProcessor(...)
 self.engine_core = EngineCoreClient.make_async_mp_client(
     vllm_config=vllm_config,
     executor_class=executor_class,
-    log_stats=self.log_stats,
+    collect_stats=self.collect_stats,
     client_addresses=client_addresses,
     client_count=client_count,
     client_index=client_index,
+    renderer=renderer,
 )
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:145` 到 `vllm/vllm/v1/engine/async_llm.py:153`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.__init__`
 
 异步路径固定走 async mp client 系列：
 
@@ -816,25 +831,31 @@ DPLBAsyncMPClient。
 custom_stat_loggers = list(stat_loggers or [])
 custom_stat_loggers.extend(load_stat_logger_plugin_factories())
 ...
+has_custom_loggers = bool(custom_stat_loggers)
 self.log_stats = log_stats or has_custom_loggers
+# Tracing reads the collected stats without enabling stat logging.
+self.collect_stats = self.log_stats or tracing_endpoint is not None
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:120` 到 `vllm/vllm/v1/engine/async_llm.py:130`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.__init__`
 
-然后创建 `StatLoggerManager`：
+然后通过预先构造的 partial 创建 `StatLoggerManager`：
 
 ```python
-self.logger_manager = StatLoggerManager(
+self._new_logger_manager = partial(
+    StatLoggerManager,
     vllm_config=vllm_config,
-    engine_idxs=self.engine_core.engine_ranks_managed,
     custom_stat_loggers=custom_stat_loggers,
     enable_default_loggers=log_stats,
     client_count=client_count,
     aggregate_engine_logging=aggregate_engine_logging,
 )
+if self.log_stats:
+    self.logger_manager = self._new_logger_manager(
+        engine_idxs=self.engine_core.engine_ranks_managed
+    )
+    self.logger_manager.log_engine_initialized()
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:155` 到 `vllm/vllm/v1/engine/async_llm.py:166`
 
 这里使用 `engine_ranks_managed`，说明异步路径可能管理多个 EngineCore rank。
 
@@ -845,13 +866,14 @@ self.logger_manager = StatLoggerManager(
 ```python
 self.output_handler: asyncio.Task | None = None
 try:
+    # Start output handler eagerly if we are in the asyncio eventloop.
     asyncio.get_running_loop()
     self._run_output_handler()
 except RuntimeError:
     pass
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:170` 到 `vllm/vllm/v1/engine/async_llm.py:176`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.__init__`
 
 含义：
 
@@ -862,13 +884,23 @@ except RuntimeError:
 
 ### 6.9 profiler
 
-如果开启 torch profiler：
+初始化末尾会处理 frontend profiler：
 
 ```python
-self.profiler = torch.profiler.profile(...)
+self.profiler = profiler
+self._frontend_profiler_injected = profiler is not None
+...
+if (
+    not self._frontend_profiler_injected
+    and vllm_config.profiler_config.should_profile_frontend
+):
+    ...
+    self.profiler = create_frontend_profiler(...)
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:178` 到 `vllm/vllm/v1/engine/async_llm.py:200`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.__init__`
+
+多 API server 共享同一个 engine 时，frontend CPU profiling 会被禁用。
 
 ### 6.10 AsyncLLM 初始化总图
 
@@ -878,11 +910,12 @@ AsyncLLM.from_engine_args()
   → Executor.get_class(vllm_config)
   → AsyncLLM.__init__()
       → maybe_register_config_serialize_by_value()
-      → 保存 vllm_config / model_config
+      → 保存 vllm_config / model_config / scheduler_config
       → 初始化 tracing
+      → 加载自定义 stat logger，计算 log_stats / collect_stats
       → renderer_from_config()
       → InputProcessor(vllm_config, renderer)
-      → OutputProcessor(tokenizer, stream_interval, tracing)
+      → OutputProcessor(tokenizer, collect_stats, stream_interval, tracing)
       → EngineCoreClient.make_async_mp_client(...)
           → AsyncMPClient / DPAsyncMPClient / DPLBAsyncMPClient
           → 后台 EngineCoreProc
@@ -909,7 +942,7 @@ Subclasses:
 * AsyncMPClient: ZMQ + background proc EngineCore w/ asyncio (for AsyncLLM)
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:71` 到 `vllm/vllm/v1/engine/core_client.py:80`
+位置：`vllm/v1/engine/core_client.py` 中的 `EngineCoreClient`
 
 ### 7.1 make_client()
 
@@ -921,11 +954,12 @@ def make_client(
     asyncio_mode: bool,
     vllm_config: VllmConfig,
     executor_class: type[Executor],
-    log_stats: bool,
+    collect_stats: bool,
+    renderer: BaseRenderer | None = None,
 ) -> "EngineCoreClient":
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:82` 到 `vllm/vllm/v1/engine/core_client.py:89`
+位置：`vllm/v1/engine/core_client.py` 中的 `EngineCoreClient.make_client`
 
 选择逻辑：
 
@@ -939,10 +973,8 @@ if multiprocess_mode and asyncio_mode:
 if multiprocess_mode and not asyncio_mode:
     return SyncMPClient(...)
 
-return InprocClient(...)
+return InprocClient(vllm_config, executor_class, collect_stats)
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:90` 到 `vllm/vllm/v1/engine/core_client.py:105`
 
 因此：
 
@@ -962,12 +994,12 @@ parallel_config = vllm_config.parallel_config
 ...
 if parallel_config.data_parallel_size > 1:
     if parallel_config.data_parallel_external_lb:
-        return DPAsyncMPClient(*client_args)
-    return DPLBAsyncMPClient(*client_args)
-return AsyncMPClient(*client_args)
+        return DPAsyncMPClient(*client_args, renderer=renderer)
+    return DPLBAsyncMPClient(*client_args, renderer=renderer)
+return AsyncMPClient(*client_args, renderer=renderer)
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:107` 到 `vllm/vllm/v1/engine/core_client.py:132`
+位置：`vllm/v1/engine/core_client.py` 中的 `EngineCoreClient.make_async_mp_client`
 
 所以：
 
@@ -980,10 +1012,15 @@ DP + internal load balancer：DPLBAsyncMPClient
 ### 7.3 InprocClient：直接创建 EngineCore
 
 ```python
-self.engine_core = EngineCore(*args, **kwargs)
+self.engine_core = EngineCore(
+    vllm_config,
+    executor_class,
+    collect_stats,
+    executor_fail_callback=executor_fail_callback,
+)
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:286` 到 `vllm/vllm/v1/engine/core_client.py:287`
+位置：`vllm/v1/engine/core_client.py` 中的 `InprocClient.__init__`
 
 也就是说 inproc 初始化时，`EngineCore.__init__()` 就在当前进程执行。
 
@@ -994,16 +1031,17 @@ self.engine_core = EngineCore(*args, **kwargs)
 如果不是外部传入 client_addresses，会执行：
 
 ```python
-addresses = get_engine_zmq_addresses(vllm_config)
+bind_addresses = get_engine_zmq_bind_addresses(vllm_config)
 ...
 with launch_core_engines(
-    vllm_config, executor_class, log_stats, addresses
-) as (engine_manager, coordinator, addresses, tensor_queue):
-    self.resources.coordinator = coordinator
-    self.resources.engine_manager = engine_manager
+    vllm_config, executor_class, collect_stats, addresses
+) as engine_launch:
+    self.resources.coordinator = engine_launch.coordinator
+    self.resources.engine_manager = engine_launch.engine_manager
+    ...
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:551` 到 `vllm/vllm/v1/engine/core_client.py:578`
+位置：`vllm/v1/engine/core_client.py` 中的 `MPClient.__init__`
 
 然后等待每个 EngineCore ready：
 
@@ -1014,8 +1052,6 @@ while identities:
     identities.remove(identity)
     self._apply_ready_response(payload)
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:615` 到 `vllm/vllm/v1/engine/core_client.py:633`
 
 这说明多进程初始化包括：
 
@@ -1045,7 +1081,7 @@ class CoreEngineProcManager:
     """
 ```
 
-位置：`vllm/vllm/v1/engine/utils.py:120` 到 `vllm/vllm/v1/engine/utils.py:124`
+位置：`vllm/v1/engine/utils.py` 中的 `CoreEngineProcManager`
 
 它会启动 `EngineCoreProc.run_engine_core`：
 
@@ -1058,7 +1094,7 @@ context.Process(
 )
 ```
 
-位置：`vllm/vllm/v1/engine/utils.py:163` 到 `vllm/vllm/v1/engine/utils.py:171`
+位置：`vllm/v1/engine/utils.py` 中的 `CoreEngineProcManager.__init__`
 
 其中 `common_kwargs` 包含：
 
@@ -1068,21 +1104,20 @@ common_kwargs = {
     "local_client": local_client,
     "handshake_address": handshake_address,
     "executor_class": executor_class,
-    "log_stats": log_stats,
+    "collect_stats": collect_stats,
     "tensor_queue": tensor_queue,
 }
 ```
-
-位置：`vllm/vllm/v1/engine/utils.py:141` 到 `vllm/vllm/v1/engine/utils.py:148`
 
 所以后台进程拿到的关键初始化参数也是：
 
 ```text
 vllm_config；
 executor_class；
-log_stats；
+collect_stats；
 ZMQ handshake 地址；
 DP rank 信息；
+tensor IPC queue。
 ```
 
 ### 8.2 CoreEngineActorManager
@@ -1102,7 +1137,7 @@ class CoreEngineActorManager:
     """
 ```
 
-位置：`vllm/vllm/v1/engine/utils.py:370` 到 `vllm/vllm/v1/engine/utils.py:377`
+位置：`vllm/v1/engine/utils.py` 中的 `CoreEngineActorManager`
 
 它会根据 DP / MoE 选择 actor class：
 
@@ -1114,19 +1149,15 @@ actor_class = (
 )
 ```
 
-位置：`vllm/vllm/v1/engine/utils.py:396` 到 `vllm/vllm/v1/engine/utils.py:401`
-
 Ray actor 初始化时也传入：
 
 ```text
 vllm_config；
 executor_class；
-log_stats；
+collect_stats；
 local_client；
-addresses；
+addresses。
 ```
-
-对应位置：`vllm/vllm/v1/engine/utils.py:495` 到 `vllm/vllm/v1/engine/utils.py:503`
 
 ---
 
@@ -1141,7 +1172,7 @@ class EngineCoreProc(EngineCore):
     """ZMQ-wrapper for running EngineCore in background process."""
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:905` 到 `vllm/vllm/v1/engine/core.py:906`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCoreProc`
 
 所以核心内部初始化都在 `EngineCore.__init__()`。
 
@@ -1152,13 +1183,13 @@ def __init__(
     self,
     vllm_config: VllmConfig,
     executor_class: type[Executor],
-    log_stats: bool,
+    collect_stats: bool,
     executor_fail_callback: Callable | None = None,
     include_finished_set: bool = False,
 ):
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:99` 到 `vllm/vllm/v1/engine/core.py:106`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.__init__`
 
 ### 9.2 创建 model_executor
 
@@ -1166,15 +1197,13 @@ def __init__(
 self.model_executor = executor_class(vllm_config)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:122` 到 `vllm/vllm/v1/engine/core.py:123`
-
 如果有 executor fail callback：
 
 ```python
 self.model_executor.register_failure_callback(executor_fail_callback)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:124` 到 `vllm/vllm/v1/engine/core.py:125`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.__init__`
 
 ### 9.3 初始化 KV cache
 
@@ -1182,37 +1211,51 @@ self.model_executor.register_failure_callback(executor_fail_callback)
 kv_cache_config = self._initialize_kv_caches(vllm_config)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:132` 到 `vllm/vllm/v1/engine/core.py:133`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.__init__`
 
 `_initialize_kv_caches()` 中会：
 
 ```text
-注册 KV cache specs；
-从 model_executor 获取 worker 侧 KV cache specs；
-如果发现 non_causal KV cache spec，禁用 chunked prefill / prefix caching；
+注册 / 获取 KV cache layer configs；
+解析 mamba block size；
+必要时禁用不可用的 extensible KV cache；
+解析 KV cache layout；
+计算 global KV cache groups；
 profile 可用 GPU memory，attention-free 模型则可用 KV memory 记为 0；
-生成 worker / scheduler KV cache config；
+生成 per-worker KV cache config 和 scheduler KV cache config；
+无 KV cache group 时调用 resolve_unchunked_prefill(no_kv_cache=True)；
 必要时更新 max_model_len，并通过 collective_rpc("update_max_model_len") 同步给 workers；
-更新 cache_config.num_gpu_blocks / block_size / kv_cache_size_tokens / kv_cache_max_concurrency；
-调用 model_executor.initialize_from_config(kv_cache_configs) 初始化 worker KV cache 并 warmup model。
+更新 cache_config.num_gpu_blocks / block_size；
+非 extensible 情况下更新 KV cache capacity；
+调用 model_executor.initialize_from_config(...) 初始化 worker KV cache 并 warmup model。
 ```
 
 关键代码：
 
 ```python
-kv_cache_specs = self.model_executor.get_kv_cache_specs()
+layer_configs = self.model_executor.get_kv_cache_layer_configs()
+...
+has_kv_cache = any(layer_configs)
 if has_kv_cache:
     available_gpu_memory = self.model_executor.determine_available_memory()
+    self.available_gpu_memory_for_kv_cache = available_gpu_memory[0]
 else:
-    available_gpu_memory = [0] * len(kv_cache_specs)
-kv_cache_configs = get_kv_cache_configs(...)
+    available_gpu_memory = [0] * len(layer_configs)
+
+max_model_len_before = vllm_config.model_config.max_model_len
+kv_cache_configs = get_kv_cache_configs(
+    vllm_config, layer_configs, available_gpu_memory, global_kv_cache_groups
+)
+scheduler_kv_cache_config = generate_scheduler_kv_cache_config(kv_cache_configs)
+if not scheduler_kv_cache_config.kv_cache_groups:
+    vllm_config.resolve_unchunked_prefill(no_kv_cache=True)
+
+max_model_len_after = vllm_config.model_config.max_model_len
 if max_model_len_after != max_model_len_before:
     self.collective_rpc("update_max_model_len", args=(max_model_len_after,))
-scheduler_kv_cache_config = generate_scheduler_kv_cache_config(kv_cache_configs)
-self.model_executor.initialize_from_config(kv_cache_configs)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:243` 到 `vllm/vllm/v1/engine/core.py:321`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore._initialize_kv_caches`
 
 ### 9.4 创建 StructuredOutputManager
 
@@ -1220,7 +1263,7 @@ self.model_executor.initialize_from_config(kv_cache_configs)
 self.structured_output_manager = StructuredOutputManager(vllm_config)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:134`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.__init__`
 
 ### 9.5 选择并创建 Scheduler
 
@@ -1230,27 +1273,13 @@ self.structured_output_manager = StructuredOutputManager(vllm_config)
 Scheduler = vllm_config.scheduler_config.get_scheduler_cls()
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:136` 到 `vllm/vllm/v1/engine/core.py:137`
-
-如果模型没有 KV cache 且配置开启了 chunked prefill，会先禁用 chunked prefill：
-
-```python
-if len(kv_cache_config.kv_cache_groups) == 0:
-    if vllm_config.scheduler_config.enable_chunked_prefill:
-        vllm_config.scheduler_config.enable_chunked_prefill = False
-```
-
-位置：`vllm/vllm/v1/engine/core.py:139` 到 `vllm/vllm/v1/engine/core.py:144`
-
-然后解析 block size：
+解析 block size：
 
 ```python
 scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
     kv_cache_config, vllm_config
 )
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:146` 到 `vllm/vllm/v1/engine/core.py:148`
 
 最后创建 Scheduler：
 
@@ -1260,13 +1289,13 @@ self.scheduler: SchedulerInterface = Scheduler(
     kv_cache_config=kv_cache_config,
     structured_output_manager=self.structured_output_manager,
     include_finished_set=include_finished_set,
-    log_stats=self.log_stats,
+    collect_stats=self.collect_stats,
     block_size=scheduler_block_size,
     hash_block_size=hash_block_size,
 )
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:150` 到 `vllm/vllm/v1/engine/core.py:158`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.__init__`
 
 注意顺序：
 
@@ -1277,28 +1306,22 @@ self.scheduler: SchedulerInterface = Scheduler(
 
 原因是 Scheduler 初始化需要 `kv_cache_config`、block size 等信息。
 
-### 9.6 KV connector handshake
+无 KV cache 时禁用 chunked prefill 的动作已经提前在 `_initialize_kv_caches()` 中通过 `resolve_unchunked_prefill(no_kv_cache=True)` 完成。
+
+### 9.6 KV / EC connector handshake
 
 如果 Scheduler 有 KV connector，会让 executor 初始化 output aggregator：
 
 ```python
 if self.scheduler.connector is not None:
     self.model_executor.init_kv_output_aggregator(self.scheduler.connector)
+if self.scheduler.ec_connector is not None:
+    self.model_executor.init_ec_output_aggregator()
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:163` 到 `vllm/vllm/v1/engine/core.py:164`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.__init__`
 
-还会从 workers 收集 KV connector handshake metadata：
-
-```python
-xfer_handshake_metadata = (
-    self.model_executor.get_kv_connector_handshake_metadata()
-)
-...
-kv_connector.set_xfer_handshake_metadata_pp_aware(content)
-```
-
-位置：`vllm/vllm/v1/engine/core.py:171` 到 `vllm/vllm/v1/engine/core.py:190`
+还会通过 `self._set_kv_connector_handshake_metadata()` 从 workers 收集 KV connector handshake metadata 并设置到 connector。
 
 ### 9.7 batch queue
 
@@ -1307,32 +1330,40 @@ self.batch_queue_size = vllm_config.max_concurrent_batches
 self.batch_queue = None
 if self.batch_queue_size > 1:
     self.batch_queue = deque(maxlen=self.batch_queue_size)
+self.deferred_step: tuple[SchedulerOutput, Future[Any]] | None = None
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:192` 到 `vllm/vllm/v1/engine/core.py:202`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.__init__`
 
-### 9.8 request_block_hasher
+batch queue 用于 pipeline parallelism 下的异步调度 / 执行，减少 pipeline bubble。
+
+### 9.8 request_block_hasher / prefix_hash_config
 
 如果启用 prefix caching 或 KV connector，会创建 block hasher：
 
 ```python
 if vllm_config.cache_config.enable_prefix_caching or kv_connector is not None:
-    caching_hash_fn = get_hash_fn_by_name(...)
+    caching_hash_fn = get_hash_fn_by_name(
+        vllm_config.cache_config.prefix_caching_hash_algo
+    )
     init_none_hash(caching_hash_fn)
     self.request_block_hasher = get_request_block_hasher(
-        hash_block_size, caching_hash_fn
+        hash_block_size,
+        caching_hash_fn,
+        vllm_config.num_hash_lookahead_tokens,
     )
+    self.prefix_hash_config = PrefixHashConfig(...)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:210` 到 `vllm/vllm/v1/engine/core.py:219`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.__init__`
 
 这个 hasher 后续会在：
 
 ```text
-Request.from_engine_core_request(request, self.request_block_hasher)
+Request.from_engine_core_request(request, self.request_block_hasher, frontend_hashes)
 ```
 
-时传入，用于 prefix cache / block hash。
+时传入，用于 prefix cache / block hash；`prefix_hash_config` 会回传给前端，让前端预计算 prompt block hashes。
 
 ### 9.9 step_fn / async_scheduling / aborts_queue
 
@@ -1342,11 +1373,15 @@ request block hasher 初始化后，EngineCore 再决定 step function：
 self.step_fn = (
     self.step if self.batch_queue is None else self.step_with_batch_queue
 )
-self.async_scheduling = vllm_config.scheduler_config.async_scheduling
+scheduler_config = vllm_config.scheduler_config
+self.async_scheduling = scheduler_config.async_scheduling
+self.prefill_schedule_interval = scheduler_config.prefill_schedule_interval
+self.num_executed_steps = 0
+
 self.aborts_queue = queue.Queue[list[str]]()
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:221` 到 `vllm/vllm/v1/engine/core.py:226`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.__init__`
 
 最后还会冻结 startup heap、挂 GC debug callback，并启用 envs cache：
 
@@ -1356,32 +1391,33 @@ maybe_attach_gc_debug_callback()
 enable_envs_cache()
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:230` 到 `vllm/vllm/v1/engine/core.py:237`
-
 ### 9.10 EngineCore 初始化总图
 
 ```text
-EngineCore.__init__(vllm_config, executor_class, log_stats)
-  → load plugins
+EngineCore.__init__(vllm_config, executor_class, collect_stats)
+  → load_general_plugins()
   → self.model_executor = executor_class(vllm_config)
   → 可选 EEP scale-up before KV init
   → _initialize_kv_caches(vllm_config)
-      → get_kv_cache_specs()
-      → 处理 non_causal KV cache spec
+      → get_kv_cache_layer_configs()
+      → resolve_mamba_block_size()
+      → 处理 extensible / non_causal KV cache 情况
+      → resolve_kv_cache_layout()
+      → get_global_kv_cache_groups()
       → determine_available_memory()
       → get_kv_cache_configs()
-      → 可选 collective_rpc("update_max_model_len")
       → generate_scheduler_kv_cache_config()
+      → 无 KV cache 时 resolve_unchunked_prefill(no_kv_cache=True)
+      → 可选 collective_rpc("update_max_model_len")
       → model_executor.initialize_from_config()
   → StructuredOutputManager(vllm_config)
   → Scheduler = scheduler_config.get_scheduler_cls()
-  → 无 KV cache 时可禁用 chunked prefill
   → resolve_kv_cache_block_sizes()
   → Scheduler(vllm_config, kv_cache_config, structured_output_manager, ...)
-  → KV connector handshake
+  → KV / EC connector handshake
   → mm_receiver_cache
   → batch_queue
-  → request_block_hasher
+  → request_block_hasher / prefix_hash_config
   → step_fn / async_scheduling / aborts_queue
   → freeze_gc_heap() / enable_envs_cache()
 ```
@@ -1397,8 +1433,9 @@ EngineCore.__init__(vllm_config, executor_class, log_stats)
 ```text
 max_model_len 可能因为 KV cache auto-fitting 变小；
 cache_config.num_gpu_blocks 会在 EngineCore 初始化后确定；
-block_size 可能被 worker 对齐调整；
-kv_cache_size_tokens / kv_cache_max_concurrency 也在初始化后才知道。
+block_size / mamba_block_size 可能被 worker 对齐调整；
+kv_cache_size_tokens / kv_cache_max_concurrency 也在初始化后才知道；
+effective_attention_block_size 由 KV cache 布局决定。
 ```
 
 因此 EngineCoreProc 会在 ready 阶段返回 `EngineCoreReadyResponse`。
@@ -1409,17 +1446,19 @@ kv_cache_size_tokens / kv_cache_max_concurrency 也在初始化后才知道。
 self._apply_ready_response(payload)
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:631` 到 `vllm/vllm/v1/engine/core_client.py:633`
+位置：`vllm/v1/engine/core_client.py` 中的 `MPClient._apply_ready_response`
 
 ### 10.1 _apply_ready_response()
 
 它先 decode：
 
 ```python
-response = msgspec.msgpack.decode(payload, type=EngineCoreReadyResponse)
+response = (
+    msgspec.msgpack.decode(payload, type=EngineCoreReadyResponse)
+    if payload
+    else None
+)
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:719` 到 `vllm/vllm/v1/engine/core_client.py:720`
 
 然后同步 max_model_len：
 
@@ -1429,8 +1468,6 @@ vllm_config.model_config.max_model_len = min(
 )
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:721` 到 `vllm/vllm/v1/engine/core_client.py:723`
-
 累加 num_gpu_blocks：
 
 ```python
@@ -1439,12 +1476,12 @@ num_gpu_blocks += response.num_gpu_blocks
 vllm_config.cache_config.num_gpu_blocks = num_gpu_blocks
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:727` 到 `vllm/vllm/v1/engine/core_client.py:729`
-
 同步 block_size 和 KV cache capacity：
 
 ```python
 cache_config.block_size = response.block_size
+cache_config.mamba_block_size = response.mamba_block_size
+# Keep these as per-engine cache_config_info values; do not sum across DP.
 cache_config.kv_cache_size_tokens = (
     getattr(cache_config, "kv_cache_size_tokens", None)
     if getattr(cache_config, "kv_cache_size_tokens", None) is not None
@@ -1457,7 +1494,7 @@ cache_config.kv_cache_max_concurrency = (
 )
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:731` 到 `vllm/vllm/v1/engine/core_client.py:745`
+位置：`vllm/v1/engine/core_client.py` 中的 `MPClient._apply_ready_response`
 
 所以多进程初始化不是单向配置下发，还包括：
 
@@ -1512,7 +1549,7 @@ MPClient 启动 / 连接后台 EngineCoreProc；
 
 ```text
 初始化 Worker / ModelRunner；
-获取 KV cache specs；
+获取 KV cache layer configs；
 profile 可用显存；
 初始化 worker 侧 KV cache；
 warmup / compile model；
@@ -1569,8 +1606,6 @@ LLMEngine.engine_core 实际是 EngineCoreClient。
 asyncio_mode=True 且 multiprocess_mode=False 不支持。
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:90` 到 `vllm/vllm/v1/engine/core_client.py:95`
-
 所以异步路径使用 `AsyncMPClient` 系列。
 
 ### 12.5 Scheduler 是外层 Engine 创建的吗？
@@ -1621,7 +1656,7 @@ LLMEngine.from_engine_args()
       → OutputProcessor
       → EngineCoreClient.make_client(...)
           → InprocClient
-              → EngineCore(vllm_config, executor_class)
+              → EngineCore(vllm_config, executor_class, collect_stats)
                   → model_executor = executor_class(vllm_config)
                   → KV cache init
                   → Scheduler init
@@ -1671,12 +1706,12 @@ AsyncLLM.from_engine_args()
 EngineCore.__init__()
   → executor_class(vllm_config)
   → model_executor
-  → model_executor.get_kv_cache_specs()
+  → model_executor.get_kv_cache_layer_configs()
   → 处理 non_causal / attention-free KV cache 情况
   → model_executor.determine_available_memory()
   → get_kv_cache_configs()
-  → 可选同步 auto-fit 后的 max_model_len 到 workers
   → generate_scheduler_kv_cache_config()
+  → 可选同步 auto-fit 后的 max_model_len 到 workers
   → model_executor.initialize_from_config()
   → StructuredOutputManager
   → scheduler_config.get_scheduler_cls()

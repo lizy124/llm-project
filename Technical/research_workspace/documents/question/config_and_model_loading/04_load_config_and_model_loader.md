@@ -2,22 +2,22 @@
 
 源码位置：
 
-- `D:\lzy\project\kv_pool\code\vllm\vllm\config\load.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\model_loader\__init__.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\model_loader\base_loader.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\model_loader\default_loader.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\model_loader\dummy_loader.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\model_loader\sharded_state_loader.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\model_loader\tensorizer_loader.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\model_loader\bitsandbytes_loader.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\model_loader\runai_streamer_loader.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\model_loader\modelexpress_loader.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\model_loader\utils.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\model_loader\weight_utils.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\worker\gpu_model_runner.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\worker\gpu\model_runner.py`
+- `vllm/config/load.py`
+- `vllm/model_executor/model_loader/__init__.py`
+- `vllm/model_executor/model_loader/base_loader.py`
+- `vllm/model_executor/model_loader/default_loader.py`
+- `vllm/model_executor/model_loader/dummy_loader.py`
+- `vllm/model_executor/model_loader/sharded_state_loader.py`
+- `vllm/model_executor/model_loader/tensorizer_loader.py`
+- `vllm/model_executor/model_loader/ipc_weight_cache_loader.py`
+- `vllm/model_executor/model_loader/runai_streamer_loader.py`
+- `vllm/model_executor/model_loader/modelexpress_loader.py`
+- `vllm/model_executor/model_loader/utils.py`
+- `vllm/model_executor/model_loader/weight_utils.py`
+- `vllm/model_executor/model_loader/reload/`
+- `vllm/v1/worker/gpu/model_runner.py`
 
-本问题关注：`LoadConfig` 如何描述“权重从哪里来、用什么格式读、读到什么设备、是否使用特殊加载器”；`get_model_loader()` 如何把 `load_format` 映射成具体 loader；默认 loader 如何查找 safetensors / PyTorch / npcache / Mistral 权重；特殊 loader 如何处理 dummy、sharded state、tensorizer、bitsandbytes、Run:ai Streamer、ModelExpress 等加载路径。
+本问题关注：`LoadConfig` 如何描述“权重从哪里来、用什么格式读、读到什么设备、是否使用特殊加载器”；`get_model_loader()` 如何把 `load_format` 映射成具体 loader；默认 loader 如何查找 safetensors / PyTorch / npcache / Mistral 权重；特殊 loader 如何处理 dummy、sharded state、tensorizer、IPC weight cache、Run:ai Streamer、ModelExpress 等加载路径。
 
 ---
 
@@ -33,6 +33,7 @@ Worker.load_model()
   → get_model_loader(load_config)
   → BaseModelLoader 子类
   → loader.load_model(vllm_config, model_config)
+  → loader.create_model()
   → initialize_model()
   → loader.load_weights(model, model_config)
   → model.load_weights(weights_iterator)
@@ -54,7 +55,7 @@ DefaultModelLoader / 特殊 loader 是具体权重读取实现；
 
 ## 2. LoadConfig 关心什么
 
-`LoadConfig` 定义在 `load.py:26` 到 `load.py:149`。
+`LoadConfig` 定义在 `vllm/config/load.py`，由 `@config` 装饰成 pydantic dataclass。
 
 核心字段可以分成几类。
 
@@ -64,28 +65,26 @@ DefaultModelLoader / 特殊 loader 是具体权重读取实现；
 load_format: str | LoadFormats = "auto"
 ```
 
-位置：`load.py:30`
-
 它决定最终选择哪个 loader，以及默认 loader 内部应该用哪类权重文件。
 
-内置格式包括：
+当前 `LoadFormats` 类型（定义在 `vllm/model_executor/model_loader/__init__.py`）包括：
 
 ```text
 auto
 hf
-safetensors
+dummy
 fastsafetensors
 instanttensor
-pt
-npcache
+ipc_cache
 mistral
-dummy
-tensorizer
-bitsandbytes
-sharded_state
+modelexpress
+npcache
+pt
 runai_streamer
 runai_streamer_sharded
-modelexpress
+safetensors
+sharded_state
+tensorizer
 ```
 
 `load_format` 会被 validator 转成小写：
@@ -96,7 +95,7 @@ def _lowercase_load_format(cls, load_format: str) -> str:
     return load_format.lower()
 ```
 
-位置：`load.py:135` 到 `load.py:137`
+方法：`LoadConfig._lowercase_load_format`
 
 所以命令行里写 `SAFETENSORS`、`Safetensors`，最后都会变成 `safetensors`。
 
@@ -106,8 +105,6 @@ def _lowercase_load_format(cls, load_format: str) -> str:
 download_dir: str | None = None
 ignore_patterns: list[str] | str = Field(default_factory=lambda: ["original/**/*"])
 ```
-
-位置：`load.py:60` 和 `load.py:100`
 
 含义是：
 
@@ -125,41 +122,53 @@ logger.info(
 )
 ```
 
-位置：`load.py:143` 到 `load.py:147`
+方法：`LoadConfig._validate_ignore_patterns`
 
 ### 2.3 safetensors 读取策略
 
 相关字段：
 
 ```python
-safetensors_load_strategy: str | None = None
+safetensors_load_strategy: SafetensorsLoadStrategy | None = None
 safetensors_prefetch_num_threads: int = 8
 safetensors_prefetch_block_size: int = 16 * 1024 * 1024
 ```
 
-位置：`load.py:63` 到 `load.py:93`
-
-`safetensors_load_strategy` 支持：
+`safetensors_load_strategy` 的类型是 `Literal["lazy", "eager", "prefetch", "torchao"]`，支持：
 
 ```text
-None：默认 lazy mmap；如果检测到 NFS 且 checkpoint 能放进内存，可能自动 prefetch；
+None：默认 lazy mmap；如果检测到 NFS 且 checkpoint 能放进可用内存的 90%，可能自动 prefetch；
 lazy：明确使用 mmap lazy loading，不做 NFS auto-prefetch；
 eager：先整体读入 CPU 内存，适合网络文件系统；
 prefetch：先把 checkpoint 读进 OS page cache；
-torchao：用于 torchao 量化 safetensors 的重建。
+torchao：用于 torchao 量化 safetensors 的重建，需要 torchao >= 0.14.0。
 ```
 
 这个字段不会在 `LoadConfig` 里执行读取，它会传给 `safetensors_weights_iterator()`。
 
-位置：`default_loader.py:287` 到 `default_loader.py:298`
+方法：`DefaultModelLoader._get_weights_iterator`
 
-### 2.4 loader 额外配置
+### 2.4 其他加载行为字段
+
+```python
+use_tqdm_on_load: bool = True
+release_weight_page_cache: bool = False
+shuffle_safetensors_files: bool = False
+```
+
+含义是：
+
+```text
+use_tqdm_on_load：加载时是否显示 tqdm 进度条；
+release_weight_page_cache：所有 worker 加载完后用 posix_fadvise(POSIX_FADV_DONTNEED) 释放本地 checkpoint 的 page cache；
+shuffle_safetensors_files：按分布式 rank 随机打乱 safetensors 文件的读取顺序，降低 I/O 争抢。
+```
+
+### 2.5 loader 额外配置
 
 ```python
 model_loader_extra_config: dict | TensorizerConfig = Field(default_factory=dict)
 ```
-
-位置：`load.py:94`
 
 它是给具体 loader 的扩展参数，不同 loader 接受的 key 不一样。
 
@@ -171,17 +180,17 @@ num_threads
 enable_weights_track
 ```
 
-位置：`default_loader.py:78` 到 `default_loader.py:127`
+方法：`DefaultModelLoader.__init__`
 
 另外，如果启用 `enable_multithread_load`，当前实现只允许默认 lazy safetensors 策略；当 `safetensors_load_strategy` 不是 `None` 或 `lazy` 时会直接报错，避免用户配置被静默忽略。
 
-`ShardedStateLoader` 接受：
+`ShardedStateLoader` 只接受：
 
 ```text
 pattern
 ```
 
-位置：`sharded_state_loader.py:43` 到 `sharded_state_loader.py:54`
+方法：`ShardedStateLoader.__init__`
 
 `RunaiModelStreamerLoader` 接受：
 
@@ -191,20 +200,30 @@ concurrency
 memory_limit
 ```
 
-位置：`runai_streamer_loader.py:30` 到 `runai_streamer_loader.py:79`
+方法：`RunaiModelStreamerLoader.__init__`
+
+`IpcWeightCacheLoader` 接受：
+
+```text
+socket_path
+socket_dir
+fallback
+connect_timeout_s
+state_timeout_s
+```
+
+（另外内部还会读取 `is_draft`。）方法：`IpcWeightCacheLoader.__init__`
 
 `TensorizerLoader` 使用 `tensorizer_config`，并拒绝让用户覆盖 `device`、`dtype`、`mode`。
 
-位置：`tensorizer_loader.py:30` 到 `tensorizer_loader.py:54`
+方法：`TensorizerLoader.__init__`、`validate_config`、`BLACKLISTED_TENSORIZER_ARGS`
 
-### 2.5 加载设备和 PyTorch map_location
+### 2.6 加载设备和 PyTorch map_location
 
 ```python
 device: str | None = None
 pt_load_map_location: str | dict[str, str] = "cpu"
 ```
-
-位置：`load.py:97` 和 `load.py:106`
 
 区别是：
 
@@ -222,11 +241,11 @@ load_device = (
 target_device = torch.device(load_device)
 ```
 
-位置：`base_loader.py:47` 到 `base_loader.py:52`
+方法：`BaseModelLoader.load_model`
 
 在 PyTorch 权重 iterator 里，`pt_load_map_location` 会传给 `pt_weights_iterator()` 或 `multi_thread_pt_weights_iterator()`。
 
-位置：`default_loader.py:300` 到 `default_loader.py:314`
+方法：`DefaultModelLoader._get_weights_iterator`
 
 ---
 
@@ -234,60 +253,52 @@ target_device = torch.device(load_device)
 
 V1 GPU 主路径中，模型加载发生在 `GPUModelRunner.load_model()`。
 
-入口：`gpu_model_runner.py:5231`
-
 核心代码：
 
 ```python
-if load_dummy_weights:
+if model is None and load_dummy_weights:
     self.load_config.load_format = "dummy"
-model_loader = get_model_loader(self.load_config)
-self.model = model_loader.load_model(
-    vllm_config=self.vllm_config, model_config=self.model_config
+model_loader = get_model_loader(self.vllm_config.load_config)
+self.model = model or model_loader.load_model(
+    vllm_config=self.vllm_config,
+    model_config=self.vllm_config.model_config,
 )
 ```
 
-位置：`gpu_model_runner.py:5249` 到 `gpu_model_runner.py:5254`
-
-较新的 `v1/worker/gpu/model_runner.py` 也有同样模式：
-
-```python
-if load_dummy_weights:
-    self.load_config.load_format = "dummy"
-model_loader = get_model_loader(self.vllm_config.load_config)
-self.model = model_loader.load_model(...)
-```
-
-位置：`model_runner.py:274` 到 `model_runner.py:286`
+方法：`vllm/v1/worker/gpu/model_runner.py` 的 `GPUModelRunner.load_model`
 
 这说明：
 
 ```text
 LoadConfig 在 Engine / Worker 初始化阶段已经构造好；
-真正模型加载时，ModelRunner 读取 LoadConfig；
+真正模型加载时，ModelRunner 读取 vllm_config.load_config；
 如果外部要求 load_dummy_weights，会临时把 load_format 改成 dummy；
 然后统一走 get_model_loader()。
 ```
+
+CPU 侧的 `StandaloneModelRunner.load_model` 也保留了 `load_dummy_weights` 分支。
 
 ---
 
 ## 4. get_model_loader 如何选择 loader
 
-`get_model_loader()` 定义在 `model_loader/__init__.py:122` 到 `model_loader/__init__.py:127`。
-
-核心代码：
+`get_model_loader_cls()` 负责查表，`get_model_loader()` 负责实例化。
 
 ```python
-def get_model_loader(load_config: LoadConfig) -> BaseModelLoader:
+def get_model_loader_cls(load_config: LoadConfig) -> type[BaseModelLoader]:
     load_format = load_config.load_format
     if load_format not in _LOAD_FORMAT_TO_MODEL_LOADER:
         raise ValueError(f"Load format `{load_format}` is not supported")
-    return _LOAD_FORMAT_TO_MODEL_LOADER[load_format](load_config)
+    return _LOAD_FORMAT_TO_MODEL_LOADER[load_format]
+
+
+def get_model_loader(load_config: LoadConfig) -> BaseModelLoader:
+    return get_model_loader_cls(load_config)(load_config)
 ```
 
-位置：`__init__.py:122` 到 `__init__.py:127`
+函数：`get_model_loader_cls`、`get_model_loader`
 
-映射表是：
+映射表 `_LOAD_FORMAT_TO_MODEL_LOADER` 是：
 
 ```text
 auto                   → DefaultModelLoader
@@ -298,16 +309,14 @@ instanttensor          → DefaultModelLoader
 pt                     → DefaultModelLoader
 npcache                → DefaultModelLoader
 mistral                → DefaultModelLoader
-bitsandbytes           → BitsAndBytesModelLoader
 dummy                  → DummyModelLoader
+ipc_cache              → IpcWeightCacheLoader（别名 IpcModelLoader）
 sharded_state          → ShardedStateLoader
-runai_streamer         → RunaiModelStreamerLoader
 runai_streamer_sharded → ShardedStateLoader
+runai_streamer         → RunaiModelStreamerLoader
 tensorizer             → TensorizerLoader
 modelexpress           → ModelExpressModelLoader
 ```
-
-位置：`__init__.py:33` 到 `__init__.py:66`
 
 所以 `LoadConfig.load_format` 分两层起作用：
 
@@ -332,7 +341,7 @@ def get_model(*, vllm_config, model_config=None, prefix="", load_config=None):
     )
 ```
 
-位置：`__init__.py:130` 到 `__init__.py:142`
+函数：`vllm/model_executor/model_loader/__init__.py` 的 `get_model`
 
 它做了三件事：
 
@@ -350,8 +359,6 @@ CPU runner、spec decode draft model、隐藏状态提取等路径会直接用 `
 
 `BaseModelLoader` 是所有 loader 的抽象基类。
 
-位置：`base_loader.py:25` 到 `base_loader.py:82`
-
 它要求子类实现：
 
 ```python
@@ -360,27 +367,56 @@ def download_model(self, model_config: ModelConfig) -> None
 def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None
 ```
 
-位置：`base_loader.py:31` 到 `base_loader.py:40`
+方法：`BaseModelLoader.download_model`、`BaseModelLoader.load_weights`
+
+此外还提供若干可覆写的通用能力：
+
+```text
+create_model()：initialize_model() + 记录加载信息
+get_all_weights()：按 checkpoint 名称迭代权重；基类默认抛 NotImplementedError
+reload_model()：用 get_all_weights() 就地重载权重
+on_sleep() / on_wake_up()：sleep mode 前后的生命周期钩子
+get_external_weight_memory()：外部进程持有的权重显存，默认 0
+```
+
+方法：`BaseModelLoader.create_model`、`BaseModelLoader.get_all_weights`、`BaseModelLoader.reload_model`、`BaseModelLoader.on_sleep`、`BaseModelLoader.on_wake_up`、`BaseModelLoader.get_external_weight_memory`
 
 通用 `load_model()` 流程是：
 
 ```python
 with set_default_torch_dtype(model_config.dtype):
     with target_device:
-        model = initialize_model(...)
+        model = self.create_model(...)
 
-    log_model_inspection(model)
+    if direct_reload_enabled():
+        track_loaded_params(model)
     self.load_weights(model, model_config)
+
+    gc.collect()
+    torch.accelerator.empty_cache()
 
     if _has_online_quant(model):
         finalize_layerwise_processing(model, model_config)
 
     process_weights_after_loading(model, model_config, target_device)
 
-return model.eval()
+model = model.eval()
+bind_model_loader(model, self)
+return model
 ```
 
-位置：`base_loader.py:53` 到 `base_loader.py:82`
+方法：`BaseModelLoader.load_model`
+
+`create_model()` 内部是：
+
+```python
+model = initialize_model(vllm_config=..., model_config=..., prefix=...)
+log_online_quantization(vllm_config)
+log_model_inspection(model)
+return model
+```
+
+方法：`BaseModelLoader.create_model`
 
 可以拆成五步：
 
@@ -388,8 +424,8 @@ return model.eval()
 1. 设置默认 dtype；
 2. 在目标 device 上 instantiate 模型结构；
 3. 调用具体 loader 的 load_weights() 读权重；
-4. 对在线量化 / attention / torchao 等做加载后处理；
-5. 返回 eval() 模型。
+4. 对在线量化做 layerwise finalize，并调用 process_weights_after_loading() 做加载后处理；
+5. 返回 eval() 模型，并把它绑定到当前 loader。
 ```
 
 注意：
@@ -404,13 +440,15 @@ BaseModelLoader 负责“骨架”；
 
 ## 7. initialize_model 如何实例化模型
 
-`initialize_model()` 定义在 `utils.py:41` 到 `utils.py:98`。
+`initialize_model()` 定义在 `vllm/model_executor/model_loader/utils.py`。
 
 主路径：
 
 ```python
 if model_class is None:
     model_class, _ = get_model_architecture(model_config)
+
+model_class = as_expert_substitution_model(model_class, model_config)
 
 if vllm_config.quant_config is not None:
     configure_quant_config(vllm_config.quant_config, model_class)
@@ -421,7 +459,7 @@ with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
     return model
 ```
 
-位置：`utils.py:50` 到 `utils.py:65`
+函数：`initialize_model`
 
 这说明模型类不是由 `LoadConfig` 决定的，而是由 `ModelConfig` / Hugging Face config / registry 决定的。当前实现还保留了 old-style out-of-tree 模型类的兼容分支：如果构造函数不同时接受 `vllm_config` 和 `prefix`，会根据旧参数名尝试组装 kwargs 并打印弃用警告。
 
@@ -431,10 +469,11 @@ with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
 model_config.hf_config.architectures
   → model_config.registry.resolve_model_cls(...)
   → get_model_architecture()
+  → convert_model_cls()
   → model_class
 ```
 
-位置：`utils.py:193` 到 `utils.py:225`
+函数：`_get_model_architecture`、`get_model_architecture`、`convert_model_cls`
 
 如果请求 embedding / classify，会在解析后包装模型类：
 
@@ -443,7 +482,7 @@ convert_type == embed    → as_embedding_model(model_cls)
 convert_type == classify → as_seq_cls_model(model_cls)
 ```
 
-位置：`utils.py:213` 到 `utils.py:221`
+函数：`convert_model_cls`
 
 所以要区分：
 
@@ -457,8 +496,6 @@ LoadConfig 决定权重如何读取。
 ## 8. DefaultModelLoader 支持哪些 load_format
 
 `DefaultModelLoader` 是最常见 loader。
-
-位置：`default_loader.py:43`
 
 它处理这些格式：
 
@@ -479,21 +516,16 @@ mistral
 
 ## 9. DefaultModelLoader 第一阶段：准备权重文件
 
-入口：`default_loader.py:128`
-
-```python
-def _prepare_weights(...):
-```
+入口：`DefaultModelLoader._prepare_weights`
 
 返回：
 
 ```text
 hf_folder：本地权重目录；
 hf_weights_files：实际要读的权重文件列表；
-use_safetensors：后续是否按 safetensors 读取。
+use_safetensors：后续是否按 safetensors 读取；
+index_file：当前格式对应的 safetensors index 文件名。
 ```
-
-位置：`default_loader.py:128` 到 `default_loader.py:242`
 
 ### 9.1 ModelScope / 本地目录判断
 
@@ -504,8 +536,6 @@ model_name_or_path = (
 )
 is_local = os.path.isdir(model_name_or_path)
 ```
-
-位置：`default_loader.py:139` 到 `default_loader.py:145`
 
 含义：
 
@@ -527,8 +557,6 @@ if load_format == "auto":
     )
 ```
 
-位置：`default_loader.py:151` 到 `default_loader.py:163`
-
 也就是说：
 
 ```text
@@ -543,14 +571,12 @@ auto 会先看是否存在 consolidated*.safetensors；
 核心分支：
 
 ```text
-hf                         → *.safetensors, *.bin
-safetensors/fast/instant   → *.safetensors
-mistral                    → consolidated*.safetensors
-pt                         → *.pt
-npcache                    → *.bin
+hf                            → *.safetensors, *.bin
+safetensors/fast/instant      → *.safetensors
+mistral                       → consolidated*.safetensors，index 为 consolidated.safetensors.index.json
+pt                            → *.pt
+npcache                       → *.bin
 ```
-
-位置：`default_loader.py:166` 到 `default_loader.py:184`
 
 如果 `fall_back_to_pt` 为真且当前不是 safetensors 路径，还会追加：
 
@@ -558,7 +584,9 @@ npcache                    → *.bin
 allow_patterns += ["*.pt"]
 ```
 
-位置：`default_loader.py:186` 到 `default_loader.py:189`
+注意当前实现不会给显式 safetensors 格式追加 `.pt`，否则会把 `.pt` 当成 safetensors 打开。
+
+如果 `allow_patterns_overrides` 不为空，则完全使用模型指定的 pattern。
 
 `fall_back_to_pt` 默认来自模型对象：
 
@@ -566,7 +594,7 @@ allow_patterns += ["*.pt"]
 fall_back_to_pt=getattr(model, "fall_back_to_pt_during_load", True)
 ```
 
-位置：`default_loader.py:326` 到 `default_loader.py:332`
+方法：`DefaultModelLoader.get_all_weights`
 
 所以某些模型可以通过自身属性禁止或允许 fallback 到 `.pt`。
 
@@ -585,28 +613,25 @@ hf_folder = download_weights_from_hf(
 )
 ```
 
-位置：`default_loader.py:194` 到 `default_loader.py:202`
-
 本地路径则直接使用：
 
 ```python
 hf_folder = model_name_or_path
 ```
 
-位置：`default_loader.py:203` 到 `default_loader.py:204`
+如果给了 `subfolder`，会在 `hf_folder` 上继续拼接子目录。
 
 ### 9.5 按 pattern 找到第一组可用权重
 
 ```python
 for pattern in allow_patterns:
     hf_weights_files += glob.glob(os.path.join(hf_folder, pattern))
+    ...
     if len(hf_weights_files) > 0:
         if pattern.endswith(".safetensors"):
             use_safetensors = True
         break
 ```
-
-位置：`default_loader.py:209` 到 `default_loader.py:215`
 
 关键点：
 
@@ -624,17 +649,17 @@ for pattern in allow_patterns:
 如果 fall_back_to_pt，还可能找 *.pt。
 ```
 
+当 safetensors 文件在子目录里、而本地缺少 index 时，当前实现会触发 `download_safetensors_index_file_from_hf()`，再用 `get_safetensors_files_in_index()` 从 index 反查文件。
+
 ### 9.6 safetensors 去重和 index 过滤
 
-如果使用 safetensors：
+如果使用 safetensors，且没有 `allow_patterns_overrides`：
 
 ```python
 hf_weights_files = filter_duplicate_safetensors_files(
     hf_weights_files, hf_folder, index_file
 )
 ```
-
-位置：`default_loader.py:217` 到 `default_loader.py:233`
 
 原因是有些模型目录里同时存在：
 
@@ -652,21 +677,22 @@ consolidated.safetensors
 hf_weights_files = filter_files_not_needed_for_inference(hf_weights_files)
 ```
 
-位置：`default_loader.py:234` 到 `default_loader.py:235`
-
-它会过滤掉 optimizer、training state 等推理不需要的文件。
+它会过滤掉 optimizer、training state 等推理不需要的文件。最后如果文件列表为空，会抛 `Cannot find any model weights with ...`。
 
 ---
 
 ## 10. DefaultModelLoader 第二阶段：选择权重 iterator
 
-入口：`default_loader.py:244`
+入口：`DefaultModelLoader._get_weights_iterator`
 
-```python
-def _get_weights_iterator(self, source):
+它会先调用 `_prepare_weights()`，再根据格式返回不同 iterator。中间还会插入两类过滤：
+
+```text
+mm_encoder_only：按 language model 前缀跳过纯 LM shard；
+is_unused_weight：按模型声明的规则跳过不需要的 safetensors shard。
 ```
 
-它会先调用 `_prepare_weights()`，再根据格式返回不同 iterator。
+如果启用 `release_weight_page_cache`，还会用 `record_checkpoint_files()` 记下需要释放 page cache 的文件。
 
 ### 10.1 npcache
 
@@ -675,15 +701,13 @@ if self.load_config.load_format == "npcache":
     weights_iterator = np_cache_weights_iterator(...)
 ```
 
-位置：`default_loader.py:256` 到 `default_loader.py:265`
-
 限制：
 
 ```text
 npcache 当前只支持 *.bin checkpoint。
 ```
 
-位置：`default_loader.py:256` 到 `default_loader.py:258`
+代码中有 `assert use_safetensors is False`。
 
 ### 10.2 safetensors / fastsafetensors / instanttensor
 
@@ -695,8 +719,6 @@ instanttensor   → instanttensor_weights_iterator()
 其他            → safetensors_weights_iterator() 或 multi_thread_safetensors_weights_iterator()
 ```
 
-位置：`default_loader.py:266` 到 `default_loader.py:298`
-
 其中普通 safetensors 会接收：
 
 ```text
@@ -705,9 +727,10 @@ safetensors_load_strategy
 local_expert_ids
 safetensors_prefetch_num_threads
 safetensors_prefetch_block_size
+shuffle_safetensors_files
 ```
 
-位置：`default_loader.py:287` 到 `default_loader.py:298`
+`instanttensor` 还会读取当前 `engram_config.cpu_offload`，决定是否把 Engram 权重放在 CPU。
 
 ### 10.3 PyTorch bin / pt
 
@@ -717,8 +740,6 @@ safetensors_prefetch_block_size
 enable_multithread_load=True  → multi_thread_pt_weights_iterator()
 否则                          → pt_weights_iterator()
 ```
-
-位置：`default_loader.py:299` 到 `default_loader.py:314`
 
 这里会使用：
 
@@ -736,8 +757,6 @@ pt_load_map_location
 return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
 ```
 
-位置：`default_loader.py:316` 到 `default_loader.py:319`
-
 这让 secondary weights 或子模块加载时可以把权重名挂到某个前缀下。
 
 ---
@@ -753,6 +772,7 @@ primary_weights = DefaultModelLoader.Source(
     prefix="",
     fall_back_to_pt=getattr(model, "fall_back_to_pt_during_load", True),
     allow_patterns_overrides=getattr(model, "allow_patterns_overrides", None),
+    is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
 )
 yield from self._get_weights_iterator(primary_weights)
 
@@ -761,13 +781,14 @@ for source in secondary_weights:
     yield from self._get_weights_iterator(source)
 ```
 
-位置：`default_loader.py:321` 到 `default_loader.py:340`
+方法：`DefaultModelLoader.Source`、`DefaultModelLoader.get_all_weights`
 
 这说明模型实现可以影响 loader 行为：
 
 ```text
 fall_back_to_pt_during_load：是否允许 fallback 到 .pt；
 allow_patterns_overrides：强制只按模型指定 pattern 查权重；
+is_unused_checkpoint_weight：声明哪些 checkpoint 权重不需要加载；
 secondary_weights：额外加载第二组权重，并可带 prefix。
 ```
 
@@ -775,33 +796,30 @@ secondary_weights：额外加载第二组权重，并可带 prefix。
 
 ## 12. DefaultModelLoader 第四阶段：load_weights
 
-入口：`default_loader.py:415`
+入口：`DefaultModelLoader.load_weights`
 
 核心代码：
 
 ```python
 if model_config.quantization == "torchao":
     quant_config = get_quant_config(model_config, self.load_config)
-    if quant_config.is_checkpoint_torchao_serialized ...:
+    if quant_config.is_checkpoint_torchao_serialized and torchao_version_at_least("0.15.0"):
         self.load_config.safetensors_load_strategy = "torchao"
 
-self._init_ep_weight_filter(model_config)
+self._init_ep_weight_filter(model, model_config)
+self._init_mm_encoder_only_weight_filter(model, model_config)
 loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
 ```
-
-位置：`default_loader.py:415` 到 `default_loader.py:427`
 
 这里有三个关键点。
 
 ### 12.1 torchao 可能改写 safetensors 策略
 
-如果是 torchao checkpoint，并且版本满足要求，loader 会把：
+如果是 torchao checkpoint，并且 `torchao_version_at_least("0.15.0")`，loader 会把：
 
 ```text
 safetensors_load_strategy = torchao
 ```
-
-位置：`default_loader.py:416` 到 `default_loader.py:423`
 
 这样底层 safetensors iterator 会按 torchao tensor subclass 方式重建权重。
 
@@ -813,10 +831,20 @@ safetensors_load_strategy = torchao
 model_config.is_moe
 enable_expert_parallel
 enable_ep_weight_filter
-未启用 EPLB
 ```
 
-位置：`default_loader.py:351` 到 `default_loader.py:413`
+它按 `ep_size = dp_size * pcp_size * tp_size`、`ep_rank = dp_rank * pcp_size * tp_size + pcp_rank * tp_size + tp_rank` 计算 EP 位置。
+
+启用 EPLB 时：
+
+```text
+enable_elastic_ep 为真：直接返回，不做过滤；
+否则先检查模型的 (num_logical_experts, num_physical_experts) 是否等于 (num_experts, num_experts + num_redundant_experts)；
+布局不匹配则放弃过滤；
+匹配则用 compute_eplb_local_expert_ids() 计算本 rank 的 expert ids。
+```
+
+否则用 `compute_local_expert_ids()`。
 
 结果保存在：
 
@@ -824,9 +852,7 @@ enable_ep_weight_filter
 self.local_expert_ids
 ```
 
-然后传给 `safetensors_weights_iterator()`。
-
-位置：`default_loader.py:287` 到 `default_loader.py:298`
+然后传给 `safetensors_weights_iterator()` 或 `instanttensor_weights_iterator()`。
 
 含义是：
 
@@ -845,7 +871,7 @@ if weights_not_loaded:
     raise ValueError(...)
 ```
 
-位置：`default_loader.py:447` 到 `default_loader.py:470`
+方法：`DefaultModelLoader.track_weights_loading`
 
 默认只对非量化模型启用：
 
@@ -855,9 +881,14 @@ default_enable_weights_track = (
 )
 ```
 
-位置：`default_loader.py:434` 到 `default_loader.py:443`
-
 也可以用 `model_loader_extra_config.enable_weights_track` 覆盖。
+
+`track_weights_loading()` 还会：
+
+```text
+把 StackedColumnParallelLinear 缺失的 shard 补进待加载集合；
+对已量化模型，跳过 online quantization 参数、KV-cache 量化参数、空占位参数，以及 _CONFIG_BUILT_PARAMS（如 input_scale_ub）。
+```
 
 ---
 
@@ -865,16 +896,12 @@ default_enable_weights_track = (
 
 `dummy` 格式映射到 `DummyModelLoader`。
 
-位置：`dummy_loader.py:22`
-
 它的 `download_model()` 什么都不做：
 
 ```python
 def download_model(self, model_config):
     pass
 ```
-
-位置：`dummy_loader.py:33` 到 `dummy_loader.py:34`
 
 `load_weights()` 会遍历模型模块：
 
@@ -884,10 +911,12 @@ for layer in model.modules():
     if info.can_load():
         self._process_online_quant_layer(layer, info)
     else:
-        initialize_dummy_weights(layer, model_config)
+        for name, tensor in get_layer_tensors(layer).items():
+            if name not in layer._non_persistent_buffers_set:
+                initialize_single_dummy_weight(tensor, name=name)
 ```
 
-位置：`dummy_loader.py:36` 到 `dummy_loader.py:45`
+方法：`DummyModelLoader.load_weights`、`DummyModelLoader._process_online_quant_layer`
 
 用途：
 
@@ -897,9 +926,9 @@ profile / benchmark / 内存评估；
 不需要访问真实 checkpoint。
 ```
 
-注意：如果 `load_dummy_weights=True`，GPU ModelRunner 会直接把 `load_format` 改成 `dummy`。
+注意：`DummyModelLoader.__init__` 会拒绝任何 `model_loader_extra_config`。
 
-位置：`gpu_model_runner.py:5249` 到 `gpu_model_runner.py:5251`
+如果 `load_dummy_weights=True`，GPU ModelRunner 会直接把 `load_format` 改成 `dummy`。
 
 ---
 
@@ -907,15 +936,14 @@ profile / benchmark / 内存评估；
 
 `sharded_state` 和 `runai_streamer_sharded` 都映射到 `ShardedStateLoader`。
 
-位置：`__init__.py:61` 到 `__init__.py:64`
-
-默认文件名模式：
+文件名模式有两种：
 
 ```python
-DEFAULT_PATTERN = "model-rank-{rank}-part-{part}.safetensors"
+TP_ONLY_PATTERN = "model-rank-{rank}-part-{part}.safetensors"
+PP_AND_TP_PATTERN = "model-pp-{pp_rank}-tp-{tp_rank}-part-{part}.safetensors"
 ```
 
-位置：`sharded_state_loader.py:38`
+当 PP world size > 1 时默认使用 `PP_AND_TP_PATTERN`，否则使用 `TP_ONLY_PATTERN`。
 
 可以通过：
 
@@ -923,35 +951,36 @@ DEFAULT_PATTERN = "model-rank-{rank}-part-{part}.safetensors"
 model_loader_extra_config.pattern
 ```
 
-覆盖。
+覆盖。允许的占位符只有 `pp_rank`、`tp_rank`、`rank`、`part`。
 
-位置：`sharded_state_loader.py:43` 到 `sharded_state_loader.py:54`
+方法：`ShardedStateLoader._get_default_pattern`、`ShardedStateLoader._render_default_pattern`
 
 ### 14.1 查找本 rank 文件
 
-加载时先取 tensor parallel rank：
+加载时先准备目录：
 
 ```python
-rank = get_tensor_model_parallel_rank()
-pattern = os.path.join(
-    local_model_path,
-    self.pattern.format(rank=rank, part="*"),
-)
+model_weights = model_config.model
+if model_weights_override := model_config.model_weights:
+    model_weights = model_weights_override
+local_model_path = self._prepare_weights(model_weights, model_config.revision)
 ```
 
-位置：`sharded_state_loader.py:118` 到 `sharded_state_loader.py:122`
+`_prepare_weights()` 对 S3 路径或本地目录直接返回，否则按 `*.safetensors` 从 HF 下载。
 
-如果是 S3，会用 S3 glob；否则用本地 glob。
+随后渲染本 rank 的 pattern：
 
-位置：`sharded_state_loader.py:125` 到 `sharded_state_loader.py:129`
+```python
+rendered_pattern = ShardedStateLoader._render_default_pattern(self.pattern, part="*")
+```
+
+如果是 S3，会用 `s3_glob()`；否则用本地 `glob.glob()`。
 
 找不到就报错：
 
 ```text
 only pre-sharded checkpoints are currently supported
 ```
-
-位置：`sharded_state_loader.py:130` 到 `sharded_state_loader.py:135`
 
 ### 14.2 直接 copy 到 state_dict
 
@@ -964,7 +993,7 @@ for key, tensor in self.iterate_over_files(filepaths):
     state_dict.pop(key)
 ```
 
-位置：`sharded_state_loader.py:137` 到 `sharded_state_loader.py:155`
+`_filter_subtensors()` 会去掉与其他 tensor 共享存储的子 tensor，避免同一块内存被重复写。
 
 最后如果还有没加载的参数：
 
@@ -973,7 +1002,7 @@ if state_dict:
     raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
 ```
 
-位置：`sharded_state_loader.py:161` 到 `sharded_state_loader.py:162`
+`iterate_over_files()` 在 `load_format == "runai_streamer_sharded"` 时使用 `runai_safetensors_weights_iterator(paths, True)`，否则用 `safetensors.torch.safe_open()` 逐个读。
 
 它和 DefaultModelLoader 的主要差异是：
 
@@ -988,8 +1017,6 @@ ShardedStateLoader：checkpoint 已经按 rank 预切好，每个 worker 只读�
 
 `tensorizer` 格式映射到 `TensorizerLoader`。
 
-位置：`tensorizer_loader.py:43`
-
 初始化时会从 `model_loader_extra_config` 构造 `TensorizerConfig`：
 
 ```python
@@ -1002,7 +1029,7 @@ else:
     )
 ```
 
-位置：`tensorizer_loader.py:47` 到 `tensorizer_loader.py:54`
+方法：`TensorizerLoader.__init__`
 
 它拒绝用户配置这些字段：
 
@@ -1012,7 +1039,7 @@ dtype
 mode
 ```
 
-位置：`tensorizer_loader.py:30` 到 `tensorizer_loader.py:40`
+常量：`BLACKLISTED_TENSORIZER_ARGS`；校验函数：`validate_config`
 
 原因是这些由 vLLM 自己决定。
 
@@ -1025,21 +1052,21 @@ if parallel_config.tensor_parallel_size > 1:
     )
 ```
 
-位置：`tensorizer_loader.py:121` 到 `tensorizer_loader.py:127`
+方法：`TensorizerLoader.load_model`
 
 也就是说 tensorizer URI 可以包含 rank 占位符。
 
 ### 15.2 vLLM tensorized 和普通 tensorizer 路径
 
-如果是 vLLM tensorized：
+`TensorizerLoader.load_model()` 先做 `_verify_config()`，如果是 vLLM tensorized：
 
 ```python
-model = init_tensorizer_model(...)
+model = init_tensorizer_model(tensorizer_config=..., vllm_config=...)
 self.load_weights(model, model_config)
 return model
 ```
 
-位置：`tensorizer_loader.py:129` 到 `tensorizer_loader.py:139`
+否则回落到 `BaseModelLoader.load_model()`。
 
 `load_weights()` 内部会调用：
 
@@ -1047,121 +1074,75 @@ return model
 deserialize_tensorizer_model(model, tensorizer_config)
 ```
 
-位置：`tensorizer_loader.py:103` 到 `tensorizer_loader.py:113`
+否则调用：
 
-如果不是 vLLM tensorized，则走 `_load_model_serialized_cpu()`：
-
-```text
-initialize_model()
-model.load_weights(tensorizer_weights_iterator(...))
+```python
+model.load_weights(self._get_weights_iterator())
 ```
 
-位置：`tensorizer_loader.py:68` 到 `tensorizer_loader.py:87`
+其中 `_get_weights_iterator()` 使用 `tensorizer_weights_iterator()`。
 
 ---
 
-## 16. BitsAndBytesModelLoader：边加载边量化或读取预量化权重
+## 16. IpcWeightCacheLoader：从本地权重缓存 daemon 映射权重
 
-`bitsandbytes` 格式映射到 `BitsAndBytesModelLoader`。
+`ipc_cache` 格式映射到 `IpcWeightCacheLoader`（包级别还保留别名 `IpcModelLoader`）。
 
-位置：`bitsandbytes_loader.py:56`
-
-它的职责不只是读文件，还要处理：
+它的定位不是“从磁盘读权重”，而是：
 
 ```text
-目标 module 识别；
-HF 权重名到 vLLM 权重名映射；
-TP shard 切分；
-4bit / 8bit quant state；
-预量化 checkpoint 的限制；
-MoE expert quant state 融合。
+从本地 preload daemon 把已经后处理好的权重，通过 CUDA IPC / 共享内存映射进新引擎；
+模型先在 meta device 上初始化，再装上 daemon 提供的 tensor。
 ```
 
-### 16.1 权重文件查找
+使用前需要先用 `vllm preload` 启动 daemon。
 
-BNB loader 支持：
+### 16.1 状态获取与回退
+
+`load_model()` 先做支持性检查：
+
+```python
+check_weight_cache_loader_support(vllm_config, model_config, is_draft=self.is_draft)
+```
+
+然后请求缓存状态。如果 daemon 不可用或 fingerprint 不匹配：
 
 ```text
-*.safetensors
-*.bin
-*.pt
+fallback=True  → 回退到 DefaultModelLoader，load_format 改成 auto，extra_config 清空；
+fallback=False → 直接抛出。
 ```
 
-位置：`bitsandbytes_loader.py:119` 到 `bitsandbytes_loader.py:157`
+方法：`IpcWeightCacheLoader.load_model`、`IpcWeightCacheLoader._fallback_load`、`IpcWeightCacheLoader._fallback_load_config`
 
-如果是 safetensors，也会下载 / 使用 index 文件去重：
-
-```python
-hf_weights_files = filter_duplicate_safetensors_files(
-    hf_weights_files, hf_folder, index_file
-)
-```
-
-位置：`bitsandbytes_loader.py:133` 到 `bitsandbytes_loader.py:148`
-
-### 16.2 bitsandbytes 依赖检查
-
-```python
-import bitsandbytes
-if version.parse(bitsandbytes.__version__) < version.parse("0.46.1"):
-    raise ImportError(...)
-```
-
-位置：`bitsandbytes_loader.py:199` 到 `bitsandbytes_loader.py:213`
-
-### 16.3 预量化模型限制
-
-如果 HF config 里声明 `quant_method == "bitsandbytes"`：
-
-```python
-self.pre_quant = True
-```
-
-位置：`bitsandbytes_loader.py:539` 到 `bitsandbytes_loader.py:546`
-
-如果是预量化 BNB 且 tensor parallel size 大于 1，会报错：
-
-```python
-if self.pre_quant and get_tensor_model_parallel_world_size() > 1:
-    raise ValueError(
-        "Prequant BitsAndBytes models with tensor parallelism is not supported..."
-    )
-```
-
-位置：`bitsandbytes_loader.py:548` 到 `bitsandbytes_loader.py:554`
-
-原因是预量化模型里的 quant_states 不能和切分后的 weight tensor 正确配合。
-
-### 16.4 load_weights 主流程
-
-```python
-self._verify_model_compatibility(model, model_config)
-self._initialize_loader_state(model, model_config)
-qweight_iterator, quant_state_dict = self._get_quantized_weights_iterator(...)
-loaded_weights = model.load_weights(qweight_iterator)
-...
-stacked_quant_state_dict = self._stack_quantization_states(model, quant_state_dict)
-self._bind_quant_states_to_params(model, stacked_quant_state_dict)
-torch.accelerator.empty_cache()
-```
-
-位置：`bitsandbytes_loader.py:799` 到 `bitsandbytes_loader.py:831`
-
-最终效果是：
+如果命中缓存，则用 `build_model_from_processed_weights()` 构建模型：
 
 ```text
-权重张量进入模型参数；
-quant state 作为属性绑定到对应 parameter；
-推理时量化 kernel 可以从 parameter 属性取 quant state。
+在 meta device 上 initialize_model()
+检查 IPC 量化支持
+注册 daemon 提供的参数 / buffer / alias
+在 weights_already_processed() 下执行 process_weights_after_loading()
+补齐 daemon 未提供的 meta tensor
 ```
+
+方法：`IpcWeightCacheLoader._build_model`、`build_model_from_processed_weights`
+
+### 16.2 已知限制
+
+```text
+不支持独立的 load_weights()，会抛 NotImplementedError；
+权重存放在外部分配里，因此不能和 CuMemAllocator 的 sleep mode 权重卸载一起用；
+daemon 退出后，已映射的权重会由 CUDA driver 保活到引擎退出，但重启的 daemon 会在同一张卡上持有第二份权重。
+```
+
+方法：`IpcWeightCacheLoader.load_weights`、`IpcWeightCacheLoader._wait_for_daemon_exit`
+
+它与 DefaultModelLoader 的关系是：`download_model()` 直接委托给一个 `load_format="auto"` 的 `DefaultModelLoader`。
 
 ---
 
 ## 17. RunaiModelStreamerLoader：用 Run:ai Streamer 读 safetensors
 
 `runai_streamer` 格式映射到 `RunaiModelStreamerLoader`。
-
-位置：`runai_streamer_loader.py:21`
 
 它可以从这些位置读 safetensors：
 
@@ -1173,8 +1154,6 @@ Azure Blob Storage
 Hugging Face 下载后的本地缓存
 ```
 
-位置：`runai_streamer_loader.py:21` 到 `runai_streamer_loader.py:25`
-
 ### 17.1 extra config
 
 支持：
@@ -1185,7 +1164,7 @@ concurrency：写入 RUNAI_STREAMER_CONCURRENCY；
 memory_limit：写入 RUNAI_STREAMER_MEMORY_LIMIT。
 ```
 
-位置：`runai_streamer_loader.py:30` 到 `runai_streamer_loader.py:79`
+所有值会先校验，再一次性 `os.environ.update()`，避免部分生效。
 
 如果设置了 `AWS_ENDPOINT_URL` 但没设置 `RUNAI_STREAMER_S3_ENDPOINT`，它会补：
 
@@ -1193,34 +1172,34 @@ memory_limit：写入 RUNAI_STREAMER_MEMORY_LIMIT。
 os.environ["RUNAI_STREAMER_S3_ENDPOINT"] = aws_endpoint_url
 ```
 
-位置：`runai_streamer_loader.py:75` 到 `runai_streamer_loader.py:79`
-
 ### 17.2 权重读取
 
-```python
-hf_weights_files = list_safetensors(path=hf_folder)
-return runai_safetensors_weights_iterator(
-    hf_weights_files, self.load_config.use_tqdm_on_load, self._is_distributed
-)
+`_prepare_weights()` 区分对象存储 URI、本地目录和 HF 仓库；远端会用 `download_weights_from_hf()` 只拉 `*.safetensors`，再用 `list_safetensors()` 列出文件。
+
+`_get_weights_iterator()` 会：
+
+```text
+读取 model_weights 覆盖值；
+按 is_unused_checkpoint_weight 过滤 shard（对象存储用 checkpoint index 辅助）；
+分布式时用 all_gather_object 在 world group 内对齐文件选择；
+最后交给 runai_safetensors_weights_iterator()。
 ```
 
-位置：`runai_streamer_loader.py:95` 到 `runai_streamer_loader.py:119`
+注意分布式 streamer 只在 `in_single_pp_stage()` 为真时启用，避免包含其他 PP stage 的 collective 挂住。
 
 最终加载仍然是：
 
 ```python
-model.load_weights(self._get_weights_iterator(model_weights, model_config.revision))
+model.load_weights(self.get_all_weights(model_config, model))
 ```
 
-位置：`runai_streamer_loader.py:125` 到 `runai_streamer_loader.py:132`
+方法：`RunaiModelStreamerLoader._prepare_weights`、`RunaiModelStreamerLoader._get_weights_iterator`、`RunaiModelStreamerLoader.get_all_weights`、`RunaiModelStreamerLoader.load_weights`
 
 ---
 
 ## 18. ModelExpressModelLoader：外部 loader 包装层
 
 `modelexpress` 格式映射到 `ModelExpressModelLoader`。
-
-位置：`modelexpress_loader.py:33`
 
 它本身是薄包装，会动态导入：
 
@@ -1231,7 +1210,7 @@ ModelExpressVllmLoader = module.MxModelLoader
 return ModelExpressVllmLoader(load_config)
 ```
 
-位置：`modelexpress_loader.py:15` 到 `modelexpress_loader.py:50`
+方法：`ModelExpressModelLoader._load_modelexpress_loader`
 
 如果没安装 `modelexpress`，会抛出明确错误：
 
@@ -1239,19 +1218,17 @@ return ModelExpressVllmLoader(load_config)
 Install it with `pip install modelexpress`.
 ```
 
-位置：`modelexpress_loader.py:26` 到 `modelexpress_loader.py:30`
+方法：`_missing_modelexpress_error`
 
-它的 `download_model()`、`load_weights()`、`load_model()` 都委托给外部 loader。
+它的 `download_model()`、`load_weights()`、`on_sleep()`、`on_wake_up()`、`reload_model()` 都委托给外部 loader；`load_model()` 调用外部 loader 后执行 `eval()` 并 `bind_model_loader()`。
 
-位置：`modelexpress_loader.py:52` 到 `modelexpress_loader.py:70`
+方法：`ModelExpressModelLoader.download_model`、`load_weights`、`on_sleep`、`on_wake_up`、`reload_model`、`load_model`
 
 ---
 
 ## 19. 插件如何注册自定义 loader
 
 vLLM 支持通过 `register_model_loader()` 注册自定义加载器。
-
-位置：`__init__.py:69` 到 `__init__.py:119`
 
 用法形态：
 
@@ -1265,18 +1242,14 @@ class MyModelLoader(BaseModelLoader):
 
 ```python
 if not issubclass(model_loader_cls, BaseModelLoader):
-    raise ValueError(...)
+    raise ValueError("The model loader must be a subclass of `BaseModelLoader`.")
 ```
 
-位置：`__init__.py:107` 到 `__init__.py:110`
+方法：`register_model_loader` 内部的 `_wrapper`
 
 如果注册名已经存在，会打印 warning，并覆盖原 loader。
 
-位置：`__init__.py:99` 到 `__init__.py:111`
-
 所以 `LoadConfig` 的 docstring 里说 “Other custom values can be supported via plugins”，具体就是通过这里扩展。
-
-位置：`load.py:56` 到 `load.py:57`
 
 ---
 
@@ -1294,7 +1267,7 @@ model.load_weights(weights_iterator)
 DefaultModelLoader：yield (weight_name, tensor)
 RunaiModelStreamerLoader：yield (weight_name, tensor)
 TensorizerLoader：yield (weight_name, tensor) 或直接 deserialize_tensorizer_model
-BitsAndBytesModelLoader：yield (original_name, processed_quant_weight)
+IpcWeightCacheLoader：不走 load_weights，直接把已后处理 tensor 注册到 meta 模型
 ShardedStateLoader：绕过 model.load_weights，直接 copy 到 state_dict
 DummyModelLoader：绕过 checkpoint，初始化随机权重
 ```
@@ -1321,11 +1294,9 @@ if _has_online_quant(model):
     finalize_layerwise_processing(model, model_config)
 ```
 
-位置：`base_loader.py:77` 到 `base_loader.py:78`
-
 `_has_online_quant()` 会检查模块的 `quant_method.uses_meta_device`。
 
-位置：`base_loader.py:95` 到 `base_loader.py:101`
+函数：`_has_online_quant`
 
 ### 21.2 process_weights_after_loading
 
@@ -1333,22 +1304,22 @@ if _has_online_quant(model):
 process_weights_after_loading(model, model_config, target_device)
 ```
 
-位置：`base_loader.py:80`
+函数：`vllm/model_executor/model_loader/utils.py` 的 `process_weights_after_loading`
 
 它会：
 
 ```text
-1. 遍历所有模块，如果 quant_method 是 QuantizeMethodBase，则调用 quant_method.process_weights_after_loading(module)；
-2. 对 Attention / MLAAttention / MMEncoderAttention 调用 process_weights_after_loading；
-3. 对 HpcModule 调用 process_weights_after_loading(model)，覆盖 DummyModelLoader 等不会走模型 load_weights() 的路径；
-4. torchao 模型设置 reload 相关属性。
+1. maybe_retie_word_embeddings()：显式 lm_head 和输入 embedding 完全相同时重新 tie；
+2. direct reload 开启时记录 checkpoint layout；
+3. 遍历模块，如果 quant_method 是 QuantizeMethodBase，则调用 quant_method.process_weights_after_loading(module)；
+   当 quant_method.requires_device_loading 时，先用 device_loading_context() 把 CPU 参数临时搬到 target device；
+   如果当前处于 weights_already_processed() 而 quant_method 不支持预处理好权重，直接报错；
+4. 调用 finalize_model_weights()，children-first 地调用每个模块自己的 process_weights_after_loading()。
 ```
 
-位置：`utils.py:101` 到 `utils.py:141`
+函数：`process_weights_after_loading`、`device_loading_context`、`finalize_model_weights`
 
-如果某些参数因为 CPU offload 在 CPU 上，`device_loading_context()` 会临时把它们搬到 target device 做处理，结束后再搬回去。
-
-位置：`utils.py:134` 到 `utils.py:176`
+如果某些参数因为 CPU offload 在 CPU 上，`device_loading_context()` 会临时把它们搬到 target device 做处理，结束后再搬回去；对 deferred attention layer，`finalize_model_weights()` 也会在设备上下文里执行它的 hook。
 
 ---
 
@@ -1361,16 +1332,20 @@ download_model(model_config)：只确保权重可用，通常用于预下载或�
 load_weights(model, model_config)：在已有模型结构上真正填充参数。
 ```
 
-DefaultModelLoader 的 `download_model()` 只是调用 `_prepare_weights()`：
+DefaultModelLoader 的 `download_model()` 只是调用 `_prepare_weights()`（`subfolder=None`）：
 
 ```python
 def download_model(self, model_config):
-    self._prepare_weights(...)
+    self._prepare_weights(
+        model_name_or_path=model_config.model,
+        subfolder=None,
+        revision=model_config.revision,
+        fall_back_to_pt=True,
+        allow_patterns_overrides=None,
+    )
 ```
 
-位置：`default_loader.py:342` 到 `default_loader.py:349`
-
-Run:ai、tensorizer、sharded loader 也都有对应的预准备逻辑。
+Run:ai、tensorizer、sharded loader 也都有对应的预准备逻辑；`IpcWeightCacheLoader.download_model()` 委托给 fallback 的 `DefaultModelLoader`。
 
 这说明：
 
@@ -1402,7 +1377,7 @@ mistral：DefaultModelLoader；查 consolidated*.safetensors，使用 consolidat
 
 dummy：DummyModelLoader；不读 checkpoint，随机初始化权重。
 
-sharded_state：ShardedStateLoader；每个 TP rank 读取 model-rank-{rank}-part-*.safetensors。
+sharded_state：ShardedStateLoader；每个 TP rank 读取 model-rank-{rank}-part-*.safetensors，有 PP 时读取 model-pp-{pp_rank}-tp-{tp_rank}-part-*.safetensors。
 
 runai_streamer：RunaiModelStreamerLoader；通过 Run:ai Streamer 读 safetensors。
 
@@ -1410,7 +1385,7 @@ runai_streamer_sharded：ShardedStateLoader；用 Run:ai safetensors iterator �
 
 tensorizer：TensorizerLoader；使用 CoreWeave tensorizer 序列化格式。
 
-bitsandbytes：BitsAndBytesModelLoader；处理 BNB 4bit/8bit 权重、量化状态和模块映射。
+ipc_cache：IpcWeightCacheLoader；从本地 preload daemon 通过 IPC 映射已后处理权重，失败可回退磁盘加载。
 
 modelexpress：ModelExpressModelLoader；委托给 modelexpress 包提供的 vLLM loader。
 ```
@@ -1446,7 +1421,7 @@ auto 先检查 Mistral consolidated*.safetensors；
 hf 再按 *.safetensors → *.bin → 可选 *.pt 查找。
 ```
 
-位置：`default_loader.py:151` 到 `default_loader.py:215`
+方法：`DefaultModelLoader._prepare_weights`
 
 ### 24.3 safetensors_load_strategy 是否影响所有格式？
 
@@ -1458,9 +1433,7 @@ hf 再按 *.safetensors → *.bin → 可选 *.pt 查找。
 safetensors_weights_iterator(..., self.load_config.safetensors_load_strategy, ...)
 ```
 
-位置：`default_loader.py:287` 到 `default_loader.py:298`
-
-`pt`、`npcache`、`dummy`、`sharded_state` 等路径不使用这个字段。
+`pt`、`npcache`、`dummy`、`sharded_state`、`ipc_cache` 等路径不使用这个字段。
 
 ### 24.4 load_format=safetensors 和 load_format=fastsafetensors 有什么区别？
 
@@ -1474,8 +1447,6 @@ fastsafetensors  → fastsafetensors_weights_iterator()
 instanttensor    → instanttensor_weights_iterator()
 ```
 
-位置：`default_loader.py:266` 到 `default_loader.py:298`
-
 ### 24.5 sharded_state 是否能读普通 HF checkpoint？
 
 不能。
@@ -1484,11 +1455,10 @@ instanttensor    → instanttensor_weights_iterator()
 
 ```text
 model-rank-{rank}-part-{part}.safetensors
+model-pp-{pp_rank}-tp-{tp_rank}-part-{part}.safetensors
 ```
 
 找不到本 rank 文件就报错。
-
-位置：`sharded_state_loader.py:118` 到 `sharded_state_loader.py:135`
 
 ### 24.6 为什么有些 loader 不调用 model.load_weights()？
 
@@ -1497,7 +1467,8 @@ model-rank-{rank}-part-{part}.safetensors
 ```text
 ShardedStateLoader：直接按 key copy 到 state_dict；
 DummyModelLoader：直接初始化 module 参数；
-TensorizerLoader：vLLM tensorized 路径可能直接 deserialize 到模型。
+TensorizerLoader：vLLM tensorized 路径可能直接 deserialize 到模型；
+IpcWeightCacheLoader：直接把 daemon 的已后处理 tensor 注册到模型。
 ```
 
 ### 24.7 model_loader_extra_config 可以随便传吗？
@@ -1512,7 +1483,7 @@ if unexpected_keys:
     raise ValueError(...)
 ```
 
-位置：`default_loader.py:78` 到 `default_loader.py:127`
+方法：`DefaultModelLoader.__init__`
 
 ---
 
@@ -1525,10 +1496,10 @@ LoadConfig(load_format, download_dir, strategy, extra_config, device, ...)
   → get_model_loader(load_config)
   → 选择 BaseModelLoader 子类
   → BaseModelLoader.load_model()
-  → initialize_model() 由 ModelConfig 决定模型类
+  → create_model() → initialize_model()，由 ModelConfig 决定模型类
   → loader.load_weights()
   → 准备权重文件 / 权重 iterator
-  → model.load_weights() 或 loader 直接写入 state_dict
+  → model.load_weights() 或 loader 直接写入 state_dict / 注册 tensor
   → finalize_layerwise_processing()
   → process_weights_after_loading()
   → model.eval()

@@ -2,14 +2,14 @@
 
 源码位置：
 
-- `vllm/vllm/model_executor/models/registry.py`
-- `vllm/vllm/model_executor/models/interfaces_base.py`
-- `vllm/vllm/model_executor/models/interfaces.py`
-- `vllm/vllm/model_executor/models/adapters.py`
-- `vllm/vllm/model_executor/model_loader/utils.py`
-- `vllm/vllm/config/model.py`
-- `vllm/vllm/transformers_utils/dynamic_module.py`
-- `vllm/vllm/platforms/interface.py`
+- `vllm/model_executor/models/registry.py`
+- `vllm/model_executor/models/interfaces_base.py`
+- `vllm/model_executor/models/interfaces.py`
+- `vllm/model_executor/models/adapters.py`
+- `vllm/model_executor/model_loader/utils.py`
+- `vllm/config/model.py`
+- `vllm/transformers_utils/dynamic_module.py`
+- `vllm/platforms/interface.py`
 
 这个问题关注：vLLM 如何从 HuggingFace config 里的 `architectures` 字段，找到 vLLM 内部真正可执行的 model class；registry 里为什么有多张模型表；`model_impl=auto / vllm / transformers / terratorch` 会如何影响解析；runner / convert 如何参与架构归一化；lazy import、子进程 inspect、能力探测、Transformers fallback 和错误提示分别发生在哪一层。
 
@@ -93,7 +93,7 @@ get_config()
   → self.architectures
 ```
 
-对应源码：`vllm/config/model.py:555` 到 `vllm/config/model.py:569`
+对应源码：`vllm/config/model.py` 中 `ModelConfig.__post_init__()`、`get_config()`、`get_hf_text_config()`、`get_model_arch_config()`
 
 `ModelConfig.architectures` 是一个 property：
 
@@ -103,7 +103,7 @@ def architectures(self) -> list[str]:
     return self.model_arch_config.architectures
 ```
 
-位置：`vllm/config/model.py:857`
+符号：`ModelConfig.architectures`
 
 所以 registry 接收的不是直接裸读 `hf_config.architectures` 的结果，而是经过 `ModelArchitectureConfig` 归一后的 architecture 列表。
 
@@ -132,7 +132,7 @@ _TRANSFORMERS_SUPPORTED_MODELS
 _TRANSFORMERS_BACKEND_MODELS
 ```
 
-位置：`registry.py:71` 到 `registry.py:686`
+符号：`_TEXT_GENERATION_MODELS`、`_EMBEDDING_MODELS`、`_LATE_INTERACTION_MODELS`、`_REWARD_MODELS`、`_TOKEN_CLASSIFICATION_MODELS`、`_SEQUENCE_CLASSIFICATION_MODELS`、`_MULTIMODAL_MODELS`、`_SPECULATIVE_DECODING_MODELS`、`_TRANSFORMERS_SUPPORTED_MODELS`、`_TRANSFORMERS_BACKEND_MODELS`
 
 每个条目的形态是：
 
@@ -175,7 +175,7 @@ _VLLM_MODELS = {
 }
 ```
 
-位置：`registry.py:688` 到 `registry.py:699`
+符号：`_VLLM_MODELS`
 
 这说明 registry 的“支持列表”不是只服务文本生成，而是覆盖：
 
@@ -199,7 +199,7 @@ ModelRegistry = _ModelRegistry(
 )
 ```
 
-位置：`registry.py:1405` 到 `registry.py:1413`
+符号：`ModelRegistry`、`_ModelRegistry`、`_LazyRegisteredModel`
 
 这里有两个关键点：
 
@@ -232,7 +232,7 @@ vllm.model_executor.models.qwen2
 vllm.model_executor.models.bert
 ```
 
-位置：`registry.py:1396` 到 `registry.py:1402`
+符号：`_resolve_module_name`
 
 ### 5.2 完整模块名
 
@@ -267,7 +267,7 @@ class _BaseRegisteredModel(ABC):
     def load_model_cls(self) -> type[nn.Module]: ...
 ```
 
-位置：`registry.py:808` 到 `registry.py:815`
+符号：`_BaseRegisteredModel`、`_BaseRegisteredModel.inspect_model_cls`、`_BaseRegisteredModel.load_model_cls`
 
 ### 6.1 _RegisteredModel：已经 import 的 class
 
@@ -279,7 +279,7 @@ model_cls 是 nn.Module 子类
   → 直接保存 model_cls
 ```
 
-位置：`registry.py:818` 到 `registry.py:838`
+符号：`_RegisteredModel`、`_RegisteredModel.from_model_cls`
 
 ### 6.2 _LazyRegisteredModel：延迟 import 的 class
 
@@ -299,7 +299,7 @@ mod = importlib.import_module(self.module_name)
 return getattr(mod, self.class_name)
 ```
 
-位置：`registry.py:974` 到 `registry.py:976`
+符号：`_LazyRegisteredModel.load_model_cls`
 
 为什么要 lazy import？
 
@@ -330,16 +330,24 @@ supports_multimodal_raw_input_only
 requires_raw_input_tokens
 supports_multimodal_encoder_tp_data
 supports_pp
+supports_lora
+supports_hc_sp
+supports_multi_kv_head_dcp
 has_inner_state
 is_attention_free
 is_hybrid
 has_noops
-supports_mamba_prefix_caching
+supports_replayssm
 supports_transcription
 supports_transcription_only
+supports_kv_cache_grouping
+supported_video_pruning_methods
+supports_mm_device_do_normalize
+speculator_config_class
+may_use_target_embed
 ```
 
-位置：`registry.py:756` 到 `registry.py:775`
+符号：`_ModelInfo`
 
 `_ModelInfo.from_model_cls()` 会调用 `interfaces_base.py` 和 `interfaces.py` 里的探测函数：
 
@@ -348,14 +356,16 @@ is_text_generation_model()
 is_pooling_model()
 get_attn_type()
 get_default_seq_pooling_type()
+get_default_tok_pooling_type()
 get_score_type()
 supports_multimodal()
 supports_pp()
+supports_lora()
 is_hybrid()
 ...
 ```
 
-位置：`registry.py:777` 到 `registry.py:805`
+符号：`_ModelInfo.from_model_cls`
 
 这说明 registry 的作用不是“字符串查表”这么简单。
 
@@ -375,15 +385,16 @@ is_hybrid()
 
 ## 8. 为什么 inspect 要跑子进程
 
-`_LazyRegisteredModel.inspect_model_cls()` 不直接在主进程里 import + inspect，而是：
+`_LazyRegisteredModel.inspect_model_cls()` 先尝试命中磁盘缓存，未命中时才走子进程 import + inspect：
 
 ```python
+# Performed in another process to avoid initializing CUDA
 mi = _run_in_subprocess(
     lambda: _ModelInfo.from_model_cls(self.load_model_cls())
 )
 ```
 
-位置：`registry.py:960` 到 `registry.py:963`
+符号：`_LazyRegisteredModel.inspect_model_cls`
 
 注释写得很明确：
 
@@ -400,17 +411,17 @@ inspect 模型类可能触发模块 import；
 所以 vLLM 把 inspect 放到隔离子进程里做。
 ```
 
-子进程执行入口是：
+子进程执行入口是 `_SUBPROCESS_COMMAND`：
 
 ```text
 python -m vllm.model_executor.models.registry
 ```
 
-位置：`registry.py:701` 到 `registry.py:705`
+符号：`_SUBPROCESS_COMMAND`、`_run`
 
 `_run_in_subprocess()` 通过 `cloudpickle` 把 lambda 和输出路径传给子进程，子进程执行 `_run()` 后把结果 pickle 回临时文件。
 
-位置：`registry.py:1418` 到 `registry.py:1445`
+符号：`_run_in_subprocess`、`_run`
 
 ---
 
@@ -419,8 +430,10 @@ python -m vllm.model_executor.models.registry
 为了避免每次都 fork 子进程 inspect，`_LazyRegisteredModel` 会把 `_ModelInfo` 缓存到：
 
 ```text
-<VLLM_CACHE_ROOT>/modelinfos/<module-class>.json
+<VLLM_CACHE_ROOT>/modelinfos/<module_name>-<class_name>.json
 ```
+
+文件名由 `_get_cache_filename()` 把 `module_name-class_name` 中的 `.` 替换成 `-` 得到。
 
 关键逻辑：
 
@@ -436,11 +449,15 @@ python -m vllm.model_executor.models.registry
 对应源码：
 
 ```text
-_get_cache_dir()               registry.py:851
-_load_modelinfo_from_cache()   registry.py:877
-_save_modelinfo_to_cache()     registry.py:909
-inspect_model_cls()            registry.py:927
+_get_cache_dir()
+_get_cache_filename()
+_get_module_hash()
+_load_modelinfo_from_cache()
+_save_modelinfo_to_cache()
+inspect_model_cls()
 ```
+
+符号：`_LazyRegisteredModel._get_cache_dir`、`_get_module_hash`、`_load_modelinfo_from_cache`、`_save_modelinfo_to_cache`、`inspect_model_cls`
 
 这个设计让 registry 同时满足：
 
@@ -465,7 +482,11 @@ is_generative_model = registry.is_text_generation_model(architectures, self)
 is_pooling_model = registry.is_pooling_model(architectures, self)
 ```
 
-位置：`vllm/config/model.py:578` 到 `vllm/config/model.py:581`
+符号：`ModelConfig.__post_init__`、`_ModelRegistry.is_text_generation_model`、`_ModelRegistry.is_pooling_model`
+
+registry 还提供 `is_multimodal_model()`、`is_multimodal_raw_input_only_model()`、`is_pp_supported_model()` 等薄封装，内部都转成 `inspect_model_cls()` 后读取对应 `_ModelInfo` 字段。
+
+符号：`_ModelRegistry.is_multimodal_model`、`_ModelRegistry.is_pp_supported_model`
 
 这一步用于后面判断：
 
@@ -486,7 +507,7 @@ self.convert_type = self._get_convert_type(
 )
 ```
 
-位置：`vllm/config/model.py:583` 到 `vllm/config/model.py:588`
+符号：`ModelConfig._get_runner_type`、`ModelConfig._get_convert_type`
 
 如果用户传的是 `--runner auto` / `--convert auto`，ModelConfig 会结合 registry 能力和 architecture suffix 默认规则来推断。
 
@@ -499,7 +520,7 @@ self._architecture = arch
 logger.info("Resolved architecture: %s", arch)
 ```
 
-位置：`vllm/config/model.py:614` 到 `vllm/config/model.py:619`
+符号：`ModelConfig.__post_init__`
 
 这一步的结果后续会被大量使用：
 
@@ -511,7 +532,7 @@ self._model_info.default_tok_pooling_type
 self._architecture
 ```
 
-例如多模态配置初始化依赖：`vllm/config/model.py:683` 到 `vllm/config/model.py:721`
+例如多模态配置初始化依赖 `_model_info.supports_multimodal`，符号：`ModelConfig.__post_init__`、`MultiModalConfig`
 
 ---
 
@@ -541,11 +562,11 @@ RewardModel                 → pooling / embed
 Model                       → pooling / embed
 ```
 
-位置：`vllm/config/model.py:1937` 到 `vllm/config/model.py:1957`
+符号：`_SUFFIX_TO_DEFAULTS`、`_SUFFIX_TO_DEFAULTS` 列表本身
 
 `try_match_architecture_defaults()` 会根据 architecture suffix 匹配默认 runner / convert。
 
-位置：`vllm/config/model.py:1964` 到 `vllm/config/model.py:1981`
+符号：`try_match_architecture_defaults`、`iter_architecture_defaults`
 
 ### 11.2 registry._normalize_arch()
 
@@ -560,7 +581,7 @@ Model                       → pooling / embed
 如果替换后的 base_arch 在 registry 中，就用 base_arch 查询。
 ```
 
-位置：`registry.py:1175` 到 `registry.py:1199`
+符号：`_ModelRegistry._normalize_arch`
 
 可以理解成：
 
@@ -578,8 +599,6 @@ SomeModelForSequenceClassification
 
 入口：`_ModelRegistry.inspect_model_cls()`
 
-位置：`registry.py:1201` 到 `registry.py:1251`
-
 流程可以拆成 6 步。
 
 ### 12.1 参数归一
@@ -589,7 +608,7 @@ architectures 是 str → 转成 list[str]
 architectures 为空 → 抛 ValueError
 ```
 
-位置：`registry.py:1206` 到 `registry.py:1209`
+符号：`_ModelRegistry.inspect_model_cls`
 
 ### 12.2 强制 Transformers backend
 
@@ -607,7 +626,7 @@ _try_resolve_transformers(architectures[0], model_config)
 
 如果能解析到 transformers backend class，再 inspect 这个 backend class。
 
-位置：`registry.py:1211` 到 `registry.py:1217`
+符号：`_ModelRegistry.inspect_model_cls`、`_ModelRegistry._try_resolve_transformers`
 
 ### 12.3 Terratorch 特例
 
@@ -623,7 +642,7 @@ model_config.model_impl == "terratorch"
 Terratorch
 ```
 
-位置：`registry.py:1218` 到 `registry.py:1220`
+符号：`_ModelRegistry.inspect_model_cls`
 
 ### 12.4 auto 模式下先尝试 Transformers fallback
 
@@ -636,7 +655,7 @@ convert_type == "none"
 
 则尝试 `_try_resolve_transformers()`。
 
-位置：`registry.py:1222` 到 `registry.py:1232`
+符号：`_ModelRegistry.inspect_model_cls`、`_ModelRegistry._try_resolve_transformers`
 
 这里的语义是：
 
@@ -655,7 +674,7 @@ for arch in architectures:
         return (model_info, arch)
 ```
 
-位置：`registry.py:1234` 到 `registry.py:1238`
+符号：`_ModelRegistry.inspect_model_cls`、`_ModelRegistry._try_inspect_model_cls`
 
 注意返回的是：
 
@@ -675,7 +694,7 @@ model_impl == "auto"
 
 会再次尝试 `_try_resolve_transformers()`。
 
-位置：`registry.py:1240` 到 `registry.py:1249`
+符号：`_ModelRegistry.inspect_model_cls`
 
 最后仍失败则进入 `_raise_for_unsupported()`。
 
@@ -684,8 +703,6 @@ model_impl == "auto"
 ## 13. resolve_model_cls() 的完整解析顺序
 
 入口：`_ModelRegistry.resolve_model_cls()`
-
-位置：`registry.py:1253` 到 `registry.py:1305`
 
 它和 `inspect_model_cls()` 几乎同构，区别是：
 
@@ -700,7 +717,7 @@ resolve_model_cls() 返回真正的 type[nn.Module]。
 1. architecture 参数归一；
 2. model_impl == transformers 时强制走 Transformers backend；
 3. model_impl == terratorch 时强制走 Terratorch；
-4. model_impl == auto 且没有 vLLM 注册项时，先尝试 Transformers fallback；
+4. model_impl == auto 且没有 vLLM 注册项且 convert_type == "none" 时，先尝试 Transformers fallback；
 5. 遍历 architectures，先 _normalize_arch()，再 _try_load_model_cls()；
 6. auto 模式下最后再尝试一次 Transformers fallback；
 7. 仍失败则 _raise_for_unsupported()。
@@ -712,7 +729,7 @@ resolve_model_cls() 返回真正的 type[nn.Module]。
 return _try_load_model_cls(model_arch, self.models[model_arch])
 ```
 
-位置：`registry.py:1093` 到 `registry.py:1097`
+符号：`_ModelRegistry._try_load_model_cls`、`_try_load_model_cls`
 
 `_try_load_model_cls()` 内部会先做平台校验：
 
@@ -720,7 +737,7 @@ return _try_load_model_cls(model_arch, self.models[model_arch])
 current_platform.verify_model_arch(model_arch)
 ```
 
-位置：`registry.py:979` 到 `registry.py:991`
+符号：`_try_load_model_cls`、`BasePlatform.verify_model_arch`
 
 这意味着即使 registry 表里有某个模型，当前平台也可能拒绝加载它。
 
@@ -730,7 +747,7 @@ current_platform.verify_model_arch(model_arch)
 
 入口：`_try_resolve_transformers()`
 
-位置：`registry.py:1105` 到 `registry.py:1173`
+符号：`_ModelRegistry._try_resolve_transformers`
 
 它解决的是：
 
@@ -748,7 +765,9 @@ _TRANSFORMERS_BACKEND_MODELS
 
 直接返回这个 architecture。
 
-位置：`registry.py:1110` 到 `registry.py:1111`
+如果 architecture 在 `_TRANSFORMERS_SUPPORTED_MODELS` 里，则返回表里登记的 backend 类名（例如 `TransformersForCausalLM`）。
+
+符号：`_ModelRegistry._try_resolve_transformers`、`_TRANSFORMERS_BACKEND_MODELS`、`_TRANSFORMERS_SUPPORTED_MODELS`
 
 例如：
 
@@ -779,7 +798,7 @@ TransformersMultiModalForSequenceClassification
 
 registry 会先尝试加载 `AutoConfig` / `AutoModel` 对应的动态模块。
 
-位置：`registry.py:1113` 到 `registry.py:1135`
+符号：`_ModelRegistry._try_resolve_transformers`、`try_get_class_from_dynamic_module`
 
 加载动态模块时会传入：
 
@@ -789,6 +808,8 @@ model_config.revision
 model_config.code_revision
 model_config.trust_remote_code
 ```
+
+如果 `trust_remote_code` 为 False，registry 还会按 `hf_config.model_type` 查 `MODEL_MAPPING_NAMES`，把 architecture 换成 Transformers `AutoModel` 会构建的类名。
 
 也就是说：
 
@@ -805,11 +826,7 @@ registry 会先查：
 getattr(transformers, architecture, None)
 ```
 
-位置：`registry.py:1137`
-
 如果找不到，再从 `auto_map` 中找 `AutoModel*` 动态模块。
-
-位置：`registry.py:1140` 到 `registry.py:1151`
 
 如果仍找不到，并且用户显式指定了：
 
@@ -817,19 +834,17 @@ getattr(transformers, architecture, None)
 model_impl == "transformers"
 ```
 
-就抛出清晰错误。
+就抛出清晰错误；否则返回 `None`，继续走后面的解析。
 
-位置：`registry.py:1153` 到 `registry.py:1162`
+符号：`_ModelRegistry._try_resolve_transformers`
 
 ### 14.4 检查 backend 兼容性
 
-即使找到了 Transformers 模型类，还会检查：
+即使找到了 Transformers 模型类，还会检查它是否继承 `transformers.PreTrainedModel`，并检查：
 
 ```python
-model_module.is_backend_compatible()
+model_module.is_backend_compatible() or model_module._can_set_attn_implementation()
 ```
-
-位置：`registry.py:1164` 到 `registry.py:1171`
 
 通过后返回：
 
@@ -837,7 +852,7 @@ model_module.is_backend_compatible()
 model_config._get_transformers_backend_cls()
 ```
 
-位置：`registry.py:1173`
+符号：`_ModelRegistry._try_resolve_transformers`、`ModelConfig._get_transformers_backend_cls`
 
 也就是说最终跑的不是 Transformers 原类本身，而是 vLLM 的 backend wrapper class，例如：
 
@@ -890,7 +905,7 @@ TransformersMultiModalForSequenceClassification
 如果 fallback 成功，会打印性能/功能可能不完整的 warning。
 ```
 
-warning 位置在 model_loader：`vllm/model_executor/model_loader/utils.py:203` 到 `vllm/model_executor/model_loader/utils.py:211`
+warning 由 `_get_model_architecture()` 在 `model_impl == "auto"` 且 fallback 到 Transformers backend 时打印，符号：`vllm/model_executor/model_loader/utils.py` 中的 `_get_model_architecture`
 
 ### 15.4 model_impl="terratorch"
 
@@ -906,7 +921,7 @@ registry 会直接解析到 `Terratorch`。
 
 ## 16. model_loader 如何接住 registry 的结果
 
-真正创建模型之前，model_loader 会调用：
+真正创建模型之前，model_loader 会在 `_get_model_architecture()` 中调用：
 
 ```python
 model_cls, arch = model_config.registry.resolve_model_cls(
@@ -915,9 +930,9 @@ model_cls, arch = model_config.registry.resolve_model_cls(
 )
 ```
 
-位置：`vllm/model_executor/model_loader/utils.py:196` 到 `vllm/model_executor/model_loader/utils.py:201`
+符号：`_get_model_architecture`
 
-然后根据 `convert_type` 可能做适配：
+然后 `convert_model_cls()` 根据 `convert_type` 可能做适配：
 
 ```python
 if convert_type == "embed":
@@ -926,7 +941,7 @@ elif convert_type == "classify":
     model_cls = as_seq_cls_model(model_cls)
 ```
 
-位置：`vllm/model_executor/model_loader/utils.py:213` 到 `vllm/model_executor/model_loader/utils.py:223`
+符号：`convert_model_cls`、`as_embedding_model`、`as_seq_cls_model`
 
 最后返回：
 
@@ -934,7 +949,7 @@ elif convert_type == "classify":
 return model_cls, arch
 ```
 
-位置：`vllm/model_executor/model_loader/utils.py:225`
+符号：`_get_model_architecture`
 
 ### 16.1 结果会被缓存
 
@@ -949,7 +964,7 @@ model_impl
 hf_config.architectures
 ```
 
-位置：`vllm/model_executor/model_loader/utils.py:228` 到 `vllm/model_executor/model_loader/utils.py:238`
+符号：`get_model_architecture`、`_MODEL_ARCH_BY_HASH`
 
 ### 16.2 initialize_model() 构造模型
 
@@ -959,7 +974,7 @@ hf_config.architectures
 model_class, _ = get_model_architecture(model_config)
 ```
 
-位置：`vllm/model_executor/model_loader/utils.py:50` 到 `vllm/model_executor/model_loader/utils.py:53`
+符号：`initialize_model`、`get_model_architecture`
 
 新式模型类应该支持：
 
@@ -967,11 +982,11 @@ model_class, _ = get_model_architecture(model_config)
 model_class(vllm_config=vllm_config, prefix=prefix)
 ```
 
-位置：`vllm/model_executor/model_loader/utils.py:58` 到 `vllm/model_executor/model_loader/utils.py:64`
+符号：`initialize_model`
 
 如果是旧式 out-of-tree 模型类，vLLM 会 warning 并尝试用老参数名兼容。
 
-位置：`vllm/model_executor/model_loader/utils.py:67` 到 `vllm/model_executor/model_loader/utils.py:98`
+符号：`initialize_model`
 
 ---
 
@@ -979,7 +994,7 @@ model_class(vllm_config=vllm_config, prefix=prefix)
 
 `_ModelRegistry.register_model()` 支持外部注册。
 
-入口：`registry.py:1014` 到 `registry.py:1058`
+入口：`_ModelRegistry.register_model()`
 
 支持两种形式：
 
@@ -999,11 +1014,11 @@ ModelRegistry.register_model(
 
 如果 architecture 已经存在，新的注册会覆盖旧的注册项，并记录 debug 日志。
 
-位置：`registry.py:1034` 到 `registry.py:1040`
+符号：`_ModelRegistry.register_model`
 
 当前 `ModelConfig` 还提供了 `model_class_overrides` 开发调试入口。每次访问 `model_config.registry` 时会先调用 `_maybe_register_model_class_overrides()`，把 `{"Architecture": "module:class"}` 形式的覆盖项注册到进程内的全局 `ModelRegistry`；该 guard 是进程本地的，worker 进程会各自注册一次。
 
-位置：`vllm/config/model.py:283` 到 `vllm/config/model.py:289`，`vllm/config/model.py:826` 到 `vllm/config/model.py:854`
+符号：`ModelConfig.registry`、`ModelConfig._maybe_register_model_class_overrides`、`_REGISTERED_MODEL_CLASS_OVERRIDES`
 
 ---
 
@@ -1011,7 +1026,7 @@ ModelRegistry.register_model(
 
 如果所有解析路径都失败，会进入 `_raise_for_unsupported()`。
 
-位置：`registry.py:1060` 到 `registry.py:1091`
+符号：`_ModelRegistry._raise_for_unsupported`
 
 它会区分三类情况。
 
@@ -1024,13 +1039,13 @@ Model architectures [...] failed to be inspected.
 Please check the logs for more details.
 ```
 
-位置：`registry.py:1063` 到 `registry.py:1067`
+符号：`_ModelRegistry._raise_for_unsupported`
 
 ### 18.2 以前支持，现在移除了
 
 `_PREVIOUSLY_SUPPORTED_MODELS` 记录被移除的 architecture 和最后支持版本。
 
-位置：`registry.py:707` 到 `registry.py:745`
+符号：`_PREVIOUSLY_SUPPORTED_MODELS`
 
 错误会提示：
 
@@ -1038,13 +1053,13 @@ Please check the logs for more details.
 这个 architecture 支持到 vX.Y.Z，若要使用请安装旧版 vLLM。
 ```
 
-位置：`registry.py:1069` 到 `registry.py:1078`
+符号：`_ModelRegistry._raise_for_unsupported`
 
 ### 18.3 已迁移到 out-of-tree plugin
 
 `_OOT_SUPPORTED_MODELS` 记录已迁移到插件的模型。
 
-位置：`registry.py:747` 到 `registry.py:752`
+符号：`_OOT_SUPPORTED_MODELS`
 
 例如：
 
@@ -1054,7 +1069,7 @@ BartModel → https://github.com/vllm-project/bart-plugin
 
 错误会提示安装对应 plugin。
 
-位置：`registry.py:1079` 到 `registry.py:1086`
+符号：`_ModelRegistry._raise_for_unsupported`
 
 ### 18.4 完全不支持
 
@@ -1065,7 +1080,7 @@ Model architectures [...] are not supported for now.
 Supported architectures: ...
 ```
 
-位置：`registry.py:1088` 到 `registry.py:1091`
+符号：`_ModelRegistry._raise_for_unsupported`
 
 ---
 
@@ -1129,7 +1144,7 @@ registry 对它的处理是：
 全部失败才走 fallback 或 unsupported。
 ```
 
-位置：`registry.py:1234` 到 `registry.py:1238`，`registry.py:1288` 到 `registry.py:1292`
+符号：`_ModelRegistry.inspect_model_cls`、`_ModelRegistry.resolve_model_cls`
 
 因此多个 architecture 的语义是：
 
@@ -1205,7 +1220,7 @@ ModelRegistry 发现 SomeNewForCausalLM 不在 _VLLM_MODELS；
 _try_resolve_transformers("SomeNewForCausalLM", model_config)；
 先查 transformers.SomeNewForCausalLM；
 找不到则查 hf_config.auto_map；
-如果动态模块可加载且 is_backend_compatible() 为 True；
+如果动态模块可加载且 `is_backend_compatible()` 或 `_can_set_attn_implementation()` 为 True；
 返回 model_config._get_transformers_backend_cls()；
 最终用 vLLM 的 TransformersForCausalLM wrapper 跑。
 ```
@@ -1222,17 +1237,17 @@ model_impl = "vllm"
 
 ## 23. Registry 和平台校验的关系
 
-加载模型类时，`_try_load_model_cls()` 会调用：
+模型类会先经过平台校验：
 
 ```python
 current_platform.verify_model_arch(model_arch)
 ```
 
-位置：`registry.py:984` 到 `registry.py:987`
+符号：`_try_load_model_cls`、`BasePlatform.verify_model_arch`
 
-平台接口里也会解析模型类，用于平台能力判断。
+平台接口里 `verify_model_arch()` 默认对所有模型放行，具体平台可以覆写，用于判断平台能力。
 
-位置：`vllm/platforms/interface.py:944`
+符号：`BasePlatform.verify_model_arch`
 
 这意味着：
 
@@ -1321,7 +1336,7 @@ is_pooling_model(model_cls)
 
 源码文件顶部也提醒：新增 architecture 时要同步更新测试 registry。
 
-位置：`registry.py:3` 到 `registry.py:6`
+符号：`vllm/model_executor/models/registry.py` 模块文档字符串
 
 ---
 

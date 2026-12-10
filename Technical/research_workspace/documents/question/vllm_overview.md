@@ -1,10 +1,10 @@
 # vLLM 仓库概念总览：从用户入口到核心执行引擎
 
-源码根目录：以本仓库根目录下的 `vllm/` Python 包为主，底层实现还涉及 `csrc/`、`rust/`、`tests/`、`benchmarks/`、`docs/` 等目录。
+源码根目录：以仓库根目录下的 `vllm/` Python 包为主，底层实现还涉及 `csrc/`、`rust/`、`tests/`、`benchmarks/`、`docs/` 等目录。
 
-本文基于 `vllm` 仓库源码进行梳理，目标是从浅入深解释 vLLM 的主要模块、它们之间的关系、一次请求如何流动，以及各模块在代码中的证据位置。
+本文基于当前 `vllm` 仓库源码梳理，目标是从浅入深解释 vLLM 的主要模块、它们之间的关系、一次请求如何流动，以及各模块在代码中的证据位置。
 
-> 说明：本文不是 API 使用教程，而是面向源码阅读的概念地图。每个核心概念尽量给出对应源码路径和类 / 函数位置，避免凭空猜测。
+> 说明：本文不是 API 使用教程，而是面向源码阅读的概念地图。代码定位采用「文件路径 + 类 / 函数 / 符号」的形式，不依赖具体行号。
 
 ---
 
@@ -18,15 +18,11 @@
 vLLM is a fast and easy-to-use library for LLM inference and serving.
 ```
 
-位置：`README.md:22` 到 `README.md:25`
-
 `pyproject.toml` 中的项目描述是：
 
 ```toml
 description = "A high-throughput and memory-efficient inference and serving engine for LLMs"
 ```
-
-位置：`pyproject.toml:22`
 
 从功能上看，vLLM 主要解决这些问题：
 
@@ -36,38 +32,36 @@ description = "A high-throughput and memory-efficient inference and serving engi
 3. 如何高效调度 prefill / decode；
 4. 如何管理 KV cache / prefix cache；
 5. 如何把 batch 交给 GPU / CPU / XPU Worker 执行；
-6. 如何支持 tensor parallel / pipeline parallel / data parallel / expert parallel；
-7. 如何支持 OpenAI API、offline LLM、batch、pooling、embedding、多模态、LoRA、结构化输出、投机解码；
+6. 如何支持 tensor / pipeline / data / expert / context parallel；
+7. 如何支持 OpenAI API、Anthropic API、offline LLM、batch、pooling、embedding、多模态、LoRA、结构化输出、投机解码；
 8. 如何通过 attention backend、CUDA graph、torch.compile、自定义 kernel 提升性能。
 ```
 
-README 列出的核心能力包括：
+当前 README 列出的核心能力包括：
 
 ```text
 PagedAttention；
 continuous batching；
 chunked prefill；
 prefix caching；
-CUDA/HIP graphs；
-quantization；
+piecewise / full CUDA/HIP graphs；
+FP8、MXFP8/MXFP4、NVFP4、INT8、INT4、GPTQ/AWQ、GGUF、compressed-tensors、ModelOpt、TorchAO 等量化；
 FlashAttention / FlashInfer / TRTLLM-GEN / FlashMLA / Triton；
-speculative decoding；
-torch.compile；
+CUTLASS / TRTLLM-GEN / CuTeDSL 的 GEMM / MoE kernel；
+n-gram、suffix、EAGLE、DFlash 等投机解码；
+torch.compile 的自动 kernel 生成与图级变换；
 disaggregated prefill / decode / encode；
-OpenAI-compatible API server；
+OpenAI-compatible API server、Anthropic Messages API、gRPC；
 multi-LoRA；
-多硬件平台支持。
+NVIDIA / AMD / Intel GPU 与 x86 / ARM / PowerPC CPU，以及 TPU、Gaudi、Ascend 等硬件插件；
+200+ Hugging Face 模型架构。
 ```
-
-位置：`README.md:28` 到 `README.md:51`
 
 ---
 
 ## 2. 仓库整体分层
 
 从源码包 `vllm/` 看，可以把仓库分成这些层：
-
-注意：这里的 `v1/core/` 主要放 Scheduler、KV cache、block pool 等核心调度 / 缓存组件；`EngineCore` 本体在 `v1/engine/core.py`。
 
 ```text
 用户入口层
@@ -89,9 +83,11 @@ V1 核心运行时
   v1/outputs.py
 
 模型执行层
+  models/
   model_executor/model_loader/
   model_executor/models/
   model_executor/layers/
+  model_executor/kernels/
 
 调度与缓存层
   v1/core/sched/
@@ -100,27 +96,35 @@ V1 核心运行时
   v1/core/encoder_cache_manager.py
 
 采样、结构化输出、投机解码
-  v1/sample/
+  v1/worker/gpu/sample/
+  v1/sample/ops/
   sampling_params.py
   v1/structured_output/
+  v1/worker/gpu/spec_decode/
   v1/spec_decode/
 
 分布式与平台层
   distributed/
   platforms/
-  v1/executor/ray_executor.py
+  ray/
   v1/executor/ray_executor_v2.py
   v1/executor/ray_utils.py
 
 高性能底层
   v1/attention/
+  v1/attention/backends/
   v1/attention/ops/
   compilation/
+  kernels/
+  cute_utils/
+  tilelang_utils/
+  triton_utils/
   model_executor/kernels/
   model_executor/layers/
   vllm_flash_attn/
   _custom_ops.py
   _aiter_ops.py
+  _cpu_ops.py
   _xpu_ops.py
 
 高级能力
@@ -132,6 +136,11 @@ V1 核心运行时
   reasoning/
   tool_parsers/
   renderers/
+  inputs/
+  ir/
+  snapshot/
+  preload/
+  plugins/
 
 工程支撑
   benchmarks/
@@ -159,11 +168,30 @@ V1 核心运行时
   → 用户可见输出
 ```
 
+需要注意 V1 目录的当前分工：
+
+```text
+v1/engine/          EngineCore、EngineCoreClient、外层 LLMEngine / AsyncLLM、输入输出处理
+v1/core/            Scheduler、KV cache manager、block pool、encoder cache
+v1/executor/        UniProcExecutor、MultiprocExecutor、RayExecutorV2 等执行后端
+v1/worker/          Worker、WorkerBase，以及 gpu/ 与 cpu/ 两套设备侧实现
+v1/worker/gpu/      GPUModelRunner、InputBatch、Sampler、spec_decode、mm encoder、pooling runner
+v1/attention/       attention backend 抽象、selector、backends/、ops/
+v1/spec_decode/     投机解码的统计等共享部分
+v1/structured_output/  结构化输出管理
+v1/pool/            pool 相关运行时
+v1/kv_offload/      KV offload
+v1/simple_kv_offload/  简单 KV offload
+v1/fault_tolerance/ 容错
+```
+
+其中 `v1/worker/gpu/` 是模型执行侧代码最集中的目录，模型 runner、采样、投机解码、多模态编码器、pooling 都已经下沉到这里。
+
 ---
 
 ## 3. 从用户视角看 vLLM 的入口
 
-vLLM 有两类典型使用方式：
+vLLM 有三类典型使用方式：
 
 ```text
 1. Offline / Python API：
@@ -171,6 +199,9 @@ vLLM 有两类典型使用方式：
 
 2. Online serving：
    启动 OpenAI-compatible API server，通过 HTTP 接收请求。
+
+3. 其它协议入口：
+   Anthropic Messages API、gRPC、batch、RL、scale-out 等。
 ```
 
 ### 3.1 命令行入口
@@ -180,20 +211,6 @@ vLLM 有两类典型使用方式：
 ```toml
 [project.scripts]
 vllm = "vllm.entrypoints.cli.main:main"
-```
-
-位置：`pyproject.toml:43` 到 `pyproject.toml:44`
-
-这说明用户运行：
-
-```bash
-vllm ...
-```
-
-最终会进入：
-
-```text
-vllm.entrypoints.cli.main:main
 ```
 
 CLI 子命令中，serve 相关入口在：
@@ -208,7 +225,19 @@ vllm/entrypoints/cli/serve.py
 ServeSubcommand
 ```
 
-位置：`vllm/entrypoints/cli/serve.py:44`
+其它 CLI 入口包括：
+
+```text
+vllm/entrypoints/cli/main.py
+vllm/entrypoints/cli/launch.py
+vllm/entrypoints/cli/openai.py
+vllm/entrypoints/cli/run_batch.py
+vllm/entrypoints/cli/snapshot.py
+vllm/entrypoints/cli/download_kernels.py
+vllm/entrypoints/cli/collect_env.py
+```
+
+`vllm download-kernels` 就是 `download_kernels.py` 对应的子命令，用于预下载预编译 kernel。
 
 ### 3.2 Offline LLM 入口
 
@@ -224,8 +253,6 @@ vllm/entrypoints/llm.py
 LLM
 ```
 
-位置：`vllm/entrypoints/llm.py`
-
 这个层级通常面向：
 
 ```python
@@ -240,7 +267,7 @@ outputs = llm.generate(prompts, sampling_params)
 ```text
 接收用户参数；
 创建底层 engine；
-把 generate / encode / pooling 等调用转成 engine 请求；
+把 generate / encode / classify 等调用转成 engine 请求；
 收集并返回 RequestOutput / PoolingRequestOutput。
 ```
 
@@ -252,6 +279,17 @@ OpenAI-compatible API 相关代码在：
 vllm/entrypoints/openai/
 ```
 
+当前子目录包括：
+
+```text
+chat_completion/
+completion/
+responses/
+models/
+parser/
+decisions/
+```
+
 典型服务类包括：
 
 ```text
@@ -260,17 +298,12 @@ OpenAIServingCompletion
 OpenAIServingResponses
 ```
 
-代码证据：
+代码位置：
 
 ```text
-vllm/entrypoints/openai/chat_completion/serving.py:106
-  OpenAIServingChat
-
-vllm/entrypoints/openai/completion/serving.py:55
-  OpenAIServingCompletion
-
-vllm/entrypoints/openai/responses/serving.py:150
-  OpenAIServingResponses
+vllm/entrypoints/openai/chat_completion/serving.py
+vllm/entrypoints/openai/completion/serving.py
+vllm/entrypoints/openai/responses/serving.py
 ```
 
 这些模块负责：
@@ -284,7 +317,26 @@ chat template / tool calling / reasoning parser；
 支持 streaming。
 ```
 
-### 3.4 entrypoints 层的总体职责
+`decisions/` 是较新的决策请求路径，和 Rust frontend 的 decision request 相关。
+
+### 3.4 其它协议入口
+
+`entrypoints/` 下还包含：
+
+```text
+anthropic/      Anthropic Messages API
+cohere/         Cohere API
+mcp/            MCP 相关接口
+rl/             RL 训练/推理接口
+scale_out/      scale-out 相关入口
+serve/          通用 serving 入口
+speech_to_text/ 语音转文本入口
+pooling/        pooling / embedding 入口
+generate/       生成入口
+launchers/      启动器
+```
+
+### 3.5 entrypoints 层的总体职责
 
 `entrypoints/` 可以理解为：
 
@@ -292,21 +344,7 @@ chat template / tool calling / reasoning parser；
 vLLM 的用户接口适配层。
 ```
 
-它把不同外部协议：
-
-```text
-Python offline API；
-OpenAI Chat Completions；
-OpenAI Completions；
-OpenAI Responses；
-Embeddings；
-Pooling；
-Tokenization；
-Batch；
-Speech-to-text；
-```
-
-统一转成内部 engine 能处理的请求。
+它把不同外部协议统一转成内部 engine 能处理的请求。
 
 ---
 
@@ -326,21 +364,25 @@ V1 里典型外层 Engine 有两个：
 
 ```text
 LLMEngine：
-  同步 / legacy 兼容路径。
+  同步 / 直接调用路径。
 
 AsyncLLM：
   异步 / API server 常用路径。
 ```
 
-代码证据：
+代码位置：
 
 ```text
-vllm/v1/engine/llm_engine.py:48
+vllm/v1/engine/llm_engine.py
   class LLMEngine
 
-vllm/v1/engine/async_llm.py:70
+vllm/v1/engine/async_llm.py
   class AsyncLLM
 ```
+
+`AsyncLLM` 继承自 `vllm/engine/protocol.py` 中的 `EngineClient` 抽象。
+
+`vllm/engine/llm_engine.py` 目前只是兼容别名，直接指向 `vllm.v1.engine.llm_engine.LLMEngine`。
 
 外层 Engine 主要负责：
 
@@ -367,8 +409,6 @@ class EngineCore:
     """Inner loop of vLLM's Engine."""
 ```
 
-位置：`vllm/v1/engine/core.py:96`
-
 它是内部执行闭环总控。
 
 核心 `step()`：
@@ -378,41 +418,50 @@ def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
     """Schedule, execute, and make output.
 ```
 
-位置：`vllm/v1/engine/core.py:488`
-
-普通一轮 step 做：
+当前普通一轮 step 做：
 
 ```text
 scheduler.has_requests()
-  → scheduler.schedule()
+  → scheduler.schedule(should_throttle_prefills)
   → SchedulerOutput
   → model_executor.execute_model(scheduler_output, non_block=True)
-  → scheduler.get_grammar_bitmask(...)
+  → scheduler.get_grammar_bitmask(scheduler_output)
   → future.result()
   → model_executor.sample_tokens(grammar_output)  # 当 execute_model 未直接返回 model_output 时
+  → _untimed_iteration_details(scheduler_output)
+  → _process_aborts_queue()
   → scheduler.update_from_output(scheduler_output, model_output)
+  → _attach_iteration_details(...)
+  → _attach_weight_version(...)
   → EngineCoreOutputs
+```
+
+几个当前代码里的关键细节：
+
+```text
+prefill 可以按 prefill_schedule_interval 节流，_should_throttle_prefills() 控制；
+execute_model 使用 non_block=True，先拿 future，再在 _wait_for_output() 中等待；
+等待模型执行期间可以继续处理输入队列；
+模型输出返回后再处理执行期间收到的 abort；
+iteration details 和 weight version 会在返回前附加到 EngineCoreOutputs；
+post_step() 在非 async scheduling 场景下取 draft token ids 并回写 Scheduler。
 ```
 
 ### 4.3 EngineCoreClient：外层访问内部 Core 的桥
 
 外层 Engine 通常不直接持有 `EngineCore`，而是持有 `EngineCoreClient`。
 
-代码证据：
+代码位置：
 
 ```text
-vllm/v1/engine/core_client.py:71
-  class EngineCoreClient
+vllm/v1/engine/core_client.py
 ```
 
-其注释说明它负责不同运行模式下的 push / pull：
+基类：
 
 ```text
-EngineCoreClient: subclasses handle different methods for pushing
-and pulling from the EngineCore for asyncio / multiprocessing.
+EngineCoreClient
 ```
-
-位置：`vllm/v1/engine/core_client.py:71` 到 `vllm/v1/engine/core_client.py:80`
 
 主要子类：
 
@@ -420,8 +469,11 @@ and pulling from the EngineCore for asyncio / multiprocessing.
 InprocClient：
   同进程 EngineCore。
 
+MPClient：
+  多进程 client 基类，通过 ZMQ 连接后台 EngineCore。
+
 SyncMPClient：
-  同步多进程 client，通过 ZMQ 连接后台 EngineCore。
+  同步多进程 client。
 
 AsyncMPClient：
   异步多进程 client，通过 asyncio + ZMQ 连接后台 EngineCore。
@@ -436,15 +488,17 @@ class EngineCoreProc(EngineCore):
     """ZMQ-wrapper for running EngineCore in background process."""
 ```
 
-位置：`vllm/v1/engine/core.py:905`
+位置：
+
+```text
+vllm/v1/engine/core.py
+```
 
 它可以理解为：
 
 ```text
 EngineCore + ZMQ 输入输出 + input_queue / output_queue + busy loop + shutdown 状态机。
 ```
-
-它不是叫 `EngineCoreServer`，源码里没有这个类名。
 
 如果用 client/server 类比：
 
@@ -524,11 +578,10 @@ vllm/engine/arg_utils.py
 
 CLI / Python API 的很多配置最终会进入 `EngineArgs`。
 
-代码证据：
+位置：
 
 ```text
-vllm/engine/arg_utils.py:417
-  EngineArgs
+vllm/engine/arg_utils.py
 ```
 
 `EngineArgs` 负责把用户提供的模型、并行、缓存、量化、LoRA、多模态、调度等参数收拢起来，并转换为内部配置。
@@ -541,14 +594,13 @@ vllm/engine/arg_utils.py:417
 VllmConfig
 ```
 
-代码证据：
+位置：
 
 ```text
-vllm/config/vllm.py:288
-  VllmConfig
+vllm/config/vllm.py
 ```
 
-`VllmConfig` 是一个聚合配置，它把多个子配置组合起来：
+`VllmConfig` 是一个聚合配置，当前包含的子配置大致包括：
 
 ```text
 ModelConfig
@@ -559,21 +611,29 @@ DeviceConfig
 LoadConfig
 OffloadConfig
 AttentionConfig
+AuxOutputConfig
+EngramConfig
 MambaConfig
 KernelConfig
 LoRAConfig
 SpeculativeConfig
+WatermarkConfig
 DiffusionConfig
 StructuredOutputsConfig
 ObservabilityConfig
+LoggingConfig
 QuantizationConfig
 CompilationConfig
 ProfilerConfig
 KVTransferConfig
 KVEventsConfig
+ECEventsConfig
 ECTransferConfig
+EncoderCacheManagerConfig
 ReasoningConfig
 WeightTransferConfig
+WatchdogConfig
+additional_config
 optimization_level / performance_mode
 ```
 
@@ -588,37 +648,28 @@ vllm/config/device.py
 vllm/config/load.py
 vllm/config/offload.py
 vllm/config/attention.py
+vllm/config/aux_output.py
+vllm/config/engram.py
 vllm/config/mamba.py
 vllm/config/kernel.py
 vllm/config/lora.py
 vllm/config/speculative.py
+vllm/config/watermarking.py
 vllm/config/diffusion.py
 vllm/config/structured_outputs.py
 vllm/config/observability.py
+vllm/config/logging.py
 vllm/config/quantization.py
 vllm/config/compilation.py
 vllm/config/profiler.py
 vllm/config/kv_transfer.py
 vllm/config/kv_events.py
+vllm/config/ec_events.py
 vllm/config/ec_transfer.py
+vllm/config/ec_manager_config.py
 vllm/config/reasoning.py
 vllm/config/weight_transfer.py
-```
-
-代码证据示例：
-
-```text
-vllm/config/cache.py:44
-  CacheConfig
-
-vllm/config/parallel.py:117
-  ParallelConfig
-
-vllm/config/compilation.py:381
-  CompilationConfig
-
-vllm/config/kv_transfer.py:23
-  KVTransferConfig
+vllm/config/watchdog_config.py
 ```
 
 ### 6.3 配置系统为什么重要
@@ -656,24 +707,25 @@ vllm/v1/core/sched/
 
 ```text
 Scheduler
+AsyncScheduler
 SchedulerInterface
 SchedulerOutput
 ```
 
-代码证据：
+代码位置：
 
 ```text
-vllm/v1/core/sched/scheduler.py:69
+vllm/v1/core/sched/scheduler.py
   class Scheduler
 
-vllm/v1/core/sched/scheduler.py:433
-  Scheduler.schedule
+vllm/v1/core/sched/async_scheduler.py
+  class AsyncScheduler
 
-vllm/v1/core/sched/interface.py:37
-  SchedulerInterface
+vllm/v1/core/sched/interface.py
+  class SchedulerInterface
 
-vllm/v1/core/sched/output.py:183
-  SchedulerOutput
+vllm/v1/core/sched/output.py
+  class SchedulerOutput
 ```
 
 ### 7.1 Scheduler 负责什么
@@ -696,11 +748,13 @@ Scheduler 的职责是：
 生成 EngineCoreOutputs。
 ```
 
+`AsyncScheduler` 是面向异步调度的子类，主链路、状态维护和输出更新仍然复用 `Scheduler` 的逻辑。
+
 ### 7.2 schedule()：发任务
 
 `Scheduler.schedule()` 生成 `SchedulerOutput`。
 
-`SchedulerOutput` 里包含：
+`SchedulerOutput` 里当前包含：
 
 ```text
 scheduled_new_reqs：首次调度的新请求；
@@ -709,12 +763,23 @@ num_scheduled_tokens：每个请求本轮调度多少 token；
 total_num_scheduled_tokens：本轮总 token 数；
 scheduled_spec_decode_tokens：投机解码 draft tokens；
 scheduled_encoder_inputs：本轮需要处理的 encoder inputs；
-num_common_prefix_blocks：公共 prefix blocks；
 finished_req_ids：通知 Worker 清理的 finished 请求；
-kv_connector_metadata / ec_connector_metadata：connector 元信息。
+free_encoder_mm_hashes：需要释放的 encoder 输出；
+encoder_input_updates：请求级 CPU payload 更新；
+iteration_details：调度时快照；
+preempted_req_ids：被抢占请求；
+has_structured_output_requests / has_structured_output_spec_decode / pending_structured_output_tokens：结构化输出相关状态；
+kv_connector_metadata：KV connector 元信息；
+has_sync_kv_loads / has_pending_kv_transfers：KV 传输同步/在途状态；
+kv_checksum_scheduled：KV checksum 调度信息；
+aux_output_connector_metadata：辅助输出 connector 元信息；
+ec_connector_metadata：EC connector 元信息；
+new_block_ids_to_zero：新分配且需要清零的 block；
+kv_cache_block_copies：CoW block 拷贝；
+mamba_prefill_checkpoints：Mamba prefill checkpoint；
+num_spec_tokens_to_schedule / skip_drafts：动态投机解码控制；
+encoder_cache_events / encoder_cache_epoch：encoder cache 事件。
 ```
-
-代码证据：`vllm/v1/core/sched/output.py:183`
 
 ### 7.3 update_from_output()：收结果
 
@@ -727,8 +792,6 @@ def update_from_output(
     model_runner_output: ModelRunnerOutput,
 ) -> dict[int, EngineCoreOutputs]:
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:1551`
 
 它的作用：
 
@@ -758,20 +821,18 @@ vLLM 高吞吐的一个核心是 KV cache 管理。
 vllm/v1/core/kv_cache_manager.py
 vllm/v1/core/block_pool.py
 vllm/v1/core/encoder_cache_manager.py
+vllm/v1/core/single_type_kv_cache_manager.py
+vllm/v1/core/kv_cache_coordinator.py
+vllm/v1/core/kv_cache_utils.py
 vllm/v1/attention/
 ```
 
-代码证据：
+核心类：
 
 ```text
-vllm/v1/core/kv_cache_manager.py:114
-  KVCacheManager
-
-vllm/v1/core/block_pool.py:143
-  BlockPool
-
-vllm/v1/core/encoder_cache_manager.py:17
-  EncoderCacheManager
+KVCacheManager
+BlockPool
+EncoderCacheManager
 ```
 
 ### 8.1 KVCacheManager
@@ -825,6 +886,10 @@ preemption；
 在请求推进后释放不再需要的 encoder cache。
 ```
 
+### 8.4 混合 KV cache
+
+`vllm/v1/core/single_type_kv_cache_manager.py` 和 `kv_cache_coordinator.py` 用于支持不同类型 attention / KV cache 的组合，例如 full attention、sliding window、Mamba 等混合结构。
+
 ---
 
 ## 9. Executor：把 EngineCore 的执行请求分发给 Worker
@@ -841,27 +906,27 @@ vllm/v1/executor/
 Executor
 UniProcExecutor
 MultiprocExecutor
-RayDistributedExecutor / RayExecutorV2
+RayExecutorV2
 ```
 
-代码证据：
+代码位置：
 
 ```text
-vllm/v1/executor/abstract.py:37
+vllm/v1/executor/abstract.py
   class Executor
 
-vllm/v1/executor/abstract.py:48
-  Executor.get_class
+vllm/v1/executor/uniproc_executor.py
+  class UniProcExecutor
 
-vllm/v1/executor/uniproc_executor.py:45
-  UniProcExecutor
+vllm/v1/executor/multiproc_executor.py
+  class MultiprocExecutor
+  class FutureWrapper
 
-vllm/v1/executor/multiproc_executor.py:70
-  FutureWrapper
-
-vllm/v1/executor/ray_executor_v2.py:219
-  RayExecutorV2
+vllm/v1/executor/ray_executor_v2.py
+  class RayExecutorV2
 ```
+
+`RayExecutorV2` 当前继承 `MultiprocExecutor`，复用多进程执行框架，再叠加 Ray 的进程管理。
 
 ### 9.1 Executor 的职责
 
@@ -885,8 +950,6 @@ An executor is responsible for executing the model on one device,
 or it can be a distributed executor that can execute the model on multiple devices.
 ```
 
-位置：`vllm/v1/executor/abstract.py:37` 到 `vllm/v1/executor/abstract.py:42`
-
 ### 9.2 execute_model()
 
 Executor 对 EngineCore 暴露：
@@ -904,8 +967,6 @@ Executor.execute_model()
   → Worker.execute_model()
 ```
 
-位置：`vllm/v1/executor/abstract.py:221` 到 `vllm/v1/executor/abstract.py:227`
-
 ---
 
 ## 10. Worker 和 ModelRunner：真正执行模型
@@ -921,34 +982,50 @@ vllm/v1/worker/
 ```text
 worker_base.py
 gpu_worker.py
-gpu_model_runner.py
-gpu_input_batch.py
-cpu_model_runner.py
+cpu_worker.py
+xpu_worker.py
+mm_encoder_model_runner.py
+gpu/model_runner.py
+gpu/input_batch.py
+gpu/sample/sampler.py
+gpu/pool/pooling_runner.py
+cpu/model_runner.py
+cpu/input_batch.py
 ```
 
-代码证据：
+核心类：
 
 ```text
-vllm/v1/worker/worker_base.py:39
-  WorkerBase
+WorkerBase
+Worker
+GPUModelRunner
+InputBatch
+Sampler
+MMEncoderModelRunner
+PoolingRunner
+```
 
-vllm/v1/worker/gpu_worker.py:130
-  Worker
+代码位置：
 
-vllm/v1/worker/gpu_worker.py:424
+```text
+vllm/v1/worker/worker_base.py
+  class WorkerBase
+
+vllm/v1/worker/gpu_worker.py
+  class Worker
   Worker.load_model
-
-vllm/v1/worker/gpu_worker.py:1002
+  Worker.initialize_from_config
   Worker.execute_model
+  Worker.sample_tokens
 
-vllm/v1/worker/gpu_input_batch.py:92
-  InputBatch
+vllm/v1/worker/gpu/model_runner.py
+  class GPUModelRunner
 
-vllm/v1/worker/gpu_model_runner.py:445
-  GPUModelRunner
+vllm/v1/worker/gpu/input_batch.py
+  class InputBatch
 
-vllm/v1/worker/gpu_model_runner.py:4097
-  GPUModelRunner.execute_model
+vllm/v1/worker/gpu/sample/sampler.py
+  class Sampler
 ```
 
 ### 10.1 Worker 负责什么
@@ -974,44 +1051,45 @@ profile 可用显存；
 
 ModelRunner 是真正把 `SchedulerOutput` 变成模型 forward 输入的地方。
 
-典型流程：
+当前 `GPUModelRunner` 的典型流程：
 
 ```text
-_update_states(scheduler_output)
-  → 更新 Worker 侧请求 / batch 状态
+finish_requests(scheduler_output)
+  → 清理已结束请求
 
-_prepare_inputs(...)
+add_requests(scheduler_output)
+update_requests(scheduler_output)
+  → 把新请求和增量状态写入 InputBatch
+
+prepare_inputs(scheduler_output)
   → 准备 token ids、positions、logits indices、spec decode metadata
 
-_build_attention_metadata(...)
-  → 准备 attention backend 需要的 metadata
+prepare_attn(scheduler_output)
+  → 准备 attention backend 需要的 metadata 和 block table
 
-_preprocess(...)
-  → 准备 input_ids / inputs_embeds / model_kwargs / connector output
+execute_model(scheduler_output)
+  → 组织 model_kwargs，调用模型 forward
 
-_model_forward(...)
-  → 真正调用模型 forward
+sample(scheduler_output)
+  → 应用 logits processor / grammar bitmask，执行采样
 
-compute_logits / pooling
-  → 生成 logits 或 pooling output
-
-sample_tokens(grammar_output)
-  → 应用 grammar bitmask、采样、构造 ModelRunnerOutput
+postprocess_sampled(...)
+  → 构造 ModelRunnerOutput
 ```
 
-真正 forward 位置：
+模型结构相关的状态管理已经拆到 `vllm/v1/worker/gpu/model_states/`，例如：
 
 ```text
-vllm/v1/worker/gpu_model_runner.py:4380
-  self._model_forward(...)
+model_states/default.py
+model_states/encoder_decoder.py
+model_states/encoder_only.py
+model_states/mamba_hybrid.py
+model_states/mm_pruning.py
+model_states/prompt_embeds.py
+model_states/recoverssm.py
 ```
 
-ModelRunnerOutput 构造位置：
-
-```text
-vllm/v1/worker/gpu_model_runner.py:4697
-  ModelRunnerOutput(...)
-```
+投机解码、多模态编码器、pooling 也都有各自独立的 runner 或子目录。
 
 ---
 
@@ -1023,27 +1101,42 @@ vllm/v1/worker/gpu_model_runner.py:4697
 vllm/model_executor/model_loader/
 vllm/model_executor/models/
 vllm/model_executor/layers/
+vllm/models/
 ```
 
 ### 11.1 model_loader：模型实例化与权重加载
 
-核心代码证据：
+核心代码位置：
 
 ```text
-vllm/model_executor/model_loader/base_loader.py:25
-  BaseModelLoader
+vllm/model_executor/model_loader/base_loader.py
+  class BaseModelLoader
 
-vllm/model_executor/model_loader/__init__.py:122
+vllm/model_executor/model_loader/__init__.py
   get_model_loader
-
-vllm/model_executor/model_loader/__init__.py:130
   get_model
 
-vllm/model_executor/model_loader/utils.py:42
+vllm/model_executor/model_loader/utils.py
   initialize_model
 
-vllm/model_executor/model_loader/weight_utils.py:828
+vllm/model_executor/model_loader/weight_utils.py
   safetensors_weights_iterator
+```
+
+当前 loader 包括：
+
+```text
+default_loader
+dummy_loader
+sharded_state_loader
+tensorizer_loader
+runai_streamer_loader
+modelexpress_loader
+ipc_weight_cache_loader
+checkpoint_weight_patch
+weight_checksum
+weight_tying
+ep_weight_filter
 ```
 
 model_loader 负责：
@@ -1052,7 +1145,7 @@ model_loader 负责：
 根据 LoadConfig 选择加载器；
 下载 / 查找权重；
 初始化模型类；
-加载 safetensors / PyTorch / sharded state / tensorizer / bitsandbytes / dummy 等权重格式；
+加载 safetensors / PyTorch / sharded state / tensorizer / dummy / RunAI Streamer / ModelExpress 等权重格式；
 处理量化权重；
 把模型放到目标 device。
 ```
@@ -1065,17 +1158,38 @@ model_loader 负责：
 vllm/model_executor/models/registry.py
 ```
 
-代码证据：
+核心对象是：
 
 ```text
-vllm/model_executor/models/registry.py:1007
-  _ModelRegistry
+_ModelRegistry
+```
 
-vllm/model_executor/models/registry.py:1253
-  resolve_model_cls
+它维护多张模型表：
 
-vllm/model_executor/models/registry.py:1323
-  is_multimodal_model
+```text
+_TEXT_GENERATION_MODELS
+_EMBEDDING_MODELS
+_LATE_INTERACTION_MODELS
+_REWARD_MODELS
+_TOKEN_CLASSIFICATION_MODELS
+_SEQUENCE_CLASSIFICATION_MODELS
+_MULTIMODAL_MODELS
+_SPECULATIVE_DECODING_MODELS
+_TRANSFORMERS_SUPPORTED_MODELS
+```
+
+`_ModelRegistry` 提供：
+
+```text
+get_supported_archs
+inspect_model_cls
+resolve_model_cls
+is_text_generation_model
+is_pooling_model
+is_multimodal_model
+is_multimodal_raw_input_only_model
+is_pp_supported_model
+is_hc_sp_supported_model
 ```
 
 它负责：
@@ -1098,16 +1212,14 @@ vllm/model_executor/layers/
 代表代码：
 
 ```text
-vllm/model_executor/layers/vocab_parallel_embedding.py:198
+vllm/model_executor/layers/vocab_parallel_embedding.py
   VocabParallelEmbedding
-
-vllm/model_executor/layers/vocab_parallel_embedding.py:505
   ParallelLMHead
 
-vllm/model_executor/layers/layernorm.py:37
+vllm/model_executor/layers/layernorm.py
   RMSNorm
 
-vllm/model_executor/layers/mla.py:34
+vllm/model_executor/layers/mla.py
   MultiHeadLatentAttentionWrapper
 ```
 
@@ -1127,6 +1239,26 @@ rotary embedding；
 LoRA 适配 layer。
 ```
 
+### 11.4 vllm/models：新的模型实现目录
+
+当前仓库新增了顶层 `vllm/models/`，用于放置一部分较新的模型实现或实验性实现，例如：
+
+```text
+vllm/models/deepseek_v32
+vllm/models/deepseek_v4
+vllm/models/deepseek_v41
+vllm/models/qwen3_5
+vllm/models/glm5next
+vllm/models/kimi_k3
+vllm/models/minimax_m3
+vllm/models/step5
+vllm/models/mistral
+vllm/models/flint
+vllm/models/beam
+```
+
+传统模型实现仍主要在 `vllm/model_executor/models/`。阅读具体模型时要先确认它位于这两个目录中的哪一个。
+
 ---
 
 ## 12. Attention 子系统
@@ -1137,22 +1269,18 @@ vLLM 的 attention 抽象在：
 vllm/v1/attention/
 ```
 
-核心代码证据：
+核心代码位置：
 
 ```text
-vllm/v1/attention/backend.py:56
+vllm/v1/attention/backend.py
   AttentionBackend
-
-vllm/v1/attention/backend.py:600
   AttentionMetadataBuilder
-
-vllm/v1/attention/backend.py:769
   AttentionImplBase
 
-vllm/v1/attention/selector.py:54
+vllm/v1/attention/selector.py
   get_attn_backend
 
-vllm/v1/attention/backends/flashinfer.py:341
+vllm/v1/attention/backends/flashinfer.py
   FlashInferBackend
 ```
 
@@ -1206,6 +1334,46 @@ KV cache dtype；
 硬件能力。
 ```
 
+### 12.4 backends 和 ops
+
+当前 `vllm/v1/attention/backends/` 已经拆出较多后端：
+
+```text
+flash_attn.py
+flashinfer.py
+flashinfer_ts.py
+triton_attn.py
+triton_flash_attn.py
+flex_attention.py
+cpu_attn.py
+xpu_attn.py
+rocm_attn.py
+rocm_aiter_fa.py
+rocm_aiter_unified_attn.py
+mamba_attn.py
+mamba2_attn.py
+linear_attn.py
+gdn_attn.py
+short_conv_attn.py
+turboquant_attn.py
+ultraquant_attn.py
+mla/
+```
+
+`mla/` 下继续细分 FlashMLA、FlashInfer MLA、CUTLASS MLA、Aiter Triton MLA 等实现。
+
+`vllm/v1/attention/ops/` 放置底层 attention op，例如：
+
+```text
+paged_attn.py
+chunked_prefill_paged_decode.py
+triton_prefill_attention.py
+triton_decode_attention.py
+merge_attn_states.py
+dcp.py
+pcp.py
+```
+
 ---
 
 ## 13. Sampling：从 logits 到 token
@@ -1214,26 +1382,28 @@ KV cache dtype；
 
 ```text
 vllm/sampling_params.py
-vllm/v1/sample/
+vllm/v1/worker/gpu/sample/
+vllm/v1/sample/ops/
+vllm/v1/worker/gpu/sample/logits_processor/
 ```
 
-代码证据：
+代码位置：
 
 ```text
 vllm/sampling_params.py
   SamplingParams
 
-vllm/v1/sample/sampler.py:20
+vllm/v1/worker/gpu/sample/sampler.py
   Sampler
 
-vllm/v1/sample/sampler.py:243
-  Sampler.sample
-
-vllm/v1/sample/ops/topk_topp_sampler.py:70
-  TopKTopPSampler
-
-vllm/v1/sample/logits_processor/interface.py:60
+vllm/v1/worker/gpu/sample/logits_processor/interface.py
   LogitsProcessor
+
+vllm/v1/sample/ops/topk_topp_sampler.py
+  apply_top_k_top_p
+  apply_top_k_top_p_pytorch
+  apply_top_k_only
+  flashinfer_sample
 ```
 
 ### 13.1 SamplingParams
@@ -1277,6 +1447,8 @@ greedy / random sampling；
 structured output grammar mask。
 ```
 
+当前 GPU 侧的 `Sampler` 位于 `vllm/v1/worker/gpu/sample/sampler.py`，和模型 runner 同处 worker 执行层；`vllm/v1/sample/ops/` 主要保留可复用的采样算子。
+
 Speculative decoding 的 accepted / rejected 统计和 `num_computed_tokens` 修正在 `Scheduler.update_from_output()` 中根据 `scheduled_spec_decode_tokens` 和本轮生成 token 数处理，不属于 `Sampler` 的职责。
 
 ---
@@ -1293,43 +1465,48 @@ vllm/outputs.py：
   用户可见输出结构。
 ```
 
-代码证据：
+代码位置：
 
 ```text
-vllm/v1/outputs.py:186
+vllm/v1/outputs.py
   SamplerOutput
-
-vllm/v1/outputs.py:234
+  KVConnectorOutput
+  ECConnectorOutput
   ModelRunnerOutput
+  AsyncModelRunnerOutput
+  DraftTokenIds
 
-vllm/outputs.py:22
-  CompletionOutput
-
-vllm/outputs.py:85
+vllm/outputs.py
   RequestOutput
-
-vllm/outputs.py:208
   PoolingRequestOutput
+
+vllm/v1/engine/__init__.py
+  EngineCoreOutputs
 ```
 
 ### 14.1 ModelRunnerOutput
 
 `ModelRunnerOutput` 是 Worker / ModelRunner 返回给 Scheduler 的 batch 级结果。
 
-它包含：
+当前字段包括：
 
 ```text
 req_ids；
-req_id_to_index；
 sampled_token_ids；
 logprobs；
 prompt_logprobs_dict；
+prompt_token_id_logprobs_dict；
 pooler_output；
 kv_connector_output；
 ec_connector_output；
 num_nans_in_logits；
 cudagraph_stats；
-routed_experts。
+num_drafted_tokens_per_req；
+num_verified_tokens_per_req；
+aux_output_connector_output；
+aux_dropped_objects；
+sampling_masks；
+iteration_records。
 ```
 
 ### 14.2 RequestOutput
@@ -1368,7 +1545,7 @@ detokenize；
 
 ---
 
-## 15. 分布式系统：TP / PP / DP / EP 和通信
+## 15. 分布式系统：TP / PP / DP / EP / CP 和通信
 
 分布式相关模块在：
 
@@ -1378,20 +1555,32 @@ vllm/v1/executor/
 vllm/config/parallel.py
 ```
 
-代码证据：
+核心代码位置：
 
 ```text
-vllm/config/parallel.py:117
+vllm/config/parallel.py
   ParallelConfig
 
-vllm/distributed/communication_op.py:12
+vllm/distributed/communication_op.py
   tensor_model_parallel_all_reduce
-
-vllm/distributed/communication_op.py:38
   broadcast_tensor_dict
 
-vllm/distributed/device_communicators/all2all.py:42
+vllm/distributed/device_communicators/all2all.py
   AgRsAll2AllManager
+```
+
+`vllm/distributed/` 当前子目录包括：
+
+```text
+device_communicators/
+kv_transfer/
+ec_transfer/
+weight_transfer/
+pp_transport/
+elastic_ep/
+eplb/
+engram_pool/
+aux_output_connector/
 ```
 
 ### 15.1 ParallelConfig
@@ -1403,6 +1592,7 @@ tensor_parallel_size；
 pipeline_parallel_size；
 data_parallel_size；
 expert_parallel；
+context_parallel；
 distributed_executor_backend；
 worker_cls；
 ray / mp / external launcher 相关参数。
@@ -1443,7 +1633,8 @@ Pipeline Parallel 把模型层切成多个 stage。
 
 ```text
 vllm/v1/worker/gpu_worker.py
-vllm/v1/worker/gpu_model_runner.py
+vllm/v1/worker/gpu/model_runner.py
+vllm/v1/executor/
 ```
 
 ### 15.4 Data Parallel
@@ -1468,9 +1659,25 @@ MoE kernels。
 代码分布在：
 
 ```text
-vllm/distributed/
+vllm/distributed/eplb/
+vllm/distributed/elastic_ep/
 vllm/model_executor/layers/fused_moe/
-vllm/v1/worker/gpu_model_runner.py
+vllm/v1/worker/gpu/model_runner.py
+```
+
+### 15.6 Context Parallel
+
+Context Parallel 把长序列的 attention 上下文切分到多个 rank。
+
+相关代码分布在：
+
+```text
+vllm/v1/worker/cp_utils.py
+vllm/v1/worker/gpu/cp_utils.py
+vllm/v1/worker/gpu/pcp_manager.py
+vllm/v1/attention/ops/cp_common.py
+vllm/v1/attention/ops/pcp.py
+vllm/v1/attention/ops/dcp.py
 ```
 
 ---
@@ -1486,11 +1693,10 @@ vllm/distributed/kv_transfer/
 vllm/distributed/ec_transfer/
 ```
 
-代码证据：
+核心配置对象：
 
 ```text
-vllm/config/kv_transfer.py:23
-  KVTransferConfig
+KVTransferConfig
 ```
 
 它们支持：
@@ -1510,11 +1716,26 @@ encoder cache transfer。
 finished_sending；
 finished_recving；
 invalid_block_ids；
+failed_recving；
 kv_connector_stats；
-kv_cache_events。
+kv_cache_events；
+kv_connector_worker_meta；
+expected_finished_count；
+kv_checksums。
+```
+
+SchedulerOutput 中还包含：
+
+```text
+kv_connector_metadata；
+has_sync_kv_loads；
+has_pending_kv_transfers；
+kv_checksum_scheduled；
 ```
 
 这类能力是 vLLM 支持大规模服务和 disaggregated serving 的基础。
+
+`vllm/v1/kv_offload/` 和 `vllm/v1/simple_kv_offload/` 则提供 KV cache 下放 / 简单卸载路径。
 
 ---
 
@@ -1528,20 +1749,30 @@ vllm/assets/
 vllm/config/multimodal.py
 ```
 
-代码证据：
+核心代码位置：
 
 ```text
-vllm/multimodal/parse.py:490
+vllm/multimodal/parse.py
   MultiModalDataParser
 
-vllm/multimodal/inputs.py:302
+vllm/multimodal/inputs.py
   MultiModalFeatureSpec
 
-vllm/multimodal/cache.py:98
+vllm/multimodal/cache/base.py
   MultiModalCache
 
-vllm/multimodal/encoder_budget.py:44
+vllm/multimodal/encoder_budget.py
   MultiModalBudget
+```
+
+`vllm/multimodal/` 当前子目录包括：
+
+```text
+cache/
+media/
+processing/
+video_decoders/
+video_prune/
 ```
 
 ### 17.1 多模态输入做什么
@@ -1580,8 +1811,18 @@ encoder 输出。
 EngineCoreRequest.mm_features
   → Request.mm_features
   → SchedulerOutput.scheduled_encoder_inputs
-  → ModelRunner._execute_mm_encoder()
+  → MMEncoderModelRunner
   → encoder cache / decoder KV cache
+```
+
+多模态编码器 runner 位于：
+
+```text
+vllm/v1/worker/mm_encoder_model_runner.py
+  class MMEncoderModelRunner
+
+vllm/v1/worker/gpu/mm/encoder_runner.py
+vllm/v1/worker/gpu/mm/encoder_cache.py
 ```
 
 ---
@@ -1595,20 +1836,35 @@ vllm/lora/
 vllm/config/lora.py
 ```
 
-代码证据：
+核心代码位置：
 
 ```text
-vllm/lora/request.py:8
+vllm/lora/request.py
   LoRARequest
 
-vllm/lora/lora_model.py:60
+vllm/lora/lora_model.py
   LoRAModel
 
-vllm/lora/worker_manager.py:26
+vllm/lora/worker_manager.py
   WorkerLoRAManager
 
-vllm/lora/layers/base_linear.py:70
+vllm/lora/layers/base_linear.py
   BaseLinearLayerWithLoRA
+```
+
+`vllm/lora/layers/` 覆盖：
+
+```text
+base.py
+base_linear.py
+classifier.py
+column_parallel_linear.py
+custom_layer.py
+fused_moe.py
+logits_processor.py
+replicated_linear.py
+row_parallel_linear.py
+vocab_parallel_embedding.py
 ```
 
 LoRA 负责：
@@ -1643,20 +1899,26 @@ vllm/v1/structured_output/
 vllm/config/structured_outputs.py
 ```
 
-代码证据：
+核心代码位置：
 
 ```text
-vllm/v1/structured_output/__init__.py:36
+vllm/v1/structured_output/__init__.py
   StructuredOutputManager
 
-vllm/v1/structured_output/backend_types.py:31
+vllm/v1/structured_output/backend_types.py
   StructuredOutputGrammar
-
-vllm/v1/structured_output/backend_types.py:99
   StructuredOutputBackend
 
-vllm/v1/structured_output/utils.py:85
+vllm/v1/structured_output/utils.py
   apply_grammar_bitmask
+```
+
+后端实现包括：
+
+```text
+backend_guidance.py
+backend_outlines.py
+backend_xgrammar.py
 ```
 
 它支持：
@@ -1666,7 +1928,7 @@ JSON schema；
 regex；
 choice；
 grammar；
-Guidance / XGrammar / Outlines / LM Format Enforcer 后端。
+Guidance / XGrammar / Outlines 等后端。
 ```
 
 主链路：
@@ -1687,36 +1949,57 @@ Guidance / XGrammar / Outlines / LM Format Enforcer 后端。
 
 ## 20. Speculative Decoding：投机解码
 
-投机解码模块在：
+投机解码配置在：
 
 ```text
-vllm/v1/spec_decode/
 vllm/config/speculative.py
 ```
 
-代码证据：
+执行实现主要在：
 
 ```text
-vllm/v1/spec_decode/llm_base_proposer.py:68
-  SpecDecodeBaseProposer
+vllm/v1/worker/gpu/spec_decode/
+vllm/v1/spec_decode/
+```
 
-vllm/v1/spec_decode/llm_base_proposer.py:502
-  propose
+核心代码位置：
 
-vllm/v1/spec_decode/draft_model.py:19
-  DraftModelProposer
+```text
+vllm/v1/worker/gpu/spec_decode/speculator.py
+  BaseSpeculator
+  DraftModelSpeculator
 
-vllm/v1/spec_decode/ngram_proposer.py:12
-  NgramProposer
+vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
+  rejection sampler
 
-vllm/v1/spec_decode/metrics.py:18
+vllm/v1/spec_decode/metrics.py
   SpecDecodingStats
+```
+
+当前支持多种 proposer / speculator 家族：
+
+```text
+autoregressive/
+dflash/
+dflash2/
+dspark/
+dspine/
+eagle/
+gemma4/
+lilicorr/
+mtp/
+multi_module_mtp/
+ngram/
+standalone_ar/
+suffix/
+target_dependent_ar/
+xpress/
 ```
 
 投机解码的基本思想：
 
 ```text
-先用 draft 模型 / n-gram / EAGLE 等方法提出候选 tokens；
+先用 draft 模型 / n-gram / suffix / EAGLE / DFlash 等方法提出候选 tokens；
 再用 target model 验证这些 tokens；
 接受的 tokens 可以一次推进多个；
 拒绝的 tokens 需要回退或重新采样。
@@ -1741,6 +2024,14 @@ model_executor.take_draft_token_ids()
   → scheduler.update_draft_token_ids()
 ```
 
+当前 speculative decoding 还支持动态选择 draft 长度：
+
+```text
+SchedulerOutput.num_spec_tokens_to_schedule
+SchedulerOutput.skip_drafts
+model_runner 中的 adaptive verification
+```
+
 ---
 
 ## 21. Pooling、Embedding、Classification、Scoring
@@ -1754,6 +2045,7 @@ vllm/pooling_params.py
 vllm/outputs.py
 vllm/model_executor/models/
 vllm/entrypoints/openai/
+vllm/v1/worker/gpu/pool/pooling_runner.py
 ```
 
 用户可见输出：
@@ -1761,8 +2053,6 @@ vllm/entrypoints/openai/
 ```text
 PoolingRequestOutput
 ```
-
-位置：`vllm/outputs.py:208`
 
 内部执行区别：
 
@@ -1789,7 +2079,11 @@ parser/
 reasoning/
 tool_parsers/
 renderers/
+inputs/
 entrypoints/openai/
+entrypoints/anthropic/
+entrypoints/cohere/
+entrypoints/mcp/
 ```
 
 这些模块位于外层协议和输入处理附近。
@@ -1808,6 +2102,8 @@ entrypoints/openai/
 
 它们不属于 `EngineCore.step()` 的核心调度执行，但决定了用户请求如何被转换成 EngineCoreRequest，以及输出如何被格式化。
 
+`vllm/inputs/` 负责统一的输入数据抽象；`vllm/ir/` 用于中间表示相关的处理。
+
 ---
 
 ## 23. Platform：硬件平台抽象
@@ -1818,23 +2114,25 @@ entrypoints/openai/
 vllm/platforms/
 ```
 
-代码证据：
+核心代码位置：
 
 ```text
-vllm/platforms/interface.py:134
+vllm/platforms/interface.py
   Platform
 
-vllm/platforms/__init__.py:211
+vllm/platforms/__init__.py
   resolve_current_platform_cls_qualname
 
-vllm/platforms/cpu.py:42
+vllm/platforms/cpu.py
   CpuPlatform
 
-vllm/platforms/rocm.py:444
+vllm/platforms/rocm.py
   RocmPlatform
 
-vllm/platforms/xpu.py:103
-  XPUPlatform
+vllm/platforms/xpu.py
+  XPUPlatformBase
+  ZesXPUPlatform
+  NonZesXPUPlatform
 ```
 
 平台层负责：
@@ -1851,6 +2149,8 @@ vllm/platforms/xpu.py:103
 
 这是 vLLM 支持多硬件的关键抽象层。
 
+外部硬件插件通过 `vllm/plugins/` 接入。
+
 ---
 
 ## 24. Compilation 和 CUDA Graph
@@ -1862,22 +2162,19 @@ vllm/compilation/
 vllm/config/compilation.py
 ```
 
-代码证据：
+核心代码位置：
 
 ```text
-vllm/compilation/backends.py:800
+vllm/compilation/backends.py
   VllmBackend
 
-vllm/compilation/wrapper.py:47
-  TorchCompileWithNoGuardsWrapper
-
-vllm/compilation/cuda_graph.py:145
+vllm/compilation/cuda_graph.py
   CUDAGraphWrapper
 
-vllm/compilation/piecewise_backend.py:86
+vllm/compilation/piecewise_backend.py
   PiecewiseBackend
 
-vllm/config/compilation.py:381
+vllm/config/compilation.py
   CompilationConfig
 ```
 
@@ -1901,6 +2198,14 @@ Scheduler / Worker 决定“跑什么”；
 Compilation / CUDA Graph 优化“怎么跑得更快”。
 ```
 
+Worker 侧 CUDA graph 相关辅助代码位于：
+
+```text
+vllm/v1/worker/gpu/cudagraph_utils.py
+vllm/v1/worker/gpu/cudagraph_warmup.py
+vllm/v1/worker/encoder_cudagraph.py
+```
+
 ---
 
 ## 25. Custom Ops、Kernels 和底层性能层
@@ -1908,6 +2213,7 @@ Compilation / CUDA Graph 优化“怎么跑得更快”。
 底层性能模块包括：
 
 ```text
+vllm/kernels/
 vllm/model_executor/kernels/
 vllm/model_executor/layers/
 vllm/v1/attention/ops/
@@ -1915,7 +2221,11 @@ vllm/v1/attention/backends/
 vllm/vllm_flash_attn/
 vllm/_custom_ops.py
 vllm/_aiter_ops.py
+vllm/_cpu_ops.py
 vllm/_xpu_ops.py
+vllm/cute_utils/
+vllm/tilelang_utils/
+vllm/triton_utils/
 csrc/
 rust/
 ```
@@ -1952,20 +2262,21 @@ Benchmark 代码在：
 benchmarks/
 ```
 
-代码证据：
+包内也提供 benchmark 模块：
 
 ```text
-vllm/benchmarks/throughput.py:50
+vllm/benchmarks/throughput.py
   run_vllm
 
-vllm/benchmarks/serve.py:768
+vllm/benchmarks/serve.py
   benchmark
 
-vllm/benchmarks/latency.py:80
+vllm/benchmarks/latency.py
   main
 
-vllm/benchmarks/sweep/param_sweep.py:7
-  ParameterSweep
+vllm/benchmarks/startup.py
+vllm/benchmarks/mm_processor.py
+vllm/benchmarks/plot.py
 ```
 
 覆盖：
@@ -1988,13 +2299,34 @@ plot。
 tests/
 ```
 
-代表性测试：
+当前主要子目录包括：
 
 ```text
-tests/basic_correctness/test_basic_correctness.py
-tests/compile/test_config.py
-tests/distributed/test_comm_ops.py
-tests/multimodal/test_video.py
+basic_correctness/
+benchmarks/
+compile/
+config/
+cuda/
+detokenizer/
+device_allocator/
+distributed/
+engine/
+entrypoints/
+evals/
+examples/
+fusion/
+ir/
+jit_monitor/
+kernels/
+lora/
+models/
+model_executor/
+multimodal/
+parser/
+platforms/
+plugins/
+plugins_tests/
+prompts/
 ```
 
 测试覆盖：
@@ -2009,6 +2341,8 @@ entrypoints；
 采样；
 LoRA；
 OpenAI server；
+插件；
+kernel；
 性能和 benchmark。
 ```
 
@@ -2026,6 +2360,8 @@ docs/design/
 docs/design/arch_overview.md
 docs/design/attention_backends.md
 docs/design/cuda_graphs.md
+docs/design/custom_op.md
+docs/design/hybrid_kv_cache_manager.md
 docs/configuration/engine_args.md
 ```
 
@@ -2078,6 +2414,7 @@ vllm/v1/engine/output_processor.py
 
 ```text
 vllm/v1/core/sched/scheduler.py
+vllm/v1/core/sched/async_scheduler.py
 vllm/v1/core/sched/output.py
 vllm/v1/core/kv_cache_manager.py
 vllm/v1/core/block_pool.py
@@ -2093,8 +2430,8 @@ vllm/v1/executor/abstract.py
 vllm/v1/executor/uniproc_executor.py
 vllm/v1/executor/multiproc_executor.py
 vllm/v1/worker/gpu_worker.py
-vllm/v1/worker/gpu_model_runner.py
-vllm/v1/worker/gpu_input_batch.py
+vllm/v1/worker/gpu/model_runner.py
+vllm/v1/worker/gpu/input_batch.py
 ```
 
 目标：理解模型真正如何执行。
@@ -2105,8 +2442,9 @@ vllm/v1/worker/gpu_input_batch.py
 vllm/model_executor/model_loader/
 vllm/model_executor/models/registry.py
 vllm/model_executor/layers/
+vllm/models/
 vllm/v1/attention/
-vllm/v1/sample/
+vllm/v1/worker/gpu/sample/
 vllm/sampling_params.py
 ```
 
@@ -2118,6 +2456,7 @@ vllm/sampling_params.py
 vllm/multimodal/
 vllm/lora/
 vllm/v1/structured_output/
+vllm/v1/worker/gpu/spec_decode/
 vllm/v1/spec_decode/
 vllm/distributed/
 vllm/compilation/
@@ -2133,30 +2472,39 @@ vllm/platforms/
 | 对象 | 所在位置 | 作用 |
 |---|---|---|
 | `LLM` | `vllm/entrypoints/llm.py` | Python offline API 入口 |
-| `EngineArgs` | `vllm/engine/arg_utils.py:417` | 用户参数聚合 |
-| `VllmConfig` | `vllm/config/vllm.py:288` | 全局配置对象 |
-| `LLMEngine` | `vllm/v1/engine/llm_engine.py:48` | 同步外层 Engine |
-| `AsyncLLM` | `vllm/v1/engine/async_llm.py:70` | 异步外层 Engine |
-| `EngineCoreClient` | `vllm/v1/engine/core_client.py:71` | 外层访问 EngineCore 的客户端抽象 |
-| `EngineCore` | `vllm/v1/engine/core.py:96` | 内部执行闭环总控 |
-| `EngineCoreProc` | `vllm/v1/engine/core.py:905` | 多进程后台 EngineCore 包装器 |
-| `Scheduler` | `vllm/v1/core/sched/scheduler.py:69` | 请求调度和状态管理 |
-| `SchedulerOutput` | `vllm/v1/core/sched/output.py:183` | 一轮执行计划 |
-| `KVCacheManager` | `vllm/v1/core/kv_cache_manager.py:114` | KV cache block 管理 |
-| `Executor` | `vllm/v1/executor/abstract.py:37` | Worker 执行后端抽象 |
-| `Worker` | `vllm/v1/worker/gpu_worker.py:130` | 设备侧执行实体 |
-| `GPUModelRunner` | `vllm/v1/worker/gpu_model_runner.py` | 准备输入并执行模型 |
-| `ModelRunnerOutput` | `vllm/v1/outputs.py:234` | Worker 返回的内部执行结果 |
-| `EngineCoreOutputs` | `vllm/v1/engine/__init__.py:221` | EngineCore 返回给外层的内部输出 |
-| `RequestOutput` | `vllm/outputs.py:85` | 用户可见请求输出 |
+| `EngineArgs` | `vllm/engine/arg_utils.py` | 用户参数聚合 |
+| `VllmConfig` | `vllm/config/vllm.py` | 全局配置对象 |
+| `LLMEngine` | `vllm/v1/engine/llm_engine.py` | 同步外层 Engine |
+| `AsyncLLM` | `vllm/v1/engine/async_llm.py` | 异步外层 Engine |
+| `EngineCoreClient` | `vllm/v1/engine/core_client.py` | 外层访问 EngineCore 的客户端抽象 |
+| `InprocClient` | `vllm/v1/engine/core_client.py` | 同进程 client |
+| `SyncMPClient` / `AsyncMPClient` | `vllm/v1/engine/core_client.py` | 多进程同步 / 异步 client |
+| `EngineCore` | `vllm/v1/engine/core.py` | 内部执行闭环总控 |
+| `EngineCoreProc` | `vllm/v1/engine/core.py` | 多进程后台 EngineCore 包装器 |
+| `Scheduler` | `vllm/v1/core/sched/scheduler.py` | 请求调度和状态管理 |
+| `AsyncScheduler` | `vllm/v1/core/sched/async_scheduler.py` | 异步调度子类 |
+| `SchedulerOutput` | `vllm/v1/core/sched/output.py` | 一轮执行计划 |
+| `KVCacheManager` | `vllm/v1/core/kv_cache_manager.py` | KV cache block 管理 |
+| `BlockPool` | `vllm/v1/core/block_pool.py` | 底层 block 分配与释放 |
+| `EncoderCacheManager` | `vllm/v1/core/encoder_cache_manager.py` | encoder cache 管理 |
+| `Executor` | `vllm/v1/executor/abstract.py` | Worker 执行后端抽象 |
+| `UniProcExecutor` | `vllm/v1/executor/uniproc_executor.py` | 单进程 Executor |
+| `MultiprocExecutor` | `vllm/v1/executor/multiproc_executor.py` | 多进程 Executor |
+| `RayExecutorV2` | `vllm/v1/executor/ray_executor_v2.py` | Ray 执行后端 |
+| `Worker` | `vllm/v1/worker/gpu_worker.py` | GPU 设备侧执行实体 |
+| `GPUModelRunner` | `vllm/v1/worker/gpu/model_runner.py` | 准备输入并执行模型 |
+| `InputBatch` | `vllm/v1/worker/gpu/input_batch.py` | Worker 侧 batch 状态 |
+| `Sampler` | `vllm/v1/worker/gpu/sample/sampler.py` | logits 到 token 的采样器 |
+| `ModelRunnerOutput` | `vllm/v1/outputs.py` | Worker 返回的内部执行结果 |
+| `EngineCoreOutputs` | `vllm/v1/engine/__init__.py` | EngineCore 返回给外层的内部输出 |
+| `RequestOutput` | `vllm/outputs.py` | 用户可见请求输出 |
 | `SamplingParams` | `vllm/sampling_params.py` | 用户采样参数 |
-| `Sampler` | `vllm/v1/sample/sampler.py:20` | logits 到 token 的采样器 |
-| `AttentionBackend` | `vllm/v1/attention/backend.py:56` | attention backend 抽象 |
-| `StructuredOutputManager` | `vllm/v1/structured_output/__init__.py:36` | 结构化输出管理 |
-| `LoRARequest` | `vllm/lora/request.py:8` | LoRA 请求对象 |
-| `MultiModalDataParser` | `vllm/multimodal/parse.py:490` | 多模态输入解析 |
-| `Platform` | `vllm/platforms/interface.py:134` | 硬件平台抽象 |
-| `VllmBackend` | `vllm/compilation/backends.py:800` | torch.compile 后端 |
+| `AttentionBackend` | `vllm/v1/attention/backend.py` | attention backend 抽象 |
+| `StructuredOutputManager` | `vllm/v1/structured_output/__init__.py` | 结构化输出管理 |
+| `LoRARequest` | `vllm/lora/request.py` | LoRA 请求对象 |
+| `MultiModalDataParser` | `vllm/multimodal/parse.py` | 多模态输入解析 |
+| `Platform` | `vllm/platforms/interface.py` | 硬件平台抽象 |
+| `VllmBackend` | `vllm/compilation/backends.py` | torch.compile 后端 |
 
 ---
 
@@ -2208,7 +2556,7 @@ scheduler：调度和状态账本
 kv cache：显存 block 管理
 executor：Worker 调用抽象
 worker/model runner：真正执行模型
-model_executor：模型加载和模型层
+model_executor / models：模型加载和模型实现
 attention/sample：核心计算和采样
 distributed/platforms/compilation：性能和扩展
 multimodal/lora/structured_output/spec_decode：高级能力

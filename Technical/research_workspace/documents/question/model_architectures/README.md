@@ -25,6 +25,22 @@ forward 接口如何与 ModelRunner 对齐，
 以及新增模型架构时需要实现哪些约定。
 ```
 
+主要代码位置：
+
+```text
+vllm/config/model.py                     ModelConfig / runner_type / convert_type
+vllm/config/model_arch.py                ModelArchitectureConfig
+vllm/model_executor/models/registry.py   ModelRegistry 与架构映射表
+vllm/model_executor/model_loader/        loader / initialize_model / 权重加载
+vllm/model_executor/models/              各模型实现与 adapters / interfaces
+vllm/model_executor/layers/              attention / linear / norm / activation / rope
+vllm/models/                             新式模型目录（部分 registry 条目直接指向这里）
+vllm/v1/worker/gpu/model_runner.py       GPUModelRunner 主执行链路
+vllm/forward_context.py                  attention metadata 等隐式运行时上下文
+```
+
+需要注意，`ModelRegistry` 的条目既可以指向 `vllm/model_executor/models/` 下的扁平模块，也可以指向 `vllm/models/` 下的新式包；同一 architecture 也可能被映射到 Transformers modeling backend 的包装类（例如当前的 `LlamaForCausalLM`）。
+
 ---
 
 ## 阅读顺序建议

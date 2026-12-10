@@ -41,7 +41,7 @@ class EngineCore:
     """Inner loop of vLLM's Engine."""
 ```
 
-位置：`vllm/v1/engine/core.py:96` 到 `vllm/v1/engine/core.py:97`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore`。
 
 这句话说明：
 
@@ -139,7 +139,7 @@ class LLMEngine:
     """Legacy LLMEngine for backwards compatibility."""
 ```
 
-位置：`vllm/v1/engine/llm_engine.py:48` 到 `vllm/v1/engine/llm_engine.py:49`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine`。
 
 这里说它是 `Legacy LLMEngine for backwards compatibility`，说明它保留了传统同步 `LLMEngine` 接口形态。
 
@@ -154,7 +154,7 @@ self.renderer = renderer = renderer_from_config(self.vllm_config)
 self.input_processor = InputProcessor(self.vllm_config, renderer)
 ```
 
-位置：`vllm/v1/engine/llm_engine.py:91` 到 `vllm/v1/engine/llm_engine.py:94`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.renderer`。
 
 接着创建 `OutputProcessor`：
 
@@ -163,7 +163,7 @@ self.input_processor = InputProcessor(self.vllm_config, renderer)
 self.output_processor = OutputProcessor(...)
 ```
 
-位置：`vllm/v1/engine/llm_engine.py:96` 到 `vllm/v1/engine/llm_engine.py:102`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.output_processor`。
 
 这两个注释已经把边界说得很清楚：
 
@@ -186,7 +186,7 @@ OutputProcessor：
 self.engine_core = EngineCoreClient.make_client(...)
 ```
 
-位置：`vllm/v1/engine/llm_engine.py:104` 到 `vllm/v1/engine/llm_engine.py:111`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.engine_core`。
 
 注意这里容易误解：
 
@@ -219,7 +219,7 @@ LLMEngine
 request = self.input_processor.process_inputs(...)
 ```
 
-位置：`vllm/v1/engine/llm_engine.py:250` 到 `vllm/v1/engine/llm_engine.py:260`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.input_processor`。
 
 然后登记到 `OutputProcessor`：
 
@@ -227,7 +227,7 @@ request = self.input_processor.process_inputs(...)
 self.output_processor.add_request(request, prompt_text, None, 0)
 ```
 
-位置：`vllm/v1/engine/llm_engine.py:272` 到 `vllm/v1/engine/llm_engine.py:274`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.output_processor`。
 
 最后送入 EngineCoreClient：
 
@@ -235,7 +235,7 @@ self.output_processor.add_request(request, prompt_text, None, 0)
 self.engine_core.add_request(request)
 ```
 
-位置：`vllm/v1/engine/llm_engine.py:275` 到 `vllm/v1/engine/llm_engine.py:276`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.engine_core`。
 
 同步请求入口可以概括为：
 
@@ -258,7 +258,7 @@ LLMEngine.add_request()
 outputs = self.engine_core.get_output()
 ```
 
-位置：`vllm/v1/engine/llm_engine.py:302` 到 `vllm/v1/engine/llm_engine.py:304`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.engine_core`。
 
 然后交给 `OutputProcessor`：
 
@@ -270,7 +270,7 @@ processed_outputs = self.output_processor.process_outputs(
 )
 ```
 
-位置：`vllm/v1/engine/llm_engine.py:306` 到 `vllm/v1/engine/llm_engine.py:313`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.output_processor`。
 
 最后返回用户可见输出：
 
@@ -278,7 +278,7 @@ processed_outputs = self.output_processor.process_outputs(
 return processed_outputs.request_outputs
 ```
 
-位置：`vllm/v1/engine/llm_engine.py:334`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine`。
 
 所以同步输出路径是：
 
@@ -310,7 +310,7 @@ class AsyncLLM(EngineClient):
     """An asynchronous wrapper for the vLLM engine."""
 ```
 
-位置：`vllm/v1/engine/async_llm.py:70` 到 `vllm/v1/engine/async_llm.py:71`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM`。
 
 这句注释也说明它是一个异步 wrapper：
 
@@ -327,7 +327,7 @@ AsyncLLM 是 vLLM engine 的异步外壳。
 self.input_processor = InputProcessor(self.vllm_config, renderer)
 ```
 
-位置：`vllm/v1/engine/async_llm.py:132` 到 `vllm/v1/engine/async_llm.py:135`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.input_processor`。
 
 然后创建 `OutputProcessor`：
 
@@ -336,7 +336,7 @@ self.input_processor = InputProcessor(self.vllm_config, renderer)
 self.output_processor = OutputProcessor(...)
 ```
 
-位置：`vllm/v1/engine/async_llm.py:137` 到 `vllm/v1/engine/async_llm.py:143`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.output_processor`。
 
 再创建异步 multi-process client：
 
@@ -345,7 +345,7 @@ self.output_processor = OutputProcessor(...)
 self.engine_core = EngineCoreClient.make_async_mp_client(...)
 ```
 
-位置：`vllm/v1/engine/async_llm.py:145` 到 `vllm/v1/engine/async_llm.py:153`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.engine_core`。
 
 所以 `AsyncLLM` 和 `LLMEngine` 的核心边界是一样的：
 
@@ -367,13 +367,21 @@ AsyncLLM：
 
 ### 4.2 AsyncLLM.add_request() 是异步请求入口
 
-异步 `add_request()` 中，普通输入也会先走 `InputProcessor`：
+异步 `add_request()` 中，普通输入也会先走 `InputProcessor`。
+
+已经渲染成 `EngineInput`（带 `type` 字段的 dict）的输入直接调用同步的 `process_inputs()`：
 
 ```python
 request = self.input_processor.process_inputs(...)
 ```
 
-位置：`vllm/v1/engine/async_llm.py:349` 到 `vllm/v1/engine/async_llm.py:360`
+raw prompt 需要 tokenization / 多模态处理，不能阻塞 event loop，因此走异步包装：
+
+```python
+request = await self.input_processor.process_inputs_async(...)
+```
+
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.add_request`。
 
 然后启动 output handler：
 
@@ -381,7 +389,7 @@ request = self.input_processor.process_inputs(...)
 self._run_output_handler()
 ```
 
-位置：`vllm/v1/engine/async_llm.py:370` 到 `vllm/v1/engine/async_llm.py:373`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM._run_output_handler`。
 
 真正把请求送进 EngineCore 的代码在 `_add_request()`：
 
@@ -390,13 +398,13 @@ self.output_processor.add_request(request, prompt, parent_req, index, queue)
 await self.engine_core.add_request_async(request)
 ```
 
-位置：`vllm/v1/engine/async_llm.py:400` 到 `vllm/v1/engine/async_llm.py:412`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.output_processor`。
 
 异步请求入口可以概括为：
 
 ```text
 AsyncLLM.add_request()
-  → InputProcessor.process_inputs()
+  → InputProcessor.process_inputs() / process_inputs_async()
   → EngineCoreRequest
   → _run_output_handler()
   → RequestOutputCollector
@@ -414,8 +422,7 @@ AsyncLLM.add_request()
 Main function called by the API server to kick off a request
     * 1) Making an AsyncStream corresponding to the Request.
     * 2) Processing the Input.
-    * 3) Adding the Request to the Detokenizer.
-    * 4) Adding the Request to the EngineCore (separate process).
+    * 3) Adding the Request to the EngineCore (separate process).
 
 A separate output_handler loop runs in a background AsyncIO task,
 pulling outputs from EngineCore and putting them into the
@@ -426,7 +433,7 @@ returning the RequestOutput back to the caller.
 """
 ```
 
-位置：`vllm/v1/engine/async_llm.py:541` 到 `vllm/v1/engine/async_llm.py:554`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM`。
 
 所以异步对外路径是：
 
@@ -450,17 +457,22 @@ API server / caller
 outputs = await engine_core.get_output_async()
 ```
 
-位置：`vllm/v1/engine/async_llm.py:656` 到 `vllm/v1/engine/async_llm.py:660`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM`。
 
 然后分片交给 `OutputProcessor`：
 
 ```python
 processed_outputs = output_processor.process_outputs(
-    outputs_slice, outputs.timestamp, iteration_stats
+    outputs_slice,
+    outputs.timestamp,
+    iteration_stats,
+    weight_version=outputs.weight_version,
+    packed_logprobs=outputs.packed_logprobs,
+    first_output_idx=start,
 )
 ```
 
-位置：`vllm/v1/engine/async_llm.py:674` 到 `vllm/v1/engine/async_llm.py:677`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM._run_output_handler` 中的 `output_handler`。
 
 如果 stop string 触发了需要 abort 的请求，还会异步通知 EngineCore：
 
@@ -468,7 +480,7 @@ processed_outputs = output_processor.process_outputs(
 await engine_core.abort_requests_async(processed_outputs.reqs_to_abort)
 ```
 
-位置：`vllm/v1/engine/async_llm.py:685` 到 `vllm/v1/engine/async_llm.py:689`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM`。
 
 所以异步输出路径是：
 
@@ -495,7 +507,7 @@ class EngineCore:
     """Inner loop of vLLM's Engine."""
 ```
 
-位置：`vllm/v1/engine/core.py:96` 到 `vllm/v1/engine/core.py:97`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore`。
 
 可以理解为：
 
@@ -522,7 +534,7 @@ class EngineCoreRequest(...):
     ...
 ```
 
-位置：`vllm/v1/engine/__init__.py:88` 到 `vllm/v1/engine/__init__.py:145`
+位置：`vllm/v1/engine/__init__.py` 中的 `EngineCoreRequest`。
 
 之后由 EngineCore 转成 Scheduler 内部的 `Request`：
 
@@ -530,7 +542,7 @@ class EngineCoreRequest(...):
 req = Request.from_engine_core_request(request, self.request_block_hasher)
 ```
 
-位置：`vllm/v1/engine/core.py:864` 到 `vllm/v1/engine/core.py:886`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.request_block_hasher`。
 
 再交给 Scheduler：
 
@@ -538,7 +550,7 @@ req = Request.from_engine_core_request(request, self.request_block_hasher)
 self.scheduler.add_request(request)
 ```
 
-位置：`vllm/v1/engine/core.py:372` 到 `vllm/v1/engine/core.py:417`；其中 `self.scheduler.add_request(request)` 在 `vllm/v1/engine/core.py:412`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.scheduler`。
 
 所以请求边界是：
 
@@ -562,7 +574,7 @@ def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
     """Schedule, execute, and make output.
 ```
 
-位置：`vllm/v1/engine/core.py:488` 到 `vllm/v1/engine/core.py:493`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.step`。
 
 核心代码主线是：
 
@@ -580,7 +592,7 @@ engine_core_outputs = self.scheduler.update_from_output(
 )
 ```
 
-位置：`vllm/v1/engine/core.py:499` 到 `vllm/v1/engine/core.py:515`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.scheduler`。
 
 这说明 EngineCore 的主职责是：
 
@@ -620,7 +632,7 @@ class EngineCoreOutput(...):
     finish_reason: FinishReason | None = None
 ```
 
-位置：`vllm/v1/engine/__init__.py:175` 到 `vllm/v1/engine/__init__.py:207`
+位置：`vllm/v1/engine/__init__.py` 中的 `EngineCoreOutput`。
 
 `EngineCoreOutputs` 是一批内部输出：
 
@@ -633,7 +645,7 @@ class EngineCoreOutputs(...):
     ...
 ```
 
-位置：`vllm/v1/engine/__init__.py:221` 到 `vllm/v1/engine/__init__.py:249`
+位置：`vllm/v1/engine/__init__.py` 中的 `EngineCoreOutputs`。
 
 它们还不是用户最终看到的 `RequestOutput`。
 
@@ -677,7 +689,7 @@ class EngineCoreClient(ABC):
     """
 ```
 
-位置：`vllm/v1/engine/core_client.py:71` 到 `vllm/v1/engine/core_client.py:80`
+位置：`vllm/v1/engine/core_client.py` 中的 `EngineCoreClient`。
 
 也就是说，`EngineCoreClient` 的作用是屏蔽运行方式差异：
 
@@ -714,7 +726,7 @@ if multiprocess_mode and not asyncio_mode:
 return InprocClient(...)
 ```
 
-位置：`vllm/v1/engine/core_client.py:82` 到 `vllm/v1/engine/core_client.py:105`
+位置：`vllm/v1/engine/core_client.py` 中的 `EngineCoreClient`。
 
 所以外层 `LLMEngine` 只管调用：
 
@@ -743,7 +755,7 @@ InprocClient: client for in-process EngineCore.
 * pulls EngineCoreOutputs by stepping the EngineCore
 ```
 
-位置：`vllm/v1/engine/core_client.py:276` 到 `vllm/v1/engine/core_client.py:284`
+位置：`vllm/v1/engine/core_client.py` 中的 `InprocClient`。
 
 它初始化时直接创建 `EngineCore`：
 
@@ -751,7 +763,7 @@ InprocClient: client for in-process EngineCore.
 self.engine_core = EngineCore(*args, **kwargs)
 ```
 
-位置：`vllm/v1/engine/core_client.py:286` 到 `vllm/v1/engine/core_client.py:287`
+位置：`vllm/v1/engine/core_client.py` 中的 `InprocClient.__init__`。
 
 拉输出时直接调用 `step_fn()`：
 
@@ -761,7 +773,7 @@ self.engine_core.post_step(model_executed=model_executed)
 return outputs and outputs.get(0) or EngineCoreOutputs()
 ```
 
-位置：`vllm/v1/engine/core_client.py:289` 到 `vllm/v1/engine/core_client.py:292`
+位置：`vllm/v1/engine/core_client.py` 中的 `InprocClient.get_output`。
 
 添加请求时会先预处理，再加入 EngineCore：
 
@@ -770,7 +782,7 @@ req, request_wave = self.engine_core.preprocess_add_request(request)
 self.engine_core.add_request(req, request_wave)
 ```
 
-位置：`vllm/v1/engine/core_client.py:297` 到 `vllm/v1/engine/core_client.py:299`
+位置：`vllm/v1/engine/core_client.py` 中的 `InprocClient.add_request`。
 
 所以 Inproc 模式是：
 
@@ -799,7 +811,7 @@ MPClient: base client for multi-proc EngineCore.
     * pulls EngineCoreOutputs via output_socket
 ```
 
-位置：`vllm/v1/engine/core_client.py:467` 到 `vllm/v1/engine/core_client.py:478`
+位置：`vllm/v1/engine/core_client.py` 中的 `MPClient`。
 
 后台进程里的对象是 `EngineCoreProc`：
 
@@ -808,7 +820,7 @@ class EngineCoreProc(EngineCore):
     """ZMQ-wrapper for running EngineCore in background process."""
 ```
 
-位置：`vllm/v1/engine/core.py:905` 到 `vllm/v1/engine/core.py:906`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCoreProc`。
 
 所以多进程关系是：
 
@@ -849,7 +861,7 @@ EngineCoreClient 不是 EngineCore 本体。
 self.engine_core = EngineCoreClient.make_client(...)
 ```
 
-位置：`vllm/v1/engine/llm_engine.py:104` 到 `vllm/v1/engine/llm_engine.py:111`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.__init__`。
 
 这里变量名叫 `self.engine_core`，但实际创建的是 `EngineCoreClient`。
 
@@ -1144,7 +1156,7 @@ EngineCore：
 self.engine_core = EngineCoreClient.make_client(...)
 ```
 
-位置：`vllm/v1/engine/llm_engine.py:104` 到 `vllm/v1/engine/llm_engine.py:111`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.__init__`。
 
 所以 `self.engine_core` 这个字段名容易误导。
 

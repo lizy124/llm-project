@@ -2,19 +2,19 @@
 
 源码位置：
 
-- `code/vllm/vllm/v1/executor/uniproc_executor.py`
-- `code/vllm/vllm/v1/executor/multiproc_executor.py`
-- `code/vllm/vllm/v1/executor/abstract.py`
-- `code/vllm/vllm/v1/worker/worker_base.py`
-- `code/vllm/vllm/v1/worker/gpu_worker.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/v1/engine/core.py`
-- `code/vllm/vllm/model_executor/model_loader/__init__.py`
-- `code/vllm/vllm/model_executor/model_loader/base_loader.py`
-- `code/vllm/vllm/model_executor/model_loader/default_loader.py`
-- `code/vllm/vllm/model_executor/model_loader/utils.py`
+- `vllm/v1/executor/uniproc_executor.py`
+- `vllm/v1/executor/multiproc_executor.py`
+- `vllm/v1/executor/abstract.py`
+- `vllm/v1/worker/worker_base.py`
+- `vllm/v1/worker/gpu_worker.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/engine/core.py`
+- `vllm/model_executor/model_loader/__init__.py`
+- `vllm/model_executor/model_loader/base_loader.py`
+- `vllm/model_executor/model_loader/default_loader.py`
+- `vllm/model_executor/model_loader/utils.py`
 
-这个问题关注：Engine / Executor 创建 Worker 后，Worker 如何初始化 device、创建 ModelRunner、调用 `load_model()`；`GPUModelRunner.load_model()` 如何选择 model loader、初始化模型结构、读取权重、挂 LoRA / drafter / CUDAGraph wrapper；以及模型加载后为什么还要进入 memory profiling、KV cache 初始化、warmup / compile / CUDA graph capture。
+这个问题关注：Engine / Executor 创建 Worker 后，Worker 如何初始化 device、创建 ModelRunner、调用 `load_model()`；`GPUModelRunner.load_model()` 如何选择 model loader、初始化模型结构、读取权重、挂 LoRA / drafter / EPLB；以及模型加载后为什么还要进入 memory profiling、KV cache 初始化、warmup / compile / CUDA graph capture。
 
 ---
 
@@ -70,7 +70,7 @@ EngineCore.__init__()
           → WorkerWrapperBase.init_device()
           → WorkerWrapperBase.load_model()
   → EngineCore._initialize_kv_caches(vllm_config)
-      → model_executor.get_kv_cache_specs()
+      → model_executor.get_kv_cache_layer_configs()
       → model_executor.determine_available_memory()
       → get_kv_cache_configs()
       → model_executor.initialize_from_config(kv_cache_configs)
@@ -94,7 +94,7 @@ _initialize_kv_caches 阶段：先 profile 已加载模型的内存，再分配 
 
 ### 3.1 单进程路径：UniProcExecutor
 
-单进程路径在 `vllm/v1/executor/uniproc_executor.py:45`。
+单进程路径在 `vllm/v1/executor/uniproc_executor.py` 的 `UniProcExecutor._init_executor()`。
 
 核心逻辑：
 
@@ -104,10 +104,13 @@ distributed_init_method, rank, local_rank = self._distributed_args()
 ...
 self.driver_worker.init_worker(all_kwargs=[kwargs])
 self.driver_worker.init_device()
-self.driver_worker.load_model()
-```
 
-位置：`uniproc_executor.py:45` 到 `uniproc_executor.py:69`。
+if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
+    self.driver_worker.elastic_ep_execute("load_model")
+else:
+    self.driver_worker.load_model()
+current_platform.update_block_size_for_backend(self.vllm_config)
+```
 
 这条路径的特点是：
 
@@ -132,7 +135,7 @@ self.driver_worker.load_model()
 
 ### 3.2 多进程路径：MultiprocExecutor
 
-多进程路径在 `vllm/v1/executor/multiproc_executor.py:110`。
+多进程路径在 `vllm/v1/executor/multiproc_executor.py` 的 `MultiprocExecutor._init_executor()`。
 
 父进程会：
 
@@ -143,8 +146,6 @@ self.driver_worker.load_model()
 4. wait_for_ready() 等待所有本地 Worker 初始化完成；
 5. 初始化 response queues 和 monitor。
 ```
-
-位置：`multiproc_executor.py:117` 到 `multiproc_executor.py:236`。
 
 真正的 Worker 加载发生在子进程 `WorkerProc.__init__()` 中：
 
@@ -159,16 +160,12 @@ else:
     self.worker.load_model()
 ```
 
-位置：`multiproc_executor.py:597` 到 `multiproc_executor.py:637`。
-
 关键点：
 
 ```text
 WorkerProc 在发送 READY 之前已经完成 init_device() 和 load_model()；
 所以 MultiprocExecutor.wait_for_ready() 返回时，本地 worker 进程里的模型已经加载完成。
 ```
-
-READY 发送位置：`multiproc_executor.py:875` 到 `multiproc_executor.py:882`。
 
 这避免了一个常见误解：
 
@@ -181,13 +178,13 @@ READY 发送位置：`multiproc_executor.py:875` 到 `multiproc_executor.py:882`
 
 ## 4. WorkerWrapperBase：真实 Worker 是怎么创建的
 
-`WorkerWrapperBase` 定义在 `vllm/v1/worker/worker_base.py:187`。
+`WorkerWrapperBase` 定义在 `vllm/v1/worker/worker_base.py`。
 
 它不是实际执行模型的 Worker，而是 executor/engine 看到的包装层。
 
 ### 4.1 init_worker 做什么
 
-入口：`worker_base.py:230`
+入口：`WorkerWrapperBase.init_worker()`
 
 主要步骤：
 
@@ -196,25 +193,25 @@ READY 发送位置：`multiproc_executor.py:875` 到 `multiproc_executor.py:882`
 2. 保存 vllm_config；
 3. 开启函数调用 tracing；
 4. load_general_plugins();
-5. 从 parallel_config.worker_cls 动态解析真实 worker_class；
-6. 可选注入 worker_extension_cls；
-7. 创建 multimodal receiver cache；
-8. 在 set_current_vllm_config(vllm_config) 上下文中实例化真实 Worker。
+5. 让平台替换核心 Triton kernel；
+6. 从 parallel_config.worker_cls 动态解析真实 worker_class；
+7. 可选注入 worker_extension_cls；
+8. 创建 multimodal receiver cache；
+9. 在 set_current_vllm_config(vllm_config) 上下文中实例化真实 Worker。
 ```
 
 关键代码：
 
 ```python
 parallel_config = vllm_config.parallel_config
-worker_class = resolve_obj_by_qualname(parallel_config.worker_cls)
+if isinstance(parallel_config.worker_cls, str):
+    worker_class = resolve_obj_by_qualname(parallel_config.worker_cls)
 ...
 with set_current_vllm_config(self.vllm_config):
     self.worker = worker_class(**kwargs)
 ```
 
-位置：`worker_base.py:249` 到 `worker_base.py:313`。
-
-这说明 Worker 类型本身也是配置驱动的，默认通常是 GPU Worker，但也可以通过 `worker_cls` 指向其它实现。
+这说明 Worker 类型本身也是配置驱动的，默认通常是 GPU Worker，但也可以通过 `worker_cls` 指向其它实现。当前 `worker_cls` 只接受字符串形式的 qualified name。
 
 ### 4.2 init_device 和 initialize_from_config 的包装
 
@@ -223,9 +220,10 @@ with set_current_vllm_config(self.vllm_config):
 ```python
 with set_current_vllm_config(self.vllm_config):
     self.worker.init_device()
+    hook = getattr(self._worker_extension_cls, "init_worker_extension", None)
+    if callable(hook):
+        hook(self.worker)
 ```
-
-位置：`worker_base.py:321` 到 `worker_base.py:325`。
 
 `initialize_from_config()` 也类似：
 
@@ -235,40 +233,40 @@ with set_current_vllm_config(self.vllm_config):
     self.worker.initialize_from_config(kv_cache_config)
 ```
 
-位置：`worker_base.py:315` 到 `worker_base.py:319`。
-
 这保证 Worker 初始化、KV cache 初始化、模型构造期间都能通过全局上下文拿到当前 `VllmConfig`。
 
 ---
 
-## 5. GPUWorker.init_device：加载模型前先准备什么
+## 5. Worker.init_device：加载模型前先准备什么
 
-GPU Worker 的设备初始化入口在 `vllm/v1/worker/gpu_worker.py:249`。
+GPU Worker 的设备初始化入口是 `Worker.init_device()`，定义在 `vllm/v1/worker/gpu_worker.py`。
 
 核心流程：
 
 ```text
 1. 处理 CUDA 环境变量；
-2. 根据 DP rank 修正 local_rank；
+2. 根据 DP rank 修正 local_rank，并发布 logical→physical GPU 映射；
 3. 设置 torch device；
 4. 检查 dtype 是否被当前平台支持；
 5. 初始化 distributed environment；
 6. 设置随机种子；
-7. 清理缓存并记录初始显存快照；
-8. 根据 CacheConfig 计算 requested_memory；
-9. 初始化 workspace manager；
-10. 创建 GPUModelRunner V1 或 V2；
-11. rank 0 上报 usage stats。
+7. 初始化 localized resources；
+8. 预先创建 cuBLAS / cuBLASLt handle；
+9. 清理缓存、freeze startup heap、记录初始显存快照；
+10. 根据 CacheConfig 计算 requested_memory；
+11. 初始化 workspace manager，创建 GPUModelRunner；
+12. rank 0 上报 usage stats。
 ```
 
 关键代码：
 
 ```python
-self.device = torch.device(f"cuda:{self.local_rank}")
-torch.accelerator.set_device_index(self.device)
-visible_device_index = current_platform.logical_device_id_to_visible_device_id(self.local_rank)
+visible_device_index = (
+    current_platform.logical_device_id_to_visible_device_id(self.local_rank)
+)
 self.device = torch.device(f"cuda:{visible_device_index}")
 torch.accelerator.set_device_index(self.device)
+current_stream()
 current_platform.check_if_supports_dtype(self.model_config.dtype)
 
 init_worker_distributed_environment(
@@ -280,22 +278,28 @@ init_worker_distributed_environment(
 )
 
 set_random_seed(self.model_config.seed)
+freeze_gc_heap()
+torch.accelerator.empty_cache()
+
+with self._external_weight_charges.track():
+    external_weight_memory = get_model_loader(
+        self.load_config
+    ).get_external_weight_memory(self.vllm_config)
+
 self.init_snapshot = MemorySnapshot(device=self.device)
-self.requested_memory = request_memory(init_snapshot, self.cache_config)
+self.requested_memory = request_memory(
+    init_snapshot, self.cache_config, external_weight_memory
+)
 ```
 
-位置：`gpu_worker.py:357` 到 `gpu_worker.py:390`。
-
-然后创建 ModelRunner：
+然后 `_init_workspace_and_model_runner()` 创建 workspace manager，并通过 `_make_model_runner()` 创建 ModelRunner：
 
 ```python
-if self.use_v2_model_runner:
-    self.model_runner = GPUModelRunnerV2(self.vllm_config, self.device)
-else:
-    self.model_runner = GPUModelRunnerV1(self.vllm_config, self.device)
+if self.vllm_config.is_mm_encoder_only:
+    return MMEncoderModelRunner(self.vllm_config, self.device)
+from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+return GPUModelRunner(self.vllm_config, self.device)
 ```
-
-位置：`gpu_worker.py:401` 到 `gpu_worker.py:416`。
 
 为什么必须先 `init_device()` 再 `load_model()`？
 
@@ -311,9 +315,9 @@ else:
 
 ---
 
-## 6. GPUWorker.load_model：Worker 层做了什么
+## 6. Worker.load_model：Worker 层做了什么
 
-入口在 `vllm/v1/worker/gpu_worker.py:424`。
+入口是 `Worker.load_model()`。
 
 核心代码：
 
@@ -321,68 +325,79 @@ else:
 with (
     self._maybe_get_memory_pool_context(tag="weights"),
     set_current_vllm_config(self.vllm_config),
-    self._scoped_allocator_max_split(max_split_size_mb=20),
+    self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),
+    self._external_weight_charges.track(),
 ):
     self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
 ```
 
-位置：`gpu_worker.py:424` 到 `gpu_worker.py:431`。
+`_MAX_SPLIT_SIZE_MB` 当前是 21（略高于 PyTorch 20 MiB segment，避免释放的 segment 被判定为过大而无法复用）。
 
-Worker 层做三件事：
+Worker 层做四件事：
 
 ```text
 1. 把权重加载放入 tag="weights" 的内存池上下文；
 2. 设置当前线程的 VllmConfig 上下文；
-3. 临时把 allocator max_split_size_mb 调成 20MiB；
+3. 临时把 allocator max_split_size_mb 调成 21MiB；
 4. 调用 ModelRunner.load_model() 真正加载模型。
 ```
 
-加载后，如果启用了 weight transfer：
+加载后还会处理：
 
-```python
-self.weight_transfer_engine = WeightTransferEngineFactory.create_engine(
-    self.vllm_config.weight_transfer_config,
-    self.vllm_config,
-    self.device,
-    self.model_runner.get_model(),
-)
+```text
+release_weight_page_cache：释放 checkpoint 页缓存；
+external weight fallback：如果外部权重回退到磁盘，重新计算 requested_memory；
+PP transport：创建 pp_transport；
+EC transfer：有 EC transfer 时启动 worker services；
+weight transfer：启用 weight_transfer_config 时创建 WeightTransferEngine；
+set_torch_threads_for_runtime()：切换到 serving 的线程数。
 ```
 
-位置：`gpu_worker.py:433` 到 `gpu_worker.py:439`。
+其中 weight transfer 的创建代码是：
 
-这说明 `Worker.load_model()` 本身不直接读权重文件，它是模型加载的设备侧保护壳：负责内存池、配置上下文和加载后的权重传输引擎。
+```python
+if self.vllm_config.weight_transfer_config is not None:
+    self.weight_transfer_engine = WeightTransferEngineFactory.create_engine(
+        self.vllm_config.weight_transfer_config,
+        self.vllm_config,
+        self.device,
+        self.model_runner.get_model(),
+    )
+```
+
+这说明 `Worker.load_model()` 本身不直接读权重文件，它是模型加载的设备侧保护壳：负责内存池、配置上下文和加载后的设备侧服务。
 
 ---
 
 ## 7. GPUModelRunner.load_model：真正加载模型
 
-V1 `GPUModelRunner.load_model()` 在 `vllm/v1/worker/gpu_model_runner.py:5230`。
+V1 `GPUModelRunner.load_model()` 在 `vllm/v1/worker/gpu/model_runner.py`。
 
 ### 7.1 选择 model loader
 
 核心代码：
 
 ```python
-if load_dummy_weights:
+time_before_load = time.perf_counter()
+if model is None and load_dummy_weights:
     self.load_config.load_format = "dummy"
-model_loader = get_model_loader(self.load_config)
-self.model = model_loader.load_model(
-    vllm_config=self.vllm_config,
-    model_config=self.model_config,
-)
+self.eplb.prepare_load()
+with DeviceMemoryProfiler() as m:
+    model_loader = get_model_loader(self.vllm_config.load_config)
+    with self.jit_warmup_registry.activate():
+        self.model = model or model_loader.load_model(
+            vllm_config=self.vllm_config,
+            model_config=self.vllm_config.model_config,
+        )
 ```
-
-位置：`gpu_model_runner.py:5249` 到 `gpu_model_runner.py:5254`。
 
 这里的选择由 `LoadConfig.load_format` 决定。
 
-`get_model_loader()` 在 `vllm/model_executor/model_loader/__init__.py:122`：
+`get_model_loader()` 在 `vllm/model_executor/model_loader/__init__.py`：
 
 ```python
-load_format = load_config.load_format
-if load_format not in _LOAD_FORMAT_TO_MODEL_LOADER:
-    raise ValueError(...)
-return _LOAD_FORMAT_TO_MODEL_LOADER[load_format](load_config)
+def get_model_loader(load_config: LoadConfig) -> BaseModelLoader:
+    return get_model_loader_cls(load_config)(load_config)
 ```
 
 支持的 load format 映射包括：
@@ -390,10 +405,10 @@ return _LOAD_FORMAT_TO_MODEL_LOADER[load_format](load_config)
 ```text
 auto / hf / safetensors / fastsafetensors / instanttensor / npcache / pt / mistral
   → DefaultModelLoader
-bitsandbytes
-  → BitsAndBytesModelLoader
 dummy
   → DummyModelLoader
+ipc_cache
+  → IpcWeightCacheLoader
 modelexpress
   → ModelExpressModelLoader
 runai_streamer
@@ -404,23 +419,17 @@ tensorizer
   → TensorizerLoader
 ```
 
-位置：`__init__.py:33` 到 `__init__.py:66`。
-
 ### 7.2 DeviceMemoryProfiler 统计权重显存
 
 `GPUModelRunner.load_model()` 会用 `DeviceMemoryProfiler` 包住 loader：
 
 ```python
 with DeviceMemoryProfiler() as m:
-    time_before_load = time.perf_counter()
     ...
-    self.model = model_loader.load_model(...)
+    self.model = model or model_loader.load_model(...)
     ...
-    time_after_load = time.perf_counter()
 self.model_memory_usage = m.consumed_memory
 ```
-
-位置：`gpu_model_runner.py:5247` 到 `gpu_model_runner.py:5321`。
 
 这个值后面会用于 `Worker.determine_available_memory()`：
 
@@ -429,9 +438,8 @@ with memory_profiling(
     self.init_snapshot,
     weights_memory=int(self.model_runner.model_memory_usage),
 ) as profile_result:
+    ...
 ```
-
-位置：`gpu_worker.py:482` 到 `gpu_worker.py:488`。
 
 所以模型加载阶段不仅产生 `self.model`，还会记录权重显存占用。
 
@@ -440,80 +448,44 @@ with memory_profiling(
 模型本体加载后，ModelRunner 还会处理扩展能力：
 
 ```text
-LoRA：如果 lora_config 存在，调用 load_lora_model();
-Speculative drafter：如果有 drafter，调用 drafter.load_model(self.model);
-EAGLE3：设置 auxiliary hidden state outputs；
-MoE / EPLB：识别 MoE 模型并加入 EplbState。
+LoRA：如果 lora_config 存在，调用 self.load_lora_model()；
+EAGLE3：如果 use_aux_hidden_state_outputs，调用 set_eagle3_aux_hidden_state_layers()；
+Speculative drafter：如果是 DraftModelSpeculator，调用 self.speculator.load_model(self.model)，并注册 speculator 的 EPLB；
+Drafter 释放无用权重：self.speculator.free_unused_weights(self.model)。
 ```
 
-对应位置：
+### 7.4 初始化 model_state、sampler 和 pooling runner
 
-```text
-gpu_model_runner.py:5255 到 5258    LoRA
-gpu_model_runner.py:5259 到 5288    drafter / drafter MoE EPLB
-gpu_model_runner.py:5290             EAGLE3 auxiliary hidden states
-gpu_model_runner.py:5292 到 5318    MoE / EPLB
-```
-
-### 7.4 OOM 错误处理
-
-如果加载模型时 CUDA OOM，会补充更可操作的错误提示：
-
-```text
-Try lowering --gpu-memory-utilization,
-increasing --tensor-parallel-size,
-or using --quantization.
-```
-
-位置：`gpu_model_runner.py:5322` 到 `gpu_model_runner.py:5332`。
-
-### 7.5 加载后准备通信 buffer 和多模态状态
-
-权重加载成功后：
+权重加载成功后，`load_model()` 继续：
 
 ```python
-prepare_communication_buffer_for_model(self.model)
-if (drafter := getattr(self, "drafter", None)) and (
-    drafter_model := getattr(drafter, "model", None)
-):
-    prepare_communication_buffer_for_model(drafter_model)
+self.model_state = init_model_state(
+    self.vllm_config, self.model, self.encoder_cache, self.device
+)
 ```
 
-位置：`gpu_model_runner.py:5338` 到 `gpu_model_runner.py:5343`。
-
-随后会设置：
+`model_state` 负责：
 
 ```text
-is_multimodal_pruning_enabled
-requires_sequential_video_encoding
-EPLB async loop
+准备 inputs_embeds / positions / model_inputs；
+embed_input_ids；
+generation / pooling / encoder-decoder / mamba 等不同模型形态；
+提供 compute_logits 调用入口。
 ```
 
-位置：`gpu_model_runner.py:5344` 到 `gpu_model_runner.py:5361`。
-
-### 7.6 根据编译配置包装模型
-
-如果使用 stock torch compile：
-
-```python
-backend = self.vllm_config.compilation_config.init_backend(self.vllm_config)
-self.model.compile(fullgraph=True, backend=backend)
-return
-```
-
-位置：`gpu_model_runner.py:5363` 到 `gpu_model_runner.py:5373`。
-
-否则，vLLM 自己控制 cudagraph 行为。
-
-根据配置可能包上：
+随后根据配置初始化：
 
 ```text
-BreakableCUDAGraphWrapper
-CUDAGraphWrapper
-UBatchWrapper
+decode_query_len；
+batch_sharded_sampling（BatchSharder）；
+Sampler / GPUWatermarkSampler / RejectionSampler；
+PromptLogprobsWorker / StructuredOutputsWorker；
+PoolingRunner（pooling 模型且在 last PP rank）；
+EPLB 状态注册与异步 loop；
+非 first PP rank 的 intermediate tensors。
 ```
 
-位置：`gpu_model_runner.py:5377` 到 `gpu_model_runner.py:5407`。
+### 7.5 加载后的编译和 offloader
 
 最后调用：
 
@@ -521,63 +493,76 @@ UBatchWrapper
 get_offloader().post_init()
 ```
 
-位置：`gpu_model_runner.py:5408`。
+如果使用 stock torch compile：
+
+```python
+if self.compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE:
+    compile_model_with_stock_torch(self.model, self.vllm_config)
+```
+
+CUDA graph 的捕获和包装不在 `load_model()` 内完成，而是在后续 `compile_or_warm_up_model()` 的 `capture_model()` 中处理。
 
 ---
 
 ## 8. BaseModelLoader.load_model：模型如何实例化和写入权重
 
-所有 loader 的公共加载入口在 `vllm/model_executor/model_loader/base_loader.py:42`。
+所有 loader 的公共加载入口在 `vllm/model_executor/model_loader/base_loader.py` 的 `BaseModelLoader.load_model()`。
 
 核心流程：
 
 ```python
+device_config = vllm_config.device_config
+load_config = vllm_config.load_config
 load_device = device_config.device if load_config.device is None else load_config.device
 target_device = torch.device(load_device)
 with set_default_torch_dtype(model_config.dtype):
     with target_device:
-        model = initialize_model(
+        model = self.create_model(
             vllm_config=vllm_config,
             model_config=model_config,
             prefix=prefix,
         )
 
-    log_model_inspection(model)
     self.load_weights(model, model_config)
-    ...
+
+    gc.collect()
+    torch.accelerator.empty_cache()
+
     if _has_online_quant(model):
         finalize_layerwise_processing(model, model_config)
+
     process_weights_after_loading(model, model_config, target_device)
 
-return model.eval()
+model = model.eval()
+bind_model_loader(model, self)
+return model
 ```
-
-位置：`base_loader.py:42` 到 `base_loader.py:82`。
 
 这一步可以拆成五件事：
 
 ```text
 1. 决定权重加载目标 device；
 2. 用 model_config.dtype 设置默认 torch dtype；
-3. initialize_model() 构造空模型结构；
+3. create_model() → initialize_model() 构造空模型结构；
 4. load_weights() 把 checkpoint 权重写进去；
 5. 处理 online quant / attention 后处理 / kernel 格式转换；
-6. 返回 eval() 模式的模型。
+6. 返回 eval() 模式的模型，并绑定 loader。
 ```
 
 ### 8.1 initialize_model 如何选模型类
 
-`initialize_model()` 在 `vllm/model_executor/model_loader/utils.py:40`。
+`initialize_model()` 在 `vllm/model_executor/model_loader/utils.py`。
 
 核心流程：
 
 ```text
 1. 如果没显式传 model_class，则 get_model_architecture(model_config)；
-2. 如果 vllm_config.quant_config 不为空，先 configure_quant_config；
-3. 检查模型类 __init__ 签名；
-4. 新式模型类接收 vllm_config 和 prefix；
-5. 在 set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix) 中实例化模型；
-6. record_metadata_for_reloading(model)。
+2. 用 as_expert_substitution_model() 包装专家替换模型；
+3. 如果 vllm_config.quant_config 不为空，先 configure_quant_config；
+4. 检查模型类 __init__ 签名；
+5. 新式模型类接收 vllm_config 和 prefix；
+6. 在 set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix) 中实例化模型；
+7. record_metadata_for_reloading(model)。
 ```
 
 关键代码：
@@ -585,6 +570,8 @@ return model.eval()
 ```python
 if model_class is None:
     model_class, _ = get_model_architecture(model_config)
+
+model_class = as_expert_substitution_model(model_class, model_config)
 
 if vllm_config.quant_config is not None:
     configure_quant_config(vllm_config.quant_config, model_class)
@@ -595,24 +582,23 @@ with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
     return model
 ```
 
-位置：`utils.py:50` 到 `utils.py:65`。
-
 这说明模型结构初始化已经能访问完整 `VllmConfig`，包括 cache、parallel、quant、lora、scheduler 等信息。
 
 ### 8.2 process_weights_after_loading 做什么
 
-`process_weights_after_loading()` 在 `utils.py:100`。
+`process_weights_after_loading()` 在 `vllm/model_executor/model_loader/utils.py`。
 
-它会遍历模块：
+它会：
 
 ```text
-1. 如果模块有 QuantizeMethodBase，调用 quant_method.process_weights_after_loading(module)；
-2. 对 Attention / MLAAttention / MMEncoderAttention 调 process_weights_after_loading(model_config.dtype)；
-3. 对 HpcModule 调 process_weights_after_loading(model)；
-4. torchao 场景设置 reload 相关属性。
+1. maybe_retie_word_embeddings() 重新处理 lm_head 与 embed_tokens 的 tie；
+2. 遍历模块，如果有 QuantizeMethodBase，调用 quant_method.process_weights_after_loading(module)；
+3. 根据 requires_device_loading 决定是否用 device_loading_context() 临时移动到目标设备；
+4. 对 online quant method 累计耗时；
+5. 处理 shared expert 的 online loader finalize；
+6. 更新参数的 TP 状态；
+7. finalize_model_weights() 执行模块自己的 post-load hook。
 ```
-
-位置：`utils.py:101` 到 `utils.py:141`。
 
 这一步通常用于：
 
@@ -627,13 +613,11 @@ attention 权重格式转换；
 
 ## 9. DefaultModelLoader：默认权重加载怎么做
 
-`DefaultModelLoader` 在 `vllm/model_executor/model_loader/default_loader.py:43`。
+`DefaultModelLoader` 在 `vllm/model_executor/model_loader/default_loader.py`。
 
 ### 9.1 准备权重文件
 
-`_prepare_weights()` 在 `default_loader.py:97`。
-
-它会：
+`_prepare_weights()` 会：
 
 ```text
 1. 如果使用 ModelScope，先尝试 maybe_download_from_modelscope；
@@ -656,13 +640,9 @@ pt：*.pt；
 npcache：*.bin。
 ```
 
-位置：`default_loader.py:139` 到 `default_loader.py:242`。
-
 ### 9.2 创建权重 iterator
 
-`_get_weights_iterator()` 在 `default_loader.py:211`。
-
-它根据文件类型和 load_format 选择 iterator：
+`_get_weights_iterator(source)` 根据文件类型和 load_format 选择 iterator：
 
 ```text
 npcache → np_cache_weights_iterator
@@ -672,20 +652,15 @@ safetensors → safetensors_weights_iterator 或 multi_thread_safetensors_weight
 pt/bin → pt_weights_iterator 或 multi_thread_pt_weights_iterator
 ```
 
-位置：`default_loader.py:256` 到 `default_loader.py:319`。
-
 ### 9.3 load_weights 调模型自己的 load_weights
 
-`DefaultModelLoader.load_weights()` 在 `default_loader.py:381`。
-
-核心代码：
+`DefaultModelLoader.load_weights()` 的核心代码：
 
 ```python
-self._init_ep_weight_filter(model_config)
+self._init_ep_weight_filter(model, model_config)
+self._init_mm_encoder_only_weight_filter(model, model_config)
 loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
 ```
-
-位置：`default_loader.py:425` 到 `default_loader.py:427`。
 
 这说明具体每个权重名如何映射到模型参数，最终由模型类自己的 `load_weights()` 实现决定。
 
@@ -697,8 +672,6 @@ loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
 3. 对 online quant / postprocess quant 的参数做例外处理。
 ```
 
-位置：`default_loader.py:429` 到 `default_loader.py:464`。
-
 ### 9.4 EP weight filter
 
 如果是 MoE + expert parallel + enable_ep_weight_filter，DefaultModelLoader 会提前计算当前 rank 需要加载哪些 expert：
@@ -709,7 +682,7 @@ ep_rank = dp_rank * pcp_size * tp_size + pcp_rank * tp_size + tp_rank
 local_expert_ids = compute_local_expert_ids(...)
 ```
 
-位置：`default_loader.py:351` 到 `default_loader.py:413`。
+启用 EPLB 时改用 `compute_eplb_local_expert_ids()` 按初始专家放置过滤；`enable_elastic_ep` 下跳过过滤。
 
 这样可以在读取 safetensors 时跳过非本 rank 的 expert 权重，降低大 MoE 模型的存储 I/O 和内存压力。
 
@@ -719,28 +692,28 @@ local_expert_ids = compute_local_expert_ids(...)
 
 模型加载完成后，EngineCore 会进入 `_initialize_kv_caches()`。
 
-入口：`vllm/v1/engine/core.py:239`。
+入口：`vllm/v1/engine/core.py` 的 `EngineCore._initialize_kv_caches()`。
 
 关键流程：
 
 ```text
-1. register_all_kvcache_specs(vllm_config);
-2. model_executor.get_kv_cache_specs();
-3. 如果发现 non_causal KV cache spec，禁用 chunked prefill / prefix caching；
-4. 如果模型有 KV cache，调用 model_executor.determine_available_memory();
-5. get_kv_cache_configs(vllm_config, kv_cache_specs, available_gpu_memory);
-6. 如果 auto-fit 改了 max_model_len，同步给 workers；
-7. generate_scheduler_kv_cache_config();
-8. 写回 cache_config.num_gpu_blocks / block_size / kv_cache_size_tokens / max_concurrency；
-9. validate_block_size();
-10. model_executor.initialize_from_config(kv_cache_configs)。
+1. model_executor.get_kv_cache_layer_configs() 收集每层 KV cache 配置；
+2. 解析 mamba block size；
+3. 解析 KV cache layout，并判断 extensible KV cache 是否可用；
+4. 构造 global KV cache groups，调整 DCP interleave size；
+5. 如果模型有 KV cache，调用 model_executor.determine_available_memory()；
+6. get_kv_cache_configs(vllm_config, layer_configs, available_gpu_memory, global_kv_cache_groups)；
+7. 如果 auto-fit 改了 max_model_len，同步给 workers；
+8. generate_scheduler_kv_cache_config()；
+9. 写回 cache_config.num_gpu_blocks / block_size / kv_cache_size_tokens / max_concurrency；
+10. validate_block_size()；
+11. model_executor.initialize_from_config(kv_cache_configs)；
+12. model_executor.compile_or_warm_up_model()。
 ```
-
-位置：`core.py:243` 到 `core.py:321`。
 
 ### 10.1 determine_available_memory 做什么
 
-入口：`gpu_worker.py:448`。
+入口：`Worker.determine_available_memory()`。
 
 如果用户显式设置 `kv_cache_memory_bytes`：
 
@@ -748,8 +721,6 @@ local_expert_ids = compute_local_expert_ids(...)
 仍然执行一次 model_runner.profile_run()，用于编译 max_num_batched_tokens 相关路径；
 但跳过自动显存估算，直接返回用户指定的 KV cache bytes。
 ```
-
-位置：`gpu_worker.py:462` 到 `gpu_worker.py:480`。
 
 否则会：
 
@@ -760,8 +731,6 @@ local_expert_ids = compute_local_expert_ids(...)
 4. available_kv_cache_memory_bytes = requested_memory - non_kv_cache_memory - cudagraph_memory_estimate；
 5. 返回可用于 KV cache 的显存。
 ```
-
-位置：`gpu_worker.py:482` 到 `gpu_worker.py:606`。
 
 这解释了为什么必须先 load model：
 
@@ -775,21 +744,21 @@ local_expert_ids = compute_local_expert_ids(...)
 
 ## 11. initialize_from_config：KV cache 什么时候真正分配
 
-Worker 分配 KV cache 的入口是 `GPUWorker.initialize_from_config()`。
-
-位置：`gpu_worker.py:717`。
+Worker 分配 KV cache 的入口是 `Worker.initialize_from_config()`。
 
 核心代码：
 
 ```python
 self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
+...
 ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
 
-with self._maybe_get_memory_pool_context(tag="kv_cache"):
-    self.model_runner.initialize_kv_cache(kv_cache_config)
+allocation_context = self._maybe_get_memory_pool_context(tag="kv_cache")
+...
+self.model_runner.initialize_kv_cache(
+    kv_cache_config, kv_cache_allocation_context=allocation_context
+)
 ```
-
-位置：`gpu_worker.py:720` 到 `gpu_worker.py:743`。
 
 这里有几个关键点：
 
@@ -797,7 +766,7 @@ with self._maybe_get_memory_pool_context(tag="kv_cache"):
 1. num_gpu_blocks 是 profile 和 get_kv_cache_configs 后才知道的；
 2. KV transfer connector 要在 initialize_kv_cache 前初始化；
 3. KV cache 分配放入 tag="kv_cache" 的内存池；
-4. enable_return_routed_experts 时，还会初始化 routed experts capturer；
+4. extensible KV cache 走单独的 initialize_kv_cache(..., extensible=True)；
 5. 需要 KV zeroing 时，会初始化 KV-zero metadata。
 ```
 
@@ -814,9 +783,7 @@ self.collective_rpc("initialize_from_config", args=(kv_cache_configs,))
 compilation_times = self.collective_rpc("compile_or_warm_up_model")
 ```
 
-位置：`vllm/v1/executor/abstract.py:118` 到 `abstract.py:137`。
-
-GPU Worker 的实现入口在 `gpu_worker.py:745`。
+GPU Worker 的实现入口是 `Worker.compile_or_warm_up_model()`。
 
 它会：
 
@@ -824,16 +791,15 @@ GPU Worker 的实现入口在 `gpu_worker.py:745`。
 1. 根据 compilation_config.compile_sizes / cudagraph_capture_sizes / compile_ranges 计算 warmup sizes；
 2. 对每个 warmup size 跑 model_runner._dummy_run()；
 3. kernel_warmup(self) 预热执行期 kernel；
-4. 如果不是 enforce_eager，调用 model_runner.capture_model() 捕获 CUDA graph；
-5. 对比 CUDA graph 实际内存和 profile 阶段估计值；
-6. V2 ModelRunner 跑 warmup_kernels；
-7. V1 最后一个 PP rank 预热 sampler / pooler；
+4. 如需 JIT warmup 或 extensible KV cache，调用 warmup_kernels(...)；
+5. 如果不是 enforce_eager，调用 model_runner.capture_model() 捕获 CUDA graph；
+6. 对比 CUDA graph 实际内存和 profile 阶段估计值；
+7. 对非 pooling 模型再跑一次 dummy forward，预热 sampler；
 8. 重置随机种子；
-9. 激活 Triton JIT monitor；
-10. freeze_gc_heap()，减少推理期 GC 扫描静态对象。
+9. 触发 inductor lazy init；
+10. 激活 Triton JIT monitor；
+11. gc.unfreeze() 后再 freeze_gc_heap()，减少推理期 GC 扫描静态对象。
 ```
-
-位置：`gpu_worker.py:745` 到 `gpu_worker.py:921`。
 
 这里的顺序也很重要：
 
@@ -917,11 +883,11 @@ Executor：
 WorkerWrapperBase：
   负责动态解析 worker_cls，实例化真实 Worker，并在 set_current_vllm_config 上下文中转发生命周期调用。
 
-GPUWorker：
+Worker：
   负责设备初始化、分布式初始化、显存快照、内存池上下文、调用 ModelRunner.load_model、profile 显存、分配 KV cache。
 
 GPUModelRunner：
-  负责构造模型、选择 loader、加载权重、挂 LoRA/drafter、准备通信 buffer、包装 CUDAGraph/UBatch、执行 profile_run 和 warmup dummy run。
+  负责构造模型、选择 loader、加载权重、初始化 model_state、挂 LoRA/drafter、准备 EPLB、执行 profile_run 和 warmup dummy run。
 
 ModelLoader：
   负责根据 load_format 找权重文件、创建模型实例、读取 checkpoint、调用模型类 load_weights、做权重后处理。
@@ -938,10 +904,10 @@ ModelLoader：
    看 UniProcExecutor._init_executor 或 MultiprocExecutor / WorkerProc 初始化。
 
 2. device / distributed 是否初始化成功？
-   看 GPUWorker.init_device()。
+   看 Worker.init_device()。
 
 3. 是否进入 ModelRunner.load_model？
-   看 GPUWorker.load_model() 和 GPUModelRunner.load_model() 日志。
+   看 Worker.load_model() 和 GPUModelRunner.load_model() 日志。
 
 4. loader 是否选对？
    看 LoadConfig.load_format 和 get_model_loader() 映射。

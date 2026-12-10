@@ -2,16 +2,16 @@
 
 源码位置：
 
-- `vllm/vllm/config/model.py`
-- `vllm/vllm/config/scheduler.py`
-- `vllm/vllm/tasks.py`
-- `vllm/vllm/model_executor/models/registry.py`
-- `vllm/vllm/model_executor/models/interfaces_base.py`
-- `vllm/vllm/model_executor/models/interfaces.py`
-- `vllm/vllm/model_executor/models/adapters.py`
-- `vllm/vllm/engine/arg_utils.py`
-- `vllm/vllm/v1/worker/gpu_model_runner.py`
-- `vllm/vllm/v1/worker/gpu/pool/pooling_runner.py`
+- `vllm/config/model.py`
+- `vllm/config/scheduler.py`
+- `vllm/tasks.py`
+- `vllm/model_executor/models/registry.py`
+- `vllm/model_executor/models/interfaces_base.py`
+- `vllm/model_executor/models/interfaces.py`
+- `vllm/model_executor/models/adapters.py`
+- `vllm/engine/arg_utils.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/pool/pooling_runner.py`
 
 本问题关注：`ModelConfig` 如何把 HuggingFace config、模型 architecture、用户传入的 `--runner / --convert`、registry 里的模型接口能力组合起来，判断模型是 generation、pooling / embedding / classification、multimodal、transcription 还是 draft 相关形态，并进一步影响 Scheduler、Worker、ModelRunner 的执行链路。
 
@@ -47,13 +47,13 @@ ModelConfig 负责把“这个模型是什么”和“这次要按什么形态�
 
 ### 2.1 task：API / pooling 子任务层面的概念
 
-`vllm/vllm/tasks.py:5` 定义 generation 任务：
+`vllm/tasks.py` 定义 generation 任务：
 
 ```python
 GenerationTask = Literal["generate", "transcription", "realtime"]
 ```
 
-`vllm/vllm/tasks.py:8` 定义 pooling 任务：
+`vllm/tasks.py` 定义 pooling 任务：
 
 ```python
 PoolingTask = Literal[
@@ -65,6 +65,8 @@ PoolingTask = Literal[
     "embed&token_classify",
 ]
 ```
+
+符号：`GenerationTask`、`PoolingTask`、`SupportedTask`
 
 也就是说，`task` 更像上层能力名：
 
@@ -80,11 +82,13 @@ plugin：自定义 pooling 任务。
 
 ### 2.2 runner_type：引擎实际启动哪类 runner
 
-`RunnerType` 在 `vllm/vllm/config/scheduler.py:21`：
+`RunnerType` 在 `vllm/config/scheduler.py`：
 
 ```python
 RunnerType = Literal["generate", "pooling", "draft"]
 ```
+
+符号：`RunnerType`
 
 它比 `task` 更粗：
 
@@ -99,15 +103,17 @@ runner_type=draft：
   用于投机解码 draft 模型相关路径。
 ```
 
-`SchedulerConfig` 也保存这个字段：`vllm/vllm/config/scheduler.py:46`
+`SchedulerConfig` 也保存这个字段：
 
 ```python
 runner_type: RunnerType = "generate"
 ```
 
+符号：`SchedulerConfig.runner_type`
+
 ### 2.3 convert_type：把已有模型适配成另一种形态
 
-`ModelConfig` 中相关类型在 `vllm/vllm/config/model.py:83` 到 `vllm/vllm/config/model.py:85`：
+`ModelConfig` 中相关类型在 `vllm/config/model.py`：
 
 ```python
 RunnerOption = Literal["auto", RunnerType]
@@ -115,7 +121,9 @@ ConvertType = Literal["none", "embed", "classify"]
 ConvertOption = Literal["auto", ConvertType]
 ```
 
-允许的 runner / convert 组合在 `vllm/vllm/config/model.py:95`：
+符号：`RunnerOption`、`ConvertType`、`ConvertOption`
+
+允许的 runner / convert 组合：
 
 ```python
 _RUNNER_CONVERTS: dict[RunnerType, list[ConvertType]] = {
@@ -124,6 +132,8 @@ _RUNNER_CONVERTS: dict[RunnerType, list[ConvertType]] = {
     "draft": [],
 }
 ```
+
+符号：`_RUNNER_CONVERTS`
 
 这说明：
 
@@ -137,7 +147,7 @@ _RUNNER_CONVERTS: dict[RunnerType, list[ConvertType]] = {
 
 ## 3. ModelConfig 初始化时的主链路
 
-入口是 `ModelConfig.__post_init__()`，位置：`vllm/vllm/config/model.py:483`
+入口是 `ModelConfig.__post_init__()`，符号：`ModelConfig.__post_init__`
 
 和 task / capability 直接相关的主线可以压缩成：
 
@@ -159,7 +169,7 @@ _RUNNER_CONVERTS: dict[RunnerType, list[ConvertType]] = {
 15. 继续解析 quantization、cuda graph 等执行配置。
 ```
 
-对应代码集中在 `vllm/vllm/config/model.py:555` 到 `vllm/vllm/config/model.py:721`。
+对应代码集中在 `ModelConfig.__post_init__` 中 config 加载到 multimodal_config 初始化这一段。
 
 关键片段是：
 
@@ -177,7 +187,7 @@ self.convert_type = self._get_convert_type(
 )
 ```
 
-位置：`vllm/vllm/config/model.py:578` 到 `vllm/vllm/config/model.py:588`
+符号：`ModelConfig.__post_init__`、`ModelConfig._get_runner_type`、`ModelConfig._get_convert_type`
 
 这说明：
 
@@ -192,10 +202,10 @@ runner_type 决定执行大类，convert_type 决定是否需要模型 adapter�
 
 ### 4.1 registry 不是只看 architecture 名字
 
-registry 中 `_ModelInfo` 记录模型类能力，位置：`vllm/vllm/model_executor/models/registry.py:755`
+registry 中 `_ModelInfo` 记录模型类能力：
 
 ```python
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _ModelInfo:
     architecture: str
     is_text_generation_model: bool
@@ -209,16 +219,26 @@ class _ModelInfo:
     requires_raw_input_tokens: bool
     supports_multimodal_encoder_tp_data: bool
     supports_pp: bool
+    supports_lora: bool
+    supports_hc_sp: bool
+    supports_multi_kv_head_dcp: bool
     has_inner_state: bool
     is_attention_free: bool
     is_hybrid: bool
     has_noops: bool
-    supports_mamba_prefix_caching: bool
+    supports_replayssm: bool
     supports_transcription: bool
     supports_transcription_only: bool
+    supports_kv_cache_grouping: bool
+    supported_video_pruning_methods: tuple[str, ...]
+    supports_mm_device_do_normalize: bool
+    speculator_config_class: str | None
+    may_use_target_embed: bool
 ```
 
-这些字段来自模型类接口探测，构造位置：`vllm/vllm/model_executor/models/registry.py:777`
+符号：`_ModelInfo`
+
+这些字段来自模型类接口探测，构造位置是 `_ModelInfo.from_model_cls()`：
 
 ```python
 return _ModelInfo(
@@ -232,48 +252,52 @@ return _ModelInfo(
 )
 ```
 
+符号：`_ModelInfo.from_model_cls`
+
 因此 registry 判断能力时，既会用 `architectures` 找到模型类，也会 inspect 模型类是否实现了对应接口。
 
 ### 4.2 generation 模型需要 compute_logits
 
-`VllmModelForTextGeneration` 在 `vllm/vllm/model_executor/models/interfaces_base.py:113`：
+`VllmModelForTextGeneration` 在 `vllm/model_executor/models/interfaces_base.py`：
 
 ```python
-class VllmModelForTextGeneration(VllmModel[T], Protocol[T]):
+class VllmModelForTextGeneration(VllmModel, Protocol):
     """The interface required for all generative models in vLLM."""
 
     def compute_logits(
         self,
-        hidden_states: T,
-    ) -> T | None:
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor | None:
         """Return `None` if TP rank > 0."""
 ```
 
-判断函数在 `vllm/vllm/model_executor/models/interfaces_base.py:135`：
+符号：`VllmModelForTextGeneration`
+
+判断函数 `is_text_generation_model()`：
 
 ```python
-def is_text_generation_model(...):
+def is_text_generation_model(model):
     if not is_vllm_model(model):
         return False
 
-    if isinstance(model, type):
-        return isinstance(model, VllmModelForTextGeneration)
-
-    return isinstance(model, VllmModelForTextGeneration)
+    # Optional protocol defaults are not inherited by structural models.
+    return callable(getattr(model, "compute_logits", None))
 ```
+
+符号：`is_text_generation_model`
 
 所以 generation 能力的本质是：
 
 ```text
-模型是合法 vLLM model，且实现 VllmModelForTextGeneration 协议，也就是 forward 后能 compute_logits。
+模型是合法 vLLM model，且能调用 compute_logits。
 ```
 
 ### 4.3 pooling 模型需要 is_pooling_model 标记和 pooler
 
-`VllmModelForPooling` 在 `vllm/vllm/model_executor/models/interfaces_base.py:147`：
+`VllmModelForPooling` 在 `vllm/model_executor/models/interfaces_base.py`：
 
 ```python
-class VllmModelForPooling(VllmModel[T_co], Protocol[T_co]):
+class VllmModelForPooling(VllmModel, Protocol):
     is_pooling_model: ClassVar[Literal[True]] = True
     default_seq_pooling_type: ClassVar[SequencePoolingType] = "LAST"
     default_tok_pooling_type: ClassVar[TokenPoolingType] = "ALL"
@@ -282,15 +306,19 @@ class VllmModelForPooling(VllmModel[T_co], Protocol[T_co]):
     pooler: Pooler
 ```
 
-判断函数在 `vllm/vllm/model_executor/models/interfaces_base.py:223`：
+符号：`VllmModelForPooling`
+
+判断函数 `is_pooling_model()`：
 
 ```python
-def is_pooling_model(...):
+def is_pooling_model(model):
     if not is_vllm_model(model):
         return False
 
     return getattr(model, "is_pooling_model", False)
 ```
+
+符号：`is_pooling_model`
 
 所以 pooling 能力的本质是：
 
@@ -304,13 +332,15 @@ def is_pooling_model(...):
 
 ### 5.1 用户显式指定时直接使用
 
-`_get_runner_type()` 在 `vllm/vllm/config/model.py:940`：
+`_get_runner_type()` 在 `vllm/config/model.py`：
 
 ```python
 def _get_runner_type(...):
     if runner != "auto":
         return runner
 ```
+
+符号：`ModelConfig._get_runner_type`
 
 也就是说：
 
@@ -323,7 +353,7 @@ def _get_runner_type(...):
 
 ### 5.2 auto + convert=auto/none：按模型默认能力推断
 
-`_get_runner_type()` 的核心逻辑在 `vllm/vllm/config/model.py:949`：
+`_get_runner_type()` 的核心逻辑：
 
 ```python
 if convert in {"auto", "none"}:
@@ -331,6 +361,8 @@ if convert in {"auto", "none"}:
 else:
     runner_type = "pooling"
 ```
+
+符号：`ModelConfig._get_runner_type`
 
 含义是：
 
@@ -341,7 +373,9 @@ else:
 
 ### 5.3 默认 runner 的优先级
 
-`_get_default_runner_type()` 在 `vllm/vllm/config/model.py:916`。
+`_get_default_runner_type()` 在 `vllm/config/model.py`。
+
+符号：`ModelConfig._get_default_runner_type`
 
 它的判断顺序是：
 
@@ -354,7 +388,7 @@ else:
 4. 否则默认 generate。
 ```
 
-对应代码：`vllm/vllm/config/model.py:922` 到 `vllm/vllm/config/model.py:938`
+对应代码符号：`ModelConfig._get_default_runner_type`、`try_match_architecture_defaults`、`get_pooling_config`
 
 ```python
 if get_pooling_config(self.model, self.revision):
@@ -377,7 +411,7 @@ return "generate"
 
 ### 5.4 architecture 后缀默认规则
 
-默认后缀规则在 `vllm/vllm/config/model.py:1940`：
+默认后缀规则在 `vllm/config/model.py`：
 
 ```python
 _SUFFIX_TO_DEFAULTS: list[tuple[str, tuple[RunnerType, ConvertType]]] = [
@@ -399,6 +433,8 @@ _SUFFIX_TO_DEFAULTS: list[tuple[str, tuple[RunnerType, ConvertType]]] = [
 ]
 ```
 
+符号：`_SUFFIX_TO_DEFAULTS`、`iter_architecture_defaults`
+
 可以记成：
 
 ```text
@@ -418,12 +454,14 @@ _SUFFIX_TO_DEFAULTS: list[tuple[str, tuple[RunnerType, ConvertType]]] = [
 
 ### 6.1 用户显式指定时直接使用
 
-`_get_convert_type()` 在 `vllm/vllm/config/model.py:995`：
+`_get_convert_type()` 在 `vllm/config/model.py`：
 
 ```python
 if convert != "auto":
     return convert
 ```
+
+符号：`ModelConfig._get_convert_type`
 
 也就是说：
 
@@ -436,7 +474,9 @@ if convert != "auto":
 
 ### 6.2 默认 convert 的判断顺序
 
-`_get_default_convert_type()` 在 `vllm/vllm/config/model.py:964`。
+`_get_default_convert_type()` 在 `vllm/config/model.py`。
+
+符号：`ModelConfig._get_default_convert_type`
 
 它的逻辑是：
 
@@ -448,7 +488,7 @@ if convert != "auto":
 5. 否则 → none。
 ```
 
-对应代码：`vllm/vllm/config/model.py:971` 到 `vllm/vllm/config/model.py:993`
+对应代码符号：`ModelConfig._get_default_convert_type`、`try_match_architecture_defaults`
 
 ```python
 if runner_type == "generate" and registry.is_text_generation_model(...):
@@ -469,9 +509,9 @@ return "none"
 
 ### 6.3 convert 的实际作用：创建 pooling adapter
 
-adapter 在 `vllm/vllm/model_executor/models/adapters.py`。
+adapter 在 `vllm/model_executor/models/adapters.py`。
 
-`as_embedding_model()` 位置：`vllm/vllm/model_executor/models/adapters.py:230`
+`as_embedding_model()`：
 
 ```python
 def as_embedding_model(cls: _T) -> _T:
@@ -480,9 +520,9 @@ def as_embedding_model(cls: _T) -> _T:
     """
 ```
 
-它会基于原始生成模型创建 `ModelForEmbedding`，并通过 `DispatchPooler.for_embedding(pooler_config)` 初始化 pooler。
+符号：`as_embedding_model`
 
-关键位置：`vllm/vllm/model_executor/models/adapters.py:248` 到 `vllm/vllm/model_executor/models/adapters.py:258`
+它会基于原始生成模型创建 `ModelForEmbedding`（由 `_create_pooling_model_cls()` 生成的池化模型基类），并通过 `DispatchPooler.for_embedding(pooler_config)` 初始化 pooler。
 
 ```python
 class ModelForEmbedding(_create_pooling_model_cls(cls)):
@@ -492,6 +532,8 @@ class ModelForEmbedding(_create_pooling_model_cls(cls)):
 
         return DispatchPooler.for_embedding(pooler_config)
 ```
+
+符号：`ModelForEmbedding`、`_create_pooling_model_cls`、`DispatchPooler.for_embedding`
 
 所以 `--convert embed` 的含义不是改 HF config，而是：
 
@@ -505,7 +547,7 @@ class ModelForEmbedding(_create_pooling_model_cls(cls)):
 
 `ModelConfig` 解析出 `runner_type` / `convert_type` 后，会立即校验是否兼容。
 
-位置：`vllm/vllm/config/model.py:590` 到 `vllm/vllm/config/model.py:612`
+符号：`ModelConfig.__post_init__`
 
 ### 7.1 纯 pooling 模型不能按 generate 跑
 
@@ -564,13 +606,15 @@ if self.runner_type == "pooling" and not is_pooling_model:
 
 `runner_type=pooling` 只说明走 pooling 执行路径，但具体是 `embed`、`classify`、`token_embed` 还是 `token_classify`，还要看 `PoolerConfig.task` 和模型支持任务。
 
-入口是 `ModelConfig.get_pooling_task()`，位置：`vllm/vllm/config/model.py:1539`
+入口是 `ModelConfig.get_pooling_task()`：
 
 ```python
 def get_pooling_task(
     self, supported_tasks: tuple[SupportedTask, ...]
 ) -> PoolingTask | None:
 ```
+
+符号：`ModelConfig.get_pooling_task`
 
 判断顺序是：
 
@@ -590,7 +634,7 @@ def get_pooling_task(
 5. 都不支持 → None。
 ```
 
-对应优先级在 `vllm/vllm/config/model.py:1561` 到 `vllm/vllm/config/model.py:1571`：
+对应优先级：
 
 ```python
 priority: list[PoolingTask] = [
@@ -606,22 +650,36 @@ for task in priority:
         return task
 ```
 
-在 V1 的 `PoolingRunner` 中，目前支持面更窄。`get_supported_tasks()` 位置：`vllm/vllm/v1/worker/gpu/pool/pooling_runner.py:23`
+符号：`ModelConfig.get_pooling_task`
+
+在 V1 的 `PoolingRunner` 中，`get_supported_tasks()` 会把 model pooler 支持的任务与 `_SUPPORTED_TASKS` 求交集：
 
 ```python
+_SUPPORTED_TASKS: frozenset[PoolingTask] = frozenset(
+    {
+        "embed",
+        "classify",
+        "token_embed",
+        "token_classify",
+        "embed&token_classify",
+        "plugin",
+    }
+)
+
 @staticmethod
 def get_supported_tasks(model: nn.Module) -> list[PoolingTask]:
     if not is_pooling_model(model):
         return []
-    assert "embed" in model.pooler.get_supported_tasks()
-    return ["embed"]
+    return sorted(model.pooler.get_supported_tasks() & _SUPPORTED_TASKS)
 ```
+
+符号：`PoolingRunner.get_supported_tasks`、`_SUPPORTED_TASKS`
 
 这说明：
 
 ```text
 ModelConfig 层知道 pooling task 的完整分类；
-具体执行后端可能只实现其中一部分能力，V1 PoolingRunner 当前只返回 embed。
+V1 PoolingRunner 实际支持的任务取决于 model.pooler.get_supported_tasks() 与 _SUPPORTED_TASKS 的交集。
 ```
 
 ---
@@ -630,17 +688,17 @@ ModelConfig 层知道 pooling task 的完整分类；
 
 multimodal 不是 `runner_type`，而是模型类能力。
 
-模型类通过 `SupportsMultiModal` 协议声明能力，位置：`vllm/vllm/model_executor/models/interfaces.py:100`
+模型类通过 `SupportsMultiModal` 协议声明能力，符号：`SupportsMultiModal`、`SupportsMultiModalEmbeddings`
 
 ```python
-class SupportsMultiModal(Protocol):
+class SupportsMultiModal(SupportsMultiModalEmbeddings, Protocol):
     supports_multimodal: ClassVar[Literal[True]] = True
     supports_multimodal_raw_input_only: ClassVar[bool] = False
     supports_encoder_tp_data: ClassVar[bool] = False
     requires_raw_input_tokens: ClassVar[bool] = False
 ```
 
-registry inspect 时会写入 `_ModelInfo.supports_multimodal` 等字段：`vllm/vllm/model_executor/models/registry.py:787` 到 `vllm/vllm/model_executor/models/registry.py:793`
+registry inspect 时会写入 `_ModelInfo.supports_multimodal` 等字段：
 
 ```python
 supports_multimodal=supports_multimodal(model),
@@ -649,13 +707,17 @@ requires_raw_input_tokens=requires_raw_input_tokens(model),
 supports_multimodal_encoder_tp_data=supports_multimodal_encoder_tp_data(model),
 ```
 
-`ModelConfig` 中初始化 multimodal config 的条件是：`vllm/vllm/config/model.py:683`
+符号：`_ModelInfo.from_model_cls`
+
+`ModelConfig` 中初始化 multimodal config 的条件是：
 
 ```python
 if self._model_info.supports_multimodal:
     ...
     self.multimodal_config = MultiModalConfig(**mm_config_kwargs)
 ```
+
+符号：`ModelConfig.__post_init__`、`MultiModalConfig`
 
 所以 multimodal 判断链路是：
 
@@ -681,22 +743,29 @@ multimodal 可以和 generate 共存，也可以和 pooling 共存；
 
 ### 10.1 tokenizer_mode
 
-`ModelConfig` 会在 architecture 确定后，为特殊模型设置默认 tokenizer mode。
+`ModelConfig` 会在 architecture 确定后，当 `tokenizer_mode == "auto"` 时为特殊模型设置默认 tokenizer mode。
 
-位置：`vllm/vllm/config/model.py:621` 到 `vllm/vllm/config/model.py:637`
+符号：`ModelConfig.__post_init__`、`TokenizerMode`
 
 ```text
-model_impl=terratorch    → terratorch
-MoonshotKimiaForCausalLM → kimi_audio
-DeepseekV32ForCausalLM   → deepseek_v32
-DeepseekV4ForCausalLM    → deepseek_v4
+model_impl=terratorch                         → terratorch
+nvidia/Alpamayo2-Super（按 model 名）           → alpamayo2_super
+MoonshotKimiaForCausalLM                      → kimi_audio
+KimiK3/KimiK31ForConditionalGeneration        → kimi_k3
+Qwen4MoeForConditionalGeneration              → qwen4
+HYV4VLForConditionalGeneration                → hy_v4
+DeepseekV32ForCausalLM                        → deepseek_v32
+DeepseekV4ForCausalLM/ForConditionalGeneration → deepseek_v4
+DeepseekV41ForCausalLM                        → deepseek_v41
+ErgoForCausalLM                               → ergo
+Inkling/Inkling2 系列                          → inkling
 ```
 
 这不是 task detection，但会影响输入如何被 tokenizer / renderer 处理。
 
 ### 10.2 dtype
 
-`dtype` 在 runner_type 确定后解析：`vllm/vllm/config/model.py:658`
+`dtype` 在 runner_type 确定后解析：
 
 ```python
 self.dtype: torch.dtype = _get_and_verify_dtype(
@@ -709,6 +778,8 @@ self.dtype: torch.dtype = _get_and_verify_dtype(
 )
 ```
 
+符号：`ModelConfig.__post_init__`、`_get_and_verify_dtype`
+
 重点是：
 
 ```text
@@ -717,12 +788,14 @@ is_pooling_model 参数来自 runner_type == "pooling"，所以 dtype 校验会�
 
 ### 10.3 max_model_len
 
-`max_model_len` 在 config 和 runner 能力确定后解析：`vllm/vllm/config/model.py:675` 到 `vllm/vllm/config/model.py:676`
+`max_model_len` 在 config 和 runner 能力确定后解析：
 
 ```python
 self.original_max_model_len = self.max_model_len
 self.max_model_len = self.get_and_verify_max_len(self.max_model_len)
 ```
+
+符号：`ModelConfig.__post_init__`、`ModelConfig.get_and_verify_max_len`
 
 它不决定模型是 generate 还是 pooling，但会影响：
 
@@ -735,28 +808,32 @@ self.max_model_len = self.get_and_verify_max_len(self.max_model_len)
 
 ### 10.4 quantization
 
-量化校验在 `ModelConfig.__post_init__()` 末尾触发：`vllm/vllm/config/model.py:744`
+量化校验在 `ModelConfig.__post_init__()` 末尾触发：
 
 ```python
 self._verify_quantization()
 ```
 
+符号：`ModelConfig._verify_quantization`
+
 它主要决定权重加载和 kernel 支持，不直接决定 `runner_type`。
 
 ### 10.5 trust_remote_code
 
-`trust_remote_code` 会传给 `get_config()`：`vllm/vllm/config/model.py:555` 到 `vllm/vllm/config/model.py:564`
+`trust_remote_code` 会传给 `get_config()`：
 
 ```python
 hf_config = get_config(
     self.hf_config_path or self.model,
     self.trust_remote_code,
-    self.revision,
+    self._hf_config_revision or self.revision,
     self.code_revision,
     self.config_format,
     ...
 )
 ```
+
+符号：`ModelConfig.__post_init__`、`get_config`
 
 它影响能否加载远端自定义 config / architecture。间接地，它会影响：
 
@@ -772,27 +849,27 @@ registry / transformers fallback 能不能找到模型类。
 
 `runner_type` 会继续传给 `SchedulerConfig`，使调度侧知道当前模型形态。
 
-`SchedulerConfig.runner_type` 位置：`vllm/vllm/config/scheduler.py:46`
+`SchedulerConfig.runner_type`：
 
 ```python
 runner_type: RunnerType = "generate"
 ```
 
-在 engine args 默认值里，`runner_type` 会影响 chunked prefill 和 prefix caching 的默认行为。
+符号：`SchedulerConfig.runner_type`
 
-位置：`vllm/vllm/engine/arg_utils.py:2497`
+在 engine args 默认值里，`runner_type` 会影响 chunked prefill 和 prefix caching 的默认行为。
 
 ```python
 def _set_default_chunked_prefill_and_prefix_caching_args(
     self, model_config: ModelConfig
 ) -> None:
     default_chunked_prefill = model_config.is_chunked_prefill_supported
-    default_prefix_caching = (
-        model_config.is_prefix_caching_supported and not model_config.is_hybrid
-    )
+    default_prefix_caching = model_config.is_prefix_caching_supported
 ```
 
-其中对 pooling 的特殊 warning 在 `vllm/vllm/engine/arg_utils.py:2525` 和 `vllm/vllm/engine/arg_utils.py:2543`：
+符号：`EngineArgs._set_default_chunked_prefill_and_prefix_caching_args`
+
+其中对 pooling 的特殊 warning：
 
 ```python
 elif (
@@ -822,24 +899,24 @@ runner_type 不只是模型加载参数，也会影响 scheduler / cache / prefi
 
 ## 12. 对 ModelRunner 执行链路的影响
 
-执行层最关键的分叉在 `GPUModelRunner.execute_model()`。
+执行层最关键的分叉在 `GPUModelRunner`：`execute_model()` 负责跑模型前向，`sample_tokens()` / `pool()` 负责前向后的不同输出路径。
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4097` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4458`
+符号：`GPUModelRunner.execute_model`、`GPUModelRunner.sample_tokens`、`GPUModelRunner.pool`
 
 ### 12.1 共同前半段
 
-无论 generate 还是 pooling，前半段都是：
+无论 generate 还是 pooling，`execute_model()` 前半段都是：
 
 ```text
-_update_states(scheduler_output)
-  → _prepare_inputs(...)
-  → _determine_batch_execution_and_padding(...)
-  → _get_slot_mappings(...)
-  → _build_attention_metadata(...)
-  → _preprocess(...)
+kv_connector.handle_preemptions(...)
+  → update_pp_decode_requests(...)
+  → finish_requests(...) / free_states(...) / add_requests(...) / update_requests(...)
+  → gather_batch_req_state(...)
+  → dispatch_cg_and_sync_dp(...)
+  → prepare_inputs(...)
+  → prepare_attn(...)
   → set_forward_context(...)
-  → maybe_get_kv_connector_output(...)
-  → _model_forward(...)
+  → self.model(**model_inputs)
 ```
 
 也就是说：
@@ -850,18 +927,18 @@ runner_type 不是决定“要不要 forward”，而是决定 forward 后如何
 
 ### 12.2 pooling 分支
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4405`
+`pool()` 中：
 
 ```python
-if self.is_pooling_model:
-    # Return the pooling output.
-    return self._pool(
-        hidden_states,
-        num_scheduled_tokens,
-        num_scheduled_tokens_np,
-        kv_connector_output,
-    )
+assert self.pooling_runner is not None
+pooler_output, finished_mask = self.pooling_runner.pool(
+    hidden_states, input_batch, self.req_states
+)
 ```
+
+最终组装 `AsyncPoolingOutput`。
+
+符号：`GPUModelRunner.pool`、`PoolingRunner.pool`
 
 含义：
 
@@ -871,14 +948,16 @@ pooling 模型 forward 后不进入 sampler，直接把 hidden_states 交给 poo
 
 ### 12.3 generation 分支
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4414`
+`sample_tokens()` 中通过 `sample()` 完成采样：
 
 ```python
-sample_hidden_states = hidden_states[logits_indices]
-logits = self.model.compute_logits(sample_hidden_states)
+sample_hidden_states = hidden_states[input_batch.logits_indices]
+logits = self.model_state.compute_sample_logits(sample_hidden_states)
 ```
 
-之后才会进入 `sample_tokens()`。
+`compute_sample_logits()` 内部再调用 `model.compute_logits()`。
+
+符号：`GPUModelRunner.sample_tokens`、`GPUModelRunner.sample`、`compute_sample_logits`
 
 含义：
 
@@ -888,28 +967,26 @@ generation 模型 forward 后只取需要采样位置的 hidden states，调用 
 
 ### 12.4 Pipeline Parallel 分支
 
-如果当前不是最后一个 PP rank，会直接返回 `IntermediateTensors`。
+如果当前不是最后一个 PP rank，`execute_model()` 会返回 `IntermediateTensors`（经 `pp_handler.send_positions()` 处理）；非 first rank 的输入则来自 `intermediate_tensors`。
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4397` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4403`
-
-```python
-if not get_pp_group().is_last_rank:
-    assert isinstance(hidden_states, IntermediateTensors)
-    self.kv_connector_output = kv_connector_output
-    return hidden_states
-```
+符号：`GPUModelRunner.execute_model`、`PPHandler.send_positions`
 
 所以完整执行分叉可以记成：
 
 ```text
-_model_forward()
+execute_model()
   → 非最后 PP rank
-      → IntermediateTensors
-  → 最后 PP rank + pooling model
-      → _pool(hidden_states)
-  → 最后 PP rank + generation model
-      → compute_logits(sample_hidden_states)
-      → sample_tokens()
+      → 返回 IntermediateTensors
+  → 最后 PP rank
+      → 返回 None，状态存入 execute_model_state
+
+sample_tokens()（generation）
+  → compute_sample_logits(sample_hidden_states)
+  → sampler
+
+pool()（pooling）
+  → PoolingRunner.pool(hidden_states)
+  → AsyncPoolingOutput
 ```
 
 ---
@@ -936,7 +1013,7 @@ architectures = ["LlamaForCausalLM"]
   → _get_default_runner_type() 优先返回 pooling
   → runner_type=pooling
   → 初始化 pooler_config
-  → forward 后 _pool
+  → forward 后 PoolingRunner.pool()
   → 输出 embedding / pooling result
 ```
 
@@ -948,7 +1025,7 @@ architectures = ["LlamaForCausalLM"]
   → convert_type=embed
   → adapters.as_embedding_model() 包装原模型类
   → 初始化 DispatchPooler.for_embedding
-  → forward 后 _pool
+  → forward 后 PoolingRunner.pool()
 ```
 
 ### 13.4 SequenceClassification 模型
@@ -1016,7 +1093,7 @@ ModelConfig 层面 pooling 包含：
 embed、classify、token_embed、token_classify、plugin、embed&token_classify
 ```
 
-但具体执行后端可能只实现一部分。比如 V1 `PoolingRunner.get_supported_tasks()` 当前只返回 `embed`。
+但具体支持哪些任务取决于 model pooler：V1 `PoolingRunner.get_supported_tasks()` 返回 `model.pooler.get_supported_tasks()` 与 `_SUPPORTED_TASKS` 的交集。
 
 ---
 
@@ -1038,9 +1115,9 @@ HF config / architectures
   → EngineArgs / SchedulerConfig
       → chunked prefill / prefix caching / scheduler runner_type
   → Worker / ModelRunner
-      → forward
-      → pooling: _pool
-      → generate: compute_logits + sample_tokens
+      → execute_model()：forward
+      → pooling: pool()
+      → generate: sample_tokens() → compute_sample_logits + sampler
 ```
 
 ---

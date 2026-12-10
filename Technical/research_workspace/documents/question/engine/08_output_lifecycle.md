@@ -2,13 +2,13 @@
 
 源码位置：
 
-- `vllm/vllm/v1/engine/llm_engine.py`
-- `vllm/vllm/v1/engine/async_llm.py`
-- `vllm/vllm/v1/engine/output_processor.py`
-- `vllm/vllm/v1/engine/core_client.py`
-- `vllm/vllm/v1/engine/core.py`
-- `vllm/vllm/v1/core/sched/scheduler.py`
-- `vllm/vllm/v1/engine/__init__.py`
+- `vllm/v1/engine/llm_engine.py`
+- `vllm/v1/engine/async_llm.py`
+- `vllm/v1/engine/output_processor.py`
+- `vllm/v1/engine/core_client.py`
+- `vllm/v1/engine/core.py`
+- `vllm/v1/core/sched/scheduler.py`
+- `vllm/v1/engine/__init__.py`
 
 本问题关注：`EngineCoreOutputs` 如何被外层 Engine 消费，并转换成最终用户可见输出。
 
@@ -92,7 +92,7 @@ Worker / ModelRunner
 class EngineCoreOutput(msgspec.Struct, ...):
 ```
 
-位置：`vllm/vllm/v1/engine/__init__.py:175` 到 `vllm/vllm/v1/engine/__init__.py:180`
+位置：`vllm/v1/engine/__init__.py` 中的 `EngineCoreOutput`
 
 主要字段包括：
 
@@ -100,7 +100,6 @@ class EngineCoreOutput(msgspec.Struct, ...):
 request_id: str
 new_token_ids: list[int]
 
-new_logprobs: LogprobsLists | None = None
 new_prompt_logprobs_tensors: LogprobsTensors | None = None
 
 pooling_output: torch.Tensor | None = None
@@ -117,9 +116,16 @@ prefill_stats: PrefillStats | None = None
 
 routed_experts: np.ndarray | None = None
 num_nans_in_logits: int = 0
+mm_cache_miss_hashes: list[str] | None = None
+new_sampling_mask: SamplingMaskLists | None = None
+spec_decode_metrics: RequestSpecDecodeMetrics | None = None
+prompt_token_id_logprobs: torch.Tensor | None = None
+error: RequestError | None = None
+watermarking: bool | None = None
+aux_objects: list[tuple[str, int, int]] | None = None
 ```
 
-位置：`vllm/vllm/v1/engine/__init__.py:181` 到 `vllm/vllm/v1/engine/__init__.py:202`
+位置：`vllm/v1/engine/__init__.py` 中的 `EngineCoreOutput`
 
 可以分成几类：
 
@@ -127,7 +133,6 @@ num_nans_in_logits: int = 0
 |---|---|
 | `request_id` | 内部 request id |
 | `new_token_ids` | 本轮新增 token ids |
-| `new_logprobs` | 本轮 sample logprobs |
 | `new_prompt_logprobs_tensors` | prompt logprobs 相关 tensor |
 | `pooling_output` | pooling 请求的 tensor 输出 |
 | `finish_reason` | 请求是否结束以及结束原因 |
@@ -139,6 +144,15 @@ num_nans_in_logits: int = 0
 | `prefill_stats` | prefill / cache 命中统计 |
 | `routed_experts` | MoE routed experts 信息 |
 | `num_nans_in_logits` | logits 中 NaN 数量 |
+| `mm_cache_miss_hashes` | 多模态 receiver cache 缺失的 hash，用于前端重试 |
+| `new_sampling_mask` | 采样分布回放用的 sampling mask |
+| `spec_decode_metrics` | 每请求 spec decode 接受统计 |
+| `prompt_token_id_logprobs` | prompt 指定 token 的 logprobs |
+| `error` | 请求级错误（例如 paused engine 拒绝请求） |
+| `watermarking` | 本次请求是否实际加水印 |
+| `aux_objects` | aux output 对象列表 |
+
+注意：sample logprobs 不再逐请求放在 `EngineCoreOutput` 上，而是由 Scheduler 汇总成 `EngineCoreOutputs.packed_logprobs`，`OutputProcessor` 再按 `first_output_idx` / `output_idx` 切片。
 
 它有一个便捷属性：
 
@@ -148,7 +162,7 @@ def finished(self) -> bool:
     return self.finish_reason is not None
 ```
 
-位置：`vllm/vllm/v1/engine/__init__.py:204` 到 `vllm/vllm/v1/engine/__init__.py:206`
+位置：`vllm/v1/engine/__init__.py` 中的 `EngineCoreOutput.finished`
 
 所以：
 
@@ -168,7 +182,7 @@ finish_reason is not None
 class EngineCoreOutputs(msgspec.Struct, ...):
 ```
 
-位置：`vllm/vllm/v1/engine/__init__.py:221` 到 `vllm/vllm/v1/engine/__init__.py:226`
+位置：`vllm/v1/engine/__init__.py` 中的 `EngineCoreOutputs`
 
 字段包括：
 
@@ -183,9 +197,10 @@ finished_requests: set[str] | None = None
 
 wave_complete: int | None = None
 start_wave: int | None = None
-```
 
-位置：`vllm/vllm/v1/engine/__init__.py:230` 到 `vllm/vllm/v1/engine/__init__.py:245`
+weight_version: str | None = None
+packed_logprobs: LogprobsLists | None = None
+```
 
 各字段含义是：
 
@@ -199,6 +214,8 @@ start_wave: int | None = None
 | `finished_requests` | 已结束请求 id 集合，常用于 DP/LB 路由清理 |
 | `wave_complete` | DP wave 完成信号 |
 | `start_wave` | DP 下一 wave 启动信号 |
+| `weight_version` | 本 step 使用的权重版本 |
+| `packed_logprobs` | 本 step 所有输出的 sample logprobs，按输出顺序打包 |
 
 `timestamp` 如果为 0，会自动设置为 monotonic 时间：
 
@@ -208,7 +225,7 @@ def __post_init__(self):
         self.timestamp = time.monotonic()
 ```
 
-位置：`vllm/vllm/v1/engine/__init__.py:247` 到 `vllm/vllm/v1/engine/__init__.py:249`
+位置：`vllm/v1/engine/__init__.py` 中的 `EngineCoreOutputs.__post_init__`
 
 ---
 
@@ -220,7 +237,7 @@ def __post_init__(self):
 EngineCoreOutputs：
   EngineCore / Scheduler 内部输出协议。
   使用内部 request_id。
-  携带 token ids、pooling tensor、logprobs、stats、KV transfer、finished ids 等。
+  携带 token ids、pooling tensor、packed logprobs、stats、KV transfer、finished ids 等。
 
 RequestOutput / PoolingRequestOutput：
   用户可见输出协议。
@@ -234,7 +251,7 @@ RequestOutput / PoolingRequestOutput：
 OutputProcessor.process_outputs(...)
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:584`
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.process_outputs`
 
 所以可以记成：
 
@@ -284,7 +301,7 @@ client_index 1 → EngineCoreOutputs
 outputs = self.engine_core.get_output()
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:302` 到 `vllm/vllm/v1/engine/llm_engine.py:304`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.step`
 
 如果底层是 `InprocClient`，`get_output()` 会直接驱动 EngineCore 一轮执行：
 
@@ -292,10 +309,11 @@ outputs = self.engine_core.get_output()
 def get_output(self) -> EngineCoreOutputs:
     outputs, model_executed = self.engine_core.step_fn()
     self.engine_core.post_step(model_executed=model_executed)
+    self.last_step_model_executed = model_executed
     return outputs and outputs.get(0) or EngineCoreOutputs()
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:289` 到 `vllm/vllm/v1/engine/core_client.py:292`
+位置：`vllm/v1/engine/core_client.py` 中的 `InprocClient.get_output`
 
 因此同进程同步路径是：
 
@@ -322,10 +340,11 @@ outputs, model_executed = self.step_fn()
 # Put EngineCoreOutputs into the output queue.
 for output in outputs.items() if outputs else ():
     self.output_queue.put_nowait(output)
+# Post-step hook.
 self.post_step(model_executed)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:1301` 到 `vllm/vllm/v1/engine/core.py:1307`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCoreProc._process_engine_step`
 
 这里的 `output` 是：
 
@@ -336,15 +355,16 @@ self.post_step(model_executed)
 output socket 线程再按 `client_index` 发回前端：
 
 ```python
-client_index, outputs = output
 outputs.engine_index = engine_index
+
+if client_index == -1:
+    coord_socket.send_multipart(encoder.encode(outputs))
+    continue
 ...
-tracker = sockets[client_index].send_multipart(
-    buffers, copy=False, track=True
-)
+tracker = self._send_msg_tracking_payload(sockets[client_index], buffers)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:1626` 到 `vllm/vllm/v1/engine/core.py:1647`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCoreProc.process_output_sockets`
 
 所以多进程路径是：
 
@@ -368,7 +388,7 @@ EngineCoreProc.step_fn()
 def step(self) -> list[RequestOutput | PoolingRequestOutput]:
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:296`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.step`
 
 主流程：
 
@@ -377,6 +397,7 @@ LLMEngine.step()
   → 如需 DP dummy batch，执行并返回 []
   → EngineCoreClient.get_output()
   → OutputProcessor.process_outputs()
+  → 处理 mm_cache_miss_hashes 的缓存失效
   → OutputProcessor.update_scheduler_stats()
   → 对 stop string 触发的请求调用 EngineCore abort
   → logger_manager.record()
@@ -390,24 +411,33 @@ LLMEngine.step()
 outputs = self.engine_core.get_output()
 
 # 2) Process EngineCoreOutputs.
-iteration_stats = IterationStats() if self.log_stats else None
+iteration_stats = (
+    IterationStats() if self.collect_stats and outputs.outputs else None
+)
 processed_outputs = self.output_processor.process_outputs(
     outputs.outputs,
     engine_core_timestamp=outputs.timestamp,
     iteration_stats=iteration_stats,
+    weight_version=outputs.weight_version,
+    packed_logprobs=outputs.packed_logprobs,
 )
+
+mm_processor_cache = self.renderer.mm_processor_cache
+if mm_processor_cache is not None:
+    for engine_core_output in outputs.outputs:
+        if engine_core_output.mm_cache_miss_hashes:
+            for mm_hash in engine_core_output.mm_cache_miss_hashes:
+                mm_processor_cache.invalidate(mm_hash)
+
 self.output_processor.update_scheduler_stats(outputs.scheduler_stats)
 
 # 3) Abort any reqs that finished due to stop strings.
 self.engine_core.abort_requests(processed_outputs.reqs_to_abort)
 
-# 4) Record stats
-...
-
 return processed_outputs.request_outputs
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:302` 到 `vllm/vllm/v1/engine/llm_engine.py:334`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.step`
 
 同步路径的特点是：
 
@@ -429,7 +459,7 @@ def _run_output_handler(self):
     """Background loop: pulls from EngineCore and pushes to AsyncStreams."""
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:637` 到 `vllm/vllm/v1/engine/async_llm.py:638`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM._run_output_handler`
 
 output handler 主循环：
 
@@ -441,9 +471,15 @@ while True:
     ...
     for start in range(0, num_outputs, chunk_size):
         outputs_slice = engine_core_outputs[start:end]
+        ...
         # 2) Process EngineCoreOutputs.
         processed_outputs = output_processor.process_outputs(
-            outputs_slice, outputs.timestamp, iteration_stats
+            outputs_slice,
+            outputs.timestamp,
+            iteration_stats,
+            weight_version=outputs.weight_version,
+            packed_logprobs=outputs.packed_logprobs,
+            first_output_idx=start,
         )
         assert not processed_outputs.request_outputs
         ...
@@ -456,7 +492,7 @@ while True:
     ... logging ...
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:656` 到 `vllm/vllm/v1/engine/async_llm.py:702`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM._run_output_handler`
 
 异步路径的特点是：
 
@@ -473,7 +509,7 @@ OutputProcessor.process_outputs() 不返回给 output_handler；
 assert not processed_outputs.request_outputs
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:678` 到 `vllm/vllm/v1/engine/async_llm.py:679`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM._run_output_handler`
 
 ---
 
@@ -493,7 +529,7 @@ for start in range(0, num_outputs, chunk_size):
         await asyncio.sleep(0)
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:653` 到 `vllm/vllm/v1/engine/async_llm.py:683`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM._run_output_handler`
 
 注释说明：
 
@@ -502,8 +538,6 @@ for start in range(0, num_outputs, chunk_size):
 # VLLM_V1_OUTPUT_PROC_CHUNK_SIZE, so that we don't block the
 # event loop for too long.
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:667` 到 `vllm/vllm/v1/engine/async_llm.py:669`
 
 所以异步路径为了避免一次处理过多输出阻塞 event loop，会：
 
@@ -524,18 +558,23 @@ class OutputProcessor:
     """Process EngineCoreOutputs into RequestOutputs."""
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:424` 到 `vllm/vllm/v1/engine/output_processor.py:425`
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor`
 
 它初始化时维护这些状态：
 
 ```python
+self.collect_stats = collect_stats
+self.tokenizer = tokenizer
+self.stream_interval = stream_interval
 self.request_states: dict[str, RequestState] = {}
 self.parent_requests: dict[str, ParentRequest] = {}
 self.external_req_ids: defaultdict[str, list[str]] = defaultdict(list)
-self.lora_states = LoRARequestStates(log_stats)
+self.lora_states = LoRARequestStates(collect_stats)
+self.tracing_enabled = tracing_enabled
+self.admission_stats = admission_stats
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:435` 到 `vllm/vllm/v1/engine/output_processor.py:441`
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.__init__`
 
 这些状态的作用是：
 
@@ -576,23 +615,32 @@ detokenizer: IncrementalDetokenizer | None
 max_tokens_param: int | None
 arrival_time: float
 queue: RequestOutputCollector | None
-log_stats: bool
+collect_stats: bool
 stream_interval: int
+top_p: float | None
+n: int | None
+temperature: float | None
+stream_input: bool
+remote_prefill_cached_tokens: int | None
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:129` 到 `vllm/vllm/v1/engine/output_processor.py:152`
+位置：`vllm/v1/engine/output_processor.py` 中的 `RequestState.__init__`
 
 它还维护运行中的输出状态：
 
 ```text
 is_prefilling：是否仍处于第一次 prefill 输出阶段；
-num_cached_tokens：prefix cache 命中 token 数；
+num_cached_tokens / num_cache_creation_tokens：prefix cache 命中 / 新建 token 数；
 routed_experts_chunks：累积 routed experts；
+aux_objects：aux output 对象；
+sampling_mask_chunks：累积 sampling mask；
+weight_version_starts：权重版本 span 起点；
+spec_decode_metrics：spec decode 统计；
 sent_tokens_offset：stream interval / delta 输出偏移；
-input_chunk_queue：streaming input 后续 chunk 队列。
+streaming_input / input_chunk_queue：streaming input 后续 chunk 队列。
 ```
 
-相关位置：`vllm/vllm/v1/engine/output_processor.py:172` 到 `vllm/vllm/v1/engine/output_processor.py:189`
+相关实现：`vllm/v1/engine/output_processor.py` 中的 `RequestState.__init__`
 
 所以：
 
@@ -620,7 +668,7 @@ class RequestOutputCollector:
     """
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:45` 到 `vllm/vllm/v1/engine/output_processor.py:52`
+位置：`vllm/v1/engine/output_processor.py` 中的 `RequestOutputCollector`
 
 它保存：
 
@@ -632,7 +680,7 @@ self.ready = asyncio.Event()
 self._input_stream_task: asyncio.Task | None = None
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:54` 到 `vllm/vllm/v1/engine/output_processor.py:60`
+位置：`vllm/v1/engine/output_processor.py` 中的 `RequestOutputCollector.__init__`
 
 `put()` 会把输出放进 collector：
 
@@ -646,7 +694,7 @@ elif isinstance(self.output, PoolingRequestOutput) and isinstance(output, Poolin
     self.output = output
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:62` 到 `vllm/vllm/v1/engine/output_processor.py:76`
+位置：`vllm/v1/engine/output_processor.py` 中的 `RequestOutputCollector.put`
 
 含义是：
 
@@ -663,9 +711,17 @@ Exception 会记录到 collector，消费者取出时重新 raise。
 async def get(self) -> RequestOutput | PoolingRequestOutput:
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:78` 到 `vllm/vllm/v1/engine/output_processor.py:86`
+或非阻塞的：
 
-等待输出。
+```python
+def get_nowait(self) -> RequestOutput | PoolingRequestOutput | None:
+```
+
+等待 / 取出输出。
+
+位置：`vllm/v1/engine/output_processor.py` 中的 `RequestOutputCollector.get` / `get_nowait`
+
+streaming input 使用子类 `StreamingInputOutputCollector`，它不会跨输入 chunk 边界合并输出。
 
 ---
 
@@ -686,7 +742,17 @@ def add_request(
 ) -> None:
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:520` 到 `vllm/vllm/v1/engine/output_processor.py:527`
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.add_request`
+
+如果同一个 request_id 已经存在，会走 streaming input 更新路径：
+
+```python
+request_id = request.request_id
+req_state = self.request_states.get(request_id)
+if req_state is not None:
+    self._update_streaming_request_state(req_state, request, prompt)
+    return
+```
 
 普通新请求会创建 `RequestState`：
 
@@ -698,21 +764,21 @@ req_state = RequestState.from_new_request(
     parent_req=parent_req,
     request_index=request_index,
     queue=queue,
-    log_stats=self.log_stats,
+    collect_stats=self.collect_stats,
     stream_interval=self.stream_interval,
 )
 self.request_states[request_id] = req_state
+if parent_req:
+    self.parent_requests[parent_req.request_id] = parent_req
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:534` 到 `vllm/vllm/v1/engine/output_processor.py:544`
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.add_request`
 
 并记录外部 id 到内部 id 的映射：
 
 ```python
 self.external_req_ids[req_state.external_req_id].append(request_id)
 ```
-
-位置：`vllm/vllm/v1/engine/output_processor.py:548` 到 `vllm/vllm/v1/engine/output_processor.py:549`
 
 所以：
 
@@ -735,6 +801,9 @@ if sampling_params := request.sampling_params:
     if not sampling_params.detokenize:
         tokenizer = None
     output_kind = sampling_params.output_kind
+    if sampling_params.stream_interval is not None:
+        # clamp to the engine-level stream interval.
+        stream_interval = max(sampling_params.stream_interval, stream_interval)
     logprobs_processor = LogprobsProcessor.from_new_request(...)
     detokenizer = IncrementalDetokenizer.from_new_request(...)
     max_tokens_param = sampling_params.max_tokens
@@ -742,8 +811,6 @@ if sampling_params := request.sampling_params:
     n = sampling_params.n
     temperature = sampling_params.temperature
 ```
-
-位置：`vllm/vllm/v1/engine/output_processor.py:222` 到 `vllm/vllm/v1/engine/output_processor.py:237`
 
 如果是 pooling 请求：
 
@@ -759,7 +826,7 @@ else:
     output_kind = request.pooling_params.output_kind
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:238` 到 `vllm/vllm/v1/engine/output_processor.py:246`
+位置：`vllm/v1/engine/output_processor.py` 中的 `RequestState.from_new_request`
 
 所以：
 
@@ -777,9 +844,9 @@ pooling request：
 assert request.external_req_id is not None
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:248`
-
 因为最终 `RequestOutput.request_id` 使用的是用户外部 id，而不是内部随机 id。
+
+另外，`stream_input=request.resumable` 决定该请求是否走 streaming input 状态；remote prefill 场景下还会从 `sampling_params.extra_args` 中读取 `remote_prefill_cached_tokens`。
 
 ---
 
@@ -793,10 +860,13 @@ def process_outputs(
     engine_core_outputs: list[EngineCoreOutput],
     engine_core_timestamp: float | None = None,
     iteration_stats: IterationStats | None = None,
+    weight_version: str | None = None,
+    packed_logprobs: LogprobsLists | None = None,
+    first_output_idx: int = 0,
 ) -> OutputProcessorOutput:
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:584` 到 `vllm/vllm/v1/engine/output_processor.py:589`
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.process_outputs`
 
 源码注释概括它做三件事：
 
@@ -815,8 +885,6 @@ Process the EngineCoreOutputs:
 """
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:590` 到 `vllm/vllm/v1/engine/output_processor.py:600`
-
 完整流程可以概括为：
 
 ```text
@@ -824,11 +892,12 @@ process_outputs()
   → 初始化 request_outputs / reqs_to_abort
   → 遍历每个 EngineCoreOutput
   → 用 internal request_id 找 RequestState
+  → 处理请求级 error
   → 更新 stats
   → 读取 new_token_ids / pooling_output / finish_reason / stop_reason / kv_transfer_params / ec_transfer_params
-  → 累积 routed experts
-  → 记录 prefill num_cached_tokens
-  → generation 请求 detokenize 并检查 stop string
+  → 累积 routed experts / aux objects / spec decode metrics
+  → 首次输出时记录 prefill num_cached_tokens
+  → generation 请求 detokenize 并检查 stop string（必要时裁剪多余 token）
   → 更新 logprobs
   → RequestState.make_request_output()
   → 同步：append 到 request_outputs
@@ -850,8 +919,6 @@ vLLM V1 minimizes the number of python loops over the full
 batch to ensure system overheads are minimized. This is the
 only function that should loop over EngineCoreOutputs.
 ```
-
-位置：`vllm/vllm/v1/engine/output_processor.py:602` 到 `vllm/vllm/v1/engine/output_processor.py:606`
 
 含义是：
 
@@ -879,7 +946,9 @@ finish 清理。
 循环开头：
 
 ```python
-for engine_core_output in engine_core_outputs:
+for output_idx, engine_core_output in enumerate(
+    engine_core_outputs, first_output_idx
+):
     req_id = engine_core_output.request_id
     req_state = self.request_states.get(req_id)
     if req_state is None:
@@ -887,7 +956,7 @@ for engine_core_output in engine_core_outputs:
         continue
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:614` 到 `vllm/vllm/v1/engine/output_processor.py:619`
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.process_outputs`
 
 这里用的是内部 request id。
 
@@ -902,17 +971,28 @@ EngineCore 可能仍返回某个请求的输出；
 
 ---
 
-## 20. 第二步：更新 iteration stats
+## 20. 第二步：处理请求级 error 并更新 iteration stats
 
-如果开启 stats，会调用：
+如果 EngineCore 返回请求级 error（例如 paused engine 拒绝请求），异步路径会直接把异常放入 collector 并清理状态：
+
+```python
+error = engine_core_output.error
+if error is not None and req_state.queue is not None:
+    req_state.queue.put(error.to_exception())
+    self._finish_request(req_state)
+    ...
+    continue
+```
+
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.process_outputs`
+
+否则，如果开启 stats，会调用：
 
 ```python
 self._update_stats_from_output(
     req_state, engine_core_output, engine_core_timestamp, iteration_stats
 )
 ```
-
-位置：`vllm/vllm/v1/engine/output_processor.py:621` 到 `vllm/vllm/v1/engine/output_processor.py:624`
 
 内部会调用：
 
@@ -927,7 +1007,7 @@ iteration_stats.update_from_output(
 )
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:784` 到 `vllm/vllm/v1/engine/output_processor.py:803`
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor._update_stats_from_output`
 
 这一步把 EngineCore 输出中的事件、时间戳、LoRA 信息、prefill/decode 阶段信息合并到前端 stats。
 
@@ -944,22 +1024,17 @@ finish_reason = engine_core_output.finish_reason
 stop_reason = engine_core_output.stop_reason
 kv_transfer_params = engine_core_output.kv_transfer_params
 ec_transfer_params = engine_core_output.ec_transfer_params
-```
-
-位置：`vllm/vllm/v1/engine/output_processor.py:626` 到 `vllm/vllm/v1/engine/output_processor.py:631`
-
-如果有 routed experts，会先累积起来：
-
-```python
 if engine_core_output.routed_experts is not None:
     req_state.routed_experts_chunks.append(
         engine_core_output.routed_experts
     )
+if engine_core_output.aux_objects is not None:
+    req_state.aux_objects = engine_core_output.aux_objects
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:632` 到 `vllm/vllm/v1/engine/output_processor.py:635`
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.process_outputs`
 
-routed experts 最终在请求 finished 时拼接到 `CompletionOutput`。
+routed experts 最终在请求 finished 时拼接到 `CompletionOutput`；aux objects 会随最终 `CompletionOutput` 返回。
 
 ---
 
@@ -969,20 +1044,26 @@ routed experts 最终在请求 finished 时拼接到 `CompletionOutput`。
 
 ```python
 if req_state.is_prefilling:
-    if engine_core_output.prefill_stats is not None:
-        req_state.num_cached_tokens = (
-            engine_core_output.prefill_stats.num_cached_tokens
-        )
+    req_state.observe_prefill(engine_core_output)
     req_state.is_prefilling = False
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:637` 到 `vllm/vllm/v1/engine/output_processor.py:642`
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.process_outputs`
+
+`observe_prefill()` 会记录：
+
+```text
+remote prefill 场景优先使用 remote_prefill_cached_tokens；
+否则使用 prefill_stats.num_cached_tokens；
+记录 num_cache_creation_tokens；
+如果存在 parent request，同步给 ParentRequest。
+```
 
 含义是：
 
 ```text
 第一次 EngineCoreOutput 到来时，如果带有 prefill_stats，
-OutputProcessor 会记录 num_cached_tokens，
+OutputProcessor 会记录 num_cached_tokens / num_cache_creation_tokens，
 后续放入 RequestOutput / PoolingRequestOutput。
 ```
 
@@ -998,16 +1079,22 @@ OutputProcessor 会记录 num_cached_tokens，
 if pooling_output is None:
     assert req_state.detokenizer is not None
     assert req_state.logprobs_processor is not None
+    if new_token_ids and weight_version is not None:
+        req_state.track_weight_version(weight_version)
     # 2) Detokenize the token ids into text and perform stop checks.
+    num_prev_tokens = req_state.detokenizer.num_output_tokens()
     stop_string = req_state.detokenizer.update(
         new_token_ids, finish_reason == FinishReason.STOP
     )
     if stop_string:
         finish_reason = FinishReason.STOP
         stop_reason = stop_string
+        self._trim_surplus_tokens(
+            req_state, engine_core_output, num_prev_tokens
+        )
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:644` 到 `vllm/vllm/v1/engine/output_processor.py:653`
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.process_outputs`
 
 这一步很关键：
 
@@ -1023,6 +1110,8 @@ finish_reason = STOP
 stop_reason = stop string
 ```
 
+同时 `_trim_surplus_tokens()` 会把同一 step 内越过 stop string 的多余 token 从输出中裁掉，避免用户看到 stop 之后的 token。
+
 但此时 EngineCore 内部不一定已经知道这个请求要停止。
 
 因此后面可能会产生 `reqs_to_abort`，让外层 Engine 反向通知 EngineCore abort。
@@ -1034,17 +1123,20 @@ stop_reason = stop string
 generation 输出会更新 logprobs：
 
 ```python
-req_state.logprobs_processor.update_from_output(engine_core_output)
+req_state.logprobs_processor.update_from_output(
+    engine_core_output, packed_logprobs, output_idx
+)
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:655` 到 `vllm/vllm/v1/engine/output_processor.py:657`
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.process_outputs`
 
-`LogprobsProcessor` 会根据 `EngineCoreOutput.new_logprobs` 和 `new_prompt_logprobs_tensors` 更新请求级 logprobs 状态。
+`LogprobsProcessor` 会根据 `EngineCoreOutputs.packed_logprobs` 切片、`EngineCoreOutput.new_prompt_logprobs_tensors` 和 `prompt_token_id_logprobs` 更新请求级 logprobs 状态。
 
 最终 `RequestOutput` 中的：
 
 ```text
 prompt_logprobs
+prompt_token_id_logprobs
 CompletionOutput.logprobs
 CompletionOutput.cumulative_logprob
 ```
@@ -1065,11 +1157,12 @@ if request_output := req_state.make_request_output(
     stop_reason,
     kv_transfer_params,
     ec_transfer_params,
+    error=request_error,
 ):
     ...
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:659` 到 `vllm/vllm/v1/engine/output_processor.py:667`
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.process_outputs`
 
 `make_request_output()` 会根据输出类型决定是否返回用户可见输出。
 
@@ -1084,10 +1177,11 @@ def make_request_output(
     stop_reason: int | str | None,
     kv_transfer_params: dict[str, Any] | None = None,
     ec_transfer_params: dict[str, Any] | None = None,
+    error: RequestError | None = None,
 ) -> RequestOutput | PoolingRequestOutput | None:
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:272` 到 `vllm/vllm/v1/engine/output_processor.py:280`
+位置：`vllm/v1/engine/output_processor.py` 中的 `RequestState.make_request_output`
 
 ---
 
@@ -1104,7 +1198,7 @@ if not finished and final_only:
     return None
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:281` 到 `vllm/vllm/v1/engine/output_processor.py:286`
+位置：`vllm/v1/engine/output_processor.py` 中的 `RequestState.make_request_output`
 
 含义是：
 
@@ -1136,7 +1230,7 @@ if self.stream_interval > 1:
         return None
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:288` 到 `vllm/vllm/v1/engine/output_processor.py:301`
+位置：`vllm/v1/engine/output_processor.py` 中的 `RequestState.make_request_output`
 
 这说明输出不是每个 token 都一定返回。
 
@@ -1158,7 +1252,7 @@ if self.output_kind == RequestOutputKind.DELTA:
     self.sent_tokens_offset = self.detokenizer.num_output_tokens()
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:303` 到 `vllm/vllm/v1/engine/output_processor.py:309`
+位置：`vllm/v1/engine/output_processor.py` 中的 `RequestState.make_request_output`
 
 ---
 
@@ -1168,13 +1262,16 @@ if self.output_kind == RequestOutputKind.DELTA:
 
 ```python
 return self._new_request_output(
-    external_req_id,
+    self.external_req_id,
     [self._new_pooling_output(pooling_output)],
     finished,
+    error=error,
+    num_cached_tokens=self.num_cached_tokens,
+    num_cache_creation_tokens=self.num_cache_creation_tokens,
 )
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:313` 到 `vllm/vllm/v1/engine/output_processor.py:318`
+位置：`vllm/v1/engine/output_processor.py` 中的 `RequestState.make_request_output`
 
 `_new_pooling_output()` 很简单：
 
@@ -1183,21 +1280,20 @@ def _new_pooling_output(self, pooling_output: torch.Tensor) -> PoolingOutput:
     return PoolingOutput(data=pooling_output)
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:420` 到 `vllm/vllm/v1/engine/output_processor.py:421`
-
 最终 `_new_request_output()` 会返回 `PoolingRequestOutput`：
 
 ```python
 return PoolingRequestOutput(
     request_id=external_req_id,
     outputs=first_output,
-    num_cached_tokens=self.num_cached_tokens,
+    num_cached_tokens=num_cached_tokens,
     prompt_token_ids=prompt_token_ids,
     finished=finished,
+    error=error,
 )
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:355` 到 `vllm/vllm/v1/engine/output_processor.py:361`
+位置：`vllm/v1/engine/output_processor.py` 中的 `RequestState._new_request_output`
 
 所以 pooling 路径是：
 
@@ -1217,8 +1313,6 @@ EngineCoreOutput.pooling_output: torch.Tensor
 output = self._new_completion_output(new_token_ids, finish_reason, stop_reason)
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:320`
-
 `_new_completion_output()` 内部会取 detokenized text：
 
 ```python
@@ -1226,8 +1320,6 @@ text = self.detokenizer.get_next_output_text(finished, delta)
 if not delta:
     token_ids = self.detokenizer.output_token_ids
 ```
-
-位置：`vllm/vllm/v1/engine/output_processor.py:391` 到 `vllm/vllm/v1/engine/output_processor.py:397`
 
 如果是 DELTA 模式：
 
@@ -1248,10 +1340,10 @@ logprobs 也按 delta 裁剪：
 ```python
 logprobs = self.logprobs_processor.logprobs
 if delta and logprobs:
-    logprobs = logprobs[-len(token_ids) :]
+    num_new_tokens = len(token_ids)
+    # 只保留本次新增 token 的 logprobs；num_new_tokens 为 0 时返回空 logprobs
+    logprobs = logprobs[-num_new_tokens:]
 ```
-
-位置：`vllm/vllm/v1/engine/output_processor.py:399` 到 `vllm/vllm/v1/engine/output_processor.py:402`
 
 最后返回：
 
@@ -1261,14 +1353,18 @@ return CompletionOutput(
     text=text,
     token_ids=token_ids,
     routed_experts=routed_experts,
+    aux_objects=self.aux_objects,
+    sampling_mask=sampling_mask,
     logprobs=logprobs,
     cumulative_logprob=self.logprobs_processor.cumulative_logprob,
     finish_reason=str(finish_reason) if finished else None,
     stop_reason=stop_reason if finished else None,
+    spec_decode_metrics=self.spec_decode_metrics if finished else None,
+    weight_versions=self._weight_version_spans() if finished else None,
 )
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:409` 到 `vllm/vllm/v1/engine/output_processor.py:418`
+位置：`vllm/v1/engine/output_processor.py` 中的 `RequestState._new_completion_output`
 
 ---
 
@@ -1283,16 +1379,18 @@ return RequestOutput(
     prompt=self.prompt,
     prompt_token_ids=prompt_token_ids,
     prompt_logprobs=prompt_logprobs,
+    prompt_token_id_logprobs=prompt_token_id_logprobs,
     outputs=cast(list[CompletionOutput], outputs),
     finished=finished,
     kv_transfer_params=kv_transfer_params,
     ec_transfer_params=ec_transfer_params,
-    num_cached_tokens=self.num_cached_tokens,
-    metrics=self.stats,
+    num_cached_tokens=num_cached_tokens,
+    num_cache_creation_tokens=num_cache_creation_tokens,
+    metrics=copy.copy(self.stats),
 )
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:369` 到 `vllm/vllm/v1/engine/output_processor.py:380`
+位置：`vllm/v1/engine/output_processor.py` 中的 `RequestState._new_request_output`
 
 这里特别重要：
 
@@ -1318,8 +1416,6 @@ if prompt_token_ids is None and self.prompt_embeds is not None:
 assert prompt_token_ids is not None
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:346` 到 `vllm/vllm/v1/engine/output_processor.py:350`
-
 所以用户输出中的 `prompt_token_ids` 在 prompt embeds 场景下可能是占位 0 列表。
 
 ---
@@ -1336,9 +1432,12 @@ else:
     if not outputs:
         return None
     external_req_id = self.parent_req.external_req_id
+    if self.parent_req.num_cached_tokens is not None:
+        num_cached_tokens = self.parent_req.num_cached_tokens
+        num_cache_creation_tokens = self.parent_req.num_cache_creation_tokens
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:322` 到 `vllm/vllm/v1/engine/output_processor.py:328`
+位置：`vllm/v1/engine/output_processor.py` 中的 `RequestState.make_request_output`
 
 含义是：
 
@@ -1356,7 +1455,7 @@ OutputProcessor / ParentRequest 负责把多个 child 的 CompletionOutput 合�
 `process_outputs()` 得到 `request_output` 后：
 
 ```python
-if req_state.streaming_input:
+if streaming_chunk_boundary:
     request_output.finished = False
 
 if req_state.queue is not None:
@@ -1367,7 +1466,9 @@ else:
     request_outputs.append(request_output)
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:668` 到 `vllm/vllm/v1/engine/output_processor.py:676`
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.process_outputs`
+
+其中 `streaming_chunk_boundary` 表示这是 streaming input 的一个 chunk 结束，但整个 session 还没结束。
 
 所以分发规则是：
 
@@ -1392,8 +1493,12 @@ streaming input 场景下，即使当前 chunk 结束，也会把 `request_outpu
 `process_outputs()` 在每个输出处理完后检查：
 
 ```python
+streaming_chunk_boundary = req_state.streaming_input and (
+    finish_reason not in (FinishReason.ABORT, FinishReason.ERROR)
+)
+
 if finish_reason is not None:
-    if req_state.streaming_input:
+    if streaming_chunk_boundary:
         if req_state.input_chunk_queue:
             update = req_state.input_chunk_queue.popleft()
             req_state.apply_streaming_update(update)
@@ -1401,14 +1506,20 @@ if finish_reason is not None:
             req_state.input_chunk_queue = None
     else:
         self._finish_request(req_state)
-        if not engine_core_output.finished:
-            # If req not finished in EngineCore, but Detokenizer
-            # detected stop string, abort needed in EngineCore.
+        if req_state.streaming_input or not engine_core_output.finished:
+            # EngineCore may still have the request: a stop string
+            # was detected here, or an in-flight streaming-input
+            # chunk may re-create the session.
             reqs_to_abort.append(req_id)
-        ... stats / tracing ...
+
+        self._update_stats_from_finished(
+            req_state, finish_reason, iteration_stats
+        )
+        if self.tracing_enabled:
+            self.do_tracing(engine_core_output, req_state, iteration_stats)
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:678` 到 `vllm/vllm/v1/engine/output_processor.py:698`
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.process_outputs`
 
 这说明 finish 后有两条路径：
 
@@ -1439,11 +1550,13 @@ def _finish_request(self, req_state: RequestState) -> None:
 
     # Remove parent request if applicable.
     parent_req = req_state.parent_req
-    if parent_req and not parent_req.child_requests:
-        self.parent_requests.pop(parent_req.request_id, None)
+    if parent_req:
+        parent_req.child_requests.discard(req_id)
+        if not parent_req.child_requests:
+            self.parent_requests.pop(parent_req.request_id, None)
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:705` 到 `vllm/vllm/v1/engine/output_processor.py:717`
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor._finish_request`
 
 它清理三类外层状态：
 
@@ -1472,13 +1585,12 @@ Scheduler 内部 Request / KV blocks 的释放由 Scheduler.update_from_output()
 一个容易混淆的路径是：
 
 ```python
-if not engine_core_output.finished:
-    # If req not finished in EngineCore, but Detokenizer
-    # detected stop string, abort needed in EngineCore.
+if req_state.streaming_input or not engine_core_output.finished:
+    # EngineCore may still have the request: a stop string
+    # was detected here, or an in-flight streaming-input
+    # chunk may re-create the session.
     reqs_to_abort.append(req_id)
 ```
-
-位置：`vllm/vllm/v1/engine/output_processor.py:688` 到 `vllm/vllm/v1/engine/output_processor.py:691`
 
 原因是：
 
@@ -1496,7 +1608,7 @@ Scheduler / EngineCore 可能只知道 token 级 stop 条件；
 self.engine_core.abort_requests(processed_outputs.reqs_to_abort)
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:316` 到 `vllm/vllm/v1/engine/llm_engine.py:318`
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.step`
 
 异步路径：
 
@@ -1507,7 +1619,7 @@ if processed_outputs.reqs_to_abort:
     )
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:685` 到 `vllm/vllm/v1/engine/async_llm.py:689`
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM._run_output_handler`
 
 所以 stop string 的输出生命周期有一个反向控制流：
 
@@ -1535,7 +1647,23 @@ if req_state is not None:
     return
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:528` 到 `vllm/vllm/v1/engine/output_processor.py:532`
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.add_request`
+
+如果 request 不是 resumable，说明这是结束信号：
+
+```python
+if not request.resumable:
+    if req_state.input_chunk_queue is None:
+        # Engine already finished - emit final output and clean up.
+        self._finish_request(req_state)
+        if req_state.queue is not None:
+            req_state.queue.put(STREAM_FINISHED)
+    elif req_state.input_chunk_queue:
+        req_state.input_chunk_queue[-1].final = True
+    else:
+        req_state.streaming_input = False
+    return
+```
 
 如果是 resumable chunk，会构造 `StreamingUpdate`：
 
@@ -1547,8 +1675,6 @@ update = StreamingUpdate(
 )
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:570` 到 `vllm/vllm/v1/engine/output_processor.py:574`
-
 如果上一段已经结束，会立即 apply：
 
 ```python
@@ -1559,7 +1685,7 @@ else:
     req_state.input_chunk_queue.append(update)
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:576` 到 `vllm/vllm/v1/engine/output_processor.py:582`
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor._update_streaming_request_state`
 
 当某个 chunk 的 output finish 后：
 
@@ -1571,10 +1697,9 @@ else:
   input_chunk_queue = None，等待后续输入。
 
 如果 final request 到达且 engine 已结束：
-  _finish_request() 并向 queue put STREAM_FINISHED sentinel，用来解除 generation generate loop；AsyncLLM.generate() 会过滤它，它不是普通用户输出。
+  _finish_request() 并向 queue put STREAM_FINISHED sentinel，用来解除 generate loop；
+  AsyncLLM.generate() 会过滤它，它不是普通用户输出。
 ```
-
-相关位置：`vllm/vllm/v1/engine/output_processor.py:551` 到 `vllm/vllm/v1/engine/output_processor.py:568`，`vllm/vllm/v1/engine/output_processor.py:678` 到 `vllm/vllm/v1/engine/output_processor.py:685`
 
 ---
 
@@ -1586,7 +1711,7 @@ else:
 def abort_requests(self, request_ids: Iterable[str], internal: bool) -> list[str]:
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:457`
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.abort_requests`
 
 它支持 external id 和 internal id：
 
@@ -1617,7 +1742,7 @@ if req_state.queue is not None and (
     req_state.queue.put(request_output)
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:496` 到 `vllm/vllm/v1/engine/output_processor.py:510`
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.abort_requests`
 
 这说明：
 
@@ -1643,7 +1768,7 @@ if self.tracing_enabled:
     self.do_tracing(engine_core_output, req_state, iteration_stats)
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:693` 到 `vllm/vllm/v1/engine/output_processor.py:698`
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.process_outputs`
 
 `_update_stats_from_finished()` 会记录：
 
@@ -1657,9 +1782,11 @@ iteration_stats.update_from_finished_request(
     num_cached_tokens=req_state.num_cached_tokens,
 )
 self.lora_states.request_finished(req_state.request_id, req_state.lora_name)
-```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:805` 到 `vllm/vllm/v1/engine/output_processor.py:824`
+ParentRequest.observe_finished_request(
+    req_state.parent_req, iteration_stats, req_state.stats.num_generation_tokens
+)
+```
 
 tracing 会使用 `trace_headers` 和请求 stats 构造 span：
 
@@ -1675,7 +1802,7 @@ instrument_manual(
 )
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:722` 到 `vllm/vllm/v1/engine/output_processor.py:782`
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.do_tracing`
 
 ---
 
@@ -1702,6 +1829,7 @@ LLMEngine.step()
   │    │    └─ finish ? cleanup RequestState
   │    └─ return OutputProcessorOutput
   │
+  ├─ mm_processor_cache.invalidate(mm_cache_miss_hashes)
   ├─ OutputProcessor.update_scheduler_stats()
   ├─ EngineCoreClient.abort_requests(reqs_to_abort)
   ├─ logger_manager.record()
@@ -1749,13 +1877,14 @@ Async generator
 EngineCoreOutput
   ├─ request_id
   ├─ new_token_ids
-  ├─ new_logprobs
+  ├─ new_prompt_logprobs_tensors / prompt_token_id_logprobs
   ├─ pooling_output
   ├─ finish_reason
   ├─ stop_reason
   ├─ prefill_stats
   ├─ kv_transfer_params / ec_transfer_params
-  └─ routed_experts
+  ├─ routed_experts / aux_objects
+  └─ new_sampling_mask / spec_decode_metrics
 
 OutputProcessor.process_outputs()
   ├─ request_id → RequestState
@@ -1777,11 +1906,11 @@ OutputProcessor.process_outputs()
        └─ _new_request_output()
             ├─ external request_id
             ├─ prompt / prompt_token_ids
-            ├─ prompt_logprobs
+            ├─ prompt_logprobs / prompt_token_id_logprobs
             ├─ outputs: list[CompletionOutput]
             ├─ finished
             ├─ kv_transfer_params / ec_transfer_params
-            ├─ num_cached_tokens
+            ├─ num_cached_tokens / num_cache_creation_tokens
             └─ metrics
 ```
 
@@ -1944,8 +2073,6 @@ OutputProcessor 通过 `RequestState.external_req_id` 把它转换回用户 id�
 request_id=external_req_id
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:369` 到 `vllm/vllm/v1/engine/output_processor.py:370`
-
 ### 46.3 为什么 OutputProcessor 要在请求进入 EngineCore 前 add_request？
 
 因为它需要提前保存：
@@ -1971,8 +2098,6 @@ if req_state is None:
     # Ignore output for already-aborted request.
     continue
 ```
-
-位置：`vllm/vllm/v1/engine/output_processor.py:617` 到 `vllm/vllm/v1/engine/output_processor.py:619`
 
 说明外层已经 abort / 清理该请求，因此不再向用户返回输出。
 
@@ -2093,7 +2218,7 @@ Worker / ModelRunner
   → ModelRunnerOutput
   → Scheduler.update_from_output()
   → EngineCoreOutput(request_id=internal_id, new_token_ids, finish_reason, ...)
-  → EngineCoreOutputs(outputs=[...], scheduler_stats, timestamp)
+  → EngineCoreOutputs(outputs=[...], scheduler_stats, timestamp, packed_logprobs)
 ```
 
 ```text

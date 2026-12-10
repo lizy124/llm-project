@@ -2,18 +2,22 @@
 
 源码位置：
 
-- `code/vllm/vllm/engine/arg_utils.py`
-- `code/vllm/vllm/config/vllm.py`
-- `code/vllm/vllm/config/model.py`
-- `code/vllm/vllm/v1/engine/llm_engine.py`
-- `code/vllm/vllm/v1/engine/core_client.py`
-- `code/vllm/vllm/v1/engine/core.py`
-- `code/vllm/vllm/v1/executor/abstract.py`
-- `code/vllm/vllm/v1/executor/uniproc_executor.py`
-- `code/vllm/vllm/v1/worker/worker_base.py`
-- `code/vllm/vllm/v1/worker/gpu_worker.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/model_executor/model_loader/`
+- `vllm/engine/arg_utils.py`
+- `vllm/engine/protocol.py`
+- `vllm/config/vllm.py`
+- `vllm/config/model.py`
+- `vllm/config/compilation.py`
+- `vllm/platforms/interface.py`
+- `vllm/v1/engine/llm_engine.py`
+- `vllm/v1/engine/async_llm.py`
+- `vllm/v1/engine/core_client.py`
+- `vllm/v1/engine/core.py`
+- `vllm/v1/executor/abstract.py`
+- `vllm/v1/executor/uniproc_executor.py`
+- `vllm/v1/worker/worker_base.py`
+- `vllm/v1/worker/gpu_worker.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/model_executor/model_loader/`
 
 本问题关注：把配置和模型加载专题串成一条完整生命周期链，说明 vLLM V1 从用户参数到可执行模型，中间对象按什么顺序创建、校验、加载、profile、分配 KV cache、warmup / compile / CUDA graph capture，最后进入 `EngineCore.step()` 的运行时闭环。
 
@@ -39,19 +43,20 @@ vLLM V1 的启动顺序可以概括为：
   → EngineArgs
   → EngineArgs.create_engine_config()
   → VllmConfig
-  → LLMEngine / EngineCoreClient
-  → EngineCore
+  → LLMEngine / AsyncLLM
+  → EngineCoreClient
+  → EngineCore（executor_class 由调用方传入）
   → Executor
-  → WorkerWrapper / GPUWorker
+  → WorkerWrapperBase / Worker
   → GPUModelRunner
   → load_model()
-  → get_kv_cache_spec()
+  → get_kv_cache_layer_configs()
   → determine_available_memory() / profile_run()
   → get_kv_cache_configs()
-  → initialize_kv_cache()
+  → initialize_from_config() / initialize_kv_cache()
   → compile_or_warm_up_model()
   → capture_model()
-  → EngineCore.step()
+  → EngineCore.step() / step_with_batch_queue()
 ```
 
 一句话压缩：
@@ -69,11 +74,11 @@ vLLM V1 的启动顺序可以概括为：
 ```text
 1. 参数阶段：用户参数 → EngineArgs；
 2. 配置阶段：EngineArgs → VllmConfig 和各子配置；
-3. Engine 阶段：LLMEngine / EngineCoreClient / EngineCore 创建；
+3. Engine 阶段：LLMEngine / AsyncLLM / EngineCoreClient / EngineCore 创建；
 4. 执行层阶段：Executor 创建 Worker；
 5. 设备阶段：Worker 初始化 device / distributed / ModelRunner；
 6. 模型阶段：ModelRunner 加载模型类和权重；
-7. KV cache 阶段：查询 spec、profile 显存、生成 KVCacheConfig、分配物理 KV cache；
+7. KV cache 阶段：查询 layer config、profile 显存、生成 KVCacheConfig、分配物理 KV cache；
 8. 预热阶段：compile / warmup / CUDA graph capture，之后进入 step。
 ```
 
@@ -83,25 +88,25 @@ vLLM V1 的启动顺序可以概括为：
 EngineArgs
   → create_engine_config()
   → VllmConfig.__post_init__()
-  → LLMEngine.from_engine_args()
+  → LLMEngine.from_engine_args() 或 AsyncLLM.from_engine_args()
   → EngineCoreClient.make_client()
   → EngineCore.__init__()
   → Executor.__init__() / _init_executor()
   → WorkerWrapperBase.init_worker()
-  → GPUWorker.init_device()
+  → Worker.init_device()
   → GPUModelRunner.__init__()
-  → GPUWorker.load_model()
+  → Worker.load_model()
   → GPUModelRunner.load_model()
   → BaseModelLoader.load_model()
-  → initialize_model() + load_weights()
+  → initialize_model() + load_weights() + process_weights_after_loading()
   → EngineCore._initialize_kv_caches()
-  → get_kv_cache_spec()
+  → get_kv_cache_layer_configs()
   → determine_available_memory() / profile_run()
   → get_kv_cache_configs()
   → initialize_from_config() / initialize_kv_cache()
   → compile_or_warm_up_model()
   → capture_model()
-  → LLMEngine.step()
+  → LLMEngine.step() / EngineCore.step()
 ```
 
 ---
@@ -117,7 +122,7 @@ ModelConfig 必须先于模型类解析；
 ParallelConfig 必须先于 Executor / Worker 拓扑；
 LoadConfig 必须先于 model loader 选择；
 模型必须先加载，才能知道真实权重占用和 attention layers；
-KV cache spec 必须来自真实模型结构；
+KV cache layer config 必须来自真实模型结构；
 显存 profile 必须在模型加载后进行；
 KV cache block 数必须在 profile 后才能确定；
 物理 KV cache 必须在真实 forward 前初始化；
@@ -129,7 +134,7 @@ Scheduler 必须拿到 KV cache config 后才能调度逻辑 blocks。
 
 ```text
 - 还没加载模型就 profile 显存：不知道模型权重实际占用；
-- 还没拿 KV cache spec 就分配 cache：不知道每层需要什么 cache；
+- 还没拿 KV cache layer config 就分配 cache：不知道每层需要什么 cache；
 - 还没初始化 distributed 就构造模型：TP / PP rank 信息不完整；
 - 还没分配 KV cache 就 capture：capture 的 forward 缺少真实 cache 张量；
 - 还没确定 runner / convert 就解析模型类：可能拿错 generation / pooling class。
@@ -139,23 +144,16 @@ Scheduler 必须拿到 KV cache config 后才能调度逻辑 blocks。
 
 ## 4. 第一阶段：用户参数进入 EngineArgs
 
-`EngineArgs` 是用户参数进入 vLLM 配置系统的入口。
+`EngineArgs` 是用户参数进入 vLLM 配置系统的入口，定义在 `vllm/engine/arg_utils.py`。
 
-位置：`code/vllm/vllm/engine/arg_utils.py:417`
-
-```python
-class EngineArgs:
-```
-
-`EngineArgs.__post_init__()` 在：`code/vllm/vllm/engine/arg_utils.py:737`
-
-它负责对用户输入做第一层整理，例如：
+它的 `__post_init__()` 负责对用户输入做第一层整理，例如：
 
 ```text
 - 处理 model / tokenizer / revision；
 - 处理 quantization 相关参数；
 - 加载插件；
 - 规范化部分参数默认值；
+- 把 dict 形式的子配置（例如 watchdog_config）转成对应 Config 对象；
 - 为后续 create_engine_config() 准备字段。
 ```
 
@@ -171,40 +169,42 @@ EngineArgs = 用户参数的结构化容器。
 
 ## 5. 第二阶段：EngineArgs 创建 VllmConfig
 
-核心入口是：`code/vllm/vllm/engine/arg_utils.py:1833`
+核心入口是 `EngineArgs.create_engine_config(self, usage_context=None, headless=False)`。
 
-```python
-def create_engine_config(self, usage_context: UsageContext | None = None) -> VllmConfig:
-```
-
-它会创建一系列子配置。
-
-典型顺序：
+它按固定顺序准备配置，关键步骤是：
 
 ```text
-ModelConfig
-CacheConfig
-TokenizerPoolConfig
-LoadConfig
-ParallelConfig
-SchedulerConfig
-DeviceConfig
-SpeculativeConfig
-ObservabilityConfig
-CompilationConfig
-StructuredOutputsConfig
-KVTransferConfig
+1. create_logging_config() → configure_logging_if_needed()
+2. current_platform.pre_register_and_update()
+3. DeviceConfig(device=current_platform.device_type)
+4. current_platform.validate_environ(...)
+5. maybe_override_with_speculators(...)（判断模型本身是否是 speculator）
+6. create_model_config() → ModelConfig
+7. _check_feature_supported()
+8. _set_default_chunked_prefill_and_prefix_caching_args(model_config)
+   _set_default_reasoning_config_args()
+9. CacheConfig(...)
+10. ParallelConfig(...)
+11. create_speculative_config()
+12. SchedulerConfig(...)
+13. lora_config
+14. attention_config / mamba_config / kernel_config（deepcopy）
+15. create_load_config()
+16. create_observability_config()
+17. compilation_config = copy.deepcopy(self.compilation_config)
+18. OffloadConfig(...)
+19. VllmConfig(...)
 ```
 
-几个关键位置：
+`VllmConfig(...)` 的构造参数覆盖了完整配置面：
 
 ```text
-ModelConfig      code/vllm/vllm/engine/arg_utils.py:1629
-CacheConfig      code/vllm/vllm/engine/arg_utils.py:1890
-ParallelConfig   code/vllm/vllm/engine/arg_utils.py:2094
-SchedulerConfig  code/vllm/vllm/engine/arg_utils.py:2167
-LoadConfig       code/vllm/vllm/engine/arg_utils.py:1719 / 2306
-VllmConfig       code/vllm/vllm/engine/arg_utils.py:2355
+model / cache / parallel / scheduler / device / load / offload / attention
+aux_output / engram / mamba / kernel / lora / speculative / watermark / diffusion
+structured_outputs / observability / logging / compilation
+kv_transfer / kv_events / ec_events / ec_transfer / ec_manager
+reasoning / profiler / additional_config
+optimization_level / performance_mode / weight_transfer / watchdog / shutdown_timeout
 ```
 
 这一阶段最重要的是：
@@ -218,32 +218,40 @@ VllmConfig       code/vllm/vllm/engine/arg_utils.py:2355
 
 ## 6. VllmConfig 是什么
 
-`VllmConfig` 定义在：`code/vllm/vllm/config/vllm.py:288`
+`VllmConfig` 定义在 `vllm/config/vllm.py`，是一个带 `config(...)` 装饰的 dataclass，聚合了启动和运行时需要的大部分子配置。
 
-它是 vLLM 的总配置对象，聚合了启动和运行时需要的大部分子配置。
-
-初始化后会进入：`code/vllm/vllm/config/vllm.py:917`
-
-```python
-def __post_init__(self):
-```
-
-然后调用：`code/vllm/vllm/config/vllm.py:926`
-
-```python
-self.try_verify_and_update_config()
-```
-
-这一步会做跨配置校验和更新。
-
-它检查的不是单个 config 内部字段，而是多配置之间的兼容性，例如：
+`VllmConfig.__post_init__()` 负责“配置账本”的收尾工作，主要动作包括：
 
 ```text
-- model / scheduler / cache 的约束是否一致；
-- executor capability 是否支持当前设置；
-- async scheduling 是否可用；
-- 并行配置、设备配置、编译配置是否能同时成立；
-- V1 / V0 或 backend 相关兼容性。
+1. 生成 instance_id（时间戳）；
+2. 若 model_config.is_submodel_config，只解析少量派生值后提前返回；
+3. _resolve_specialized_decode_switch()、_resolve_mm_encoder_only()；
+4. mm_encoder_only 时关闭 prefix caching；
+5. _limit_max_model_len_to_draft()（draft 的 max_model_len 先生效）；
+6. try_verify_and_update_config()：调用按 architecture 注册的模型配置钩子；
+7. _reject_mismatched_float_kv_cache()、_resolve_and_verify_engram_config()；
+8. _check_supports_watermarking()、parallel_config.set_dcp_defaults()；
+9. EPLB 冗余专家归一化、model_config.verify_with_parallel_config()；
+10. LoRA 侧 verify_with_parallel_config / kernel / compilation / model / speculative；
+11. quant_config 解析（_get_quantization_config）、_verify_direct_reload_compat()；
+12. current_platform.apply_config_platform_defaults()；
+13. cudagraph mode 归一化与 _set_cudagraph_sizes()；
+14. current_platform.check_and_update_config()；
+15. _post_init_kv_transfer_config()（按 cache offloading 派生 connector）；
+16. _verify_aux_output_compatibility()、_maybe_disable_dynamic_sd_for_data_parallel() 等。
+```
+
+其中 `try_verify_and_update_config()` 的职责很具体：按 `MODELS_CONFIG_MAP` 找到 architecture 对应的配置类并调用 `verify_and_update_config(self)`，另外还会处理 hybrid attention/mamba（`HybridAttentionMambaModelConfig`）、`convert_type == "classify"`（`SequenceClassificationConfig`）以及 Run:ai 对象存储的 `load_format` 覆盖。
+
+平台钩子在 `vllm/platforms/interface.py` 的 `Platform` 上：
+
+```text
+pre_register_and_update()          配置创建前的注册 / 更新
+apply_config_platform_defaults()   平台默认值
+check_and_update_config()          平台兼容性检查与最终改写
+validate_environ()                 环境变量校验
+get_compile_backend()              torch.compile backend
+support_static_graph_mode()        是否支持静态图 / cudagraph
 ```
 
 因此：
@@ -263,29 +271,28 @@ VllmConfig = 启动前最终配置账本。
 `ModelConfig.__post_init__()` 会：
 
 ```text
-1. 读取 HF config；
-2. 提取 hf_text_config；
-3. 生成 ModelArchitectureConfig；
-4. 读取 architectures；
-5. 通过 ModelRegistry inspect 模型能力；
-6. 决定 runner_type / convert_type；
-7. 初始化 pooling / multimodal 相关配置；
-8. 推导 dtype / max_model_len / attention 类型等。
+1. 规范化 served_model_name / tokenizer / revision；
+2. 拆分 dict 形式与 flat 形式的 hf_overrides；
+3. 读取 HF config（get_config）；
+4. 提取 hf_text_config（get_hf_text_config）；
+5. 生成 ModelArchitectureConfig（get_model_arch_config）；
+6. 读取 architectures；
+7. 决定 runner_type / convert_type；
+8. 通过 ModelRegistry.inspect_model_cls() 得到 _ModelInfo，并保存 _model_info / arch；
+9. 初始化 pooling / multimodal 相关配置；
+10. 推导 dtype / max_model_len / attention 类型等。
 ```
 
-关键位置：
+关键符号：
 
 ```text
-读取 HF config              code/vllm/vllm/config/model.py:555
-保存 hf_config              code/vllm/vllm/config/model.py:565
-保存 hf_text_config         code/vllm/vllm/config/model.py:568
-生成 model_arch_config      code/vllm/vllm/config/model.py:569
-读取 architectures          code/vllm/vllm/config/model.py:578
-判断 generation / pooling   code/vllm/vllm/config/model.py:580
-决定 runner_type            code/vllm/vllm/config/model.py:583
-决定 convert_type           code/vllm/vllm/config/model.py:586
-inspect model class         code/vllm/vllm/config/model.py:616
-保存 _model_info/_architecture code/vllm/vllm/config/model.py:617
+get_config()                  vllm/transformers_utils/config.py
+get_hf_text_config()          vllm/config/model.py
+get_model_arch_config()       vllm/config/model.py
+ModelRegistry.inspect_model_cls()  vllm/model_executor/models/registry.py
+supports_multimodal_inputs    vllm/config/model.py
+is_lora_supported             vllm/config/model.py
+verify_with_parallel_config   vllm/config/model.py
 ```
 
 这说明：
@@ -306,40 +313,32 @@ prefix caching / chunked prefill 是否支持。
 
 ---
 
-## 8. 第三阶段：LLMEngine 创建 EngineCoreClient
+## 8. 第三阶段：LLMEngine / AsyncLLM 创建 EngineCoreClient
 
-V1 的外层 Engine 入口是：`code/vllm/vllm/v1/engine/llm_engine.py:161`
+V1 有两类前端入口：
 
-```python
-@classmethod
-def from_engine_args(cls, engine_args: EngineArgs, ...):
+```text
+LLMEngine：vllm/v1/engine/llm_engine.py，类注释写明是
+           “Legacy LLMEngine for backwards compatibility”，
+           面向 add_request() / step() 同步用法；
+AsyncLLM：vllm/v1/engine/async_llm.py，实现 EngineClient 协议
+          （vllm/engine/protocol.py），面向异步 generate() / encode()。
 ```
 
-它会先创建配置：
+两者的 `from_engine_args()` 都先创建配置：
 
 ```python
 vllm_config = engine_args.create_engine_config(usage_context)
-```
-
-位置：`code/vllm/vllm/v1/engine/llm_engine.py:171`
-
-然后选择 executor 类：
-
-```python
 executor_class = Executor.get_class(vllm_config)
 ```
 
-位置：`code/vllm/vllm/v1/engine/llm_engine.py:172`
-
-再创建 `EngineCoreClient`：
+然后创建 `EngineCoreClient`：
 
 ```python
 self.engine_core = EngineCoreClient.make_client(...)
 ```
 
-位置：`code/vllm/vllm/v1/engine/llm_engine.py:104`
-
-这说明外层 `LLMEngine` 本身不是直接加载模型的地方。
+这说明外层 Engine 本身不是直接加载模型的地方。
 
 它的职责更像：
 
@@ -354,9 +353,16 @@ self.engine_core = EngineCoreClient.make_client(...)
 
 ## 9. EngineCoreClient 到 EngineCore
 
-`EngineCoreClient.make_client()` 在：`code/vllm/vllm/v1/engine/core_client.py:83`
+`EngineCoreClient.make_client()` 在 `vllm/v1/engine/core_client.py`，不同运行模式创建不同 client：
 
-不同运行模式可能创建不同 client。
+```text
+InprocClient      同进程直接持有 EngineCore，供 LLMEngine 的 add_request / step 使用
+MPClient          多进程 client 基类
+SyncMPClient      同步多进程 client
+AsyncMPClient     异步多进程 client
+DPAsyncMPClient   DP 场景的异步 client
+DPLBAsyncMPClient DP + 负载均衡（hybrid lb）场景的异步 client
+```
 
 单进程 inproc 路径里：
 
@@ -366,13 +372,7 @@ EngineCoreClient.make_client()
   → EngineCore(...)
 ```
 
-`InprocClient` 定义在：`code/vllm/vllm/v1/engine/core_client.py:276`
-
-它的初始化位置：`code/vllm/vllm/v1/engine/core_client.py:287`
-
-```python
-self.engine_core = EngineCore(...)
-```
+`InprocClient.__init__()` 直接构造 `EngineCore(vllm_config, executor_class, collect_stats, ...)`，并用 `weakref.finalize` 在回收时关闭 engine core。
 
 这一步开始进入真正的核心运行时对象创建。
 
@@ -380,38 +380,35 @@ self.engine_core = EngineCore(...)
 
 ## 10. 第四阶段：EngineCore 初始化
 
-`EngineCore` 定义在：`code/vllm/vllm/v1/engine/core.py:96`
-
-初始化入口：`code/vllm/vllm/v1/engine/core.py:99`
+`EngineCore` 定义在 `vllm/v1/engine/core.py`，构造签名是：
 
 ```python
-class EngineCore:
-    def __init__(...):
+def __init__(
+    self,
+    vllm_config: VllmConfig,
+    executor_class: type[Executor],
+    collect_stats: bool,
+    executor_fail_callback: Callable | None = None,
+    include_finished_set: bool = False,
+):
 ```
 
-关键动作：
+注意：`executor_class` 是由调用方（前端或 client）选好后传进来的，`EngineCore` 自己不再选择 executor 类型。
 
-```python
-self.model_executor = executor_class(vllm_config)
+关键动作顺序：
+
+```text
+1. 记录 checkpoint 状态、加载插件（load_general_plugins）；
+2. self.model_executor = executor_class(vllm_config)；
+3. measure_encoder_output_widths(...)；
+4. kv_cache_config = self._initialize_kv_caches(vllm_config)；
+5. StructuredOutputManager(vllm_config)；
+6. Scheduler = vllm_config.scheduler_config.get_scheduler_cls()；
+7. 用 resolve_kv_cache_block_sizes() 得到 scheduler/hash block size；
+8. 构造 Scheduler(vllm_config=..., kv_cache_config=..., ...)；
+9. batch_queue_size = vllm_config.max_concurrent_batches；
+10. self.step_fn = self.step 或 self.step_with_batch_queue。
 ```
-
-位置：`code/vllm/vllm/v1/engine/core.py:123`
-
-然后初始化 KV caches：
-
-```python
-self._initialize_kv_caches(vllm_config)
-```
-
-位置：`code/vllm/vllm/v1/engine/core.py:133`
-
-然后创建 scheduler：
-
-```python
-self.scheduler = Scheduler(...)
-```
-
-位置：`code/vllm/vllm/v1/engine/core.py:150`
 
 这个顺序很关键：
 
@@ -431,30 +428,20 @@ KV cache blocks 有多少、每组 cache 怎么组织、能调度多少请求/to
 
 ## 11. 第五阶段：Executor 选择和初始化
 
-Executor 类选择入口：`code/vllm/vllm/v1/executor/abstract.py:48`
-
-```python
-Executor.get_class(vllm_config)
-```
+Executor 类选择入口：`Executor.get_class(vllm_config)`（`vllm/v1/executor/abstract.py`）。
 
 它根据 `parallel_config.distributed_executor_backend` 选择：
 
 ```text
-uni
-mp
-ray
-ray_v2
-external_launcher
-自定义 executor class
+ray               → RayExecutorV2
+mp                → MultiprocExecutor
+uni               → UniProcExecutor
+external_launcher → ExecutorWithExternalLauncher
+Executor 子类      → 直接使用该类
+其他字符串         → resolve_obj_by_qualname，并要求是 Executor 子类
 ```
 
-Executor 初始化入口：`code/vllm/vllm/v1/executor/abstract.py:95`
-
-```python
-def __init__(self, vllm_config: VllmConfig) -> None:
-```
-
-它会保存关键配置：
+`Executor.__init__(vllm_config)` 会保存关键配置：
 
 ```text
 model_config
@@ -468,18 +455,25 @@ speculative_config
 observability_config
 ```
 
-然后调用具体后端的：
-
-```python
-self._init_executor()
-```
-
-位置：`code/vllm/vllm/v1/executor/abstract.py:109`
+然后调用具体后端的 `self._init_executor()`。
 
 也就是说：
 
 ```text
 Executor 抽象层保存配置，具体子类负责创建 Worker 和通信后端。
+```
+
+抽象层同时提供跨 Worker 的 RPC 入口，例如：
+
+```text
+initialize_from_config(kv_cache_configs)
+compile_or_warm_up_model()
+determine_available_memory()
+get_kv_cache_layer_configs()
+get_supported_kv_cache_layouts()
+set_kv_cache_layout(...)
+extend_kv_cache(num_blocks)
+execute_model(...) / sample_tokens(...)
 ```
 
 ---
@@ -488,27 +482,14 @@ Executor 抽象层保存配置，具体子类负责创建 Worker 和通信后端
 
 以单进程路径为例。
 
-入口：`code/vllm/vllm/v1/executor/uniproc_executor.py:46`
-
-```python
-def _init_executor(self) -> None:
-```
-
-关键步骤：
+`UniProcExecutor._init_executor()` 的关键步骤：
 
 ```text
-1. 创建 driver_worker；
-2. init_worker；
-3. init_device；
-4. load_model。
-```
-
-对应位置：
-
-```text
-init_worker   code/vllm/vllm/v1/executor/uniproc_executor.py:62
-init_device   code/vllm/vllm/v1/executor/uniproc_executor.py:63
-load_model    code/vllm/vllm/v1/executor/uniproc_executor.py:68
+1. self.driver_worker = WorkerWrapperBase(rpc_rank=0)
+2. init_worker(all_kwargs=[kwargs])
+3. init_device()
+4. load_model()（弹性 EP 扩缩时改为 elastic_ep_execute("load_model")）
+5. current_platform.update_block_size_for_backend(self.vllm_config)
 ```
 
 注意这里有一个非常重要的顺序：
@@ -523,23 +504,24 @@ Worker 在 Executor 初始化期间就会 load_model。
 
 ## 13. WorkerWrapperBase 如何创建真实 Worker
 
-`WorkerWrapperBase.init_worker()` 位置：`code/vllm/vllm/v1/worker/worker_base.py:230`
-
-它会解析：
+`WorkerWrapperBase.init_worker()`（`vllm/v1/worker/worker_base.py`）会：
 
 ```text
-parallel_config.worker_cls
+1. 从 kwargs 取 vllm_config 并保存；
+2. 打开 trace function call、加载插件；
+3. current_platform.register_triton_kernel_overrides()；
+4. 解析 parallel_config.worker_cls（必须是字符串 qualname，
+   传类对象会直接报错“passing worker_cls is no longer supported”）；
+5. 若配置了 worker_extension_cls，则动态注入为基类，
+   并检查属性冲突；
+6. 处理 assigned_physical_gpu_ids 等启动参数。
 ```
-
-位置：`code/vllm/vllm/v1/worker/worker_base.py:251`
 
 然后实例化真实 worker：
 
 ```text
-GPUWorker / CPUWorker / 其它 platform worker
+Worker（vllm/v1/worker/gpu_worker.py）/ CPUWorker / 其它平台 worker
 ```
-
-实例化位置：`code/vllm/vllm/v1/worker/worker_base.py:311`
 
 所以 worker 类型不是写死在 executor 里，而是由配置和平台共同决定。
 
@@ -553,32 +535,28 @@ WorkerWrapper 根据 worker_cls 创建真实 Worker；
 
 ---
 
-## 14. 第六阶段：GPUWorker 初始化 device
+## 14. 第六阶段：Worker 初始化 device
 
-GPU worker 的 device 初始化入口：`code/vllm/vllm/v1/worker/gpu_worker.py:297`
-
-```python
-def init_device(self):
-```
+GPU worker 的 device 初始化入口是 `Worker.init_device()`（`vllm/v1/worker/gpu_worker.py`）。
 
 它做的关键事情：
 
 ```text
-1. 设置 CUDA device；
-2. 初始化 distributed environment；
-3. 设置随机种子；
-4. 清理和记录初始显存状态；
-5. 构造 GPUModelRunner。
+1. 处理 local rank / 物理 GPU 映射，设置 cuda device；
+2. current_platform.check_if_supports_dtype(...)；
+3. init_worker_distributed_environment(...)（在显存快照之前，让 NCCL buffer 计入基线）；
+4. set_random_seed(model_config.seed)；
+5. 预热 cuBLAS / cuBLASLt handle，freeze_gc_heap()；
+6. MemorySnapshot + request_memory()，记录 init_snapshot / requested_memory；
+7. _init_workspace_and_model_runner()：初始化 workspace manager，
+   并构造 self.model_runner。
 ```
 
-关键位置：
+`_make_model_runner()` 决定 runner 类型：
 
 ```text
-设置 CUDA device              code/vllm/vllm/v1/worker/gpu_worker.py:361
-初始化 distributed environment code/vllm/vllm/v1/worker/gpu_worker.py:369
-记录初始显存快照              code/vllm/vllm/v1/worker/gpu_worker.py:388
-构造 model runner             code/vllm/vllm/v1/worker/gpu_worker.py:408
-默认 GPUModelRunnerV1         code/vllm/vllm/v1/worker/gpu_worker.py:416
+vllm_config.is_mm_encoder_only → MMEncoderModelRunner
+否则                            → GPUModelRunner
 ```
 
 这个阶段还没有加载模型权重。
@@ -593,43 +571,30 @@ device ready + distributed ready + model_runner object ready
 
 ## 15. GPUModelRunner 初始化
 
-`GPUModelRunner` 定义在：`code/vllm/vllm/v1/worker/gpu_model_runner.py:445`
-
-初始化入口：`code/vllm/vllm/v1/worker/gpu_model_runner.py:448`
-
-```python
-class GPUModelRunner(...):
-    def __init__(self, vllm_config: VllmConfig, device: torch.device):
-```
+`GPUModelRunner` 定义在 `vllm/v1/worker/gpu/model_runner.py`，构造签名是 `__init__(self, vllm_config: VllmConfig, device: torch.device)`。
 
 它会保存几乎所有执行相关配置：
 
 ```text
-vllm_config
-model_config
-cache_config
-offload_config
-compilation_config
-lora_config
-load_config
-parallel_config
-scheduler_config
-speculative_config
-observability_config
+vllm_config / model_config / cache_config / compilation_config
+lora_config / load_config / parallel_config / scheduler_config
+speculative_config / observability_config
 ```
 
 同时初始化：
 
 ```text
 - max_model_len / max_num_tokens / max_num_reqs；
-- 多模态 registry 和能力标志；
-- sampler；
-- KV cache 相关空字段；
-- attention group / metadata builder 相关字段；
-- requests 状态表；
-- InputBatch；
-- persistent GPU buffers；
-- CUDA graph / compile 相关状态。
+- PP 状态（use_pp / is_first_pp_rank / is_last_pp_rank / pp_handler）；
+- DCP 状态（dcp_size / dcp_rank / cp_interleave）；
+- 多模态：supports_mm_inputs、encoder_cache（首个 PP rank）、ec_connector；
+- speculator（最后一个 PP rank，init_speculator）；
+- req_states（RequestState）与 input_buffers（InputBuffers）；
+- lora_state 与 lora_capture_cases；
+- kv_connector（默认 NO_OP_KV_CONNECTOR）；
+- eplb（EPLBController）、aux_output_connector（初始为 None）；
+- cudagraph_manager（初始为 None，capture 前创建）；
+- execute_model_state（用于 execute_model → sample_tokens 之间传状态）。
 ```
 
 但注意：
@@ -643,47 +608,35 @@ GPUModelRunner.__init__() 创建的是执行容器，
 
 ## 16. 第七阶段：Worker.load_model 加载模型
 
-GPUWorker 加载模型入口：`code/vllm/vllm/v1/worker/gpu_worker.py:424`
+`Worker.load_model()` 在内存池上下文里调用：
 
 ```python
-def load_model(self) -> None:
+self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
 ```
 
-它会调用：
+上下文包括权重内存池、`set_current_vllm_config(vllm_config)`、allocator 配置与外部权重计量。加载结束后如果配置了 `load_config.release_weight_page_cache`，还会做全局 barrier 后释放 checkpoint 页缓存。
+
+`GPUModelRunner.load_model()` 的核心逻辑：
 
 ```python
-self.model_runner.load_model()
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:431`
-
-ModelRunner 侧入口：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5231`
-
-```python
-def load_model(self, load_dummy_weights: bool = False) -> None:
-```
-
-核心逻辑：
-
-```python
-model_loader = get_model_loader(self.load_config)
-self.model = model_loader.load_model(
-    vllm_config=self.vllm_config, model_config=self.model_config
+model_loader = get_model_loader(self.vllm_config.load_config)
+self.model = model or model_loader.load_model(
+    vllm_config=self.vllm_config,
+    model_config=self.vllm_config.model_config,
 )
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5251` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:5253`
 
 之后还会处理：
 
 ```text
-- LoRA model 包装；
-- speculative drafter 加载；
-- MoE / EPLB；
-- communication buffer；
-- torch.compile；
-- CUDA graph wrapper；
+- LoRA model 包装（load_lora_model）；
+- aux hidden states 输出层（set_eagle3_aux_hidden_state_layers）；
+- speculator 加载（DraftModelSpeculator.load_model）；
+- EPLB 注册（maybe_register_model / maybe_register_speculator）；
+- model_state 构造（init_model_state）；
+- sampler / rejection_sampler / batch_sharder / pooling_runner；
 - offloader post_init；
+- stock torch.compile（compile_model_with_stock_torch）；
 - 模型内存使用统计。
 ```
 
@@ -693,59 +646,33 @@ self.model = model_loader.load_model(
 
 ## 17. model loader 内部发生什么
 
-model loader 选择入口：`code/vllm/vllm/model_executor/model_loader/__init__.py:122`
+model loader 选择入口：`vllm/model_executor/model_loader/__init__.py` 的 `get_model_loader(load_config)`（内部是 `get_model_loader_cls()` 查表后实例化）。
 
-```python
-get_model_loader(load_config)
-```
-
-基础加载流程在：`code/vllm/vllm/model_executor/model_loader/base_loader.py:43`
-
-```python
-def load_model(self, vllm_config: VllmConfig, model_config: ModelConfig) -> nn.Module:
-```
-
-典型流程：
+基础加载流程在 `vllm/model_executor/model_loader/base_loader.py` 的 `BaseModelLoader.load_model()`：
 
 ```text
-1. initialize_model() 创建空模型对象；
+1. create_model()：initialize_model() 创建模型对象；
 2. load_weights() 加载权重；
-3. process_weights_after_loading() 做量化/attention 后处理；
-4. 返回模型实例。
+3. process_weights_after_loading() 做量化 / attention 后处理；
+4. model.eval() + bind_model_loader() 并返回。
 ```
 
-关键位置：
+`create_model()` 还会调用 `log_online_quantization()` 与 `log_model_inspection()`。
 
-```text
-initialize_model code/vllm/vllm/model_executor/model_loader/base_loader.py:55
-load_weights      code/vllm/vllm/model_executor/model_loader/base_loader.py:64
-process_weights_after_loading code/vllm/vllm/model_executor/model_loader/base_loader.py:80
-```
-
-`initialize_model()` 定义在：`code/vllm/vllm/model_executor/model_loader/utils.py:42`
-
-它会先解析模型类：
+`initialize_model()` 定义在 `vllm/model_executor/model_loader/utils.py`，它会先解析模型类：
 
 ```python
 if model_class is None:
     model_class, _ = get_model_architecture(model_config)
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/utils.py:53`
-
-然后实例化：
+然后按新式接口实例化：
 
 ```python
 model = model_class(vllm_config=vllm_config, prefix=prefix)
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/utils.py:63`
-
-权重加载的默认实现入口在：`code/vllm/vllm/model_executor/model_loader/default_loader.py:415`
-
-```python
-DefaultModelLoader.load_weights
-```
+如果模型类不接受 `vllm_config` / `prefix`，会退化为老式参数猜测并给出 DeprecationWarning。
 
 这条链路把前面 registry 解析到的模型类真正变成可执行的模型实例。
 
@@ -756,61 +683,42 @@ DefaultModelLoader.load_weights
 模型加载完成后，`EngineCore.__init__()` 会调用：
 
 ```python
-self._initialize_kv_caches(vllm_config)
+kv_cache_config = self._initialize_kv_caches(vllm_config)
 ```
 
-位置：`code/vllm/vllm/v1/engine/core.py:133`
-
-方法定义：`code/vllm/vllm/v1/engine/core.py:240`
-
-```python
-def _initialize_kv_caches(self, vllm_config: VllmConfig) -> None:
-```
-
-这一步是启动过程中最关键的资源规划阶段。
-
-主流程：
+这一步是启动过程中最关键的资源规划阶段，主流程是：
 
 ```text
-1. 向 ModelRunner 查询 KV cache spec；
-2. profile 可用显存；
-3. 根据 spec 和可用显存生成 KVCacheConfig；
-4. 创建 scheduler 侧 KV cache config；
-5. 让 worker / model runner 分配物理 KV cache；
-6. warmup / compile / capture。
+1. 向 Worker 查询 KV cache layer configs；
+2. 解析 mamba block size、KV cache layout、global KV cache groups；
+3. 按需关闭 extensible KV cache；
+4. profile 可用显存；
+5. 用 layer configs + 可用显存生成 KVCacheConfig；
+6. 生成 scheduler 侧 KV cache config 并回写 cache_config.num_gpu_blocks；
+7. 让 worker / model runner 分配物理 KV cache（initialize_from_config）；
+8. 调用 compile_or_warm_up_model() 做 warmup / compile / capture；
+9. extensible KV cache 场景下再做最终容量测量与 extend_kv_cache。
 ```
 
 ---
 
-## 19. 查询 KV cache spec
+## 19. 查询 KV cache layer config
 
 EngineCore 先调用：
 
 ```python
-kv_cache_specs = self.model_executor.get_kv_cache_specs()
+layer_configs = self.model_executor.get_kv_cache_layer_configs()
 ```
 
-位置：`code/vllm/vllm/v1/engine/core.py:247`
+对应实现链路：
 
-Executor 抽象接口：`code/vllm/vllm/v1/executor/abstract.py:149`
-
-```python
-def get_kv_cache_specs(self):
+```text
+Executor.get_kv_cache_layer_configs()      vllm/v1/executor/abstract.py（collective_rpc）
+Worker.get_kv_cache_layer_configs()        vllm/v1/worker/gpu_worker.py
+GPUModelRunner.get_kv_cache_layer_configs()
 ```
 
-Worker 侧入口：`code/vllm/vllm/v1/worker/gpu_worker.py:701`
-
-```python
-def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-```
-
-ModelRunner 侧真正实现：`code/vllm/vllm/v1/worker/gpu_model_runner.py:7623`
-
-```python
-def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-```
-
-它会基于真实模型里的 attention layers 生成每层 KV cache 需求。
+返回值是每个 worker 的 `dict[str, KVCacheLayerConfig]`。它会基于真实模型里的 attention layers 生成每层 KV cache 需求。
 
 这一步必须在模型加载后发生，因为：
 
@@ -828,29 +736,13 @@ EngineCore 随后调用：
 available_gpu_memory = self.model_executor.determine_available_memory()
 ```
 
-位置：`code/vllm/vllm/v1/engine/core.py:283`
-
-Worker 侧入口：`code/vllm/vllm/v1/worker/gpu_worker.py:448`
-
-```python
-def determine_available_memory(self) -> int:
-```
-
-关键动作：
+Worker 侧实现是 `Worker.determine_available_memory()`，关键动作：
 
 ```text
-1. 清理缓存；
-2. 在 memory_profiling 上下文里跑 profile；
-3. 调用 model_runner.profile_run()；
-4. 根据峰值占用估算可用于 KV cache 的显存。
-```
-
-关键位置：
-
-```text
-memory_profiling       code/vllm/vllm/v1/worker/gpu_worker.py:484
-model_runner.profile_run code/vllm/vllm/v1/worker/gpu_worker.py:488
-GPUModelRunner.profile_run code/vllm/vllm/v1/worker/gpu_model_runner.py:6345
+1. 清理缓存并进入 memory profiling 上下文；
+2. 调用 model_runner.profile_run()；
+3. 结合 init_snapshot / requested_memory / 峰值占用，
+   估算可用于 KV cache 的显存（返回 int 字节数）。
 ```
 
 为什么要 profile？
@@ -866,26 +758,25 @@ GPUModelRunner.profile_run code/vllm/vllm/v1/worker/gpu_model_runner.py:6345
 
 ## 21. 生成 KVCacheConfig 和 scheduler cache config
 
-profile 完成后，EngineCore 会生成 KV cache 配置。
-
-关键位置：
+profile 完成后，EngineCore 会生成 KV cache 配置：
 
 ```text
-get_kv_cache_configs             code/vllm/vllm/v1/engine/core.py:294
-generate_scheduler_kv_cache_config code/vllm/vllm/v1/engine/core.py:305
+get_kv_cache_configs(vllm_config, layer_configs, available_gpu_memory, global_kv_cache_groups)
+generate_scheduler_kv_cache_config(kv_cache_configs)
+update_kv_cache_capacity(...)（非 extensible 场景）
 ```
 
 这一阶段会把：
 
 ```text
-KV cache spec
+KV cache layer config
 可用 GPU memory
 cache_config
 parallel_config
 model_config
 ```
 
-合并成最终的 KV cache 规划。
+合并成最终的 KV cache 规划，并把 `num_blocks`、`block_size` 回写到 `vllm_config.cache_config`。
 
 这里有两个层面的配置：
 
@@ -906,60 +797,26 @@ EngineCore 调用：
 self.model_executor.initialize_from_config(kv_cache_configs)
 ```
 
-位置：`code/vllm/vllm/v1/engine/core.py:321`
+Executor 抽象实现是通过 `collective_rpc` 转发到每个 Worker；Worker 侧 `initialize_from_config(kv_cache_config)` 会：
 
-Executor 抽象实现：`code/vllm/vllm/v1/executor/abstract.py:118`
-
-```python
-def initialize_from_config(self, kv_cache_configs):
+```text
+1. 把 num_gpu_blocks / kv_cache_layout / hash_block_size 等写回 cache_config；
+2. 非 extensible 场景调用 ensure_kv_transfer_initialized() 建立 KV transfer group；
+3. 调用 model_runner.initialize_kv_cache(..., extensible=...)。
 ```
 
-Worker 侧入口：`code/vllm/vllm/v1/worker/gpu_worker.py:717`
-
-```python
-def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
-```
-
-它会写回：
-
-```python
-self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:722`
-
-然后调用：
-
-```python
-self.model_runner.initialize_kv_cache(kv_cache_config)
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:732`
-
-ModelRunner 侧入口：`code/vllm/vllm/v1/worker/gpu_model_runner.py:7467`
-
-```python
-def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, ...):
-```
-
-它会：
+`GPUModelRunner.initialize_kv_cache()` 会：
 
 ```text
 1. 保存 KVCacheConfig；
-2. 初始化 attention backend；
-3. 初始化 metadata builders；
-4. 必要时重建 InputBatch；
-5. 分配 KV cache tensors；
-6. bind KV cache 到 attention layers；
-7. 注册 KV transfer 可访问的 cache。
-```
-
-物理分配相关位置：
-
-```text
-initialize_kv_cache_tensors code/vllm/vllm/v1/worker/gpu_model_runner.py:7384
-bind_kv_cache               code/vllm/vllm/v1/worker/gpu_model_runner.py:7431
-initialize_kv_cache          code/vllm/vllm/v1/worker/gpu_model_runner.py:7467
+2. extensible 场景先创建 ExtensibleKVCache（先保留地址空间，只提交 null block）；
+3. 初始化 attention backend（init_attn_backend）与 metadata builders；
+4. 构造 adaptive verification manager；
+5. 让 model_state 初始化随 KV cache layout 变化的内部结构；
+6. 分配 KV cache tensors、bind 到 attention layers；
+7. 创建 UBatchRunner（batch overlap，maybe_build_ubatch_runner）；
+8. 构造 kv_connector = get_kv_connector(...)（无 connector 时为 NO_OP_KV_CONNECTOR）；
+9. 按需初始化 aux_output_connector 并注册输出存储。
 ```
 
 这一步完成后，模型 forward 所需的 KV cache 才真正存在。
@@ -968,53 +825,27 @@ initialize_kv_cache          code/vllm/vllm/v1/worker/gpu_model_runner.py:7467
 
 ## 23. warmup / compile / CUDA graph capture
 
-`Executor.initialize_from_config()` 不只是初始化 KV cache，还会继续 warmup / compile。
-
-位置：`code/vllm/vllm/v1/executor/abstract.py:124`
-
-它会通过 RPC 调用 worker：
-
-```text
-compile_or_warm_up_model
-```
-
-Worker 入口：`code/vllm/vllm/v1/worker/gpu_worker.py:746`
+warmup 不在 `initialize_from_config()` 内部，而是由 EngineCore 在 KV cache 分配后显式调用：
 
 ```python
-def compile_or_warm_up_model(self) -> None:
+compilation_times = self.model_executor.compile_or_warm_up_model()
 ```
 
-关键动作：
+Executor 侧仍是 `collective_rpc("compile_or_warm_up_model")`，并把各 worker 的编译耗时取最大值写回 `compilation_config.compilation_time`。
+
+Worker 侧 `Worker.compile_or_warm_up_model()` 的关键动作：
 
 ```text
-1. 根据 compilation_config 选择 compile sizes；
-2. 对 compile sizes 做 dummy run；
-3. kernel warmup；
-4. capture CUDA graph；
-5. sampler / pooler dummy warmup；
-6. reset seed。
-```
-
-关键位置：
-
-```text
-_dummy_run              code/vllm/vllm/v1/worker/gpu_worker.py:775
-kernel_warmup           code/vllm/vllm/v1/worker/gpu_worker.py:780
-model_runner.capture_model code/vllm/vllm/v1/worker/gpu_worker.py:784
-sampler/pooler warmup   code/vllm/vllm/v1/worker/gpu_worker.py:865
-reset seed              code/vllm/vllm/v1/worker/gpu_worker.py:888
-```
-
-ModelRunner capture 入口：`code/vllm/vllm/v1/worker/gpu_model_runner.py:6702`
-
-```python
-def capture_model(self) -> None:
-```
-
-实际 warmup / capture：`code/vllm/vllm/v1/worker/gpu_model_runner.py:6769`
-
-```python
-_warmup_and_capture
+1. 计算需要单独 compile/warmup 的 batch size（compile_sizes 去掉 cudagraph capture sizes，
+   并补齐 compile ranges 端点）；
+2. 对每个 size 调 model_runner._dummy_run(...)；
+3. maybe_remove_all_loras()；
+4. kernel_warmup(self)；
+5. 按需 warmup_kernels() / KV cache sizing warmup（extensible 场景）；
+6. 非 enforce_eager 时 model_runner.capture_model()；
+7. 非 pooling 模型再做一次 _dummy_run，并在最后一个 PP rank 调 _dummy_sampler_run() 预热 sampler；
+8. 重置随机种子；
+9. 需要时触发 Inductor 的进程内 lazy init。
 ```
 
 这一步结束后，运行时才进入：
@@ -1033,19 +864,15 @@ sampler / pooler warmup ready。
 
 ## 24. Scheduler 为什么在 KV cache 后创建
 
-在 `EngineCore.__init__()` 中，Scheduler 创建发生在 KV cache 初始化之后。
+在 `EngineCore.__init__()` 中，Scheduler 创建发生在 `_initialize_kv_caches()` 之后。
 
-位置：`code/vllm/vllm/v1/engine/core.py:150`
-
-原因是 Scheduler 需要依赖：
+Scheduler 类来自 `vllm_config.scheduler_config.get_scheduler_cls()`，构造时直接拿到：
 
 ```text
-scheduler_config
-model_config
-cache_config
+vllm_config
 kv_cache_config
-structured output manager
-KV cache manager / block pool
+structured_output_manager
+block_size / hash_block_size
 ```
 
 更具体地说，Scheduler 要知道：
@@ -1066,44 +893,36 @@ KV cache manager / block pool
 
 ## 25. 启动完成后的第一轮 step
 
-外层 step 入口：`code/vllm/vllm/v1/engine/llm_engine.py:296`
+外层 `LLMEngine.step()` 会先取 EngineCore 输出：
 
 ```python
-def step(self) -> list[RequestOutput]:
+outputs = self.engine_core.get_output()
 ```
 
-Inproc client 会调用 EngineCore：`code/vllm/vllm/v1/engine/core_client.py:289`
-
-```text
-InprocClient.get_output
-```
-
-EngineCore 主循环入口：`code/vllm/vllm/v1/engine/core.py:488`
+`InprocClient.get_output()` 内部调用：
 
 ```python
-def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
+outputs, model_executed = self.engine_core.step_fn()
+self.engine_core.post_step(model_executed=model_executed)
 ```
 
-主流程：
+其中 `step_fn` 在 EngineCore 初始化时选定：无 batch queue 时是 `step`，有 batch queue（PP / async scheduling）时是 `step_with_batch_queue`。
+
+`EngineCore.step()` 主流程：
 
 ```python
 scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
 future = self.model_executor.execute_model(scheduler_output, non_block=True)
 grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
-model_output = future.result()
+model_output = self._wait_for_output(future)
 if model_output is None:
     model_output = self.model_executor.sample_tokens(grammar_output)
-engine_core_outputs = self.scheduler.update_from_output(...)
+engine_core_outputs = self.scheduler.update_from_output(
+    scheduler_output, model_output
+)
 ```
 
-关键位置：
-
-```text
-scheduler.schedule        code/vllm/vllm/v1/engine/core.py:499
-model_executor.execute_model code/vllm/vllm/v1/engine/core.py:500
-sample_tokens fallback    code/vllm/vllm/v1/engine/core.py:507
-scheduler.update_from_output code/vllm/vllm/v1/engine/core.py:513
-```
+`post_step()` 在异步调度关闭且本轮确实执行了模型时，还会通过 `model_executor.take_draft_token_ids()` 取回 draft token 并更新 scheduler。
 
 这时启动阶段创建的对象开始进入运行时闭环：
 
@@ -1119,55 +938,34 @@ ModelRunner 使用模型实例、InputBatch、attention backend、KV cache 执�
 
 ## 26. execute_model 运行时链路
 
-Executor 抽象入口：`code/vllm/vllm/v1/executor/abstract.py:221`
+Executor 抽象层通过 `collective_rpc("execute_model", ...)` 分发（`non_block=True` 时返回 Future）。
+
+UniProc 路径直接 `run_method(self.driver_worker, "execute_model", ...)`；`Worker.execute_model()` 再调用：
 
 ```python
-self.collective_rpc("execute_model", args=(scheduler_output,), ...)
+output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
 ```
 
-UniProc 路径：`code/vllm/vllm/v1/executor/uniproc_executor.py:108`
-
-```python
-def execute_model(...):
-```
-
-Worker 入口：`code/vllm/vllm/v1/worker/gpu_worker.py:1002`
-
-```python
-def execute_model(self, scheduler_output: SchedulerOutput, ...):
-```
-
-ModelRunner 入口：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4097`
-
-```python
-def execute_model(self, scheduler_output, intermediate_tensors=None):
-```
-
-ModelRunner 内部关键阶段：
+`GPUModelRunner.execute_model()` 内部关键阶段：
 
 ```text
-_update_states()
-_prepare_inputs()
-_get_slot_mappings()
-_build_attention_metadata()
-_preprocess()
-set_forward_context()
-_model_forward()
-compute_logits / pooling
+kv_connector.handle_preemptions(scheduler_output)
+draft_tokens_handler.begin_step()（非 dummy run）
+finish_requests / free_states / add_requests / update_requests
+encoder_cache.update_encoder_inputs()
+block_tables.apply_staged_writes()
+aux_output_connector.begin_step()
+0-token 时 kv_connector.no_forward() 直接返回
+gather_batch_req_state()
+prepare_inputs()（含 LoRA active adapter 设置）
+prepare_attn()
+kv_connector.pre_forward()
+set_forward_context(...)（或 FULL cudagraph 下 cudagraph_manager.run_fullgraph）
+model forward / run_pw_graph / ubatch_runner.run
+kv_connector.finish_forward() / post_forward()
 暂存 ExecuteModelState 并返回 None
 EngineCore 侧调用 sample_tokens(grammar_output)
 ModelRunnerOutput
-```
-
-关键位置：
-
-```text
-_prepare_inputs          code/vllm/vllm/v1/worker/gpu_model_runner.py:4181
-_build_attention_metadata code/vllm/vllm/v1/worker/gpu_model_runner.py:4308
-set_forward_context      code/vllm/vllm/v1/worker/gpu_model_runner.py:4363
-_model_forward 调用点    code/vllm/vllm/v1/worker/gpu_model_runner.py:4380
-_model_forward 定义      code/vllm/vllm/v1/worker/gpu_model_runner.py:3810
-sample_tokens            code/vllm/vllm/v1/worker/gpu_model_runner.py:4483
 ```
 
 这说明启动阶段的所有准备最终都会汇聚到 `GPUModelRunner.execute_model()`。
@@ -1193,7 +991,7 @@ sample_tokens            code/vllm/vllm/v1/worker/gpu_model_runner.py:4483
 使用阶段：
 
 ```text
-配置阶段、模型加载阶段、KV spec 阶段、运行时 forward 阶段。
+配置阶段、模型加载阶段、KV layer config 阶段、运行时 forward 阶段。
 ```
 
 ### 27.2 LoadConfig
@@ -1203,7 +1001,8 @@ sample_tokens            code/vllm/vllm/v1/worker/gpu_model_runner.py:4483
 ```text
 - 选择 model loader；
 - 权重格式；
-- download / safetensors / pt / dummy weights 等加载路径。
+- download / safetensors / pt / dummy weights 等加载路径；
+- draft 模型可用 draft_load_config 覆盖。
 ```
 
 主要使用阶段：
@@ -1223,10 +1022,11 @@ GPUModelRunner.load_model()
 ```text
 - executor backend；
 - worker_cls；
-- TP / PP / DP / DCP；
+- TP / PP / DP / DCP / PCP；
 - distributed groups；
 - 每个 rank 的模型层范围；
-- PP 是否需要 intermediate tensors。
+- PP 是否需要 intermediate tensors；
+- EPLB 冗余专家。
 ```
 
 使用阶段：
@@ -1245,14 +1045,15 @@ Executor 创建、Worker 初始化 distributed、ModelRunner 初始化、模型 
 - num_gpu_blocks；
 - prefix caching；
 - mamba cache；
-- KV cache dtype。
+- KV cache dtype / layout；
+- kv_offloading_size / kv_offloading_backend。
 ```
 
 使用阶段：
 
 ```text
 profile 前提供约束；
-profile 后写回 num_gpu_blocks；
+profile 后写回 num_gpu_blocks / block_size；
 initialize_kv_cache 分配物理 cache；
 runtime step 中由 Scheduler / ModelRunner 共同使用。
 ```
@@ -1266,7 +1067,7 @@ runtime step 中由 Scheduler / ModelRunner 共同使用。
 - max_num_seqs；
 - max_model_len 调度边界；
 - chunked prefill；
-- async scheduling；
+- async scheduling / async_scheduling_depth；
 - structured output 相关调度配合。
 ```
 
@@ -1282,7 +1083,7 @@ Scheduler 创建、ModelRunner InputBatch 大小、每轮 schedule。
 
 ```text
 - compile sizes；
-- CUDA graph capture sizes；
+- CUDA graph capture sizes / mode；
 - cudagraph dispatch；
 - torch.compile 行为；
 - warmup / capture 策略。
@@ -1291,7 +1092,23 @@ Scheduler 创建、ModelRunner InputBatch 大小、每轮 schedule。
 使用阶段：
 
 ```text
-GPUModelRunner 初始化、load_model wrapper、compile_or_warm_up_model、capture_model、runtime cudagraph replay。
+VllmConfig post_init 归一化、GPUModelRunner 初始化、load_model 接 compile、
+compile_or_warm_up_model、capture_model、runtime cudagraph replay。
+```
+
+### 27.7 其他配置
+
+```text
+AuxOutputConfig         AuxOutputWorkerConnector 的 begin_step / prepare_output / close
+WatermarkConfig         采样阶段包装 sampler
+KernelConfig            kernel 选择与 JIT warmup
+AttentionConfig         attention backend 选择
+OffloadConfig           权重 offload（get_offloader().post_init()）
+LoggingConfig           启动日志初始化
+WatchdogConfig          EngineCoreProc / MultiprocExecutor 的堆栈 dump 监控
+WeightTransferConfig    reload / 权重传输兼容性校验
+ECEventsConfig / ECTransferConfig / EncoderCacheManagerConfig
+                        encoder cache 事件、跨实例传输、自定义 manager
 ```
 
 ---
@@ -1320,12 +1137,12 @@ CompilationConfig
 ### 运行时控制对象
 
 ```text
-LLMEngine
+LLMEngine / AsyncLLM
 EngineCoreClient
 EngineCore
 Executor
 WorkerWrapper
-GPUWorker
+Worker
 ```
 
 这些对象回答：
@@ -1339,11 +1156,11 @@ GPUWorker
 ```text
 GPUModelRunner
 model instance
-InputBatch
+InputBatch / RequestState
 KV cache tensors
 attention backend
-Sampler / Pooler
-CUDA graph wrappers
+Sampler / RejectionSampler / PoolingRunner
+cudagraph manager
 ```
 
 这些对象回答：
@@ -1367,22 +1184,25 @@ CUDA graph wrappers
 ```text
 1. 用户传入 model、dtype、max_model_len、gpu_memory_utilization 等参数；
 2. EngineArgs 保存用户参数；
-3. create_engine_config() 创建 ModelConfig / CacheConfig / ParallelConfig / SchedulerConfig / LoadConfig；
+3. create_engine_config() 创建 logging / device / ModelConfig / CacheConfig /
+   ParallelConfig / SpeculativeConfig / SchedulerConfig / LoRA / attention /
+   mamba / kernel / LoadConfig / ObservabilityConfig / CompilationConfig /
+   OffloadConfig，并构造 VllmConfig；
 4. ModelConfig 读取 HF config，解析 architectures，inspect 模型能力；
-5. VllmConfig 做跨配置校验；
-6. LLMEngine.from_engine_args() 选择 Executor class；
+5. VllmConfig.__post_init__ 做跨配置校验、平台钩子、cudagraph 归一化；
+6. LLMEngine.from_engine_args() 用 Executor.get_class() 选 executor class；
 7. EngineCoreClient 创建 InprocClient；
 8. InprocClient 创建 EngineCore；
-9. EngineCore 创建 UniProcExecutor；
+9. EngineCore 构造 UniProcExecutor；
 10. UniProcExecutor 创建 WorkerWrapper；
-11. WorkerWrapper 创建 GPUWorker；
-12. GPUWorker.init_device() 设置 device / distributed，并创建 GPUModelRunner；
-13. GPUWorker.load_model() 调 GPUModelRunner.load_model()；
+11. WorkerWrapper 创建 Worker；
+12. Worker.init_device() 设置 device / distributed，并创建 GPUModelRunner；
+13. Worker.load_model() 调 GPUModelRunner.load_model()；
 14. ModelRunner 选择 model loader，initialize_model() 解析 model class 并实例化；
-15. model loader 加载权重；
-16. EngineCore._initialize_kv_caches() 查询 KV spec；
-17. Worker profile_run() 估算可用 KV cache 显存；
-18. EngineCore 生成 KVCacheConfig；
+15. model loader 加载权重并 process_weights_after_loading()；
+16. EngineCore._initialize_kv_caches() 查询 KV cache layer configs；
+17. Worker determine_available_memory() 估算可用 KV cache 显存；
+18. EngineCore 生成 KVCacheConfig 与 scheduler KV cache config；
 19. Worker / ModelRunner initialize_kv_cache() 分配物理 KV cache；
 20. Worker compile_or_warm_up_model() 做 dummy run、kernel warmup、CUDA graph capture；
 21. Scheduler 创建完成，Engine 进入 ready；
@@ -1416,7 +1236,8 @@ Executor._init_executor()
 真正实例化发生在：
 
 ```text
-initialize_model()
+BaseModelLoader.create_model()
+  → initialize_model()
 ```
 
 ### 30.3 Scheduler 是最早创建的吗？
@@ -1433,15 +1254,16 @@ initialize_model()
 
 如果不先加载模型，profile 出来的可用显存会过高，KV cache block 数会不真实。
 
-### 30.5 initialize_from_config 为什么既初始化 KV cache 又 warmup？
+### 30.5 initialize_from_config 与 warmup 是什么关系？
 
-因为 `Executor.initialize_from_config()` 的语义是：
+当前实现里两者是 EngineCore 显式串联的两步：
 
 ```text
-让 Worker 从 KVCacheConfig 进入真正可执行状态。
+model_executor.initialize_from_config(kv_cache_configs)   # 分配物理 KV cache
+model_executor.compile_or_warm_up_model()                 # 编译 / warmup / capture
 ```
 
-这不仅包括分配 cache，也包括 compile / warmup / capture。
+`initialize_from_config()` 只负责“按 KVCacheConfig 把 KV cache 装好”，不再隐式包含 warmup。
 
 ### 30.6 LoadConfig 是否影响每轮 step？
 
@@ -1475,11 +1297,11 @@ CompilationConfig
 vLLM 先用 EngineArgs 承接用户参数，再通过 create_engine_config() 构造 VllmConfig 和各子配置。
 ModelConfig 会在这个阶段读取 HF config、解析 architecture、inspect 模型能力，并决定 runner / convert / multimodal / pooling 等关键属性。
 
-随后 LLMEngine 创建 EngineCoreClient，EngineCore 创建 Executor。
+随后 LLMEngine 或 AsyncLLM 创建 EngineCoreClient，EngineCore 按调用方传入的 executor_class 创建 Executor。
 Executor 创建 Worker，Worker 初始化 device 和 distributed，再创建 GPUModelRunner 并加载模型。
-模型加载完成后，EngineCore 查询模型的 KV cache spec，调用 Worker profile 显存，生成 KVCacheConfig 和 scheduler KV cache config。
-接着 Worker / ModelRunner 分配物理 KV cache，执行 warmup、compile、CUDA graph capture。
-最后 Scheduler 和执行层进入 ready 状态，每轮 EngineCore.step() 由 Scheduler 生成 SchedulerOutput，经 Executor / Worker 送到 ModelRunner 执行；当前实现中 forward 可先返回 `None` 并由 EngineCore 再调用 `sample_tokens()` 取出 ModelRunnerOutput，随后更新 Scheduler 状态。
+模型加载完成后，EngineCore 查询模型的 KV cache layer configs，调用 Worker profile 显存，生成 KVCacheConfig 和 scheduler KV cache config。
+接着 Worker / ModelRunner 分配物理 KV cache，再执行 warmup、compile、CUDA graph capture。
+最后 Scheduler 和执行层进入 ready 状态，每轮 EngineCore.step() 由 Scheduler 生成 SchedulerOutput，经 Executor / Worker 送到 ModelRunner 执行；当前实现中 forward 可先返回 None 并由 EngineCore 再调用 sample_tokens() 取出 ModelRunnerOutput，随后更新 Scheduler 状态。
 ```
 
 最短心智模型：
@@ -1503,26 +1325,27 @@ VllmConfig
   │    ├─ architectures
   │    ├─ ModelRegistry.inspect_model_cls()
   │    ├─ runner_type / convert_type
-  │    └─ _model_info / _architecture
+  │    └─ _model_info / model_arch_config
   ├─ CacheConfig
   ├─ ParallelConfig
   ├─ SchedulerConfig
   ├─ LoadConfig
+  ├─ SpeculativeConfig
+  ├─ ObservabilityConfig
   └─ CompilationConfig
   ↓
-LLMEngine.from_engine_args()
+LLMEngine.from_engine_args() / AsyncLLM.from_engine_args()
   ↓
 EngineCoreClient.make_client()
   ↓
 EngineCore.__init__()
-  ├─ Executor.get_class()
   ├─ executor_class(vllm_config)
   │    ↓
   │  Executor.__init__()
   │    ↓ _init_executor()
   │  WorkerWrapperBase.init_worker()
   │    ↓
-  │  GPUWorker
+  │  Worker
   │    ├─ init_device()
   │    │    ├─ set device
   │    │    ├─ init distributed
@@ -1534,28 +1357,29 @@ EngineCore.__init__()
   │       get_model_loader(load_config)
   │         ↓
   │       BaseModelLoader.load_model()
-  │         ├─ initialize_model()
+  │         ├─ create_model() → initialize_model()
   │         │    ├─ get_model_architecture()
   │         │    └─ model_class(vllm_config, prefix)
-  │         └─ load_weights()
+  │         ├─ load_weights()
+  │         └─ process_weights_after_loading()
   │
   ├─ _initialize_kv_caches()
-  │    ├─ get_kv_cache_specs()
-  │    │    └─ GPUModelRunner.get_kv_cache_spec()
+  │    ├─ get_kv_cache_layer_configs()
   │    ├─ determine_available_memory()
   │    │    └─ GPUModelRunner.profile_run()
   │    ├─ get_kv_cache_configs()
   │    ├─ generate_scheduler_kv_cache_config()
   │    └─ model_executor.initialize_from_config()
-  │         ├─ GPUWorker.initialize_from_config()
-  │         ├─ GPUModelRunner.initialize_kv_cache()
-  │         │    ├─ initialize attention backend
-  │         │    ├─ allocate KV cache tensors
-  │         │    └─ bind KV cache
-  │         └─ GPUWorker.compile_or_warm_up_model()
-  │              ├─ dummy run
-  │              ├─ kernel warmup
-  │              └─ GPUModelRunner.capture_model()
+  │         ├─ Worker.initialize_from_config()
+  │         └─ GPUModelRunner.initialize_kv_cache()
+  │              ├─ init attention backend
+  │              ├─ allocate KV cache tensors
+  │              └─ bind KV cache / 创建 kv_connector
+  │
+  ├─ model_executor.compile_or_warm_up_model()
+  │    ├─ dummy run
+  │    ├─ kernel warmup
+  │    └─ GPUModelRunner.capture_model()
   │
   └─ Scheduler(...)
        ↓
@@ -1563,17 +1387,19 @@ ready
        ↓
 LLMEngine.step()
   ↓
-EngineCore.step()
+EngineCoreClient.get_output()
+  ↓
+EngineCore.step_fn()（step 或 step_with_batch_queue）
   ├─ scheduler.schedule()
   ├─ model_executor.execute_model()
   │    ↓
   │  Worker.execute_model()
   │    ↓
   │  GPUModelRunner.execute_model()
-  │    ├─ _update_states()
-  │    ├─ _prepare_inputs()
-  │    ├─ _build_attention_metadata()
-  │    ├─ _model_forward()
+  │    ├─ 更新请求状态
+  │    ├─ gather_batch_req_state()
+  │    ├─ prepare_inputs() / prepare_attn()
+  │    ├─ model forward
   │    └─ 暂存 ExecuteModelState / 返回 None
   ├─ model_executor.sample_tokens()
   └─ scheduler.update_from_output()

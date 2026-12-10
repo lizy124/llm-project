@@ -2,20 +2,23 @@
 
 源码位置：
 
-- `code/vllm/vllm/model_executor/models/interfaces_base.py`
-- `code/vllm/vllm/model_executor/models/interfaces.py`
-- `code/vllm/vllm/model_executor/models/registry.py`
-- `code/vllm/vllm/model_executor/models/adapters.py`
-- `code/vllm/vllm/model_executor/models/llama.py`
-- `code/vllm/vllm/model_executor/model_loader/base_loader.py`
-- `code/vllm/vllm/model_executor/model_loader/default_loader.py`
-- `code/vllm/vllm/model_executor/model_loader/utils.py`
-- `code/vllm/vllm/model_executor/layers/`
-- `code/vllm/vllm/model_executor/layers/attention/attention.py`
-- `code/vllm/vllm/model_executor/layers/logits_processor.py`
-- `code/vllm/vllm/model_executor/layers/vocab_parallel_embedding.py`
-- `code/vllm/vllm/model_executor/layers/pooler/`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
+- `vllm/model_executor/models/interfaces_base.py`
+- `vllm/model_executor/models/interfaces.py`
+- `vllm/model_executor/models/registry.py`
+- `vllm/model_executor/models/adapters.py`
+- `vllm/model_executor/models/llama.py`
+- `vllm/model_executor/model_loader/base_loader.py`
+- `vllm/model_executor/model_loader/default_loader.py`
+- `vllm/model_executor/model_loader/utils.py`
+- `vllm/model_executor/layers/`
+- `vllm/model_executor/layers/attention/attention.py`
+- `vllm/model_executor/layers/logits_processor.py`
+- `vllm/model_executor/layers/vocab_parallel_embedding.py`
+- `vllm/model_executor/layers/pooler/`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/pool/pooling_runner.py`
+
+模型实现当前分布在两个位置：通用模型在 `vllm/model_executor/models/`，平台/厂商定制模型在 `vllm/models/`（例如 `vllm/models/deepseek_v41/`、`vllm/models/qwen3_5/`）。两者遵循同一套执行接口。
 
 本问题关注：模型被加载出来后，需要向 `ModelRunner` 暴露哪些执行接口，例如 `forward()`、`compute_logits()`、`pooler()`、`load_weights()`、`embed_input_ids()`、`make_empty_intermediate_tensors()`，以及 embedding、LM head、attention、MLP、MoE、LoRA、quantization layer 如何参与执行。
 
@@ -94,11 +97,12 @@ forward(..., intermediate_tensors=...)
 最小 generation 主线是：
 
 ```text
-GPUModelRunner._model_forward()
-  → model.forward(input_ids, positions, intermediate_tensors, inputs_embeds, **model_kwargs)
+GPUModelRunner.execute_model()
+  → model(**model_inputs)
   → hidden_states / IntermediateTensors
   → hidden_states[logits_indices]
-  → model.compute_logits(sample_hidden_states)
+  → model_state.compute_sample_logits(sample_hidden_states)
+  → model.compute_logits(...)
   → GPUModelRunner.sample_tokens()
   → Sampler
 ```
@@ -106,9 +110,10 @@ GPUModelRunner._model_forward()
 Pooling 主线是：
 
 ```text
-GPUModelRunner._model_forward()
-  → model.forward(...)
+GPUModelRunner.execute_model()
+  → model(**model_inputs)
   → hidden_states
+  → PoolingRunner.pool(hidden_states, input_batch, req_states)
   → model.pooler(hidden_states, pooling_metadata)
   → ModelRunnerOutput(pooler_output=...)
 ```
@@ -152,7 +157,7 @@ HF config.architectures
   → initialize_model(vllm_config)
   → model instance
   → model.load_weights()
-  → GPUModelRunner._model_forward()
+  → GPUModelRunner.execute_model()
 ```
 
 所以本篇的“执行接口”不是一个 Python 抽象基类问题，而是贯穿配置、加载、执行、采样、pooling 的运行时契约。
@@ -161,11 +166,11 @@ HF config.architectures
 
 ## 3. VllmModel：所有模型的基础接口
 
-基础接口定义在 `interfaces_base.py`：
+基础接口定义在 `vllm/model_executor/models/interfaces_base.py`：
 
 ```python
 @runtime_checkable
-class VllmModel(Protocol[T_co]):
+class VllmModel(Protocol):
     """The interface required for all models in vLLM."""
 
     def __init__(self, vllm_config: VllmConfig, prefix: str = "") -> None: ...
@@ -174,10 +179,16 @@ class VllmModel(Protocol[T_co]):
         """Apply token embeddings to `input_ids`."""
         ...
 
-    def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> T_co: ...
+    def forward(
+        self, input_ids: torch.Tensor, positions: torch.Tensor
+    ) -> torch.Tensor: ...
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        """Return True for checkpoint weights this model does not load."""
+        return False
 ```
 
-位置：`code/vllm/vllm/model_executor/models/interfaces_base.py:46` 到 `code/vllm/vllm/model_executor/models/interfaces_base.py:57`
+`is_unused_checkpoint_weight` 是可选的：模型没有自定义选择规则时，所有 checkpoint 权重都保留。
 
 vLLM 会检查三个点：
 
@@ -198,16 +209,12 @@ def is_vllm_model(model):
     )
 ```
 
-位置：`code/vllm/vllm/model_executor/models/interfaces_base.py:103` 到 `code/vllm/vllm/model_executor/models/interfaces_base.py:110`
-
 其中 `_check_vllm_model_forward()` 会检查：
 
 ```python
 vllm_kws = ("input_ids", "positions")
 missing_kws = tuple(kw for kw in vllm_kws if not supports_kw(model_forward, kw))
 ```
-
-位置：`code/vllm/vllm/model_executor/models/interfaces_base.py:76` 到 `code/vllm/vllm/model_executor/models/interfaces_base.py:92`
 
 因此，vLLM 新式模型类的最小签名应该是：
 
@@ -238,18 +245,16 @@ class MyModel(nn.Module):
 
 ```python
 @runtime_checkable
-class VllmModelForTextGeneration(VllmModel[T], Protocol[T]):
+class VllmModelForTextGeneration(VllmModel, Protocol):
     """The interface required for all generative models in vLLM."""
 
     def compute_logits(
         self,
-        hidden_states: T,
-    ) -> T | None:
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor | None:
         """Return `None` if TP rank > 0."""
         ...
 ```
-
-位置：`code/vllm/vllm/model_executor/models/interfaces_base.py:113` 到 `code/vllm/vllm/model_executor/models/interfaces_base.py:122`
 
 判断函数：
 
@@ -257,10 +262,8 @@ class VllmModelForTextGeneration(VllmModel[T], Protocol[T]):
 def is_text_generation_model(model):
     if not is_vllm_model(model):
         return False
-    return isinstance(model, VllmModelForTextGeneration)
+    return callable(getattr(model, "compute_logits", None))
 ```
-
-位置：`code/vllm/vllm/model_executor/models/interfaces_base.py:125` 到 `code/vllm/vllm/model_executor/models/interfaces_base.py:144`
 
 注意注释中的 `Return None if TP rank > 0`。
 
@@ -274,7 +277,7 @@ Pooling 模型扩展 `VllmModelForPooling`：
 
 ```python
 @runtime_checkable
-class VllmModelForPooling(VllmModel[T_co], Protocol[T_co]):
+class VllmModelForPooling(VllmModel, Protocol):
     is_pooling_model: ClassVar[Literal[True]] = True
     default_seq_pooling_type: ClassVar[SequencePoolingType] = "LAST"
     default_tok_pooling_type: ClassVar[TokenPoolingType] = "ALL"
@@ -284,8 +287,6 @@ class VllmModelForPooling(VllmModel[T_co], Protocol[T_co]):
     pooler: Pooler
 ```
 
-位置：`code/vllm/vllm/model_executor/models/interfaces_base.py:147` 到 `code/vllm/vllm/model_executor/models/interfaces_base.py:212`
-
 判断 pooling 模型的逻辑很直接：
 
 ```python
@@ -294,8 +295,6 @@ def is_pooling_model(model):
         return False
     return getattr(model, "is_pooling_model", False)
 ```
-
-位置：`code/vllm/vllm/model_executor/models/interfaces_base.py:215` 到 `code/vllm/vllm/model_executor/models/interfaces_base.py:229`
 
 也就是说：
 
@@ -308,11 +307,13 @@ pooling 模型必须先满足基础 VllmModel 接口；
 默认 pooling 类型可以通过 decorator 设置：
 
 ```python
-def default_pooling_type(seq_pooling_type="LAST", tok_pooling_type="ALL"):
+def default_pooling_type(
+    *,
+    seq_pooling_type="LAST",
+    tok_pooling_type="ALL",
+):
     ...
 ```
-
-位置：`code/vllm/vllm/model_executor/models/interfaces_base.py:235` 到 `code/vllm/vllm/model_executor/models/interfaces_base.py:247`
 
 attention 类型也可以通过 decorator 设置：
 
@@ -320,8 +321,6 @@ attention 类型也可以通过 decorator 设置：
 def attn_type(attn_type: AttnTypeStr):
     ...
 ```
-
-位置：`code/vllm/vllm/model_executor/models/interfaces_base.py:262` 到 `code/vllm/vllm/model_executor/models/interfaces_base.py:269`
 
 ---
 
@@ -342,27 +341,21 @@ from .interfaces_base import (
 )
 ```
 
-位置：`code/vllm/vllm/model_executor/models/registry.py:60` 到 `code/vllm/vllm/model_executor/models/registry.py:67`
-
 `ModelRegistry.is_text_generation_model()`：
 
 ```python
 def is_text_generation_model(self, architectures, model_config) -> bool:
-    model_cls, _ = self.inspect_model_cls(architectures, model_config)
-    return model_cls.is_text_generation_model
+    model_info, _ = self.inspect_model_cls(architectures, model_config)
+    return model_info.is_text_generation_model
 ```
-
-位置：`code/vllm/vllm/model_executor/models/registry.py:1307` 到 `code/vllm/vllm/model_executor/models/registry.py:1313`
 
 `ModelRegistry.is_pooling_model()`：
 
 ```python
 def is_pooling_model(self, architectures, model_config) -> bool:
-    model_cls, _ = self.inspect_model_cls(architectures, model_config)
-    return model_cls.is_pooling_model
+    model_info, _ = self.inspect_model_cls(architectures, model_config)
+    return model_info.is_pooling_model
 ```
-
-位置：`code/vllm/vllm/model_executor/models/registry.py:1315` 到 `code/vllm/vllm/model_executor/models/registry.py:1321`
 
 因此：
 
@@ -380,7 +373,7 @@ ModelConfig 不直接猜模型能不能 generate / pooling；
 ```python
 with set_default_torch_dtype(model_config.dtype):
     with target_device:
-        model = initialize_model(
+        model = self.create_model(
             vllm_config=vllm_config,
             model_config=model_config,
             prefix=prefix,
@@ -390,10 +383,10 @@ with set_default_torch_dtype(model_config.dtype):
     ...
     process_weights_after_loading(model, model_config, target_device)
 
-return model.eval()
+model = model.eval()
+bind_model_loader(model, self)
+return model
 ```
-
-位置：`code/vllm/vllm/model_executor/model_loader/base_loader.py:42` 到 `code/vllm/vllm/model_executor/model_loader/base_loader.py:82`
 
 这里有几个关键点：
 
@@ -401,7 +394,7 @@ return model.eval()
 模型初始化时默认 torch dtype 已被设为 model_config.dtype；
 模型会直接创建在 load_device / target_device 上；
 权重加载完成后会做 quantization / attention postprocess；
-返回的是 eval() 模式模型。
+返回的是 eval() 模式模型，并绑定加载它的 loader。
 ```
 
 `initialize_model()` 负责选择模型类并构造实例：
@@ -409,6 +402,8 @@ return model.eval()
 ```python
 if model_class is None:
     model_class, _ = get_model_architecture(model_config)
+
+model_class = as_expert_substitution_model(model_class, model_config)
 
 if vllm_config.quant_config is not None:
     configure_quant_config(vllm_config.quant_config, model_class)
@@ -418,8 +413,6 @@ with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
     record_metadata_for_reloading(model)
     return model
 ```
-
-位置：`code/vllm/vllm/model_executor/model_loader/utils.py:41` 到 `code/vllm/vllm/model_executor/model_loader/utils.py:65`
 
 这就是为什么新式模型类必须支持：
 
@@ -431,7 +424,7 @@ __init__(*, vllm_config, prefix="")
 
 ## 8. get_model_architecture 如何处理 convert_type
 
-`initialize_model()` 调用 `get_model_architecture(model_config)`。
+`initialize_model()` 调用 `get_model_architecture(model_config)`，最终进入 `_get_model_architecture()`。
 
 内部逻辑：
 
@@ -440,7 +433,12 @@ model_cls, arch = model_config.registry.resolve_model_cls(
     architectures,
     model_config=model_config,
 )
+return convert_model_cls(model_cls, model_config), arch
+```
 
+`convert_model_cls()`：
+
+```python
 convert_type = model_config.convert_type
 if convert_type == "none":
     pass
@@ -449,8 +447,6 @@ elif convert_type == "embed":
 elif convert_type == "classify":
     model_cls = as_seq_cls_model(model_cls)
 ```
-
-位置：`code/vllm/vllm/model_executor/model_loader/utils.py:193` 到 `code/vllm/vllm/model_executor/model_loader/utils.py:225`
 
 这说明 pooling / embedding / classify 不一定有独立模型文件。
 
@@ -467,14 +463,17 @@ as_seq_cls_model(LlamaForCausalLM)
 典型例子在 `llama.py` 末尾：
 
 ```python
-class LlamaBidirectionalForSequenceClassification(as_seq_cls_model(LlamaForCausalLM)):
+_LlamaBidirectionalForSequenceClassificationBase = as_seq_cls_model(LlamaForCausalLM)
+_LlamaBidirectionalModelBase = as_embedding_model(LlamaForCausalLM)
+
+class LlamaBidirectionalForSequenceClassification(
+    _LlamaBidirectionalForSequenceClassificationBase
+):
     pass
 
-class LlamaBidirectionalModel(as_embedding_model(LlamaForCausalLM)):
+class LlamaBidirectionalModel(_LlamaBidirectionalModelBase):
     pass
 ```
-
-位置：`code/vllm/vllm/model_executor/models/llama.py:543` 到 `code/vllm/vllm/model_executor/models/llama.py:552`
 
 ---
 
@@ -485,8 +484,6 @@ class LlamaBidirectionalModel(as_embedding_model(LlamaForCausalLM)):
 ```python
 loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
 ```
-
-位置：`code/vllm/vllm/model_executor/model_loader/default_loader.py:414` 到 `code/vllm/vllm/model_executor/model_loader/default_loader.py:428`
 
 这表示模型类需要实现：
 
@@ -506,22 +503,15 @@ if weights_not_loaded:
     raise ValueError(...)
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/default_loader.py:434` 到 `code/vllm/vllm/model_executor/model_loader/default_loader.py:445`
-
 典型模型可以自己处理 packed weights，也可以使用 `AutoWeightsLoader`。
 
 Llama 外层使用 `AutoWeightsLoader`：
 
 ```python
 def load_weights(self, weights):
-    loader = AutoWeightsLoader(
-        self,
-        skip_prefixes=(["lm_head."] if self.config.tie_word_embeddings else None),
-    )
+    loader = AutoWeightsLoader(self)
     return loader.load_weights(weights)
 ```
-
-位置：`code/vllm/vllm/model_executor/models/llama.py:535` 到 `code/vllm/vllm/model_executor/models/llama.py:540`
 
 Llama 内层 `LlamaModel` 则用 `WeightsMapper` 描述 packed mapping，并在 `load_weights()` 中交给 `AutoWeightsLoader`：
 
@@ -537,8 +527,6 @@ hf_to_vllm_mapper = WeightsMapper(
 )
 ```
 
-位置：`code/vllm/vllm/model_executor/models/llama.py:344` 到 `code/vllm/vllm/model_executor/models/llama.py:354`；`load_weights()` 位置：`code/vllm/vllm/model_executor/models/llama.py:441` 到 `code/vllm/vllm/model_executor/models/llama.py:443`
-
 这对应 vLLM layer 里把 Q/K/V 或 gate/up 合并成单个并行参数的实现。
 
 ---
@@ -551,35 +539,38 @@ hf_to_vllm_mapper = WeightsMapper(
 process_weights_after_loading(model, model_config, target_device)
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/base_loader.py:75` 到 `code/vllm/vllm/model_executor/model_loader/base_loader.py:82`
-
-它先遍历所有模块，处理 quantization method：
+它先处理 tied embeddings：
 
 ```python
-for _, module in model.named_modules():
+maybe_retie_word_embeddings(model, model_config)
+```
+
+然后遍历所有模块，处理 quantization method：
+
+```python
+for _, module in ...:
     quant_method = getattr(module, "quant_method", None)
     if isinstance(quant_method, QuantizeMethodBase):
         with device_loading_context(module, target_device):
             quant_method.process_weights_after_loading(module)
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/utils.py:101` 到 `code/vllm/vllm/model_executor/model_loader/utils.py:117`
+当前实现中：
 
-然后处理 attention layer：
-
-```python
-for _, module in model.named_modules():
-    if isinstance(module, (Attention, MLAAttention, MMEncoderAttention)) \
-       and hasattr(module, "process_weights_after_loading"):
-        with device_loading_context(module, target_device):
-            module.process_weights_after_loading(model_config.dtype)
+```text
+device_loading_context() 是否使用，取决于 quant_method.requires_device_loading；
+online quant method 会额外累计耗时；
+权重已预处理（weights_already_processed）时，不支持的 quant method 会直接报错；
+处理完可能替换参数，因此会调用 module.update_param_tp_status() 重新同步 TP 状态。
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/utils.py:118` 到 `code/vllm/vllm/model_executor/model_loader/utils.py:127`
+最后调用：
 
-随后还会处理依赖 `process_weights_after_loading()` 的 `HpcModule`，避免 DummyModelLoader / reload 场景绕过模型自身 `load_weights()` 时漏掉 HPC 模块后处理。
+```python
+finalize_model_weights(model, target_device)
+```
 
-位置：`code/vllm/vllm/model_executor/model_loader/utils.py:129` 到 `code/vllm/vllm/model_executor/model_loader/utils.py:136`
+`finalize_model_weights()` 按“子模块先于父模块”的顺序执行每个 module 自己的 post-load hook，跳过 quantized layer 及其子模块。
 
 所以模型类初始化出来的 layer 不能只是普通 PyTorch layer；很多 layer 带有：
 
@@ -596,54 +587,45 @@ process_weights_after_loading；
 
 ## 11. ModelRunner 如何调用 model.forward
 
-`GPUModelRunner._model_forward()` 是 ModelRunner 和模型类的直接接口：
+`GPUModelRunner.execute_model()` 负责准备 `model_inputs`，然后调用模型：
 
 ```python
-def _model_forward(
-    self,
-    input_ids: torch.Tensor | None = None,
-    positions: torch.Tensor | None = None,
-    intermediate_tensors: IntermediateTensors | None = None,
-    inputs_embeds: torch.Tensor | None = None,
-    **model_kwargs: dict[str, Any],
-) -> Any:
-    return self.model(
-        input_ids=input_ids,
-        positions=positions,
-        intermediate_tensors=intermediate_tensors,
-        inputs_embeds=inputs_embeds,
-        **model_kwargs,
-    )
+model_inputs = {
+    "input_ids": input_ids,
+    "positions": input_batch.positions,
+    "inputs_embeds": inputs_embeds,
+    "intermediate_tensors": None,
+    # NOTE: Values returned by `prepare_inputs` will override the defaults above.
+    **self.model_state.prepare_inputs(input_batch, self.req_states),
+}
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3810` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:3840`
+根据 CUDA graph 模式选择执行路径：
 
-调用发生在 `execute_model()` 中，并被 `set_forward_context()` 包住：
+```text
+FULL：cudagraph_manager.run_fullgraph(batch_desc)
+PIECEWISE：cudagraph_manager.run_pw_graph(self.model, model_inputs)
+eager：model_output = self.model(**model_inputs)
+UBatch：ubatch_runner.run(self.model, model_inputs, ubatch_state)
+```
+
+整个调用被 `set_forward_context()` 包住：
 
 ```python
-with (
-    set_forward_context(
-        attn_metadata,
-        self.vllm_config,
-        num_tokens=num_tokens_padded,
-        num_tokens_across_dp=num_tokens_across_dp,
-        cudagraph_runtime_mode=cudagraph_mode,
-        batch_descriptor=batch_desc,
-        ubatch_slices=ubatch_slices_padded,
-        slot_mapping=slot_mappings,
-        skip_compiled=has_encoder_input,
-    ) as kv_connector_output,
+with set_forward_context(
+    attn_metadata,
+    self.vllm_config,
+    num_tokens=input_batch.num_tokens_after_padding,
+    cudagraph_runtime_mode=batch_desc.cg_mode,
+    num_tokens_across_dp=...,
+    batch_descriptor=batch_descriptor,
+    ubatch_slices=ubatch_slices,
+    slot_mapping=slot_mappings_by_layer,
+    skip_compiled=skip_compiled,
+    is_padding=input_batch.is_padding,
 ):
-    model_output = self._model_forward(
-        input_ids=input_ids,
-        positions=positions,
-        intermediate_tensors=intermediate_tensors,
-        inputs_embeds=inputs_embeds,
-        **model_kwargs,
-    )
+    model_output = self.model(**model_inputs)
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4362` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4386`
 
 这说明模型 forward 本身只收到 `input_ids`、`positions`、`inputs_embeds` 等显式参数。
 
@@ -663,30 +645,35 @@ batch descriptor；
 
 ## 12. generation 路径：hidden states 到 logits
 
-ModelRunner 拿到 forward 结果后，会在 generation 路径取需要计算 logits 的 hidden states：
+`execute_model()` 返回后，`sample_tokens()` 在 last PP rank 上调用：
 
 ```python
-sample_hidden_states = hidden_states[logits_indices]
-logits = self.model.compute_logits(sample_hidden_states)
+sampler_output, num_sampled, num_rejected = self.sample(
+    hidden_states, input_batch, grammar_output
+)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4414` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4415`
-
-另一个分支也会调用同样接口：
+`GPUModelRunner.sample()` 中：
 
 ```python
-logits = self.model.compute_logits(sample_hidden_states)
+sample_hidden_states = hidden_states[input_batch.logits_indices]
+logits = self.model_state.compute_sample_logits(sample_hidden_states)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4434`
-
-prompt logprobs 路径也会调用：
+`ModelState.compute_sample_logits()` 的实现是：
 
 ```python
-logits = self.model.compute_logits(prompt_hidden_states)
+def compute_sample_logits(self, hidden_states):
+    return cast(Any, self.model).compute_logits(hidden_states)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5611` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:5617`
+batch-sharded sampling 打开时，走另一条路径：
+
+```python
+local_logits = self.model.compute_logits_local(sample_hidden_states)
+```
+
+prompt logprobs 路径也会把 `self.model.compute_logits` 作为回调传给 `PromptLogprobsWorker`。
 
 因此，generation 模型的职责边界是：
 
@@ -702,45 +689,51 @@ ModelRunner / Sampler：根据 logits 做 grammar mask、采样、logprobs。
 
 ## 13. pooling 路径：hidden states 到 pooler output
 
-Pooling 路径由 `GPUModelRunner._pool()` 处理。
+Pooling 路径由 `PoolingRunner.pool()` 处理，定义在 `vllm/v1/worker/gpu/pool/pooling_runner.py`。
 
-入口：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3392`
-
-它先构造 pooling metadata：
+`GPUModelRunner.sample_tokens()` 中的调用是：
 
 ```python
-pooling_metadata = self.input_batch.get_pooling_metadata()
-pooling_metadata.build_pooling_cursor(
-    num_scheduled_tokens_np,
-    seq_lens_cpu,
-    device=hidden_states.device,
-    query_start_loc_gpu=self.query_start_loc.gpu[: num_reqs + 1],
+pooler_output, finished_mask = self.pooling_runner.pool(
+    hidden_states, input_batch, self.req_states
 )
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3407` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:3413`
+`PoolingRunner.pool()` 先构造 pooling metadata：
+
+```python
+hidden_states = hidden_states[: input_batch.num_tokens]
+pooling_metadata = self._get_pooling_metadata(
+    input_batch, req_states, hidden_states.device
+)
+pooling_metadata.build_pooling_cursor(
+    input_batch.num_scheduled_tokens,
+    seq_lens_cpu,
+    device=hidden_states.device,
+    query_start_loc_gpu=input_batch.query_start_loc[: num_reqs + 1],
+)
+```
 
 然后调用模型的 `pooler`：
 
 ```python
-model = cast(VllmModelForPooling, self.model)
-raw_pooler_output: PoolerOutput = model.pooler(
-    hidden_states=hidden_states, pooling_metadata=pooling_metadata
+pooler_output = self.model.pooler(hidden_states, pooling_metadata)
+finished_mask = pooling_metadata.get_pooling_cursor().get_finished_mask()
+pooler_output = self.late_interaction_runner.postprocess_pooler_output(
+    raw_pooler_output=pooler_output,
+    pooling_params=pooling_metadata.pooling_params,
+    req_ids=input_batch.req_ids,
+    finished_mask=finished_mask,
 )
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3415` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:3418`
-
-后续 `_pool()` 负责：
+后续 `GPUModelRunner` 负责：
 
 ```text
 判断哪些请求 finished；
-late interaction postprocess；
 构造 ModelRunnerOutput；
 把 pooler output 复制回 CPU 或包装成 AsyncGPUPoolingModelRunnerOutput。
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3420` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:3455`
 
 所以 pooling 模型类只需要提供 `pooler`，而不需要自己处理 request id、finished mask、异步复制或输出对象。
 
@@ -768,16 +761,12 @@ class Pooler(nn.Module, ABC):
         ...
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/pooler/abstract.py:16` 到 `code/vllm/vllm/model_executor/layers/pooler/abstract.py:36`
-
 常见的 `DispatchPooler` 会按 task 分发到子 pooler：
 
 ```python
 class DispatchPooler(Pooler):
     """Dispatches calls to a sub-pooler based on the pooling task."""
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/pooler/special.py:25` 到 `code/vllm/vllm/model_executor/layers/pooler/special.py:26`
 
 embedding pooler：
 
@@ -790,8 +779,6 @@ def for_embedding(cls, pooler_config):
     })
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/pooler/special.py:28` 到 `code/vllm/vllm/model_executor/layers/pooler/special.py:35`
-
 sequence classification pooler：
 
 ```python
@@ -803,8 +790,6 @@ def for_seq_cls(cls, pooler_config, pooling=None, classifier=None):
     })
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/pooler/special.py:37` 到 `code/vllm/vllm/model_executor/layers/pooler/special.py:58`
-
 `forward()` 内部按 `pooling_metadata.tasks` 分组：
 
 ```python
@@ -814,8 +799,6 @@ for task, group in groupby(pooling_metadata.tasks):
     group_output = pooler(group_hidden_states, group_metadata)
     outputs.extend(group_output)
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/pooler/special.py:78` 到 `code/vllm/vllm/model_executor/layers/pooler/special.py:133`
 
 这解释了一个 batch 中不同 pooling task 如何由同一个 model.pooler 分发处理。
 
@@ -846,8 +829,6 @@ class ModelForPooling(orig_cls, VllmModelForPooling):
         self.pooler = pooler
 ```
 
-位置：`code/vllm/vllm/model_executor/models/adapters.py:129` 到 `code/vllm/vllm/model_executor/models/adapters.py:227`
-
 这里的关键点是：
 
 ```text
@@ -867,8 +848,6 @@ class ModelForEmbedding(_create_pooling_model_cls(cls)):
         return DispatchPooler.for_embedding(pooler_config)
 ```
 
-位置：`code/vllm/vllm/model_executor/models/adapters.py:230` 到 `code/vllm/vllm/model_executor/models/adapters.py:261`
-
 sequence classification adapter：
 
 ```python
@@ -879,8 +858,6 @@ class ModelForSequenceClassification(
         self.score = ReplicatedLinear(...)
         return DispatchPooler.for_seq_cls(pooler_config, classifier=self.score)
 ```
-
-位置：`code/vllm/vllm/model_executor/models/adapters.py:264` 到 `code/vllm/vllm/model_executor/models/adapters.py:369`
 
 所以 pooling 能力可能来自：
 
@@ -910,8 +887,6 @@ class LlamaForCausalLM(
 ):
 ```
 
-位置：`code/vllm/vllm/model_executor/models/llama.py:446` 到 `code/vllm/vllm/model_executor/models/llama.py:454`
-
 它声明 LoRA packed modules：
 
 ```python
@@ -921,8 +896,6 @@ packed_modules_mapping = {
 }
 ```
 
-位置：`code/vllm/vllm/model_executor/models/llama.py:455` 到 `code/vllm/vllm/model_executor/models/llama.py:460`
-
 LoRA embedding modules：
 
 ```python
@@ -931,8 +904,6 @@ embedding_modules = {
     "lm_head": "output_embeddings",
 }
 ```
-
-位置：`code/vllm/vllm/model_executor/models/llama.py:461` 到 `code/vllm/vllm/model_executor/models/llama.py:464`
 
 初始化时创建三大部分：
 
@@ -945,18 +916,31 @@ self.logits_processor：LogitsProcessor。
 代码：
 
 ```python
-self.model = self._init_model(...)
+self.model = self._init_model(
+    vllm_config=vllm_config,
+    prefix=maybe_prefix(prefix, "model"),
+    layer_type=layer_type,
+)
 
 if get_pp_group().is_last_rank:
-    self.lm_head = ParallelLMHead(...)
+    self.lm_head = ParallelLMHead(
+        config.vocab_size,
+        config.hidden_size,
+        quant_config=quant_config,
+        prefix=maybe_prefix(prefix, "lm_head"),
+    )
     if config.tie_word_embeddings:
         self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
-    self.logits_processor = LogitsProcessor(config.vocab_size, scale=logit_scale)
+    self.logits_processor = LogitsProcessor(
+        config.vocab_size, scale=logit_scale
+    )
 else:
     self.lm_head = PPMissingLayer()
-```
 
-位置：`code/vllm/vllm/model_executor/models/llama.py:478` 到 `code/vllm/vllm/model_executor/models/llama.py:503`
+self.make_empty_intermediate_tensors = (
+    self.model.make_empty_intermediate_tensors
+)
+```
 
 外层暴露接口：
 
@@ -965,15 +949,18 @@ def embed_input_ids(self, input_ids):
     return self.model.embed_input_ids(input_ids)
 
 def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None):
-    model_output = self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+    model_output = self.model(
+        input_ids, positions, intermediate_tensors, inputs_embeds
+    )
     return model_output
 
 def compute_logits(self, hidden_states):
     logits = self.logits_processor(self.lm_head, hidden_states)
     return logits
-```
 
-位置：`code/vllm/vllm/model_executor/models/llama.py:513` 到 `code/vllm/vllm/model_executor/models/llama.py:533`
+def compute_logits_local(self, hidden_states):
+    return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
+```
 
 这就是 vLLM generation 模型最典型的外层形态。
 
@@ -995,17 +982,27 @@ make_empty_intermediate_tensors：PP profiling / 中间张量接口。
 代码：
 
 ```python
-if get_pp_group().is_first_rank or (
-    config.tie_word_embeddings and get_pp_group().is_last_rank
+if (
+    get_pp_group().is_first_rank
+    or (config.tie_word_embeddings and get_pp_group().is_last_rank)
+    or spec_decode_needs_target_embed(vllm_config)
 ):
-    self.embed_tokens = VocabParallelEmbedding(...)
+    self.embed_tokens = VocabParallelEmbedding(
+        self.vocab_size,
+        config.hidden_size,
+        quant_config=quant_config,
+    )
 else:
     self.embed_tokens = PPMissingLayer()
 
-self.start_layer, self.end_layer, self.layers = make_layers(...)
+self.start_layer, self.end_layer, self.layers = make_layers(
+    config.num_hidden_layers,
+    lambda prefix: layer_type(vllm_config=vllm_config, prefix=prefix),
+    prefix=f"{prefix}.layers",
+)
 
 if get_pp_group().is_last_rank:
-    self.norm = RMSNorm(...)
+    self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 else:
     self.norm = PPMissingLayer()
 
@@ -1014,16 +1011,12 @@ self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
 )
 ```
 
-位置：`code/vllm/vllm/model_executor/models/llama.py:356` 到 `code/vllm/vllm/model_executor/models/llama.py:395`
-
 `embed_input_ids()`：
 
 ```python
 def embed_input_ids(self, input_ids):
     return self.embed_tokens(input_ids)
 ```
-
-位置：`code/vllm/vllm/model_executor/models/llama.py:397` 到 `code/vllm/vllm/model_executor/models/llama.py:398`
 
 `forward()` 处理 PP：
 
@@ -1040,38 +1033,40 @@ else:
     residual = intermediate_tensors["residual"]
 ```
 
-位置：`code/vllm/vllm/model_executor/models/llama.py:400` 到 `code/vllm/vllm/model_executor/models/llama.py:418`
-
 逐层执行：
 
 ```python
-for idx, layer in enumerate(islice(self.layers, self.start_layer, self.end_layer)):
+for idx, layer in enumerate(
+    islice(self.layers, self.start_layer, self.end_layer),
+    start=self.start_layer,
+):
     hidden_states, residual = layer(
         positions, hidden_states, residual, **extra_layer_kwargs
     )
 ```
-
-位置：`code/vllm/vllm/model_executor/models/llama.py:419` 到 `code/vllm/vllm/model_executor/models/llama.py:428`
 
 非 last PP rank 返回中间张量：
 
 ```python
 if not get_pp_group().is_last_rank:
     return IntermediateTensors(
-        {"hidden_states": hidden_states, "residual": residual}
+        {
+            "hidden_states": hidden_states,
+            "residual": residual,
+            **self.pack_local_aux_hidden_states(aux_hidden_states),
+        }
     )
 ```
-
-位置：`code/vllm/vllm/model_executor/models/llama.py:430` 到 `code/vllm/vllm/model_executor/models/llama.py:433`
 
 last rank 做 norm 并返回 hidden states：
 
 ```python
 hidden_states, _ = self.norm(hidden_states, residual)
+
+if len(aux_hidden_states) > 0:
+    return hidden_states, aux_hidden_states
 return hidden_states
 ```
-
-位置：`code/vllm/vllm/model_executor/models/llama.py:435` 到 `code/vllm/vllm/model_executor/models/llama.py:439`
 
 ---
 
@@ -1085,8 +1080,6 @@ self.mlp = LlamaMLP(...)
 self.input_layernorm = RMSNorm(...)
 self.post_attention_layernorm = RMSNorm(...)
 ```
-
-位置：`code/vllm/vllm/model_executor/models/llama.py:248` 到 `code/vllm/vllm/model_executor/models/llama.py:331`
 
 forward 结构：
 
@@ -1103,8 +1096,6 @@ hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
 hidden_states = self.mlp(hidden_states)
 return hidden_states, residual
 ```
-
-位置：`code/vllm/vllm/model_executor/models/llama.py:310` 到 `code/vllm/vllm/model_executor/models/llama.py:327`
 
 这就是典型 transformer block：
 
@@ -1131,8 +1122,6 @@ self.rotary_emb = get_rope(...)
 self.attn = Attention(...)
 ```
 
-位置：`code/vllm/vllm/model_executor/models/llama.py:162` 到 `code/vllm/vllm/model_executor/models/llama.py:219`
-
 Llama attention forward：
 
 ```python
@@ -1144,8 +1133,6 @@ output, _ = self.o_proj(attn_output)
 return output
 ```
 
-位置：`code/vllm/vllm/model_executor/models/llama.py:221` 到 `code/vllm/vllm/model_executor/models/llama.py:231`
-
 `Attention.forward()` 的注释说明：
 
 ```text
@@ -1153,8 +1140,6 @@ KV cache 存在 Attention layer 中；
 attention metadata 由 ModelRunner.execute_model() 中的 set_forward_context 设置；
 Attention.forward() 通过 get_forward_context().attn_metadata 访问。
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:485` 到 `code/vllm/vllm/model_executor/layers/attention/attention.py:504`
 
 Attention 初始化时选择 backend：
 
@@ -1165,13 +1150,12 @@ self.attn_backend = get_attn_backend(
     kv_cache_dtype,
     use_mla=False,
     has_sink=self.has_sink,
-    use_mm_prefix=self.use_mm_prefix,
+    use_mm_prefix=...,
     use_per_head_quant_scales=use_per_head_quant_scales,
     attn_type=attn_type,
+    has_sliding_window=sliding_window is not None,
 )
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:349` 到 `code/vllm/vllm/model_executor/layers/attention/attention.py:358`
 
 并把自己注册到 static forward context：
 
@@ -1179,8 +1163,6 @@ self.attn_backend = get_attn_backend(
 compilation_config.static_forward_context[prefix] = self
 self.attn_type = attn_type
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:440` 到 `code/vllm/vllm/model_executor/layers/attention/attention.py:444`
 
 这就是 ModelRunner 可以按 layer name 绑定 KV cache 和 slot mapping 的基础。
 
@@ -1206,8 +1188,6 @@ unified_attention_with_output(
 )
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:530` 到 `code/vllm/vllm/model_executor/layers/attention/attention.py:579`
-
 `unified_attention_with_output()` 通过 layer name 取上下文：
 
 ```python
@@ -1225,8 +1205,6 @@ self.impl.forward(
 )
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:813` 到 `code/vllm/vllm/model_executor/layers/attention/attention.py:840`
-
 `get_attention_context()` 从 `ForwardContext` 取：
 
 ```python
@@ -1239,8 +1217,6 @@ layer_slot_mapping = slot_mapping.get(layer_name)
 return attn_metadata, attn_layer, kv_cache, layer_slot_mapping
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:726` 到 `code/vllm/vllm/model_executor/layers/attention/attention.py:766`
-
 这条链路说明：
 
 ```text
@@ -1251,26 +1227,30 @@ Attention layer 在执行时按 layer_name 取 metadata、kv_cache、slot_mappin
 
 ---
 
-## 21. Attention layer 如何报告 KV cache spec
+## 21. Attention layer 如何报告 KV cache 配置
 
-ModelRunner 初始化 KV cache 前，会从模型 attention layers 查询 KV cache spec。
+ModelRunner 初始化 KV cache 前，会从模型 attention layers 查询 KV cache 配置。
 
-Attention layer 提供：
+`AttentionLayerBase` 定义了：
 
 ```python
-def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
-    block_size = vllm_config.cache_config.block_size
-    if self.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
-        return None
-    assert self.attn_type == AttentionType.DECODER
-    quant_mode = get_kv_quant_mode(self.kv_cache_dtype)
-    if self.sliding_window is not None:
-        return SlidingWindowSpec(...)
-    else:
-        return FullAttentionSpec(...)
+def get_attn_backend(self) -> type[AttentionBackend]:
+    ...
+
+def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
+    ...
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:616` 到 `code/vllm/vllm/model_executor/layers/attention/attention.py:688`
+`Attention.get_kv_cache_config()` 会：
+
+```text
+根据 kv_cache_dtype 计算 kv_quant_mode；
+对 sliding window 层返回 SlidingWindowManager.layer_config(...)；
+对 full attention 层返回 FullAttentionManager.layer_config(...)；
+跳过不需要 KV cache 的 encoder-only attention。
+```
+
+`GPUModelRunner.get_kv_cache_layer_configs()` 通过 `get_kv_cache_layer_configs(vllm_config)` 收集这些配置，并处理 KV sharing、draft layer、hisparse 等场景。
 
 因此 attention layer 不只是 forward 计算层，它还参与：
 
@@ -1296,8 +1276,6 @@ class VocabParallelEmbedding(PluggableLayer):
     """Embedding parallelized in the vocabulary dimension."""
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:196` 到 `code/vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:237`
-
 初始化时会：
 
 ```text
@@ -1309,26 +1287,33 @@ pad vocab size；
 设置 weight_loader。
 ```
 
-关键位置：`code/vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:239` 到 `code/vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:325`
-
 forward：
 
 ```python
-if self.tp_size > 1:
-    masked_input, input_mask = get_masked_input_and_mask(...)
-else:
-    masked_input = input_
+def forward(self, input_):
+    if self.tp_size == 1:
+        return self.quant_method.embedding(self, input_.long())
 
-output_parallel = self.quant_method.embedding(self, masked_input.long())
+    if self.use_fused_embedding:
+        output_parallel = ops.vocab_parallel_embedding(
+            input_ if input_.ndim == 1 else input_.reshape(-1),
+            self.weight,
+            self.shard_indices.org_vocab_start_index,
+            self.shard_indices.org_vocab_end_index,
+            self.shard_indices.num_org_vocab_padding,
+            self.shard_indices.added_vocab_start_index,
+            self.shard_indices.added_vocab_end_index,
+        )
+    else:
+        masked_input, input_mask = get_masked_input_and_mask(...)
+        output_parallel = self.quant_method.embedding(self, masked_input.long())
+        output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
 
-if self.tp_size > 1:
-    output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
-
-output = tensor_model_parallel_all_reduce(output_parallel)
-return output
+    output_dtype = output_parallel.dtype
+    if self.reduce_results:
+        output_parallel = self.parallel_group.all_reduce(output_parallel)
+    return output_parallel.view(output_dtype)
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:472` 到 `code/vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:492`
 
 这说明 embedding 层负责处理 TP vocab shard：
 
@@ -1350,19 +1335,16 @@ class ParallelLMHead(VocabParallelEmbedding):
     """Parallelized LM head."""
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:503` 到 `code/vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:521`
-
 它可以带 bias：
 
 ```python
 if bias:
-    self.bias = Parameter(...)
-    set_weight_attrs(self.bias, {"output_dim": 0, "weight_loader": self.weight_loader})
+    self._register_bias()
 else:
     self.register_parameter("bias", None)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:523` 到 `code/vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:553`
+`_register_bias()` 会给 bias 挂上 `output_dim=0` 和 `weight_loader`。
 
 它支持 tie weights：
 
@@ -1371,8 +1353,6 @@ def tie_weights(self, embed_tokens: VocabParallelEmbedding):
     return self.quant_method.tie_weights(self, embed_tokens)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:555` 到 `code/vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:557`
-
 但它的 forward 被禁止：
 
 ```python
@@ -1380,8 +1360,6 @@ def forward(self, input_):
     del input_
     raise RuntimeError("LMHead's weights should be used in the sampler.")
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:559` 到 `code/vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:561`
 
 这点很重要：
 
@@ -1402,37 +1380,45 @@ class LogitsProcessor(PluggableLayer):
     """Process logits and apply logits processors from sampling metadata."""
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/logits_processor.py:17` 到 `code/vllm/vllm/model_executor/layers/logits_processor.py:28`
-
 forward：
 
 ```python
-def forward(self, lm_head, hidden_states, embedding_bias=None):
+def forward(
+    self,
+    lm_head: VocabParallelEmbedding,
+    hidden_states: torch.Tensor,
+    embedding_bias: torch.Tensor | None = None,
+    skip_gather: bool = False,
+) -> torch.Tensor | None:
     if self.logits_as_input:
         logits = hidden_states
     else:
-        logits = self._get_logits(hidden_states, lm_head, embedding_bias)
+        logits = self._get_logits(
+            hidden_states, lm_head, embedding_bias, skip_gather
+        )
     if logits is not None:
         if self.soft_cap is not None:
-            logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
+            logits.div_(self.soft_cap)
+            logits.tanh_().mul_(self.soft_cap)
         if self.scale != 1.0:
             logits *= self.scale
     return logits
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/logits_processor.py:54` 到 `code/vllm/vllm/model_executor/layers/logits_processor.py:73`
-
 `_get_logits()`：
 
 ```python
-logits = lm_head.quant_method.apply(lm_head, hidden_states, bias=embedding_bias)
-logits = self._gather_logits(logits)
+logits = self._apply_head(lm_head, hidden_states, embedding_bias)
+if skip_gather:
+    return logits
+
+if lm_head.tp_size > 1:
+    logits = self._gather_logits(logits)
+
 if logits is not None:
     logits = logits[..., : self.org_vocab_size]
 return logits
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/logits_processor.py:89` 到 `code/vllm/vllm/model_executor/layers/logits_processor.py:104`
 
 TP gather：
 
@@ -1443,16 +1429,12 @@ else:
     logits = tensor_model_parallel_gather(logits)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/logits_processor.py:75` 到 `code/vllm/vllm/model_executor/layers/logits_processor.py:87`
-
 因此 `compute_logits()` 的典型实现是：
 
 ```python
 def compute_logits(self, hidden_states):
     return self.logits_processor(self.lm_head, hidden_states)
 ```
-
-Llama 位置：`code/vllm/vllm/model_executor/models/llama.py:528` 到 `code/vllm/vllm/model_executor/models/llama.py:533`
 
 ---
 
@@ -1476,8 +1458,6 @@ self.down_proj = RowParallelLinear(
 self.act_fn = SiluAndMul()
 ```
 
-位置：`code/vllm/vllm/model_executor/models/llama.py:79` 到 `code/vllm/vllm/model_executor/models/llama.py:119`
-
 forward：
 
 ```python
@@ -1486,8 +1466,6 @@ x = self.act_fn(x)
 x, _ = self.down_proj(x)
 return x
 ```
-
-位置：`code/vllm/vllm/model_executor/models/llama.py:115` 到 `code/vllm/vllm/model_executor/models/llama.py:119`
 
 这里的 `MergedColumnParallelLinear` 把 gate/up 两个 HF 参数合并到一个 vLLM 参数里。
 
@@ -1498,8 +1476,6 @@ gate_proj → gate_up_proj shard 0
 up_proj → gate_up_proj shard 1
 q_proj/k_proj/v_proj → qkv_proj q/k/v shard
 ```
-
-Llama mapping 位置：`code/vllm/vllm/model_executor/models/llama.py:344` 到 `code/vllm/vllm/model_executor/models/llama.py:354`
 
 这解释了为什么模型类的 `load_weights()` 是接口的一部分：HF checkpoint 参数名和 vLLM fused/packed layer 参数名往往不一一对应。
 
@@ -1518,12 +1494,6 @@ self.gate_up_proj = MergedColumnParallelLinear(..., quant_config=quant_config, .
 self.lm_head = ParallelLMHead(..., quant_config=quant_config, ...)
 ```
 
-Llama 相关位置：
-
-- `code/vllm/vllm/model_executor/models/llama.py:162` 到 `code/vllm/vllm/model_executor/models/llama.py:180`
-- `code/vllm/vllm/model_executor/models/llama.py:92` 到 `code/vllm/vllm/model_executor/models/llama.py:107`
-- `code/vllm/vllm/model_executor/models/llama.py:484` 到 `code/vllm/vllm/model_executor/models/llama.py:490`
-
 模型初始化时，loader 还会配置 quant config：
 
 ```python
@@ -1531,15 +1501,11 @@ if vllm_config.quant_config is not None:
     configure_quant_config(vllm_config.quant_config, model_class)
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/utils.py:55` 到 `code/vllm/vllm/model_executor/model_loader/utils.py:56`
-
 权重加载后，quant method 会做 postprocess：
 
 ```python
 quant_method.process_weights_after_loading(module)
 ```
-
-位置：`code/vllm/vllm/model_executor/model_loader/utils.py:101` 到 `code/vllm/vllm/model_executor/model_loader/utils.py:117`
 
 所以 quantization 的插入点有三处：
 
@@ -1563,9 +1529,8 @@ class SupportsLoRA(Protocol):
     embedding_modules: ClassVar[dict[str, str]] = {}
     packed_modules_mapping: dict[str, list[str]] = {}
     lora_skip_prefixes: ClassVar[list[str]] = []
+    lora_manager: "LoRAModelManager | None" = None
 ```
-
-位置：`code/vllm/vllm/model_executor/models/interfaces.py:544` 到 `code/vllm/vllm/model_executor/models/interfaces.py:564`
 
 判断函数会检查：
 
@@ -1574,8 +1539,6 @@ class SupportsLoRA(Protocol):
 是否有 packed_modules_mapping；
 是否有 embedding_modules。
 ```
-
-位置：`code/vllm/vllm/model_executor/models/interfaces.py:567` 到 `code/vllm/vllm/model_executor/models/interfaces.py:620`
 
 Llama 声明：
 
@@ -1591,8 +1554,6 @@ class LlamaForCausalLM(..., SupportsLoRA, ...):
         "lm_head": "output_embeddings",
     }
 ```
-
-位置：`code/vllm/vllm/model_executor/models/llama.py:446` 到 `code/vllm/vllm/model_executor/models/llama.py:464`
 
 这说明 LoRA 不靠 ModelRunner 猜模块名，而是模型类声明：
 
@@ -1612,13 +1573,7 @@ PP 支持定义在 `SupportsPP`：
 class SupportsPP(Protocol):
     supports_pp: ClassVar[Literal[True]] = True
 
-    def make_empty_intermediate_tensors(
-        self,
-        batch_size: int,
-        dtype: torch.dtype,
-        device: torch.device,
-    ) -> IntermediateTensors:
-        ...
+    make_empty_intermediate_tensors: _MakeEmptyIntermediateTensors
 
     def forward(
         self,
@@ -1626,11 +1581,9 @@ class SupportsPP(Protocol):
         positions: Tensor,
         *,
         intermediate_tensors: IntermediateTensors | None,
-    ) -> IntermediateTensors | None:
+    ) -> Tensor | IntermediateTensors | tuple[Tensor, list[Tensor]]:
         ...
 ```
-
-位置：`code/vllm/vllm/model_executor/models/interfaces.py:623` 到 `code/vllm/vllm/model_executor/models/interfaces.py:659`
 
 `supports_pp()` 还会检查 forward 是否接受 `intermediate_tensors`：
 
@@ -1638,15 +1591,11 @@ class SupportsPP(Protocol):
 return supports_kw(model_forward, "intermediate_tensors")
 ```
 
-位置：`code/vllm/vllm/model_executor/models/interfaces.py:735` 到 `code/vllm/vllm/model_executor/models/interfaces.py:740`
-
 Llama 外层声明 `SupportsPP`：
 
 ```python
 class LlamaForCausalLM(..., SupportsPP, ...):
 ```
-
-位置：`code/vllm/vllm/model_executor/models/llama.py:446` 到 `code/vllm/vllm/model_executor/models/llama.py:454`
 
 Llama 主干创建：
 
@@ -1656,19 +1605,13 @@ self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
 )
 ```
 
-位置：`code/vllm/vllm/model_executor/models/llama.py:393` 到 `code/vllm/vllm/model_executor/models/llama.py:395`
-
 外层暴露：
 
 ```python
 self.make_empty_intermediate_tensors = self.model.make_empty_intermediate_tensors
 ```
 
-位置：`code/vllm/vllm/model_executor/models/llama.py:501` 到 `code/vllm/vllm/model_executor/models/llama.py:503`
-
 forward 中非 last rank 返回 `IntermediateTensors`，last rank 返回 hidden states。
-
-位置：`code/vllm/vllm/model_executor/models/llama.py:400` 到 `code/vllm/vllm/model_executor/models/llama.py:439`
 
 ---
 
@@ -1677,7 +1620,7 @@ forward 中非 last rank 返回 `IntermediateTensors`，last rank 返回 hidden 
 多模态支持定义在 `SupportsMultiModal`：
 
 ```python
-class SupportsMultiModal(Protocol):
+class SupportsMultiModal(SupportsMultiModalEmbeddings, Protocol):
     supports_multimodal: ClassVar[Literal[True]] = True
     supports_multimodal_raw_input_only: ClassVar[bool] = False
     supports_encoder_tp_data: ClassVar[bool] = False
@@ -1689,8 +1632,6 @@ class SupportsMultiModal(Protocol):
     def get_language_model(self) -> VllmModel:
         ...
 ```
-
-位置：`code/vllm/vllm/model_executor/models/interfaces.py:100` 到 `code/vllm/vllm/model_executor/models/interfaces.py:219`
 
 多模态模型的 `embed_input_ids()` 支持额外参数：
 
@@ -1708,8 +1649,6 @@ def embed_input_ids(
     return _merge_multimodal_embeddings(...)
 ```
 
-位置：`code/vllm/vllm/model_executor/models/interfaces.py:349` 到 `code/vllm/vllm/model_executor/models/interfaces.py:415`
-
 关键含义：
 
 ```text
@@ -1718,10 +1657,10 @@ def embed_input_ids(
 如果有 out-of-vocab multimodal token，会先 mask input_ids 再做 text embedding。
 ```
 
-ModelRunner 的 `_preprocess()` 会准备 `inputs_embeds`，最终传给模型 forward：
+ModelRunner 的 `model_state.prepare_inputs()` 会准备 `inputs_embeds`，最终传给模型 forward：
 
 ```text
-inputs_embeds → model.forward(..., inputs_embeds=inputs_embeds)
+inputs_embeds → model(**model_inputs)
 ```
 
 ---
@@ -1737,8 +1676,6 @@ class IsAttentionFree(Protocol):
     is_attention_free: ClassVar[Literal[True]] = True
 ```
 
-位置：`code/vllm/vllm/model_executor/models/interfaces.py:769` 到 `code/vllm/vllm/model_executor/models/interfaces.py:793`
-
 Hybrid：
 
 ```python
@@ -1750,11 +1687,9 @@ class IsHybrid(Protocol):
         ...
 
     @classmethod
-    def get_mamba_state_copy_func(cls):
+    def get_mamba_state_copy_funcs(cls):
         ...
 ```
-
-位置：`code/vllm/vllm/model_executor/models/interfaces.py:796` 到 `code/vllm/vllm/model_executor/models/interfaces.py:850`
 
 Inner state：
 
@@ -1762,8 +1697,6 @@ Inner state：
 class HasInnerState(Protocol):
     has_inner_state: ClassVar[Literal[True]] = True
 ```
-
-位置：`code/vllm/vllm/model_executor/models/interfaces.py:743` 到 `code/vllm/vllm/model_executor/models/interfaces.py:766`
 
 这些能力会被 registry inspect 进 `_ModelInfo`，再被 `ModelConfig` 和 `ModelRunner` 用于：
 
@@ -1792,10 +1725,16 @@ class MixtureOfExperts(Protocol):
     num_routed_experts: int
     num_shared_experts: int
     num_redundant_experts: int
-    moe_layers: Iterable["MoERunner"]
-```
+    moe_layers: Sequence["MoERunner"]
 
-位置：`code/vllm/vllm/model_executor/models/interfaces.py:853` 之后
+    def set_eplb_state(
+        self,
+        expert_load_view: Tensor,
+        logical_to_physical_map: Tensor,
+        logical_replica_count: Tensor,
+    ) -> None:
+        ...
+```
 
 虽然不同 MoE 模型实现差异很大，但接口思想一致：
 
@@ -1808,11 +1747,9 @@ ModelRunner 可收集 routed experts 信息。
 默认 loader 中也有 expert parallel weight filter：
 
 ```python
-self._init_ep_weight_filter(model_config)
+self._init_ep_weight_filter(model, model_config)
 loaded_weights = model.load_weights(...)
 ```
-
-位置：`code/vllm/vllm/model_executor/model_loader/default_loader.py:414` 到 `code/vllm/vllm/model_executor/model_loader/default_loader.py:428`
 
 这说明 MoE 不只是 forward 层逻辑，还影响权重加载时“本 rank 应该加载哪些 expert”。
 
@@ -1869,12 +1806,12 @@ ModelRunner 编排一次 batch 怎么跑；模型类定义这一批 token 进模
    → process_weights_after_loading()
 
 2. ModelRunner.execute_model()
-   → _prepare_inputs()
-   → input_ids / positions / logits_indices
-   → _build_attention_metadata()
+   → model_state.prepare_inputs()
+   → input_ids / positions / inputs_embeds / logits_indices
+   → attention metadata / slot_mapping
    → set_forward_context(attn_metadata, slot_mapping, ...)
 
-3. _model_forward()
+3. model(**model_inputs)
    → LlamaForCausalLM.forward()
    → LlamaModel.forward()
    → embed_tokens(input_ids)
@@ -1893,6 +1830,7 @@ ModelRunner 编排一次 batch 怎么跑；模型类定义这一批 token 进模
 
 4. logits
    → hidden_states[logits_indices]
+   → model_state.compute_sample_logits()
    → LlamaForCausalLM.compute_logits()
    → LogitsProcessor(lm_head, hidden_states)
    → ParallelLMHead.quant_method.apply()
@@ -1925,10 +1863,11 @@ ModelRunner 编排一次 batch 怎么跑；模型类定义这一批 token 进模
    → 初始化 DispatchPooler.for_embedding(pooler_config)
 
 3. ModelRunner.execute_model()
-   → _model_forward()
+   → model(**model_inputs)
    → forward 返回 hidden_states
 
-4. ModelRunner._pool()
+4. GPUModelRunner.sample_tokens()
+   → PoolingRunner.pool(hidden_states, input_batch, req_states)
    → build pooling_metadata
    → model.pooler(hidden_states, pooling_metadata)
    → DispatchPooler 按 task 分发 embed / token_embed
@@ -1940,7 +1879,7 @@ ModelRunner 编排一次 batch 怎么跑；模型类定义这一批 token 进模
 ```text
 compute_logits；
 sampler；
-sample_tokens。
+sample_tokens 的 token 采样部分。
 ```
 
 它直接从 hidden states 进入 pooler。
@@ -1974,12 +1913,6 @@ LlamaForCausalLM:
   non-last rank 用 PPMissingLayer。
 ```
 
-相关位置：
-
-- `code/vllm/vllm/model_executor/models/llama.py:365` 到 `code/vllm/vllm/model_executor/models/llama.py:395`
-- `code/vllm/vllm/model_executor/models/llama.py:400` 到 `code/vllm/vllm/model_executor/models/llama.py:439`
-- `code/vllm/vllm/model_executor/models/llama.py:484` 到 `code/vllm/vllm/model_executor/models/llama.py:503`
-
 ModelRunner 侧如果不是 last PP rank，会返回 `IntermediateTensors` 给下一个 stage；last rank 才进入 logits / pooling。
 
 ---
@@ -2005,8 +1938,6 @@ compute_logits 只对这些位置计算 vocab logits。
 ```python
 raise RuntimeError("LMHead's weights should be used in the sampler.")
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:559` 到 `code/vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:561`
 
 它的权重由 `LogitsProcessor` 使用，而不是当作普通 layer forward。
 
@@ -2067,8 +1998,6 @@ model_kwargs。
 requires_raw_input_tokens
 ```
 
-位置：`code/vllm/vllm/model_executor/models/interfaces.py:125` 到 `code/vllm/vllm/model_executor/models/interfaces.py:129`
-
 ---
 
 ## 37. 写一个 vLLM 模型类时的最小清单
@@ -2122,7 +2051,7 @@ requires_raw_input_tokens
 ```text
 vLLM 模型类通过一组接口和 ModelRunner 衔接。基础模型必须支持 __init__(vllm_config, prefix)、embed_input_ids() 和 forward(input_ids, positions)。generation 模型还必须支持 compute_logits(hidden_states)，pooling 模型则通过 is_pooling_model=True 和 pooler(hidden_states, pooling_metadata) 暴露 embedding / classify / reward 等任务能力。
 
-ModelLoader 先通过 ModelRegistry 和 ModelConfig 解析模型类，然后 initialize_model() 构造模型实例，调用 model.load_weights() 加载 checkpoint，再执行 quantization 和 attention postprocess。执行时，GPUModelRunner 先准备 input_ids、positions、inputs_embeds、attention metadata 和 slot mapping，用 set_forward_context() 设置 ForwardContext，再调用 model.forward()。模型内部的 Attention layer 通过 ForwardContext 获取 KV cache 和 attention metadata。forward 返回 hidden states 后，generation 路径由 ModelRunner 调用 model.compute_logits()，pooling 路径由 ModelRunner 调用 model.pooler()。
+ModelLoader 先通过 ModelRegistry 和 ModelConfig 解析模型类，然后 initialize_model() 构造模型实例，调用 model.load_weights() 加载 checkpoint，再执行 quantization 和 attention postprocess。执行时，GPUModelRunner 先准备 input_ids、positions、inputs_embeds、attention metadata 和 slot mapping，用 set_forward_context() 设置 ForwardContext，再调用 model(**model_inputs)。模型内部的 Attention layer 通过 ForwardContext 获取 KV cache 和 attention metadata。forward 返回 hidden states 后，generation 路径由 ModelRunner 调用 model.compute_logits()，pooling 路径由 PoolingRunner 调用 model.pooler()。
 ```
 
 职责关系可以概括为：
@@ -2155,30 +2084,31 @@ ModelConfig
 
 BaseModelLoader.load_model()
   ├─ set_default_torch_dtype(model_config.dtype)
-  ├─ initialize_model(vllm_config)
-  │    ├─ configure_quant_config()
-  │    ├─ set_current_vllm_config()
-  │    └─ model_cls(vllm_config=vllm_config, prefix=prefix)
+  ├─ create_model(vllm_config)
+  │    └─ initialize_model(vllm_config)
+  │         ├─ configure_quant_config()
+  │         ├─ set_current_vllm_config()
+  │         └─ model_cls(vllm_config=vllm_config, prefix=prefix)
   │
   ├─ model.load_weights(weights)
   ├─ finalize_layerwise_processing()       # online quantization
   ├─ process_weights_after_loading()
   │    ├─ quant_method.process_weights_after_loading()
-  │    └─ Attention.process_weights_after_loading()
+  │    └─ finalize_model_weights()
   └─ model.eval()
 
 GPUModelRunner.execute_model()
-  ├─ _prepare_inputs()
+  ├─ model_state.prepare_inputs()
   │    ├─ input_ids
   │    ├─ positions
   │    ├─ inputs_embeds
   │    └─ logits_indices
   │
-  ├─ _build_attention_metadata()
-  ├─ _get_slot_mappings()
+  ├─ attention metadata
+  ├─ slot_mappings_by_layer
   ├─ set_forward_context(attn_metadata, slot_mapping, ...)
   │
-  ├─ _model_forward()
+  ├─ model(**model_inputs)
   │    └─ model.forward(input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs)
   │         ├─ embed_input_ids() / inputs_embeds
   │         ├─ transformer layers
@@ -2192,17 +2122,18 @@ GPUModelRunner.execute_model()
   ├─ if non-last PP rank:
   │    └─ return IntermediateTensors
   │
-  ├─ if pooling model:
-  │    ├─ build PoolingMetadata
-  │    ├─ model.pooler(hidden_states, pooling_metadata)
-  │    └─ ModelRunnerOutput(pooler_output)
-  │
-  └─ if generation model:
-       ├─ sample_hidden_states = hidden_states[logits_indices]
-       ├─ model.compute_logits(sample_hidden_states)
-       │    └─ LogitsProcessor(lm_head, sample_hidden_states)
-       ├─ save execute_model_state
-       └─ sample_tokens()
+  └─ sample_tokens()
+       ├─ if pooling model:
+       │    ├─ PoolingRunner.pool()
+       │    ├─ build PoolingMetadata
+       │    ├─ model.pooler(hidden_states, pooling_metadata)
+       │    └─ ModelRunnerOutput(pooler_output)
+       │
+       └─ if generation model:
+            ├─ sample_hidden_states = hidden_states[logits_indices]
+            ├─ model_state.compute_sample_logits(sample_hidden_states)
+            │    └─ model.compute_logits()
+            │         └─ LogitsProcessor(lm_head, sample_hidden_states)
             ├─ grammar bitmask
             ├─ sampler
             └─ ModelRunnerOutput(sampled_token_ids)
@@ -2214,7 +2145,7 @@ GPUModelRunner.execute_model()
 
 ```text
 VllmModel
-  所有模型的基础协议：__init__、embed_input_ids、forward。
+  所有模型的基础协议：__init__、embed_input_ids、forward、is_unused_checkpoint_weight。
 
 VllmModelForTextGeneration
   generation 协议：compute_logits。
@@ -2237,8 +2168,8 @@ ModelRegistry
 BaseModelLoader / DefaultModelLoader
   实例化模型、调用 load_weights、执行 postprocess。
 
-GPUModelRunner
-  准备输入和上下文，调用 forward / compute_logits / pooler。
+GPUModelRunner / ModelState
+  GPUModelRunner 准备输入和上下文；ModelState 负责模型形态相关的输入准备和 compute_logits 调用。
 
 Attention
   vLLM attention layer，按 layer_name 从 ForwardContext 获取 metadata、KV cache、slot mapping。

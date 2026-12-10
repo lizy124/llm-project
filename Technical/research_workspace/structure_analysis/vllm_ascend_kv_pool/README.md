@@ -1,55 +1,84 @@
 # vLLM Ascend KV Pool 源码知识体系
 
-本目录按 **2026-10-19 本地代码快照**整理。Ascend 基线为 `2982425cc7cc00249feda1eaaab3b9bf40432c11`，vLLM 基线为 `c4df37dfcc7f72ca41cd43801a468526ecf99a2b`，后者与 Ascend 的 main verified commit 一致。版本、核验范围和变化见 [源码基线](00_source_baseline.md)。
+本目录按 **2026-12-06 的 vllm-ascend 快照**重建，替代 2026-10-19 的旧版。基线、变化与证据规则见 [00 基线](00_baseline.md)。
 
-学习主线是：**调度为什么允许跳过计算 → 用什么 metadata 描述恢复范围 → 如何得到真实地址 → 后端何时发布对象 → 谁保证数据可读和资源可复用**。按文件逐个读容易遗漏这些跨文件约束，因此下面同时提供概念路线和问题路线。
+目标不是“把代码翻成中文”，而是让读者建立一套可迁移的判断力：看到一个新开关、新 backend 或一次异常命中，能立刻判断它落在哪一层、受哪条不变量约束。
 
-## 1. 阅读地图
+## 1. 三条阅读路线
 
-| 层次 | 文档 | 读完应掌握 |
+**新接手：从模型到闭环。**
+[01 心智模型](01_mental_model.md) → [02 查询与承诺](lifecycle/02_lookup_and_commit.md) → [03 描述与布局](lifecycle/03_metadata_and_layout.md) → [04 执行](lifecycle/04_execution.md) → [05 回收](lifecycle/05_release_and_safety.md)。
+
+**要改代码：先找边界。**
+[00 基线](00_baseline.md) 的术语与勘误 → [06 键与身份](topics/06_key_and_identity.md) → [07 数据面](topics/07_data_planes.md) → 对应专题 → [13 测试地图](reference/13_test_map.md)。
+
+**排障：从症状入口。**
+[14 失效模式](reference/14_failure_modes.md) → [12 配置矩阵](reference/12_config_matrix.md) → [11 符号索引](reference/11_symbol_index.md)。
+
+## 2. 目录
+
+```text
+vllm_ascend_kv_pool/
+├── 00_baseline.md                  快照、证据规则、术语、旧结论勘误
+├── 01_mental_model.md              角色、进程、四条不变量、三个正交维度
+├── lifecycle/                      一条请求的横向流程
+│   ├── 02_lookup_and_commit.md     命中长度如何算、如何裁剪、如何承诺
+│   ├── 03_metadata_and_layout.md   三个 token 轴、键与地址、任务对象、布局
+│   ├── 04_execution.md             bind 预排、逐层 load/save、发布与门控
+│   └── 05_release_and_safety.md    完成上报、块保活、会话/租约、关闭顺序
+├── topics/                         纵向机制
+│   ├── 06_key_and_identity.md      键族、身份因子、写入者判定
+│   ├── 07_data_planes.md           整块 / block-key / GVA 三种协议
+│   ├── 08_reuse_channels.md        HiSparse、DSpark
+│   ├── 09_composition.md           MultiConnector、KVPP、PCP/DCP、混合组
+│   └── 10_offload_paths.md         native、preempt、UCM、kv_p2p 边界
+└── reference/
+    ├── 11_symbol_index.md          文件 → 符号 → 篇目
+    ├── 12_config_matrix.md         配置键、默认值、互斥、环境变量
+    ├── 13_test_map.md              测试 → 行为 → 篇目
+    └── 14_failure_modes.md         症状 → 归因 → 符号
+```
+
+主线与专题的关系：`lifecycle/` 是“一次请求怎么走”，`topics/` 是“某个机制为什么这样设计”。交叉点用契约名对齐（`Backend`、`ReqMeta`、`LayerTransferTask`），不互相复述。
+
+## 3. 六道验收题
+
+读完全部篇目后，应能不查代码回答；每题有唯一归属篇目：
+
+| 问题 | 篇目 |
+|---|---|
+| 为什么查询命中了还要分配 block？ | [02](lifecycle/02_lookup_and_commit.md) |
+| 为什么 layerwise 不是“一层一个对象”？ | [07](topics/07_data_planes.md) |
+| 为什么 `request_finished` 返回 `False` 更安全？ | [05](lifecycle/05_release_and_safety.md) |
+| 为什么 PP>1 要重写布局命名空间？ | [06](topics/06_key_and_identity.md) |
+| 多个 connector 共享槽位时谁先写？ | [09](topics/09_composition.md) |
+| HiSparse 为什么要求 `kv_both` 与 `load_async`？ | [08](topics/08_reuse_channels.md) |
+
+若有题目无法在单篇内定位，说明该篇主线断了，应优先修文而不是补内容。
+
+## 4. 约定与校验
+
+- 结论只写“文件 + 符号”，正文不写行号；链接前缀为 `../../../../../code/vllm-ascend/`（子目录多一级 `../`）。
+- 结论分强制 / 默认 / 推导三类；推导必须标明。
+- 同一事实只在一篇定义，其他篇引用；术语只在 [00](00_baseline.md) 定义。
+- 校验三项：
+  1. 所有相对链接目标存在；
+  2. 文中类名/方法名在仓库中存在，找不到要标“未确认”；
+  3. 抽象层不越界：L0 不写实现细节，主线段不展开 backend 内部。
+
+## 5. 维护
+
+1. 新快照先改 [00](00_baseline.md) 第 1 节的 HEAD 与 verified 配对；
+2. diff 只看 `kv_pool/`、`kv_transfer/__init__.py`、`ascend_multi_connector.py`，先看增删文件；
+3. 键或地址变化，同步改 03、06、07 三处；
+4. 新增校验补进 [14](reference/14_failure_modes.md)；
+5. 最后跑链接与符号校验。
+
+## 6. 版本记录
+
+| 版本 | 基线 | 说明 |
 |---|---|---|
-| 版本与证据 | [00 源码基线与变更](00_source_baseline.md) | 当前版本、源码入口、旧结论纠正、维护方法 |
-| 全局边界 | [01 KV Pool 整体定位](01_kv_pool_overview.md) | vLLM block 管理、connector、pool、CPU offload 的职责 |
-| 请求闭环 | [Store 01 总览](ascend_store/01_overview.md) | 从 waiting 查询到 load、forward、save、结果回传 |
-| 控制面 | [Store 02 挂载与控制面](ascend_store/02_connector_and_control_plane.md) | 插件注册、调度接口、tracker、hybrid coordinator |
-| 描述层 | [Store 03 Metadata 与 Layout](ascend_store/03_metadata_and_layout.md) | key、token/block 粒度、快照、地址与 offset |
-| 设备编排 | [Store 04 Worker Pipeline](ascend_store/04_worker_pipeline.md) | cache 注册、每轮准备、线程分流、Mamba copy |
-| 后端协议 | [Store 05 传输与存储](ascend_store/05_transfer_backend_storage.md) | object / GVA / block-key 三种数据面及发布协议 |
-| 资源安全 | [Store 06 并发与配置](ascend_store/06_concurrency_and_config.md) | released fence、event、session、lease、配置约束 |
-| 查询推导 | [Store 07 查询路径](ascend_store/07_lookup_path_design.md) | ZMQ/直连、并集与可达性、查询与 load 起点 |
-| 组合场景 | [Store 08 MultiConnector、DSpark 与 KVPP](ascend_store/08_composition_dspark_kvpp.md) | 多 connector 的资源协同、target/draft 联合恢复 |
-| 证据与排障 | [Store 09 指标、测试与排障](ascend_store/09_observability_testing.md) | 指标覆盖边界、测试地图、症状到代码的定位路径 |
-| 本地 offload | [Native / Simple offload](other_paths/kv_offload.md) | 上游 manager + Ascend canonical layout / DMA |
-| 抢占保护 | [Preempt offload](other_paths/preempt_offload.md) | 抢占时真实 KV 的 D2H/H2D、CPU block 生命周期 |
-| 外部委托 | [UCM 接入](other_paths/ucm_connector.md) | 包装层、reserved hook 转发、分析边界 |
-| 复习 | [读码问题与术语](notes.md) | 常见误读、地址心智模型、复习清单 |
+| 本版 | vllm-ascend `8d122f462`（2026-12-06） | 重建为四层骨架；覆盖 `layerwise/` 拆包、`simple` offload 删除、HiSparse 与 DSpark |
+| 旧版 | `2982425c`（2026-10-19） | 按文件组织的 01–09；已删除，结论勘误见 [00](00_baseline.md) 第 5 节 |
 
-旧链接 [recompute_cpu_offload](other_paths/recompute_cpu_offload.md) 保留为迁移说明，当前源码入口是 `kv_offload/preempt_offload/`。
-
-## 2. 先辨认自己正在看的模式
-
-| 模式 | 外部身份/地址 | 查询位置 | Worker 主要执行方式 |
-|---|---|---|---|
-| 非 layerwise | `PoolKey`，一 key 聚合多个内存片段 | Scheduler 经 ZMQ 委托 rank 0 Worker | `Backend.get/put`，同步或后台 load |
-| Mooncake layerwise | 一个 block/group/stage 对象，层数据是对象内 range | Scheduler 直连、检查 committed/readable | start session → 每层 range copy → commit/end |
-| MemCache layerwise | 一个完整 stack 对象的 GVA，层数据是 GVA 内 offset | Scheduler 直连 `batch_is_readable` | alloc/lease → 分层 copy → write finish |
-| 无上述协议的 layerwise 分支 | `LayerPoolKey`，每层独立对象 | Scheduler 直连 exists | KeyLayer 发送/接收线程 |
-| Native / Simple CPU offload | CPU block 索引与 tensor view | 各自 connector scheduler | 本地 CPU ↔ NPU 搬运 |
-| Preempt offload | 被抢占请求的 CPU blocks 与恢复事件 | `PreemptOffloadScheduler` | 抢占前保存，恢复时加载 |
-
-**layerwise 是执行粒度，不保证“一层一个外部 key”；是否共享 HBM buffer 还要看 backend 的 reuse protocol。** Mooncake 当前 block-key 协议不启用 GVA 物理复用。
-
-## 3. 按问题阅读
-
-- 命中为零/过长：先看 07，再查 03 的 namespace 与粒度；PP 和 hybrid 尤其要检查跨进程 key 一致性。
-- key 命中但结果不对：先看 04 的 group/stride/Mamba copy，再看 05 的 commit/readable 与 06 的覆盖顺序。
-- 请求结束或抢占后出错：先看 06 的 `released_req_ids` fence；本地抢占 offload 则看 Preempt 专篇。
-- layerwise 卡住：看 06 的依赖顺序和 09 的空任务、异常、session 清理测试。
-- 显存减少但延迟上升：看 03 的共享 buffer、07 的重载范围，以及 09 的测量边界。
-- 要修改代码：沿 02→03→04→05 确定影响层，再在 09 找行为测试；不要仅凭某个方法名推断完成语义。
-
-## 4. 使用约定
-
-文中 `ascend_store/...`、`kv_offload/...` 均相对 `vllm-ascend/vllm_ascend/distributed/kv_transfer/kv_pool/`；`vllm/...` 相对上游仓库根目录。稳定引用采用“文件 + 符号”，可点击的源码入口集中在 00，避免代码更新后大批裸行号失效。
-
-这里是源码分析，测试表记录已有覆盖，**不代表本次运行了 NPU、后端服务或模型精度测试**。实现中的注释、文档字符串若与执行体不同，以执行体为准；推导性的例子会明确标注。
+本目录是静态源码分析，未在本轮运行 NPU、后端服务或精度测试。

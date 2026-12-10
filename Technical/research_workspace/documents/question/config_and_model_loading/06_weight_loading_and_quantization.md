@@ -2,23 +2,25 @@
 
 源码位置：
 
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/model_executor/model_loader/__init__.py`
-- `code/vllm/vllm/model_executor/model_loader/base_loader.py`
-- `code/vllm/vllm/model_executor/model_loader/default_loader.py`
-- `code/vllm/vllm/model_executor/model_loader/weight_utils.py`
-- `code/vllm/vllm/model_executor/model_loader/bitsandbytes_loader.py`
-- `code/vllm/vllm/model_executor/model_loader/sharded_state_loader.py`
-- `code/vllm/vllm/model_executor/model_loader/tensorizer_loader.py`
-- `code/vllm/vllm/model_executor/model_loader/dummy_loader.py`
-- `code/vllm/vllm/model_executor/model_loader/utils.py`
-- `code/vllm/vllm/model_executor/models/utils.py`
-- `code/vllm/vllm/model_executor/models/llama.py`
-- `code/vllm/vllm/model_executor/layers/linear.py`
-- `code/vllm/vllm/model_executor/layers/quantization/__init__.py`
-- `code/vllm/vllm/model_executor/layers/quantization/base_config.py`
-- `code/vllm/vllm/config/vllm.py`
-- `code/vllm/vllm/config/quantization.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu_worker.py`
+- `vllm/model_executor/model_loader/__init__.py`
+- `vllm/model_executor/model_loader/base_loader.py`
+- `vllm/model_executor/model_loader/default_loader.py`
+- `vllm/model_executor/model_loader/dummy_loader.py`
+- `vllm/model_executor/model_loader/ipc_weight_cache_loader.py`
+- `vllm/model_executor/model_loader/sharded_state_loader.py`
+- `vllm/model_executor/model_loader/tensorizer_loader.py`
+- `vllm/model_executor/model_loader/weight_utils.py`
+- `vllm/model_executor/model_loader/ep_weight_filter.py`
+- `vllm/model_executor/model_loader/utils.py`
+- `vllm/model_executor/models/utils.py`
+- `vllm/model_executor/models/llama.py`
+- `vllm/model_executor/layers/linear.py`
+- `vllm/model_executor/layers/quantization/__init__.py`
+- `vllm/model_executor/layers/quantization/base_config.py`
+- `vllm/config/vllm.py`
+- `vllm/config/quantization.py`
 
 本问题关注：模型实例创建后，vLLM 如何根据 `LoadConfig` 选择 loader，如何查找和下载权重文件，如何把 checkpoint tensor 迭代成 `(name, tensor)`，如何映射到 vLLM 模型参数，以及量化配置如何影响模型层创建、参数形状、权重切片、后处理和最终 kernel 调用。
 
@@ -83,7 +85,7 @@ EngineArgs.quantization / quantization_config
   → VllmConfig._get_quantization_config()
   → vllm_config.quant_config
   → initialize_model() / configure_quant_config()
-  → LinearBase.quant_config.get_quant_method(layer, prefix)
+  → resolve_quant_method(quant_config, layer, prefix)
   → quant_method.create_weights()
   → quant_method.apply() / process_weights_after_loading()
 ```
@@ -98,25 +100,23 @@ LoadConfig 决定怎么读 checkpoint，QuantizationConfig 决定 checkpoint ten
 
 ## 2. 权重加载在哪里触发
 
-V1 GPU 路径的触发点在 `GPUModelRunner.load_model()`。
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5231`
+V1 GPU 路径的触发点是 `GPUModelRunner.load_model()`，位于 `vllm/v1/worker/gpu/model_runner.py`。
 
 核心代码是：
 
 ```python
-if load_dummy_weights:
+if model is None and load_dummy_weights:
     self.load_config.load_format = "dummy"
-model_loader = get_model_loader(self.load_config)
-self.model = model_loader.load_model(
-    vllm_config=self.vllm_config,
-    model_config=self.model_config,
-)
+self.eplb.prepare_load()
+with DeviceMemoryProfiler() as m:
+    model_loader = get_model_loader(self.vllm_config.load_config)
+    self.model = model or model_loader.load_model(
+        vllm_config=self.vllm_config,
+        model_config=self.vllm_config.model_config,
+    )
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5249` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:5254`
-
-因此执行层的加载链路是：
+加载链路是：
 
 ```text
 Worker.load_model()
@@ -128,16 +128,14 @@ Worker.load_model()
 加载完成后，`GPUModelRunner.load_model()` 还会继续处理：
 
 ```text
-LoRA 包装；
-drafter 模型加载；
-MoE / EPLB 状态注册；
-通信 buffer 准备；
-stock torch compile；
-CUDAGraphWrapper / UBatchWrapper 包装；
-offloader post_init。
+LoRA 包装（self.load_lora_model）；
+EAGLE3 auxiliary hidden state 层配置；
+DraftModelSpeculator 的 draft 模型加载；
+MoE / EPLB 状态注册与异步 loop；
+PP 非首 stage 的 intermediate tensors 分配；
+offloader post_init；
+stock torch compile。
 ```
-
-对应位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5255` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:5344`
 
 也就是说，权重加载不是孤立阶段，而是模型进入可执行状态前的核心初始化阶段。
 
@@ -151,18 +149,16 @@ offloader post_init。
 def get_model_loader(load_config: LoadConfig) -> BaseModelLoader:
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/__init__.py:122`
-
-它根据 `load_config.load_format` 查表：
+其中 `get_model_loader_cls()` 根据 `load_config.load_format` 查表：
 
 ```python
 _LOAD_FORMAT_TO_MODEL_LOADER: dict[str, type[BaseModelLoader]] = {
     "auto": DefaultModelLoader,
     "hf": DefaultModelLoader,
-    "bitsandbytes": BitsAndBytesModelLoader,
     "dummy": DummyModelLoader,
     "fastsafetensors": DefaultModelLoader,
     "instanttensor": DefaultModelLoader,
+    "ipc_cache": IpcWeightCacheLoader,
     "mistral": DefaultModelLoader,
     "modelexpress": ModelExpressModelLoader,
     "npcache": DefaultModelLoader,
@@ -175,17 +171,15 @@ _LOAD_FORMAT_TO_MODEL_LOADER: dict[str, type[BaseModelLoader]] = {
 }
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/__init__.py:33` 到 `code/vllm/vllm/model_executor/model_loader/__init__.py:66`
-
 因此常见格式含义是：
 
 ```text
 auto / hf / safetensors / pt / npcache / mistral：DefaultModelLoader；
 fastsafetensors / instanttensor：仍走 DefaultModelLoader，但 iterator 不同；
-bitsandbytes：BitsAndBytesModelLoader；
 sharded_state / runai_streamer_sharded：ShardedStateLoader；
 tensorizer：TensorizerLoader；
 dummy：DummyModelLoader；
+ipc_cache：IpcWeightCacheLoader（从本地 preload daemon 的权重缓存取已后处理权重）；
 modelexpress / runai_streamer：专用 loader。
 ```
 
@@ -193,18 +187,16 @@ modelexpress / runai_streamer：专用 loader。
 
 ```python
 loader = get_model_loader(load_config or vllm_config.load_config)
-return loader.load_model(vllm_config=vllm_config, model_config=model_config, prefix=prefix)
+return loader.load_model(
+    vllm_config=vllm_config, model_config=model_config, prefix=prefix
+)
 ```
-
-位置：`code/vllm/vllm/model_executor/model_loader/__init__.py:130` 到 `code/vllm/vllm/model_executor/model_loader/__init__.py:142`
 
 ---
 
 ## 4. BaseModelLoader 的固定流程
 
-所有 loader 都继承 `BaseModelLoader`。
-
-位置：`code/vllm/vllm/model_executor/model_loader/base_loader.py:25`
+所有 loader 都继承 `BaseModelLoader`，定义在 `vllm/model_executor/model_loader/base_loader.py`。
 
 它定义两个抽象方法：
 
@@ -214,14 +206,12 @@ def download_model(self, model_config: ModelConfig) -> None
 def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/base_loader.py:31` 到 `code/vllm/vllm/model_executor/model_loader/base_loader.py:40`
-
 真正的模板方法是 `BaseModelLoader.load_model()`：
 
 ```python
 with set_default_torch_dtype(model_config.dtype):
     with target_device:
-        model = initialize_model(
+        model = self.create_model(
             vllm_config=vllm_config,
             model_config=model_config,
             prefix=prefix,
@@ -234,10 +224,18 @@ with set_default_torch_dtype(model_config.dtype):
 
     process_weights_after_loading(model, model_config, target_device)
 
-return model.eval()
+model = model.eval()
+bind_model_loader(model, self)
+return model
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/base_loader.py:42` 到 `code/vllm/vllm/model_executor/model_loader/base_loader.py:82`；其中 `log_model_inspection(model)` 在 `base_loader.py:61`，加载后显存 debug 记录在 `base_loader.py:66` 到 `base_loader.py:73`。
+其中 `create_model()` 负责：
+
+```text
+initialize_model()：创建模型结构和空参数；
+log_online_quantization()：打印在线量化层信息；
+log_model_inspection()：按需打印模型结构。
+```
 
 这个模板说明了几个关键边界：
 
@@ -246,7 +244,8 @@ initialize_model()：只创建模型结构和空参数；
 loader.load_weights()：把 checkpoint tensor 加进参数；
 finalize_layerwise_processing()：online quant 场景的 layer-wise 处理；
 process_weights_after_loading()：量化 repack、attention 后处理、torchao reload 元信息；
-model.eval()：返回可推理模型。
+model.eval()：返回可推理模型；
+bind_model_loader()：记录模型由哪个 loader 加载，供后续 reload 使用。
 ```
 
 ---
@@ -256,18 +255,22 @@ model.eval()：返回可推理模型。
 模型初始化函数是：
 
 ```python
-def initialize_model(vllm_config: VllmConfig, ..., model_config: ModelConfig | None = None) -> nn.Module:
+def initialize_model(
+    vllm_config: VllmConfig,
+    *,
+    prefix: str = "",
+    model_class: type[nn.Module] | None = None,
+    model_config: ModelConfig | None = None,
+) -> nn.Module:
 ```
-
-位置：`code/vllm/vllm/model_executor/model_loader/utils.py:40` 到 `code/vllm/vllm/model_executor/model_loader/utils.py:47`
 
 它先解析模型架构：
 
 ```python
-model_class, _ = get_model_architecture(model_config)
+if model_class is None:
+    model_class, _ = get_model_architecture(model_config)
+model_class = as_expert_substitution_model(model_class, model_config)
 ```
-
-位置：`code/vllm/vllm/model_executor/model_loader/utils.py:51` 到 `code/vllm/vllm/model_executor/model_loader/utils.py:52`
 
 如果 `vllm_config.quant_config` 存在，会先配置量化映射：
 
@@ -276,15 +279,14 @@ if vllm_config.quant_config is not None:
     configure_quant_config(vllm_config.quant_config, model_class)
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/utils.py:54` 到 `code/vllm/vllm/model_executor/model_loader/utils.py:55`
-
 新式模型类会直接接收完整 `VllmConfig`：
 
 ```python
-model = model_class(vllm_config=vllm_config, prefix=prefix)
+with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
+    model = model_class(vllm_config=vllm_config, prefix=prefix)
+    record_metadata_for_reloading(model)
+    return model
 ```
-
-位置：`code/vllm/vllm/model_executor/model_loader/utils.py:57` 到 `code/vllm/vllm/model_executor/model_loader/utils.py:64`
 
 这意味着模型内部可以读取：
 
@@ -298,6 +300,8 @@ vllm_config.lora_config
 vllm_config.compilation_config
 ```
 
+如果模型类仍是旧式签名（`__init__` 不接收 `vllm_config` 和 `prefix`），`initialize_model()` 会发出 `DeprecationWarning`，并按参数名尝试回填 `config`、`cache_config`、`quant_config`、`lora_config`、`scheduler_config`。
+
 以 LLaMA 为例，`LlamaForCausalLM.__init__()` 直接取：
 
 ```python
@@ -305,39 +309,35 @@ config = vllm_config.model_config.hf_config
 quant_config = vllm_config.quant_config
 ```
 
-位置：`code/vllm/vllm/model_executor/models/llama.py:500` 到 `code/vllm/vllm/model_executor/models/llama.py:510`
-
-然后创建 `ParallelLMHead(..., quant_config=quant_config)`：
-
-位置：`code/vllm/vllm/model_executor/models/llama.py:518` 到 `code/vllm/vllm/model_executor/models/llama.py:524`
-
-内部 LLaMA 层也会把 `quant_config` 继续传给 attention / MLP 里的 Linear 层。
+然后创建 `ParallelLMHead(..., quant_config=quant_config)`，内部 LLaMA 层也会把 `quant_config` 继续传给 attention / MLP 里的 Linear 层。
 
 ---
 
 ## 6. DefaultModelLoader 如何准备权重文件
 
-`DefaultModelLoader` 是最常用的 loader。
-
-位置：`code/vllm/vllm/model_executor/model_loader/default_loader.py:43`
+`DefaultModelLoader` 是最常用的 loader，定义在 `vllm/model_executor/model_loader/default_loader.py`。
 
 ### 6.1 _prepare_weights() 的职责
 
 ```python
-def _prepare_weights(...):
+def _prepare_weights(
+    self,
+    model_name_or_path: str,
+    subfolder: str | None,
+    revision: str | None,
+    fall_back_to_pt: bool,
+    allow_patterns_overrides: list[str] | None,
+) -> tuple[str, list[str], bool, str]:
     """Prepare weights for the model.
 
-    If the model is not local, it will be downloaded.
-    """
+    If the model is not local, it will be downloaded."""
 ```
-
-位置：`code/vllm/vllm/model_executor/model_loader/default_loader.py:128` 到 `code/vllm/vllm/model_executor/model_loader/default_loader.py:138`
 
 它主要做：
 
 ```text
 1. ModelScope 下载替换；
-2. 判断 model_or_path 是否本地目录；
+2. 判断 model_name_or_path 是否本地目录；
 3. 根据 load_format 决定 allow_patterns；
 4. 非本地模型从 HuggingFace 下载；
 5. 本地模型直接 glob 查找；
@@ -371,25 +371,28 @@ load_format == "npcache"：
   allow_patterns = ["*.bin"]
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/default_loader.py:149` 到 `code/vllm/vllm/model_executor/model_loader/default_loader.py:184`
-
-如果 `fall_back_to_pt=True`，还会追加：
+如果 `fall_back_to_pt=True` 且当前不是显式 safetensors 格式，还会追加：
 
 ```text
 *.pt
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/default_loader.py:186` 到 `code/vllm/vllm/model_executor/model_loader/default_loader.py:189`
+如果模型类提供 `allow_patterns_overrides`，会直接覆盖上述 patterns。
 
 ### 6.3 远程下载和本地查找
 
 非本地模型会调用：
 
 ```python
-hf_folder = download_weights_from_hf(...)
+hf_folder = download_weights_from_hf(
+    model_name_or_path,
+    self.load_config.download_dir,
+    allow_patterns,
+    revision,
+    subfolder=subfolder,
+    ignore_patterns=self.load_config.ignore_patterns,
+)
 ```
-
-位置：`code/vllm/vllm/model_executor/model_loader/default_loader.py:194` 到 `code/vllm/vllm/model_executor/model_loader/default_loader.py:202`
 
 本地模型则直接使用目录：
 
@@ -397,15 +400,11 @@ hf_folder = download_weights_from_hf(...)
 hf_folder = model_name_or_path
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/default_loader.py:203` 到 `code/vllm/vllm/model_executor/model_loader/default_loader.py:207`
-
 之后按 pattern 查找：
 
 ```python
 hf_weights_files += glob.glob(os.path.join(hf_folder, pattern))
 ```
-
-位置：`code/vllm/vllm/model_executor/model_loader/default_loader.py:209` 到 `code/vllm/vllm/model_executor/model_loader/default_loader.py:215`
 
 ### 6.4 safetensors index 过滤
 
@@ -417,11 +416,7 @@ hf_weights_files = filter_duplicate_safetensors_files(
 )
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/default_loader.py:217` 到 `code/vllm/vllm/model_executor/model_loader/default_loader.py:233`
-
 `filter_duplicate_safetensors_files()` 会读取 `model.safetensors.index.json` 里的 `weight_map`，只保留 index 中出现的文件。
-
-位置：`code/vllm/vllm/model_executor/model_loader/weight_utils.py:582` 到 `code/vllm/vllm/model_executor/model_loader/weight_utils.py:608`
 
 ### 6.5 非 safetensors 文件过滤
 
@@ -435,7 +430,7 @@ scheduler.pt
 scaler.pt
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/weight_utils.py:611` 到 `code/vllm/vllm/model_executor/model_loader/weight_utils.py:627`
+对应函数是 `weight_utils.py` 中的 `filter_files_not_needed_for_inference()`。
 
 ---
 
@@ -444,10 +439,15 @@ scaler.pt
 下载函数是：
 
 ```python
-def download_weights_from_hf(model_name_or_path, cache_dir, allow_patterns, revision, ...)
+def download_weights_from_hf(
+    model_name_or_path,
+    cache_dir,
+    allow_patterns,
+    revision=None,
+    subfolder=None,
+    ignore_patterns=None,
+) -> str
 ```
-
-位置：`code/vllm/vllm/model_executor/model_loader/weight_utils.py:430`
 
 它做几件事：
 
@@ -460,35 +460,20 @@ def download_weights_from_hf(model_name_or_path, cache_dir, allow_patterns, revi
 6. 如果当前 pattern 已经下载到权重，就不再尝试后续 pattern。
 ```
 
-关键代码位置：
-
-```text
-列 repo 文件和 safetensors index 优化：
-  code/vllm/vllm/model_executor/model_loader/weight_utils.py:459 到 496
-
-文件锁和 snapshot_download：
-  code/vllm/vllm/model_executor/model_loader/weight_utils.py:506 到 535
-```
-
 这说明 `DefaultModelLoader` 的“下载”不是简单拉整个 repo，而是尽量只拉推理需要的权重文件。
 
 ---
 
 ## 8. 权重 iterator 如何产出 `(name, tensor)`
 
-`DefaultModelLoader._get_weights_iterator()` 是 iterator 选择点。
-
-位置：`code/vllm/vllm/model_executor/model_loader/default_loader.py:244`
-
-它先调用 `_prepare_weights()` 得到：
+`DefaultModelLoader._get_weights_iterator(source)` 是 iterator 选择点。它先调用 `_prepare_weights()` 得到：
 
 ```text
 hf_folder
 hf_weights_files
 use_safetensors
+index_file
 ```
-
-位置：`code/vllm/vllm/model_executor/model_loader/default_loader.py:248` 到 `code/vllm/vllm/model_executor/model_loader/default_loader.py:255`
 
 然后根据格式选择 iterator：
 
@@ -502,7 +487,7 @@ pt/bin 普通路径           → pt_weights_iterator()
 pt/bin 多线程             → multi_thread_pt_weights_iterator()
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/default_loader.py:256` 到 `code/vllm/vllm/model_executor/model_loader/default_loader.py:314`
+此外，`--mm-encoder-only` 会先用 `filter_mm_encoder_only_safetensors_files()` 丢掉纯语言模型 shard；模型提供 `is_unused_checkpoint_weight` 时，会用 `filter_safetensors_files_by_weight_name()` 跳过只含无用权重的 shard。
 
 最后它会给每个权重名加 source prefix：
 
@@ -510,13 +495,9 @@ pt/bin 多线程             → multi_thread_pt_weights_iterator()
 return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/default_loader.py:316` 到 `code/vllm/vllm/model_executor/model_loader/default_loader.py:319`
-
 ### 8.1 safetensors_weights_iterator
 
-`safetensors_weights_iterator()` 定义在：`code/vllm/vllm/model_executor/model_loader/weight_utils.py:828`
-
-它的输入是 safetensors shard 文件列表，输出是：
+`safetensors_weights_iterator()` 定义在 `vllm/model_executor/model_loader/weight_utils.py`，输入是 safetensors shard 文件列表，输出是：
 
 ```text
 yield name, param
@@ -533,8 +514,6 @@ with safe_open(st_file, framework="pt") as f:
         yield name, param
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/weight_utils.py:957` 到 `code/vllm/vllm/model_executor/model_loader/weight_utils.py:962`
-
 它还支持：
 
 ```text
@@ -544,20 +523,11 @@ prefetch：网络文件系统且权重能放进 RAM 时预取；
 local_expert_ids：EP 场景下读盘前跳过非本 rank expert 权重。
 ```
 
-对应位置：
-
-```text
-eager：code/vllm/vllm/model_executor/model_loader/weight_utils.py:920 到 925
-torchao：code/vllm/vllm/model_executor/model_loader/weight_utils.py:926 到 955
-prefetch 判定：code/vllm/vllm/model_executor/model_loader/weight_utils.py:849 到 912
-EP skip：code/vllm/vllm/model_executor/model_loader/weight_utils.py:839 到 842，以及读取前的 should_skip_weight 调用
-```
+其中 `should_skip_weight()` 定义在 `vllm/model_executor/model_loader/ep_weight_filter.py`。
 
 ### 8.2 pt_weights_iterator
 
-`pt_weights_iterator()` 定义在：`code/vllm/vllm/model_executor/model_loader/weight_utils.py:1141`
-
-它逐个 `torch.load()` checkpoint shard：
+`pt_weights_iterator()` 逐个 `torch.load()` checkpoint shard：
 
 ```python
 state = torch.load(bin_file, map_location=pt_load_map_location, weights_only=True)
@@ -565,17 +535,11 @@ yield from state.items()
 del state
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/weight_utils.py:1141` 到 `code/vllm/vllm/model_executor/model_loader/weight_utils.py:1157`
-
 ### 8.3 fastsafetensors / instanttensor
 
 `fastsafetensors_weights_iterator()` 使用 `fastsafetensors.parallel_loader.ParallelLoader`，支持流水加载和 GDS fallback。
 
-位置：`code/vllm/vllm/model_executor/model_loader/weight_utils.py:1032` 到 `code/vllm/vllm/model_executor/model_loader/weight_utils.py:1099`
-
-`instanttensor_weights_iterator()` 使用 `instanttensor.safe_open()`，要求 NVIDIA GPU。
-
-位置：`code/vllm/vllm/model_executor/model_loader/weight_utils.py:1101` 到 `code/vllm/vllm/model_executor/model_loader/weight_utils.py:1138`
+`instanttensor_weights_iterator()` 使用 `instanttensor`，要求 NVIDIA GPU，并支持 `local_expert_ids` 与 Engram 表 CPU offload。
 
 ---
 
@@ -590,11 +554,10 @@ primary_weights = DefaultModelLoader.Source(
     prefix="",
     fall_back_to_pt=getattr(model, "fall_back_to_pt_during_load", True),
     allow_patterns_overrides=getattr(model, "allow_patterns_overrides", None),
+    is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
 )
 yield from self._get_weights_iterator(primary_weights)
 ```
-
-位置：`code/vllm/vllm/model_executor/model_loader/default_loader.py:321` 到 `code/vllm/vllm/model_executor/model_loader/default_loader.py:333`
 
 如果模型声明了 `secondary_weights`，还会继续加载第二来源：
 
@@ -604,16 +567,22 @@ for source in secondary_weights:
     yield from self._get_weights_iterator(source)
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/default_loader.py:335` 到 `code/vllm/vllm/model_executor/model_loader/default_loader.py:340`
-
-真正加载权重前会先初始化 EP weight filter，然后调用：
+真正加载权重前会先做两类过滤：
 
 ```python
-self._init_ep_weight_filter(model_config)
+self._init_ep_weight_filter(model, model_config)
+self._init_mm_encoder_only_weight_filter(model, model_config)
 loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/default_loader.py:414` 到 `code/vllm/vllm/model_executor/model_loader/default_loader.py:428`
+其中 `_init_ep_weight_filter()` 只在 MoE + expert parallel + `enable_ep_weight_filter` 时启用，计算 `local_expert_ids`，让 iterator 在读取磁盘前跳过非本 rank 的 expert 权重。EP size/rank 的计算与 `FusedMoEParallelConfig` 一致：
+
+```text
+ep_size = dp_size * pcp_size * tp_size
+ep_rank = dp_rank * pcp_size * tp_size + pcp_rank * tp_size + tp_rank
+```
+
+开启 EPLB 时，过滤器改用 `compute_eplb_local_expert_ids()` 按初始专家放置过滤；`enable_elastic_ep` 下会跳过过滤。
 
 加载后会记录耗时，并在特定场景检查哪些参数没加载：
 
@@ -622,7 +591,7 @@ loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
 量化模型因为有 online scale、postprocess 参数、checkpoint 辅助 tensor 等特殊项，默认不严格检查所有 parameter 都来自 checkpoint。
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/default_loader.py:429` 到 `code/vllm/vllm/model_executor/model_loader/default_loader.py:470`
+`track_weights_loading()` 会忽略 online quantization scale、postprocess 生成的参数，以及 `StackedColumnParallelLinear` 中缺失但允许由 padding 处理的 shard。
 
 ---
 
@@ -639,8 +608,6 @@ vLLM 模型一般有两种加载方式：
 
 `LlamaModel` 展示了典型 fused 参数映射。当前实现不再手写 `stacked_params_mapping` 加载循环，而是在类级别声明 `hf_to_vllm_mapper`，再交给 `AutoWeightsLoader`。
 
-位置：`code/vllm/vllm/model_executor/models/llama.py:345`
-
 它定义：
 
 ```python
@@ -654,8 +621,6 @@ hf_to_vllm_mapper = WeightsMapper(
     }
 )
 ```
-
-位置：`code/vllm/vllm/model_executor/models/llama.py:345` 到 `code/vllm/vllm/model_executor/models/llama.py:353`
 
 含义是：
 
@@ -675,16 +640,14 @@ def load_weights(self, weights):
     return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 ```
 
-位置：`code/vllm/vllm/model_executor/models/llama.py:441` 到 `code/vllm/vllm/model_executor/models/llama.py:443`
-
 `WeightsMapper.apply()` 会把映射后的 `shard_id` 挂到 tensor 上，后续由 `AutoWeightsLoader` 递归进入目标参数或目标子模块。
 
 几个细节：
 
 ```text
-rotary_emb.inv_freq / cos_cached / sin_cached 会跳过；
-KV cache scale 名称可通过 quant_config.get_cache_scale_mapper() 统一映射；
-GPTQ 多出来的 bias 如果模型参数里没有，会按 unexpected suffix 忽略；
+rotary_emb.inv_freq / cos_cached / sin_cached 会由 AutoWeightsLoader.REMOVE_UNUSED_ROTARY_EMBEDS_MAPPER 跳过；
+KV cache scale 名称与量化 checkpoint 权重名通过 quant_config.get_cache_scale_mapper() / get_checkpoint_weight_mapper() 统一映射；
+GPTQ 多出来的 bias 由 AutoWeightsLoader 的 ignore_unexpected_suffixes 忽略；
 PP 当前 rank 缺失的 StageMissingLayer / PPMissingLayer 会跳过；
 fused 参数的 shard_id 由 WeightsMapper 写到 tensor.shard_id，再传给目标模块或参数的 weight_loader。
 ```
@@ -694,20 +657,26 @@ fused 参数的 shard_id 由 WeightsMapper 写到 tensor.shard_id，再传给目
 外层 `LlamaForCausalLM.load_weights()` 使用通用加载器：
 
 ```python
-loader = AutoWeightsLoader(
-    self,
-    skip_prefixes=(["lm_head."] if self.config.tie_word_embeddings else None),
-)
-return loader.load_weights(weights)
+def load_weights(self, weights):
+    loader = AutoWeightsLoader(self)
+    return loader.load_weights(weights)
 ```
 
-位置：`code/vllm/vllm/model_executor/models/llama.py:535` 到 `code/vllm/vllm/model_executor/models/llama.py:540`
-
-如果词嵌入和 lm_head tie weight，就跳过 checkpoint 中的 `lm_head.*`。
+tie word embeddings 的 `lm_head` 与 `embed_tokens` 指向同一个参数，`AutoWeightsLoader` 通过 `_get_tied_embedding_params()` 识别 aliased params，只加载第一个到达的名字，避免同一份存储被写两次。
 
 ### 10.3 AutoWeightsLoader 做什么
 
-`AutoWeightsLoader` 定义在：`code/vllm/vllm/model_executor/models/utils.py:172`
+`AutoWeightsLoader` 定义在 `vllm/model_executor/models/utils.py`，构造参数是：
+
+```python
+def __init__(
+    self,
+    module: nn.Module,
+    *,
+    ignore_unexpected_prefixes: list[str] | None = None,
+    ignore_unexpected_suffixes: list[str] | None = None,
+) -> None:
+```
 
 它的目标是：
 
@@ -715,9 +684,9 @@ return loader.load_weights(weights)
 递归遍历 module / child module / parameter；
 遇到子 module 自己实现 load_weights() 就委托给它；
 遇到 parameter 就调用 param.weight_loader 或 default_weight_loader；
-支持 skip_prefixes / skip_substrs；
+支持 ignore_unexpected_prefixes / ignore_unexpected_suffixes；
 支持 WeightsMapper 做名称改写，并通过 orig_to_new_stacked 携带 fused 参数 shard_id；
-支持 quant_config.get_cache_scale_mapper() 自动处理 KV cache scale 名称。
+自动合并 quant_config.get_cache_scale_mapper() 和 get_checkpoint_weight_mapper()。
 ```
 
 参数加载的关键代码是：
@@ -727,51 +696,47 @@ weight_loader = getattr(param, "weight_loader", default_weight_loader)
 weight_loader(param, weight_data)
 ```
 
-位置：`code/vllm/vllm/model_executor/models/utils.py:254` 到 `code/vllm/vllm/model_executor/models/utils.py:284`
-
 递归加载模块的关键代码是：
 
 ```python
-if callable(module_load_weights):
-    loaded_params = module_load_weights(weights)
-...
+if module != self.module:
+    module_load_weights = getattr(module, "load_weights", None)
+    if callable(module_load_weights):
+        loaded_params = module_load_weights(weights)
+        ...
 elif child_prefix in child_params:
     yield from self._load_param(prefix, child_params[child_prefix], child_weights)
 ```
 
-位置：`code/vllm/vllm/model_executor/models/utils.py:316` 到 `code/vllm/vllm/model_executor/models/utils.py:394`
-
 最终入口是：
 
 ```python
-if mapper is not None:
+def load_weights(self, weights, *, mapper: WeightsMapper | None = None) -> set[str]:
+    self.ignore_unexpected_suffixes.append(".bias")
+    mapper = mapper or WeightsMapper()
+    ...
     weights = mapper.apply(weights)
-weights = ((name, weight) for name, weight in weights if not self._can_skip(name))
-autoloaded_weights = set(self._load_module("", self.module, weights))
+    weights = self._filter_skipped(weights)
+    return set(self._load_module("", self.module, weights))
 ```
-
-位置：`code/vllm/vllm/model_executor/models/utils.py:396` 到 `code/vllm/vllm/model_executor/models/utils.py:424`
 
 ### 10.4 WeightsMapper
 
 `WeightsMapper` 用来把 checkpoint 名称改成 vLLM 模型名称，或忽略某些权重。
 
-位置：`code/vllm/vllm/model_executor/models/utils.py:45`
-
 支持的映射方式包括：
 
 ```text
+weights_transforms
 orig_to_new_renaming
 orig_to_new_regex
 orig_to_new_substr
-orig_to_new_stacked
 orig_to_new_prefix
 orig_to_new_suffix
+orig_to_new_stacked
 ```
 
-如果某个映射目标是 `None`，对应权重会被忽略。
-
-位置：`code/vllm/vllm/model_executor/models/utils.py:75` 到 `code/vllm/vllm/model_executor/models/utils.py:146`
+如果某个映射目标是 `None`，对应权重会被忽略。`orig_to_new_stacked` 的值是 `(new_name, shard_id)`，用于把拆开的 HF 参数映射到 fused 参数并指定 shard。
 
 ---
 
@@ -786,13 +751,13 @@ orig_to_new_suffix
 ```python
 if quant_config is None:
     self.quant_method = UnquantizedLinearMethod()
-elif quant_method := quant_config.get_quant_method(self, prefix=prefix):
+elif quant_method := resolve_quant_method(quant_config, self, prefix=prefix):
     self.quant_method = quant_method
 else:
     raise ValueError("All linear layers should support quant method.")
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/linear.py:245` 到 `code/vllm/vllm/model_executor/layers/linear.py:277`
+`resolve_quant_method()` 定义在 `vllm/model_executor/layers/quantization/base_config.py`，负责把 checkpoint quant method 与配置的 online quantization 组合起来。
 
 这一步决定了：
 
@@ -810,15 +775,18 @@ forward 调用哪个 apply；
 
 ```python
 weight = ModelWeightParameter(
-    data=torch.empty(...),
+    data=torch.empty(
+        sum(output_partition_sizes),
+        input_size_per_partition,
+        dtype=params_dtype,
+    ),
     input_dim=1,
     output_dim=0,
     weight_loader=weight_loader,
 )
 layer.register_parameter("weight", weight)
+set_weight_attrs(weight, extra_weight_attrs)
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/linear.py:182` 到 `code/vllm/vllm/model_executor/layers/linear.py:212`
 
 量化方法也实现同样接口，但创建的参数可能是：
 
@@ -853,8 +821,6 @@ self.quant_method.create_weights(
 )
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/linear.py:464` 到 `code/vllm/vllm/model_executor/layers/linear.py:476`
-
 普通 `weight_loader()` 会按 TP rank 切 output 维：
 
 ```python
@@ -865,31 +831,28 @@ if output_dim is not None and not is_sharded_weight:
 param_data.copy_(loaded_weight)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/linear.py:520` 到 `code/vllm/vllm/model_executor/layers/linear.py:541`
-
 `weight_loader_v2()` 则交给 `BasevLLMParameter`：
 
 ```python
 param.load_column_parallel_weight(loaded_weight=loaded_weight)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/linear.py:543` 到 `code/vllm/vllm/model_executor/layers/linear.py:549`
-
 ### 11.4 MergedColumnParallelLinear 如何加载 fused 参数
 
-`MergedColumnParallelLinear` 用于多个矩阵沿 output 维拼接，例如 GateUp。
-
-位置：`code/vllm/vllm/model_executor/layers/linear.py:580`
+`MergedColumnParallelLinear` 继承 `StackedColumnParallelLinear`，用于多个矩阵沿 output 维拼接，例如 GateUp。
 
 它的 `weight_loader()` 接收 `loaded_shard_id`：
 
 ```python
-def weight_loader(self, param, loaded_weight, loaded_shard_id=None):
+def weight_loader(
+    self,
+    param: Parameter,
+    loaded_weight: torch.Tensor,
+    loaded_shard_id: tuple[int, ...] | int | None = None,
+):
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/linear.py:665` 到 `code/vllm/vllm/model_executor/layers/linear.py:670`
-
-如果 checkpoint 已经 fused，`loaded_shard_id is None`；如果 checkpoint 是拆开的 `gate_proj` / `up_proj`，模型的 `load_weights()` 会传 `0` / `1`。
+如果 checkpoint 已经 fused，`loaded_shard_id is None`；如果 checkpoint 是拆开的 `gate_proj` / `up_proj`，模型的 `load_weights()` 会传 `0` / `1`；如果是连续多个 shard 合并加载，还可以传 tuple。
 
 它会处理：
 
@@ -899,17 +862,14 @@ TP rank 切片；
 packed_dim / packed_factor 修正；
 Marlin tile size 修正；
 BlockQuantScaleParameter 的 block scale shard 修正；
-bitsandbytes 4bit shard 修正；
 per-tensor scale 标量加载到 fused array。
 ```
 
-关键位置：`code/vllm/vllm/model_executor/layers/linear.py:671` 到 `code/vllm/vllm/model_executor/layers/linear.py:808`；v2 路径在 `linear.py:850` 到 `linear.py:914`。
+`StackedColumnParallelLinear` 还负责 `padding_size` 场景：对 padding 区域清零，并在 reload 时零填充。
 
 ### 11.5 QKVParallelLinear 如何加载 Q/K/V
 
-`QKVParallelLinear` 继承 `ColumnParallelLinear`，专门处理 attention 里的 Q/K/V 拼接。
-
-位置：`code/vllm/vllm/model_executor/layers/linear.py:942`
+`QKVParallelLinear` 继承 `StackedColumnParallelLinear`，专门处理 attention 里的 Q/K/V 拼接。
 
 模型 checkpoint 通常是：
 
@@ -931,15 +891,7 @@ qkv_proj.weight
 "q" / "k" / "v"
 ```
 
-随后 `QKVParallelLinear.weight_loader()` 根据 shard id、TP rank、KV head 分布、packed_dim 等规则写入 `qkv_proj` 的对应位置。
-
-相关位置：
-
-```text
-QKVParallelLinear 定义：code/vllm/vllm/model_executor/layers/linear.py:942
-QKV weight_loader_v2：code/vllm/vllm/model_executor/layers/linear.py:1098
-QKV weight_loader：code/vllm/vllm/model_executor/layers/linear.py:1145
-```
+随后 `QKVParallelLinear.weight_loader()` 根据 shard id、TP rank、KV head 分布、packed_dim 等规则写入 `qkv_proj` 的对应位置。`weight_loader_v2()` 通过 `param.load_qkv_weight(...)` 完成同样工作。
 
 ---
 
@@ -962,25 +914,20 @@ self.quantization_config = resolve_quantization_config(
 )
 ```
 
-位置：`code/vllm/vllm/engine/arg_utils.py:758` 到 `code/vllm/vllm/engine/arg_utils.py:762`
+`resolve_quantization_config()` 定义在 `vllm/config/quantization.py`，它把 `--quantization` shorthand 和 `--quantization-config` 合并成 `QuantizationConfigArgs`。
 
-`resolve_quantization_config()` 定义在：`code/vllm/vllm/config/quantization.py:147`
-
-它支持：
+当前 online shorthand 包括：
 
 ```text
---quantization fp8_per_tensor
---quantization fp8_per_block
---quantization fp8_per_channel
---quantization mxfp8
---quantization int8_per_channel_weight_only
---quantization online
---quantization-config {...}
+fp8_per_tensor / fp8_per_block / fp8_per_channel
+mxfp8 / mxfp4 / mxfp4_hadamard32
+int8_per_channel_weight_only
+nvfp4_per_token / nvfp4_weight_only
+lut_b_moe
+online（表示使用 quantization_config）
 ```
 
-位置：`code/vllm/vllm/config/quantization.py:112` 到 `code/vllm/vllm/config/quantization.py:183`
-
-这些 online shorthand 会被转换成 `QuantizationConfigArgs`，用于在线量化。
+`_DEFERRED_ONLINE_SHORTHANDS`（`mxfp4`、`mxfp8`）只有在 checkpoint 没有量化元数据时才按 online 解释，避免覆盖预量化 checkpoint 的格式。
 
 ### 12.1 VllmConfig.__post_init__ 创建 quant_config
 
@@ -993,37 +940,29 @@ if self.quant_config is None and self.model_config is not None:
     )
 ```
 
-位置：`code/vllm/vllm/config/vllm.py:973` 到 `code/vllm/vllm/config/vllm.py:976`
-
 实际创建函数是：
 
 ```python
 quant_config = get_quant_config(model_config, load_config)
 ```
 
-位置：`code/vllm/vllm/config/vllm.py:651` 到 `code/vllm/vllm/config/vllm.py:684`
-
 这里还会校验：
 
 ```text
 当前 GPU capability >= quant_config.get_min_capability()；
 model_config.dtype 在 quant_config.get_supported_act_dtypes() 里；
-quant_config.maybe_update_config(model, hf_config) 可按模型补充配置。
+quant_config.maybe_update_config(model, hf_config=..., revision=...) 可按模型补充配置。
 ```
-
-位置：`code/vllm/vllm/config/vllm.py:661` 到 `code/vllm/vllm/config/vllm.py:682`
 
 ### 12.2 get_quant_config 如何读取量化配置
 
-`get_quant_config()` 定义在：`code/vllm/vllm/model_executor/model_loader/weight_utils.py:240`
+`get_quant_config()` 定义在 `vllm/model_executor/model_loader/weight_utils.py`。
 
 它先根据 quantization 字符串找到配置类：
 
 ```python
 quant_cls = get_quantization_config(model_config.quantization)
 ```
-
-位置：`code/vllm/vllm/model_executor/model_loader/weight_utils.py:243` 到 `code/vllm/vllm/model_executor/model_loader/weight_utils.py:246`
 
 然后按优先级读取配置：
 
@@ -1033,41 +972,40 @@ quant_cls = get_quantization_config(model_config.quantization)
 3. HF config 里的 compression_config；
 4. hf_overrides["quantization_config_file"]；
 5. hf_overrides["quantization_config_dict_json"]；
-6. model_config.quantization_config，即 online quant；
-7. bitsandbytes 的空 config；
-8. 从模型目录下载/读取量化 json 文件；
-9. 如果 quant method 没有 config 文件要求，则使用默认 quant_cls()。
+6. 纯 online quant 的 QuantizationConfigArgs；
+7. 从模型目录下载/读取量化 json 文件；
+8. 如果 quant method 没有 config 文件要求，则使用默认 quant_cls()；
+9. 对 online shorthand 使用 _ONLINE_SHORTHANDS 合并后的默认配置。
 ```
 
-对应源码：`code/vllm/vllm/model_executor/model_loader/weight_utils.py:247` 到 `code/vllm/vllm/model_executor/model_loader/weight_utils.py:394`
+如果 checkpoint 已有量化配置，同时用户又给了 `quantization_config`，`maybe_compose_online_quantization()` 会把用户配置挂到 `checkpoint_config.online_quantization_config`，让 checkpoint 量化方法作为主方法、online 配置作为补充。
 
 ### 12.3 quantization 字符串到 Config 类的注册表
 
-`get_quantization_config()` 定义在：`code/vllm/vllm/model_executor/layers/quantization/__init__.py:107`
+`get_quantization_config()` 定义在 `vllm/model_executor/layers/quantization/__init__.py`。
 
-它支持的典型方法包括：
+`method_to_config` 当前包括：
 
 ```text
-awq
-fp8
-modelopt / modelopt_fp4 / modelopt_mxfp8 / modelopt_mixed
+awq / awq_marlin / auto_awq
+fp8 / w4afp8 / fbgemm_fp8
+modelopt / modelopt_fp4 / modelopt_mxfp8 / modelopt_int8 / modelopt_mixed
 auto_gptq / gptq / gptq_marlin
-awq_marlin
 compressed-tensors
-bitsandbytes
 experts_int8
 quark
 moe_wna16
 torchao
+inc
 mxfp4 / gpt_oss_mxfp4
 deepseek_v4_fp8
+inkling2
+humming
 online
-fp8_per_tensor / fp8_per_block / fp8_per_channel / int8_per_channel_weight_only / mxfp8
+mxfp8
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/__init__.py:12` 到 `code/vllm/vllm/model_executor/layers/quantization/__init__.py:45`
-
-映射表位置：`code/vllm/vllm/model_executor/layers/quantization/__init__.py:140` 到 `code/vllm/vllm/model_executor/layers/quantization/__init__.py:182`
+所有 `_ONLINE_SHORTHANDS` 也会 `setdefault` 注册为 `OnlineQuantizationConfig`。
 
 也支持外部注册：
 
@@ -1077,13 +1015,11 @@ class MyQuantConfig(QuantizationConfig):
     ...
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/__init__.py:57` 到 `code/vllm/vllm/model_executor/layers/quantization/__init__.py:104`
-
 ---
 
 ## 13. QuantizationConfig / QuantizeMethodBase 的接口边界
 
-基础接口在：`code/vllm/vllm/model_executor/layers/quantization/base_config.py`
+基础接口在：`vllm/model_executor/layers/quantization/base_config.py`
 
 ### 13.1 QuantizationConfig
 
@@ -1103,15 +1039,15 @@ def from_config(cls, config: dict[str, Any]) -> QuantizationConfig
 def get_quant_method(self, layer: torch.nn.Module, prefix: str) -> QuantizeMethodBase | None
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/base_config.py:77` 到 `code/vllm/vllm/model_executor/layers/quantization/base_config.py:170`
-
 其中最关键的是：
 
 ```text
 get_quant_method(layer, prefix)
 ```
 
-它决定某个 layer 是否使用该量化方法，以及返回哪种 `QuantizeMethodBase`。
+它决定某个 layer 是否使用该量化方法，以及返回哪种 `QuantizeMethodBase`。`resolve_quant_method()` 会在这个结果之上继续应用 online quantization 配置。
+
+`QuantizationConfig` 还定义了 `get_cache_scale_mapper()` 和 `get_checkpoint_weight_mapper()`，供 `AutoWeightsLoader` 自动处理量化相关的 checkpoint 权重名。
 
 ### 13.2 QuantizeMethodBase
 
@@ -1123,8 +1059,6 @@ def create_weights(self, layer, *weight_args, **extra_weight_attrs)
 def apply(self, layer, *args, **kwargs) -> torch.Tensor
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/base_config.py:19` 到 `code/vllm/vllm/model_executor/layers/quantization/base_config.py:41`
-
 可选后处理：
 
 ```python
@@ -1132,7 +1066,13 @@ def process_weights_after_loading(self, layer: nn.Module) -> None:
     return
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/base_config.py:57` 到 `code/vllm/vllm/model_executor/layers/quantization/base_config.py:62`
+类属性还包括：
+
+```text
+requires_device_loading：后处理是否需要参数位于目标设备；
+uses_meta_device：是否在 meta device 上创建权重，用于 online quantization；
+supports_pre_processed_weights：是否支持已后处理权重（权重缓存 IPC 场景）。
+```
 
 所以量化方法的职责边界是：
 
@@ -1153,35 +1093,43 @@ apply()：forward 阶段调用对应 kernel。
 process_weights_after_loading(model, model_config, target_device)
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/base_loader.py:75` 到 `code/vllm/vllm/model_executor/model_loader/base_loader.py:80`
+`process_weights_after_loading()` 定义在 `vllm/model_executor/model_loader/utils.py`。
 
-`process_weights_after_loading()` 遍历所有 module：
+它先处理词嵌入与 lm_head 的重新 tie：
+
+```python
+maybe_retie_word_embeddings(model, model_config)
+```
+
+然后遍历模型模块：
 
 ```python
 quant_method = getattr(module, "quant_method", None)
 if isinstance(quant_method, QuantizeMethodBase):
-    with device_loading_context(module, target_device):
+    ...
+    with loading_context, timing_context:
+        if shared_expert_loader is not None:
+            shared_expert_loader.finalize(module)
         quant_method.process_weights_after_loading(module)
+    if hasattr(module, "update_param_tp_status"):
+        module.update_param_tp_status()
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/utils.py:101` 到 `code/vllm/vllm/model_executor/model_loader/utils.py:117`
+其中：
 
-然后再处理 Attention / MLA / MM encoder 的 post-load 权重：
+```text
+device_loading_context()：CPU offload 场景下把参数临时移到目标设备，处理完再移回；
+online_quantization_timing_context()：累计 online quant 耗时；
+supports_pre_processed_weights：权重已预处理时，跳过不支持的 quant method。
+```
+
+最后调用：
 
 ```python
-if isinstance(module, (Attention, MLAAttention, MMEncoderAttention)):
-    module.process_weights_after_loading(model_config.dtype)
+finalize_model_weights(model, target_device)
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/utils.py:118` 到 `code/vllm/vllm/model_executor/model_loader/utils.py:127`
-
-随后还会处理依赖 post-load 的 `HpcModule`：
-
-位置：`code/vllm/vllm/model_executor/model_loader/utils.py:129` 到 `code/vllm/vllm/model_executor/model_loader/utils.py:136`
-
-如果是 torchao，还会设置 reload 属性：
-
-位置：`code/vllm/vllm/model_executor/model_loader/utils.py:138` 到 `code/vllm/vllm/model_executor/model_loader/utils.py:141`
+`finalize_model_weights()` 定义在 `weight_utils.py`，按“子模块先于父模块”的顺序执行每个 module 自己的 post-load hook，跳过 quantized layer 及其子模块（它们由 quant_method 处理）。
 
 ### 14.1 online quant 的特殊处理
 
@@ -1192,15 +1140,11 @@ if getattr(quant_method, "uses_meta_device", False):
     return True
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/base_loader.py:95` 到 `code/vllm/vllm/model_executor/model_loader/base_loader.py:101`
-
 如果存在 online quant，会调用：
 
 ```python
 finalize_layerwise_processing(model, model_config)
 ```
-
-位置：`code/vllm/vllm/model_executor/model_loader/base_loader.py:75` 到 `code/vllm/vllm/model_executor/model_loader/base_loader.py:78`
 
 含义是：
 
@@ -1217,19 +1161,19 @@ online quant 通常不是直接从 checkpoint 读取 packed 权重，而是在�
 
 ### 15.1 Linear.forward 调用 quant_method.apply
 
-所有 Linear 层 forward 最终会调用：
+所有 Linear 层 forward 最终会调用 quant_method 的 `apply`。例如 `ReplicatedLinear.forward()`：
 
 ```python
-output = self.quant_method.apply(self, x, bias)
+bias = self.bias if not self.skip_bias_add else None
+output = apply_flattened(partial(self.quant_method.apply, self, bias=bias), x)
 ```
-
-例如 `ReplicatedLinear.forward()`：
-
-位置：`code/vllm/vllm/model_executor/layers/linear.py:372` 到 `code/vllm/vllm/model_executor/layers/linear.py:383`
 
 `ColumnParallelLinear.forward()`：
 
-位置：`code/vllm/vllm/model_executor/layers/linear.py:548` 到 `code/vllm/vllm/model_executor/layers/linear.py:566`
+```python
+apply = partial(self.quant_method.apply, self, bias=bias)
+output_parallel = apply_flattened(apply, input_)
+```
 
 所以量化方法真正接管 forward 的位置是：
 
@@ -1244,25 +1188,21 @@ quant_method.apply(layer, input, bias)
 `VllmConfig.__post_init__()` 后面会根据 quant_config 判断是否有 blocked weights：
 
 ```python
-if self.quant_config is not None:
-    if hasattr(self.quant_config, "weight_block_size"):
-        return self.quant_config.weight_block_size is not None
-    elif hasattr(self.quant_config, "has_blocked_weights"):
-        return self.quant_config.has_blocked_weights()
+def has_blocked_weights():
+    if self.quant_config is not None:
+        if hasattr(self.quant_config, "weight_block_size"):
+            return self.quant_config.weight_block_size is not None
+        elif hasattr(self.quant_config, "has_blocked_weights"):
+            return self.quant_config.has_blocked_weights()
+    return False
 ```
 
-位置：`code/vllm/vllm/config/vllm.py:1198` 到 `code/vllm/vllm/config/vllm.py:1204`
-
-如果有 blocked weights，会打开 `quant_fp8` custom op：
+如果有 blocked weights，会默认打开 `quant_fp8` custom op：
 
 ```python
 if has_blocked_weights():
-    custom_ops = self.compilation_config.custom_ops
-    if "-quant_fp8" not in custom_ops:
-        custom_ops.append("+quant_fp8")
+    self.compilation_config.enable_custom_op_by_default("quant_fp8")
 ```
-
-位置：`code/vllm/vllm/config/vllm.py:1206` 到 `code/vllm/vllm/config/vllm.py:1213`
 
 这说明量化信息会继续影响编译/算子选择，不只是加载时用一次。
 
@@ -1270,38 +1210,17 @@ if has_blocked_weights():
 
 ## 16. 特殊 loader 和特殊格式的定位
 
-### 16.1 BitsAndBytesModelLoader
+### 16.1 IpcWeightCacheLoader
 
-`load_format="bitsandbytes"` 会选择 `BitsAndBytesModelLoader`。
+`load_format="ipc_cache"` 会选择 `IpcWeightCacheLoader`。
 
-位置：`code/vllm/vllm/model_executor/model_loader/__init__.py:50` 到 `code/vllm/vllm/model_executor/model_loader/__init__.py:65`
-
-另外，`EngineArgs.create_load_config()` 中如果 `quantization == "bitsandbytes"`，会强制：
-
-```python
-self.load_format = "bitsandbytes"
-```
-
-位置：`code/vllm/vllm/engine/arg_utils.py:1704` 到 `code/vllm/vllm/engine/arg_utils.py:1707`
-
-在 `create_engine_config()` 中也有同类保护：
-
-```python
-if model_config.quantization == "bitsandbytes":
-    self.quantization = self.load_format = "bitsandbytes"
-```
-
-位置：`code/vllm/vllm/engine/arg_utils.py:2229` 到 `code/vllm/vllm/engine/arg_utils.py:2232`
-
-因此 bitsandbytes 既是量化方法，也是专门的加载格式。
+它从本地 preload daemon 的权重缓存中接收已经后处理过的权重：模型先在 meta device 上初始化，再通过 IPC 把 daemon 的 tensor 注册进模型，并调用 `process_weights_after_loading()` 重建进程内状态。其 extra config 支持 `socket_path`、`socket_dir`、`fallback`、`connect_timeout_s`、`state_timeout_s`。
 
 ### 16.2 ShardedStateLoader
 
 `load_format="sharded_state"` 或 `runai_streamer_sharded` 会使用 `ShardedStateLoader`。
 
 它用于已经按 vLLM 运行时分片保存的 checkpoint，通常不需要像 HF checkpoint 那样再做完整的 QKV/GateUp 名称映射和 TP 切片。
-
-选择位置：`code/vllm/vllm/model_executor/model_loader/__init__.py:50` 到 `code/vllm/vllm/model_executor/model_loader/__init__.py:65`
 
 ### 16.3 TensorizerLoader
 
@@ -1313,8 +1232,6 @@ if model_config.quantization == "bitsandbytes":
 model_loader_extra_config["tensorizer_config"]
 ```
 
-位置：`code/vllm/vllm/engine/arg_utils.py:1708` 到 `code/vllm/vllm/engine/arg_utils.py:1717`
-
 ### 16.4 DummyModelLoader
 
 `load_format="dummy"` 会使用 `DummyModelLoader`。
@@ -1325,9 +1242,7 @@ model_loader_extra_config["tensorizer_config"]
 self.load_config.load_format = "dummy"
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5249` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:5251`
-
-这种路径通常用于 profiling、dummy run 或不需要真实权重的初始化流程。
+这种路径通常用于 profiling、dummy run 或不需要真实权重的初始化流程。`DummyModelLoader.load_weights()` 会为每个需要加载的 module 填入随机值；online quant layer 则先 materialize，再走量化后处理。
 
 ---
 
@@ -1374,7 +1289,7 @@ self.load_config.load_format = "dummy"
 后处理：
   process_weights_after_loading()
     → quant_method.process_weights_after_loading()
-    → attention.process_weights_after_loading()
+    → finalize_model_weights()
 
 返回：
   model.eval()
@@ -1384,7 +1299,7 @@ self.load_config.load_format = "dummy"
 
 ```text
 用户参数或 HF config：
-  --quantization fp8 / awq / gptq / compressed-tensors / bitsandbytes / ...
+  --quantization fp8 / awq / gptq / compressed-tensors / ...
   或 config.json: quantization_config / compression_config
 
 配置阶段：
@@ -1400,7 +1315,7 @@ self.load_config.load_format = "dummy"
     → configure_quant_config(quant_config, model_class)
     → model_class(vllm_config=...)
     → LinearBase(quant_config=quant_config)
-    → quant_config.get_quant_method(layer, prefix)
+    → resolve_quant_method(quant_config, layer, prefix)
     → quant_method.create_weights(...)
 
 权重加载：
@@ -1418,23 +1333,18 @@ forward：
     → quant_method.apply(layer, x, bias)
 ```
 
-### 17.3 bitsandbytes 特殊链路
+### 17.3 online quantization 组合链路
 
 ```text
---quantization bitsandbytes
-  → EngineArgs.create_load_config(): load_format = "bitsandbytes"
-  → get_model_loader(): BitsAndBytesModelLoader
-  → BitsAndBytesConfig
-  → bitsandbytes 4bit shard 特殊切片逻辑
+--quantization fp8_per_tensor / mxfp4 / nvfp4_weight_only / ...
+  → resolve_quantization_config()
+  → QuantizationConfigArgs
+  → get_quant_config()
+  → checkpoint quant config 或 OnlineQuantizationConfig
+  → quant_config.online_quantization_config
+  → resolve_quant_method()
+  → online quant_method.create_weights() / process_weights_after_loading()
 ```
-
-在 `MergedColumnParallelLinear.weight_loader()` 中能看到 bitsandbytes 4bit 的特殊 shard 修正：
-
-```text
-adjust_bitsandbytes_4bit_shard()
-```
-
-位置：`code/vllm/vllm/model_executor/layers/linear.py:97` 到 `code/vllm/vllm/model_executor/layers/linear.py:111`
 
 ---
 
@@ -1470,7 +1380,7 @@ adjust_bitsandbytes_4bit_shard()
 按 fused shard_id 写入对应片段；
 处理 packed_dim / packed_factor；
 处理 block quant scale shape；
-处理 bitsandbytes / Marlin 等特殊布局；
+处理 padding / Marlin 等特殊布局；
 最终把 tensor 写入参数。
 ```
 

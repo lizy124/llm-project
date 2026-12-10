@@ -2,14 +2,15 @@
 
 源码位置：
 
-- `vllm/vllm/config/model.py`
-- `vllm/vllm/model_executor/models/registry.py`
-- `vllm/vllm/model_executor/model_loader/`
-- `vllm/vllm/model_executor/models/`
-- `vllm/vllm/model_executor/layers/`
-- `vllm/vllm/v1/worker/gpu_model_runner.py`
+- `vllm/config/model.py`
+- `vllm/model_executor/models/registry.py`
+- `vllm/model_executor/model_loader/`
+- `vllm/model_executor/models/`
+- `vllm/model_executor/layers/`
+- `vllm/v1/worker/gpu_worker.py`
+- `vllm/v1/worker/gpu/model_runner.py`
 
-本问题关注：vLLM 如何从 HuggingFace config 的 `architectures` 解析出真正使用的 vLLM model class；`ModelRunner.load_model()` 如何调用 model loader 完成实例化；一个典型 `*ForCausalLM` 类如何根据 `VllmConfig / HF config` 构造 embedding、decoder layers、attention、MLP、norm、lm_head、logits processor；pooling / embedding / classification 模型如何由 adapter 包装；TP / PP / quantization / KV cache / weight loading 如何插入模型类构造过程。
+本问题关注：vLLM 如何从 HuggingFace config 的 `architectures` 解析出真正使用的 vLLM model class；`Worker.load_model()` 如何调用 model loader 完成实例化；一个典型 `*ForCausalLM` 类如何根据 `VllmConfig / HF config` 构造 embedding、decoder layers、attention、MLP、norm、lm_head、logits processor；pooling / embedding / classification 模型如何由 adapter 包装；TP / PP / quantization / KV cache / weight loading 如何插入模型类构造过程。
 
 ---
 
@@ -51,26 +52,30 @@ model class construction 是把 HF config 和 vLLM 运行配置翻译成一个�
 以普通 generation 模型为例，完整主链路是：
 
 ```text
-GPUWorker.load_model()
+Worker.load_model()
   → GPUModelRunner.load_model()
   → get_model_loader(load_config)
   → BaseModelLoader.load_model(vllm_config, model_config)
-      → initialize_model(vllm_config, model_config)
-          → get_model_architecture(model_config)
-              → ModelRegistry.resolve_model_cls(hf_config.architectures)
-          → model_class(vllm_config=vllm_config, prefix=prefix)
-              → __init__() 内部按 config 搭建 module graph
+      → create_model()
+          → initialize_model(vllm_config, model_config, prefix)
+              → get_model_architecture(model_config)
+                  → ModelRegistry.resolve_model_cls(hf_config.architectures)
+              → model_class(vllm_config=vllm_config, prefix=prefix)
+                  → __init__() 内部按 config 搭建 module graph
       → loader.load_weights(model, model_config)
       → process_weights_after_loading()
       → model.eval()
+      → bind_model_loader(model, loader)
 ```
 
-关键位置：
+关键位置与符号：
 
-- `GPUModelRunner.load_model()` 调 `get_model_loader()` 和 `model_loader.load_model()`：`vllm/vllm/v1/worker/gpu_model_runner.py:5231`
-- `get_model_loader()` 根据 `load_format` 选择 loader：`vllm/vllm/model_executor/model_loader/__init__.py:122`
-- `BaseModelLoader.load_model()` 负责 `initialize_model → load_weights → postprocess → eval`：`vllm/vllm/model_executor/model_loader/base_loader.py:42`
-- `initialize_model()` 负责选类并调用 `model_class(vllm_config, prefix)`：`vllm/vllm/model_executor/model_loader/utils.py:42`
+- `Worker.load_model()` 最终委托 `model_runner.load_model()`：`vllm/v1/worker/gpu_worker.py`
+- `GPUModelRunner.load_model()` 调 `get_model_loader()` 与 `model_loader.load_model()`，随后 `init_model_state()` 建立模型状态对象：`vllm/v1/worker/gpu/model_runner.py`
+- `get_model_loader()` 根据 `load_format` 选择 loader：`vllm/model_executor/model_loader/__init__.py`
+- `BaseModelLoader.load_model()` 负责 `create_model → load_weights → process_weights_after_loading → eval`：`vllm/model_executor/model_loader/base_loader.py`
+- `BaseModelLoader.create_model()` 调用 `initialize_model()`：`vllm/model_executor/model_loader/base_loader.py`
+- `initialize_model()` 负责选类并调用 `model_class(vllm_config, prefix)`：`vllm/model_executor/model_loader/utils.py`
 
 ---
 
@@ -86,11 +91,15 @@ registry = self.registry
 is_generative_model = registry.is_text_generation_model(architectures, self)
 is_pooling_model = registry.is_pooling_model(architectures, self)
 
-self.runner_type = self._get_runner_type(...)
-self.convert_type = self._get_convert_type(...)
+self.runner_type = self._get_runner_type(
+    architectures, self.runner, self.convert
+)
+self.convert_type = self._get_convert_type(
+    architectures, self.runner_type, self.convert
+)
 ```
 
-位置：`vllm/vllm/config/model.py:578`
+对应：`ModelConfig.__init__()`，`vllm/config/model.py`
 
 这一步决定三个关键信息：
 
@@ -105,47 +114,63 @@ convert_type：
   是否需要把原始 generation model 包装成 embedding / classify model。
 ```
 
-`ModelConfig.registry` 返回的是全局 `ModelRegistry`：
+`ModelConfig.registry` 返回全局 `ModelRegistry`，并在返回前应用 `model_class_overrides`：
 
 ```python
 @property
 def registry(self):
+    self._maybe_register_model_class_overrides()
     return me_models.ModelRegistry
 ```
 
-位置：`vllm/vllm/config/model.py:827`
+对应：`ModelConfig.registry`，`vllm/config/model.py`
+
+模型信息通过 `registry.inspect_model_cls(architectures, self)` 解析，得到 `_ModelInfo` 与实际 arch 名，并保存在 `self._model_info` / `self._architecture`。
 
 如果 `runner_type == "pooling"`，还会补齐 `PoolerConfig` 的默认 pooling 类型：
 
 ```text
 runner_type == pooling
   → 初始化 PoolerConfig
-  → 使用 model_info.default_seq_pooling_type
-  → 使用 model_info.default_tok_pooling_type
+  → 使用 self._model_info.default_seq_pooling_type
+  → 使用 self._model_info.default_tok_pooling_type
 ```
 
-位置：`vllm/vllm/config/model.py:640`
+对应：`ModelConfig.__init__()` 中初始化 `pooler_config` 的分支，`vllm/config/model.py`
 
 ---
 
 ## 4. registry 如何把 HF architecture 映射到 vLLM 类
 
-vLLM 在 `models/registry.py` 里维护了 architecture 名到实现类的映射。
+vLLM 在 `vllm/model_executor/models/registry.py` 里维护了 architecture 名到实现类的映射。
+
+`_VLLM_MODELS` 由多张表合并而成：
+
+```text
+_TEXT_GENERATION_MODELS
+_EMBEDDING_MODELS
+_LATE_INTERACTION_MODELS
+_REWARD_MODELS
+_TOKEN_CLASSIFICATION_MODELS
+_SEQUENCE_CLASSIFICATION_MODELS
+_MULTIMODAL_MODELS
+_SPECULATIVE_DECODING_MODELS
+_TRANSFORMERS_SUPPORTED_MODELS
+_TRANSFORMERS_BACKEND_MODELS
+```
 
 例如文本生成模型映射表里：
 
 ```python
-"LlamaForCausalLM": ("llama", "LlamaForCausalLM")
+"MistralForCausalLM": ("mistral", "MistralForCausalLM")
 ```
-
-位置：`vllm/vllm/model_executor/models/registry.py:143`
 
 这表示：
 
 ```text
-HF config.architectures = ["LlamaForCausalLM"]
-  → import vllm.model_executor.models.llama
-  → 取 LlamaForCausalLM 类
+HF config.architectures = ["MistralForCausalLM"]
+  → import vllm.model_executor.models.mistral
+  → 取 MistralForCausalLM 类
 ```
 
 registry 不只是一个字典，它还处理：
@@ -159,26 +184,39 @@ registry 不只是一个字典，它还处理：
 6. 模型接口能力检查，例如是否支持 generation / pooling / multimodal / PP。
 ```
 
+需要注意一个当前事实：HF 的 `LlamaForCausalLM` 在 `_TRANSFORMERS_SUPPORTED_MODELS` 中被指向 Transformers modeling backend：
+
+```python
+"LlamaForCausalLM": ("transformers", "TransformersForCausalLM")
+```
+
+也就是说，`ModelRegistry.resolve_model_cls(["LlamaForCausalLM"], ...)` 返回的是 `TransformersForCausalLM`，不是 `llama.py` 里的 `LlamaForCausalLM`。`llama.py` 的 `LlamaModel / LlamaDecoderLayer / LlamaAttention / LlamaMLP` 仍然是 vLLM 的核心基础块，被 `MistralForCausalLM`、Eagle/MTP 草稿模型、embedding / classification adapter 以及大量多模态模型的文本 backbone 复用。
+
 `resolve_model_cls()` 的核心逻辑是：
 
 ```text
 如果 model_impl == transformers：
   尝试解析 Transformers backend class。
 
-否则：
-  如果架构不在 vLLM registry 且 model_impl == auto：
-    可能 fallback 到 Transformers backend。
+如果 model_impl == terratorch：
+  取 Terratorch。
+
+如果架构不在 vLLM registry 且 model_impl == auto 且 convert_type == none：
+  提前 fallback 到 Transformers backend。
 
 遍历 HF architectures：
   normalized_arch = _normalize_arch(arch, model_config)
   model_cls = _try_load_model_cls(normalized_arch)
   成功则返回。
 
+仍失败且 model_impl == auto：
+  再次 fallback 到 Transformers backend。
+
 仍失败：
   抛出 unsupported architecture。
 ```
 
-位置：`vllm/vllm/model_executor/models/registry.py:1253`
+对应：`_ModelRegistry.resolve_model_cls()` / `_ModelRegistry.inspect_model_cls()`，`vllm/model_executor/models/registry.py`
 
 所以 registry 的定位是：
 
@@ -198,25 +236,33 @@ registry 解决“这个 HF architecture 应该用哪个 Python class 实现”�
 if model_class is None:
     model_class, _ = get_model_architecture(model_config)
 
+model_class = as_expert_substitution_model(model_class, model_config)
+
 if vllm_config.quant_config is not None:
     configure_quant_config(vllm_config.quant_config, model_class)
 
-with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
-    model = model_class(vllm_config=vllm_config, prefix=prefix)
-    record_metadata_for_reloading(model)
-    return model
+signatures = inspect.signature(model_class.__init__)
+all_params = [param.name for param in signatures.parameters.values()]
+if "vllm_config" in all_params and "prefix" in all_params:
+    with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
+        model = model_class(vllm_config=vllm_config, prefix=prefix)
+        record_metadata_for_reloading(model)
+        return model
 ```
 
-位置：`vllm/vllm/model_executor/model_loader/utils.py:42`
+对应：`initialize_model()`，`vllm/model_executor/model_loader/utils.py`
 
 这里有几个重要点：
 
 ```text
 1. 新式 vLLM model class 必须接受 vllm_config 和 prefix；
-2. quant_config 会在实例化前绑定到模型类 / layer 构造逻辑；
-3. set_current_vllm_config 会建立构造期上下文，Attention 等层会从这里取当前 VllmConfig；
-4. prefix 会贯穿模块命名、权重名匹配、量化方法选择、static_forward_context 注册。
+2. 实例化前会经过 as_expert_substitution_model，允许替换 expert 实现；
+3. quant_config 会在实例化前绑定到模型类 / layer 构造逻辑；
+4. set_current_vllm_config 会建立构造期上下文，Attention 等层会从这里取当前 VllmConfig；
+5. prefix 会贯穿模块命名、权重名匹配、量化方法选择、static_forward_context 注册。
 ```
+
+对旧式模型类，`initialize_model()` 会发出 `DeprecationWarning`，并尝试从构造函数参数名猜出 `config / cache_config / quant_config / lora_config / scheduler_config / prefix`。
 
 因此，vLLM 的模型构造不是：
 
@@ -252,15 +298,16 @@ pooling / multimodal / speculative config。
 ```text
 1. 根据 load_config / device_config 确定 load_device；
 2. 设置默认 torch dtype；
-3. 在目标 device 上 initialize_model()；
-4. 打印可选模型结构；
+3. create_model() → initialize_model()；
+4. 打印可选模型结构（VLLM_LOG_MODEL_INSPECTION）；
 5. load_weights()；
 6. online quantization 后处理；
 7. process_weights_after_loading()；
-8. 返回 model.eval()。
+8. 返回 model.eval()；
+9. bind_model_loader(model, self)。
 ```
 
-位置：`vllm/vllm/model_executor/model_loader/base_loader.py:42`
+对应：`BaseModelLoader.load_model()` / `BaseModelLoader.create_model()`，`vllm/model_executor/model_loader/base_loader.py`
 
 默认 loader 的权重加载入口是：
 
@@ -268,7 +315,7 @@ pooling / multimodal / speculative config。
 loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
 ```
 
-位置：`vllm/vllm/model_executor/model_loader/default_loader.py:427`
+对应：`DefaultModelLoader.load_weights()`，`vllm/model_executor/model_loader/default_loader.py`
 
 这说明：
 
@@ -277,13 +324,26 @@ loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
 权重数据由 loader 读取 checkpoint 后交给 model.load_weights() 填入。
 ```
 
+`load_format` 与 loader 的对应关系在 `_LOAD_FORMAT_TO_MODEL_LOADER` 中维护，覆盖：
+
+```text
+default / hf / safetensors / pt / npcache / mistral / fastsafetensors；
+dummy；
+ipc_cache；
+modelexpress；
+runai_streamer / runai_streamer_sharded；
+sharded_state；
+tensorizer；
+instanttensor。
+```
+
 权重加载过程会处理：
 
 ```text
-safetensors / pt / npcache / mistral / fastsafetensors 等格式；
 远程或本地 checkpoint；
 sharded checkpoint；
 EP expert weight filter；
+mm-encoder-only weight filter；
 packed qkv / gate_up_proj 参数映射；
 PP missing layer 跳过；
 量化权重后处理。
@@ -293,7 +353,7 @@ PP missing layer 跳过；
 
 ## 7. 典型 generation 模型结构：LlamaForCausalLM
 
-以 `LlamaForCausalLM` 为例，它是 vLLM decoder-only generation model 的典型结构。
+以 `vllm/model_executor/models/llama.py` 的 `LlamaForCausalLM` 为例，它仍是 vLLM decoder-only generation model 的结构参照：`MistralForCausalLM` 直接继承它，大量多模态模型复用它的 backbone。
 
 类定义：
 
@@ -309,13 +369,13 @@ class LlamaForCausalLM(
 ):
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:446`
+对应：`LlamaForCausalLM`，`vllm/model_executor/models/llama.py`
 
 它的构造分两层：
 
 ```text
 LlamaForCausalLM
-  → self.model = LlamaModel(...)
+  → self.model = self._init_model(...)
   → self.lm_head = ParallelLMHead(...)
   → self.logits_processor = LogitsProcessor(...)
 ```
@@ -323,27 +383,40 @@ LlamaForCausalLM
 对应代码：
 
 ```python
-self.model = self._init_model(...)
+self.model = self._init_model(
+    vllm_config=vllm_config,
+    prefix=maybe_prefix(prefix, "model"),
+    layer_type=layer_type,
+)
 
 if get_pp_group().is_last_rank:
-    self.lm_head = ParallelLMHead(...)
+    self.lm_head = ParallelLMHead(
+        config.vocab_size,
+        config.hidden_size,
+        quant_config=quant_config,
+        prefix=maybe_prefix(prefix, "lm_head"),
+    )
     if config.tie_word_embeddings:
         self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
-    self.logits_processor = LogitsProcessor(...)
+
+    logit_scale = getattr(config, "logit_scale", 1.0)
+    self.logits_processor = LogitsProcessor(
+        config.vocab_size, scale=logit_scale
+    )
 else:
     self.lm_head = PPMissingLayer()
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:478`
-
 它的 forward 很薄：
 
 ```python
-model_output = self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+model_output = self.model(
+    input_ids, positions, intermediate_tensors, inputs_embeds
+)
 return model_output
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:516`
+对应：`LlamaForCausalLM.forward()`
 
 logits 不在 `forward()` 中直接产生，而是通过：
 
@@ -351,7 +424,7 @@ logits 不在 `forward()` 中直接产生，而是通过：
 logits = self.logits_processor(self.lm_head, hidden_states)
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:528`
+对应：`LlamaForCausalLM.compute_logits()`
 
 所以 generation 模型外壳可以记为：
 
@@ -366,7 +439,7 @@ compute_logits()：
     → logits
 ```
 
-这和执行层文档里的 `ModelRunner` 逻辑一致：`ModelRunner` 先 `_model_forward()` 得到 hidden states，再对 `logits_indices` 选出的 hidden states 调 `model.compute_logits()`。
+这和执行层文档里的 `ModelRunner` 逻辑一致：runner 先在 `execute_model()` 里拿到 hidden states，再在采样阶段对 `logits_indices` 选出的 hidden states 调 `model.compute_logits()`。
 
 ---
 
@@ -377,11 +450,18 @@ compute_logits()：
 类定义带 `@support_torch_compile`：
 
 ```python
-@support_torch_compile(...)
+@support_torch_compile(
+    dynamic_arg_dims={
+        "input_ids": {0: "b"},
+        "positions": {0: "b"},
+        "intermediate_tensors": {0: "b"},
+        "inputs_embeds": {0: "b"},
+    },
+)
 class LlamaModel(nn.Module, EagleModelMixin):
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:334`
+对应：`LlamaModel`，`vllm/model_executor/models/llama.py`
 
 构造主体：
 
@@ -391,27 +471,39 @@ quant_config = vllm_config.quant_config
 
 self.vocab_size = config.vocab_size
 
-if get_pp_group().is_first_rank or (
-    config.tie_word_embeddings and get_pp_group().is_last_rank
+if (
+    get_pp_group().is_first_rank
+    or (config.tie_word_embeddings and get_pp_group().is_last_rank)
+    or spec_decode_needs_target_embed(vllm_config)
 ):
-    self.embed_tokens = VocabParallelEmbedding(...)
+    self.embed_tokens = VocabParallelEmbedding(
+        self.vocab_size,
+        config.hidden_size,
+        quant_config=quant_config,
+    )
 else:
     self.embed_tokens = PPMissingLayer()
 
-self.start_layer, self.end_layer, self.layers = make_layers(...)
+self.start_layer, self.end_layer, self.layers = make_layers(
+    config.num_hidden_layers,
+    lambda prefix: layer_type(vllm_config=vllm_config, prefix=prefix),
+    prefix=f"{prefix}.layers",
+)
 
 if get_pp_group().is_last_rank:
-    self.norm = RMSNorm(...)
+    self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 else:
     self.norm = PPMissingLayer()
-```
 
-位置：`vllm/vllm/model_executor/models/llama.py:356`
+self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
+    ["hidden_states", "residual"], config.hidden_size
+)
+```
 
 这体现了三个关键设计：
 
 ```text
-1. embedding 通常只在 first PP rank 存在；
+1. embedding 通常只在 first PP rank 存在（tie_word_embeddings 的 last rank 和草稿模型复用 target embed 的情况除外）；
 2. decoder layers 通过 make_layers() 按 PP rank 切分；
 3. final norm 通常只在 last PP rank 存在。
 ```
@@ -440,8 +532,6 @@ start_layer, end_layer = get_pp_indices(
 )
 ```
 
-位置：`vllm/vllm/model_executor/models/utils.py:687`
-
 然后构造：
 
 ```python
@@ -454,7 +544,7 @@ modules = torch.nn.ModuleList(
 )
 ```
 
-位置：`vllm/vllm/model_executor/models/utils.py:711`
+对应：`make_layers()`，`vllm/model_executor/models/utils.py`
 
 也就是说每个 PP rank 的 `self.layers` 长度仍然等于总层数，但不属于本 rank 的层会变成 `PPMissingLayer`。
 
@@ -463,10 +553,11 @@ modules = torch.nn.ModuleList(
 ```python
 class PPMissingLayer(torch.nn.Identity):
     def forward(self, *args, **kwargs):
-        return args[0] if args else next(iter(kwargs.values()))
+        """Return the first input that is not `None`."""
+        return next((x for x in (*args, *kwargs.values()) if x is not None), None)
 ```
 
-位置：`vllm/vllm/model_executor/models/utils.py:674`
+对应：`PPMissingLayer`，`vllm/model_executor/models/utils.py`
 
 这样做的好处是：
 
@@ -487,13 +578,13 @@ middle PP rank：
   intermediate_tensors["hidden_states"] / ["residual"] → 本 rank layers
 
 non-last PP rank：
-  return IntermediateTensors({"hidden_states", "residual"})
+  return IntermediateTensors({"hidden_states", "residual", ...aux})
 
 last PP rank：
   norm(hidden_states, residual) → final hidden_states
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:400`
+对应：`LlamaModel.forward()`
 
 所以 PP 场景下，model class 构造出来的是：
 
@@ -511,10 +602,16 @@ last PP rank：
 
 ```python
 class LlamaDecoderLayer(nn.Module):
-    def __init__(self, vllm_config: VllmConfig, prefix: str = "", ...):
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+        config: LlamaConfig | None = None,
+        attn_layer_type: type[nn.Module] = LlamaAttention,
+    ) -> None:
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:248`
+对应：`LlamaDecoderLayer`，`vllm/model_executor/models/llama.py`
 
 它从 `vllm_config` 取：
 
@@ -524,13 +621,11 @@ cache_config = vllm_config.cache_config；
 quant_config = self.get_quant_config(vllm_config)。
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:258`
-
 然后构造：
 
 ```text
 LlamaDecoderLayer
-  ├─ self_attn: LlamaAttention
+  ├─ self_attn: LlamaAttention（或 attn_layer_type）
   ├─ mlp: LlamaMLP
   ├─ input_layernorm: RMSNorm
   └─ post_attention_layernorm: RMSNorm
@@ -557,16 +652,18 @@ self.self_attn = attn_layer_type(
     config=config,
     hidden_size=self.hidden_size,
     num_heads=config.num_attention_heads,
-    num_kv_heads=getattr(config, "num_key_value_heads", config.num_attention_heads),
+    num_kv_heads=getattr(
+        config, "num_key_value_heads", config.num_attention_heads
+    ),
     max_position_embeddings=max_position_embeddings,
     quant_config=quant_config,
+    bias=attention_bias,
+    bias_o_proj=bias_o_proj,
     cache_config=cache_config,
     prefix=f"{prefix}.self_attn",
     attn_type=attn_type,
 )
 ```
-
-位置：`vllm/vllm/model_executor/models/llama.py:282`
 
 构造 MLP 和 norm：
 
@@ -576,7 +673,7 @@ self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:297`
+`is_causal=False` 时 `attn_type` 会取 `AttentionType.ENCODER_ONLY`，此时 `LlamaAttention` 内部改用 `EncoderOnlyAttention`。
 
 ---
 
@@ -591,8 +688,6 @@ rotary embedding；
 Attention runtime layer。
 ```
 
-构造入口：`vllm/vllm/model_executor/models/llama.py:122`
-
 关键逻辑：
 
 ```python
@@ -605,10 +700,10 @@ self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
 self.qkv_proj = QKVParallelLinear(...)
 self.o_proj = RowParallelLinear(...)
 self._init_rotary_emb(config, quant_config=quant_config)
-self.attn = Attention(...)
+self.attn = attn_cls(...)
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:140`
+对应：`LlamaAttention.__init__()`，`vllm/model_executor/models/llama.py`
 
 这里体现 TP 对 attention 构造的影响：
 
@@ -630,7 +725,7 @@ self.rotary_emb = get_rope(
 )
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:233`
+对应：`LlamaAttention._init_rotary_emb()`
 
 attention forward 则是：
 
@@ -643,7 +738,7 @@ hidden_states
   → o_proj
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:221`
+对应：`LlamaAttention.forward()`
 
 ---
 
@@ -657,12 +752,12 @@ hidden_states
 class Attention(nn.Module, AttentionLayerBase):
 ```
 
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:221`
+对应：`Attention`，`vllm/model_executor/layers/attention/attention.py`
 
 构造时会确定：
 
 ```text
-num_heads / num_kv_heads / head_size；
+num_heads / num_kv_heads / head_size / head_size_v；
 KV cache dtype；
 sliding window；
 attention backend；
@@ -676,22 +771,23 @@ layer_name / prefix。
 backend 选择发生在：
 
 ```python
-self.attn_backend = get_attn_backend(...)
+if attn_backend is None:
+    self.attn_backend = get_attn_backend(...)
+else:
+    self.attn_backend = attn_backend
+...
 impl_cls = self.attn_backend.get_impl_cls()
 self.impl = impl_cls(...)
 ```
 
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:348`
-
 Attention 会把自己注册进 compile config 的 `static_forward_context`：
 
 ```python
+compilation_config = vllm_config.compilation_config
 if prefix in compilation_config.static_forward_context:
     raise ValueError(f"Duplicate layer name: {prefix}")
 compilation_config.static_forward_context[prefix] = self
 ```
-
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:440`
 
 这一步很重要，因为后续 ModelRunner / attention backend 会按 layer name 绑定 KV cache、查 attention layer、构造 KV cache spec。
 
@@ -700,21 +796,21 @@ Attention 的 forward 注释说明：
 ```text
 attention metadata 不是显式传给 Attention.forward()；
 而是由 ModelRunner.execute_model() 通过 set_forward_context() 设置；
-Attention 内部通过 get_forward_context().attn_metadata 使用。
+Attention 内部通过 get_forward_context().attn_metadata 读取。
 ```
 
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:485`
+对应：`Attention.forward()` 与 `get_attention_context()`
 
-KV cache 规格由 `get_kv_cache_spec()` 返回：
+KV cache 需求由 `get_kv_cache_config()` 返回 `KVCacheLayerConfig | None`：
 
 ```text
 encoder-only / encoder attention：返回 None；
-sliding window decoder attention：返回 SlidingWindowSpec；
-普通 decoder attention：返回 FullAttentionSpec；
-特殊量化 cache：返回对应 spec。
+普通 decoder attention：返回 FullAttentionManager.layer_config(...)；
+sliding window decoder attention：返回滑窗管理器的 layer_config(...)；
+特殊量化 cache / MLA：返回对应 spec 的 layer_config。
 ```
 
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:616`
+对应：`Attention.get_kv_cache_config()`，`KVCacheLayerConfig` 定义在 `vllm/v1/kv_cache_interface.py`
 
 所以 attention 构造的意义不只是创建一个 PyTorch layer，它还定义了：
 
@@ -743,8 +839,6 @@ LlamaMLP
   └─ act_fn: SiluAndMul
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:79`
-
 代码：
 
 ```python
@@ -753,6 +847,7 @@ self.gate_up_proj = MergedColumnParallelLinear(
     output_sizes=[intermediate_size] * 2,
     bias=bias,
     quant_config=quant_config,
+    disable_tp=disable_tp,
     prefix=f"{prefix}.gate_up_proj",
 )
 self.down_proj = RowParallelLinear(
@@ -760,12 +855,24 @@ self.down_proj = RowParallelLinear(
     output_size=hidden_size,
     bias=bias,
     quant_config=quant_config,
+    reduce_results=reduce_results,
+    disable_tp=disable_tp,
     prefix=f"{prefix}.down_proj",
 )
 self.act_fn = SiluAndMul()
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:92`
+对应：`LlamaMLP.__init__()`，`vllm/model_executor/models/llama.py`
+
+forward 中还允许把激活和下游量化融合：
+
+```python
+def forward(self, x):
+    x, _ = self.gate_up_proj(x)
+    x = maybe_fused_act_quant(self.act_fn, x, self.down_proj)
+    x, _ = self.down_proj(x)
+    return x
+```
 
 这里也能看到 vLLM 模型类的典型写法：
 
@@ -788,7 +895,7 @@ vLLM 使用 `VocabParallelEmbedding` 和 `ParallelLMHead` 处理词表维度并�
 class VocabParallelEmbedding(PluggableLayer):
 ```
 
-位置：`vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:198`
+对应：`VocabParallelEmbedding`，`vllm/model_executor/layers/vocab_parallel_embedding.py`
 
 构造时会：
 
@@ -800,30 +907,25 @@ class VocabParallelEmbedding(PluggableLayer):
 5. 注册 weight_loader。
 ```
 
-位置：`vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:239`
-
 forward 时：
 
 ```text
-TP > 1：
-  mask 不属于本 rank 的 token ids；
-  本 rank 做 embedding；
-  对 masked 位置置 0；
-  tensor_model_parallel_all_reduce 汇总。
-
 TP == 1：
-  直接 embedding。
+  直接调用 quant_method.embedding()。
+
+TP > 1：
+  fused 路径：调用 ops.vocab_parallel_embedding；
+  非 fused 路径：mask 不属于本 rank 的 token ids，本 rank 做 embedding，对 masked 位置置 0；
+  若 reduce_results=True，对 vocab shard 的贡献做 all_reduce。
 ```
 
-位置：`vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:472`
+对应：`VocabParallelEmbedding.forward()`
 
 `ParallelLMHead` 继承 `VocabParallelEmbedding`：
 
 ```python
 class ParallelLMHead(VocabParallelEmbedding):
 ```
-
-位置：`vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:505`
 
 它的权重用于 sampler / logits processor，不应该被当作普通 forward layer 调用：
 
@@ -833,7 +935,7 @@ def forward(self, input_):
     raise RuntimeError("LMHead's weights should be used in the sampler.")
 ```
 
-位置：`vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:559`
+对应：`ParallelLMHead.forward()`
 
 这解释了为什么 generation 模型里是：
 
@@ -859,23 +961,21 @@ hidden_states
 `LlamaForCausalLM.load_weights()` 使用 `AutoWeightsLoader`：
 
 ```python
-loader = AutoWeightsLoader(
-    self,
-    skip_prefixes=(["lm_head."] if self.config.tie_word_embeddings else None),
-)
-return loader.load_weights(weights)
+def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+    loader = AutoWeightsLoader(self)
+    return loader.load_weights(weights)
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:535`
+对应：`LlamaForCausalLM.load_weights()`
 
-`LlamaModel.hf_to_vllm_mapper` 中还有 packed 参数映射，`LlamaModel.load_weights()` 会把它传给 `AutoWeightsLoader`：
+`LlamaModel` 通过类级 `hf_to_vllm_mapper` 描述 packed 参数映射，并在自己的 `load_weights()` 中把它传给 `AutoWeightsLoader`：
 
 ```text
-.qkv_proj      ← .q_proj / .k_proj / .v_proj
-.gate_up_proj  ← .gate_proj / .up_proj
+.qkv_proj      ← .q_proj / .k_proj / .v_proj（shard_id 分别为 q / k / v）
+.gate_up_proj  ← .gate_proj / .up_proj（shard_id 分别为 0 / 1）
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:344`
+对应：`LlamaModel.hf_to_vllm_mapper` / `LlamaModel.load_weights()`，`WeightsMapper(orig_to_new_stacked=...)` 定义在 `vllm/model_executor/models/utils.py`
 
 这解决了 HF checkpoint 和 vLLM 模块结构不完全一致的问题：
 
@@ -889,9 +989,11 @@ vLLM 参数：
   model.layers.0.self_attn.qkv_proj.weight
 ```
 
+tie embedding 的重复权重由 `AutoWeightsLoader` 的 aliased param 逻辑处理：同一个 `nn.Parameter` 的多个名字只加载第一个。
+
 加载时还会跳过 PP 不属于本 rank 的 missing module：`AutoWeightsLoader._load_module()` 遇到 `StageMissingLayer / PPMissingLayer` 会直接返回；通用的 `is_pp_missing_parameter()` 也会根据 missing layer 前缀判断参数是否缺失。
 
-位置：`vllm/vllm/model_executor/models/utils.py:318`、`vllm/vllm/model_executor/models/utils.py:744`
+对应：`AutoWeightsLoader._load_module()` / `is_pp_missing_parameter()`，`vllm/model_executor/models/utils.py`
 
 所以权重加载不是简单 `load_state_dict()`，而是：
 
@@ -910,26 +1012,29 @@ checkpoint iterator
 
 有些模型本身就是 pooling model；也有些 generation model 可以通过 adapter 转成 pooling model。
 
-`get_model_architecture()` 里会根据 `model_config.convert_type` 包装：
+`_get_model_architecture()` 在 `resolve_model_cls()` 之后调用 `convert_model_cls()`，按 `model_config.convert_type` 包装：
 
 ```python
-if convert_type == "embed":
+if convert_type == "none":
+    pass
+elif convert_type == "embed":
     model_cls = as_embedding_model(model_cls)
 elif convert_type == "classify":
     model_cls = as_seq_cls_model(model_cls)
 ```
 
-位置：`vllm/vllm/model_executor/model_loader/utils.py:193`
+对应：`convert_model_cls()`，`vllm/model_executor/model_loader/utils.py`
 
 `as_embedding_model()` 会基于原始模型动态创建一个 subclass：
 
 ```text
 原始 LlamaForCausalLM
+  → _create_pooling_model_cls()
   → ModelForPooling
   → ModelForEmbedding
 ```
 
-位置：`vllm/vllm/model_executor/models/adapters.py:230`
+对应：`as_embedding_model()` / `_create_pooling_model_cls()`，`vllm/model_executor/models/adapters.py`
 
 `ModelForPooling.__init__()` 有一个关键技巧：
 
@@ -942,8 +1047,6 @@ with no_init_weights(
     super().__init__(vllm_config=vllm_config, prefix=prefix, **kwargs)
 ```
 
-位置：`vllm/vllm/model_executor/models/adapters.py:136`
-
 这表示：
 
 ```text
@@ -955,12 +1058,13 @@ pooling 模型仍可复用 generation backbone；
 pooler 初始化：
 
 ```python
+pooler = getattr(self, "pooler", None)
+...
 if not pooler:
     pooler = self._init_pooler(vllm_config, prefix=prefix)
+
 self.pooler = pooler
 ```
-
-位置：`vllm/vllm/model_executor/models/adapters.py:156`
 
 embedding adapter 创建的是：
 
@@ -968,16 +1072,12 @@ embedding adapter 创建的是：
 return DispatchPooler.for_embedding(pooler_config)
 ```
 
-位置：`vllm/vllm/model_executor/models/adapters.py:248`
-
 sequence classification adapter 会额外创建 `score` head：
 
 ```python
 self.score = ReplicatedLinear(...)
 return DispatchPooler.for_seq_cls(pooler_config, classifier=self.score)
 ```
-
-位置：`vllm/vllm/model_executor/models/adapters.py:321`
 
 因此 pooling 模型构造可以记为：
 
@@ -1012,12 +1112,12 @@ MultimodalForConditionalGeneration
 3. MULTIMODAL_REGISTRY 是否支持该模型；
 4. encoder / projector 的 dtype、TP、cache、processor；
 5. forward 时如何把 multimodal embeddings 合并进 text embeddings；
-6. get_language_model() / get_multimodal_embeddings() 等接口。
+6. get_language_model() / embed_multimodal() / embed_input_ids() 等接口。
 ```
 
-`ModelConfig` 会根据 `model_info.supports_multimodal` 初始化 `MultiModalConfig`：
+`ModelConfig` 会根据 `self._model_info.supports_multimodal` 初始化 `MultiModalConfig`。
 
-位置：`vllm/vllm/config/model.py:682`
+对应：`ModelConfig.__init__()` 中的 multimodal 分支，`vllm/config/model.py`
 
 从 model class construction 的角度看，多模态模型本质是：
 
@@ -1096,7 +1196,7 @@ LlamaForCausalLM(prefix="")
 
 ```text
 1. checkpoint 权重名匹配；
-2. quant_config.get_quant_method(layer, prefix=prefix)；
+2. quant_config 的 quant method lookup（按 prefix）；
 3. Attention.layer_name；
 4. compilation_config.static_forward_context 的 key；
 5. KV cache spec 中 attention layer 的名称；
@@ -1113,6 +1213,7 @@ LlamaForCausalLM(prefix="")
 
 ```text
 __init__(vllm_config: VllmConfig, prefix: str = "")；
+embed_input_ids(input_ids)；
 forward(input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs)；
 compute_logits(hidden_states)；
 load_weights(weights)；
@@ -1134,24 +1235,25 @@ IsHybrid / HasInnerState：支持 hybrid / stateful 模型。
 从执行层看，最关键的是：
 
 ```text
-ModelRunner._model_forward()
-  → self.model(...)
+execute_model()
+  → self.model(**model_inputs)
 
-ModelRunner.compute logits
-  → self.model.compute_logits(sample_hidden_states)
+sample_tokens()
+  → self.model.compute_logits(sample_hidden_states)（经由 model_state.compute_sample_logits）
 
 pooling path
-  → self.model.pooler(hidden_states, pooling_metadata)
+  → self.pooling_runner.pool(hidden_states, input_batch, req_states)
+      → self.model.pooler(hidden_states, pooling_metadata)
 ```
 
 ---
 
-## 21. 一个完整例子：LlamaForCausalLM 构造过程
+## 21. 一个完整例子：MistralForCausalLM 构造过程
 
 假设 HF config 是：
 
 ```text
-architectures = ["LlamaForCausalLM"]
+architectures = ["MistralForCausalLM"]
 runner = auto
 tensor_parallel_size = 2
 pipeline_parallel_size = 1
@@ -1161,34 +1263,38 @@ pipeline_parallel_size = 1
 
 ```text
 1. ModelConfig 读取 HF config
-   → architectures = ["LlamaForCausalLM"]
+   → architectures = ["MistralForCausalLM"]
    → runner_type = generate
    → convert_type = none
 
 2. get_model_architecture()
-   → ModelRegistry.resolve_model_cls(["LlamaForCausalLM"])
-   → 返回 vllm.model_executor.models.llama.LlamaForCausalLM
+   → ModelRegistry.resolve_model_cls(["MistralForCausalLM"])
+   → 返回 vllm.model_executor.models.mistral.MistralForCausalLM
 
 3. initialize_model()
    → 设置 current_vllm_config
-   → 调 LlamaForCausalLM(vllm_config, prefix="")
+   → 调 MistralForCausalLM(vllm_config, prefix="")
 
-4. LlamaForCausalLM.__init__()
-   → self.model = LlamaModel(prefix="model")
+4. MistralForCausalLM.__init__()
+   → 继承 LlamaForCausalLM.__init__
+   → self.model = MistralModel(prefix="model")
    → self.lm_head = ParallelLMHead(prefix="lm_head")
    → self.logits_processor = LogitsProcessor(...)
 
-5. LlamaModel.__init__()
+5. MistralModel.__init__()
+   → 继承 LlamaModel.__init__
    → self.embed_tokens = VocabParallelEmbedding(...)
    → self.layers = make_layers(num_hidden_layers, layer_fn, "model.layers")
    → self.norm = RMSNorm(...)
 
-6. 每个 LlamaDecoderLayer.__init__()
-   → self_attn = LlamaAttention(...)
+6. 每个 MistralDecoderLayer.__init__()
+   → 继承 LlamaDecoderLayer，并把 attn_layer_type 设为 MistralAttention
+   → self_attn = MistralAttention(...)
    → mlp = LlamaMLP(...)
    → input_layernorm / post_attention_layernorm
 
-7. LlamaAttention.__init__()
+7. MistralAttention.__init__()
+   → 继承 LlamaAttention
    → qkv_proj = QKVParallelLinear(...)
    → o_proj = RowParallelLinear(...)
    → rotary_emb = get_rope(...)
@@ -1198,7 +1304,7 @@ pipeline_parallel_size = 1
    → 选择 attention backend
    → 注册 static_forward_context[prefix]
    → 初始化 KV cache quant 属性
-   → 定义 get_kv_cache_spec()
+   → 定义 get_kv_cache_config()
 
 9. DefaultModelLoader.load_weights()
    → model.load_weights(weights_iterator)
@@ -1212,12 +1318,12 @@ pipeline_parallel_size = 1
 最终得到的结构大致是：
 
 ```text
-LlamaForCausalLM
-  ├─ model: LlamaModel
+MistralForCausalLM
+  ├─ model: MistralModel
   │   ├─ embed_tokens: VocabParallelEmbedding
   │   ├─ layers: ModuleList
-  │   │   ├─ LlamaDecoderLayer
-  │   │   │   ├─ self_attn: LlamaAttention
+  │   │   ├─ MistralDecoderLayer
+  │   │   │   ├─ self_attn: MistralAttention
   │   │   │   │   ├─ qkv_proj: QKVParallelLinear
   │   │   │   │   ├─ o_proj: RowParallelLinear
   │   │   │   │   ├─ rotary_emb
@@ -1230,6 +1336,8 @@ LlamaForCausalLM
   ├─ lm_head: ParallelLMHead
   └─ logits_processor: LogitsProcessor
 ```
+
+如果 HF architecture 是 `LlamaForCausalLM`，当前 registry 会解析到 Transformers backend 的 `TransformersForCausalLM`；上面列出的 `LlamaModel / LlamaDecoderLayer / LlamaAttention / LlamaMLP` 结构仍然适用于阅读 `llama.py` 与理解 `Mistral`、Eagle 等复用方。
 
 ---
 
@@ -1292,9 +1400,9 @@ PPMissingLayer 对应参数会被 is_pp_missing_parameter() 跳过。
 
 ```text
 get_model_architecture()
-  → resolve_model_cls() 得到原始 LlamaForCausalLM
-  → convert_type == embed
-  → as_embedding_model(LlamaForCausalLM)
+  → resolve_model_cls() 得到原始模型类
+  → convert_model_cls() 读到 convert_type == embed
+  → as_embedding_model(model_cls)
   → 返回动态类 ModelForEmbedding
 ```
 
@@ -1302,7 +1410,7 @@ get_model_architecture()
 
 ```text
 ModelForEmbedding.__init__()
-  → 调原始 LlamaForCausalLM.__init__()
+  → 调原始模型类 __init__()
       但用 StageMissingLayer 替代 lm_head / logits_processor
   → self.pooler = DispatchPooler.for_embedding(pooler_config)
 ```
@@ -1312,7 +1420,7 @@ ModelForEmbedding.__init__()
 ```text
 forward() 仍然返回 hidden_states；
 ModelRunner 检测 is_pooling_model；
-调用 model.pooler(hidden_states, pooling_metadata)；
+调用 pooling_runner.pool(...)；
 返回 ModelRunnerOutput(pooler_output=...)。
 ```
 
@@ -1338,7 +1446,7 @@ ForCausalLM
   → logits_processor
 ```
 
-代表：Llama、Qwen、Mistral、Gemma、Phi 等。
+代表：Mistral、Qwen、Gemma、Phi 等（`LlamaForCausalLM` 作为可复用实现被多个模型继承）。
 
 ### 24.2 MoE CausalLM
 
@@ -1426,13 +1534,16 @@ mm encoder TP mode。
 
 通常不是。
 
-HF config 里的 `architectures` 只是选择依据，vLLM 会通过 `ModelRegistry` 映射到自己的实现类。
+HF config 里的 `architectures` 只是选择依据，vLLM 会通过 `ModelRegistry` 映射到自己的实现类或 Transformers modeling backend 包装类。
 
 例如：
 
 ```text
+HF architecture: MistralForCausalLM
+vLLM class: vllm.model_executor.models.mistral.MistralForCausalLM
+
 HF architecture: LlamaForCausalLM
-vLLM class: vllm.model_executor.models.llama.LlamaForCausalLM
+registry 当前映射到: vllm.model_executor.models.transformers.TransformersForCausalLM
 ```
 
 ### 25.2 为什么不直接 `AutoModelForCausalLM.from_pretrained()`？
@@ -1450,7 +1561,7 @@ CUDA graph / torch.compile 友好结构；
 LoRA / quantization / speculative / pooling adapters。
 ```
 
-Transformers backend 只是 fallback 或特定实现路径，不是 vLLM 主路径。
+Transformers backend 只是 fallback 或特定实现路径，不是 vLLM 唯一路径；很多架构仍由 in-tree 实现承担。
 
 ### 25.3 `forward()` 为什么不直接返回 logits？
 
@@ -1458,7 +1569,7 @@ vLLM generation model 通常：
 
 ```text
 forward() 返回 hidden_states；
-ModelRunner 根据 logits_indices 选择需要采样的位置；
+采样阶段根据 logits_indices 选择需要采样的位置；
 compute_logits() 才计算 logits。
 ```
 
@@ -1507,7 +1618,7 @@ generation backbone
 
 不是。
 
-Attention 构造时定义 KV cache 需求和 layer_name，并注册到 `static_forward_context`；真实 KV cache tensor 通常由 ModelRunner 在 `initialize_kv_cache()` 阶段根据 `get_kv_cache_spec()` 分配和绑定。
+Attention 构造时定义 KV cache 需求和 layer_name，并注册到 `static_forward_context`；真实 KV cache tensor 由 ModelRunner 在 KV cache 初始化阶段根据 `get_kv_cache_config()` 的返回值分配和绑定。
 
 ---
 
@@ -1522,10 +1633,10 @@ Attention 构造时定义 KV cache 需求和 layer_name，并注册到 `static_f
 可以回答：
 
 ```text
-vLLM 先通过 ModelConfig 读取 HF config.architectures，并结合 runner_type、convert_type、model_impl 让 ModelRegistry 解析出实际使用的 vLLM model class。
-随后 ModelLoader 在目标 device / dtype 上调用 initialize_model()，也就是执行 model_class(vllm_config, prefix)。
+vLLM 先通过 ModelConfig 读取 HF config.architectures，并结合 runner_type、convert_type、model_impl 让 ModelRegistry 解析出实际使用的 model class。
+随后 ModelLoader 在目标 device / dtype 上调用 create_model()，也就是 initialize_model()，执行 model_class(vllm_config, prefix)。
 模型类内部再根据 HF config 和 VllmConfig 构造 embedding、decoder layers、attention、MLP、norm、lm_head 或 pooler。
-构造过程中会注入 TP / PP / quantization / cache / compilation / LoRA / multimodal 等运行配置；attention 层会注册 static_forward_context 并定义 KV cache spec；PP 场景下非本 rank 的层用 PPMissingLayer 占位。
+构造过程中会注入 TP / PP / quantization / cache / compilation / LoRA / multimodal 等运行配置；attention 层会注册 static_forward_context 并定义 KV cache 需求；PP 场景下非本 rank 的层用 PPMissingLayer 占位。
 最后 loader 读取 checkpoint，通过 model.load_weights() 做权重名映射、TP shard 加载、PP missing 参数跳过和量化后处理，返回可执行的 model.eval()。
 ```
 
@@ -1539,7 +1650,7 @@ HF config.architectures
   → model_class(vllm_config, prefix)
   → embedding / layers / norm / lm_head-or-pooler
   → load_weights()
-  → ModelRunner.forward / compute_logits / pooler
+  → ModelRunner.execute_model / compute_logits / pooler
 ```
 
 ---
@@ -1555,16 +1666,19 @@ ModelConfig
   └─ convert_type
         │
         ▼
-GPUModelRunner.load_model()
+Worker.load_model()
+  → GPUModelRunner.load_model()
   → get_model_loader(load_config)
   → BaseModelLoader.load_model()
         │
-        ├─ initialize_model()
-        │    ├─ get_model_architecture()
-        │    │    └─ ModelRegistry.resolve_model_cls()
-        │    ├─ configure_quant_config()
-        │    ├─ set_current_vllm_config()
-        │    └─ model_class(vllm_config, prefix)
+        ├─ create_model()
+        │    └─ initialize_model()
+        │         ├─ get_model_architecture()
+        │         │    └─ ModelRegistry.resolve_model_cls()
+        │         ├─ as_expert_substitution_model()
+        │         ├─ configure_quant_config()
+        │         ├─ set_current_vllm_config()
+        │         └─ model_class(vllm_config, prefix)
         │
         ├─ model.__init__()
         │    ├─ read hf_config / quant_config / cache_config
@@ -1596,7 +1710,7 @@ ModelConfig
   决定 architecture、runner_type、convert_type、dtype、pooler/multimodal 配置。
 
 ModelRegistry
-  把 HF architecture 名解析成 vLLM Python class。
+  把 HF architecture 名解析成 vLLM Python class 或 Transformers backend 包装类。
 
 BaseModelLoader / DefaultModelLoader
   负责实例化 model、读取 checkpoint、加载权重、后处理。
@@ -1614,7 +1728,7 @@ LlamaModel / backbone
   负责 embedding、layers、final norm 和 PP intermediate tensors。
 
 Attention
-  定义 attention backend、KV cache spec、layer_name 和运行时 forward 入口。
+  定义 attention backend、KV cache 需求、layer_name 和运行时 forward 入口。
 
 PPMissingLayer / StageMissingLayer
   表示当前模型实例中逻辑存在但本 rank / 当前任务不需要真实构造的模块。

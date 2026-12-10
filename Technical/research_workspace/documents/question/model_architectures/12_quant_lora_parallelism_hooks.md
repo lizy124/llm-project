@@ -2,19 +2,19 @@
 
 源码位置：
 
-- `code/vllm/vllm/model_executor/models/llama.py`
-- `code/vllm/vllm/model_executor/models/interfaces.py`
-- `code/vllm/vllm/model_executor/models/utils.py`
-- `code/vllm/vllm/model_executor/layers/linear.py`
-- `code/vllm/vllm/model_executor/layers/vocab_parallel_embedding.py`
-- `code/vllm/vllm/model_executor/layers/attention/attention.py`
-- `code/vllm/vllm/model_executor/layers/quantization/base_config.py`
-- `code/vllm/vllm/model_executor/model_loader/utils.py`
-- `code/vllm/vllm/lora/lora_model.py`
-- `code/vllm/vllm/lora/model_manager.py`
-- `code/vllm/vllm/lora/utils.py`
-- `code/vllm/vllm/lora/layers/`
-- `code/vllm/vllm/distributed/`
+- `vllm/model_executor/models/llama.py`
+- `vllm/model_executor/models/interfaces.py`
+- `vllm/model_executor/models/utils.py`
+- `vllm/model_executor/layers/linear.py`
+- `vllm/model_executor/layers/vocab_parallel_embedding.py`
+- `vllm/model_executor/layers/attention/attention.py`
+- `vllm/model_executor/layers/quantization/base_config.py`
+- `vllm/model_executor/model_loader/utils.py`
+- `vllm/lora/lora_model.py`
+- `vllm/lora/model_manager.py`
+- `vllm/lora/utils.py`
+- `vllm/lora/layers/`
+- `vllm/distributed/`
 
 本问题关注：一个具体模型架构文件，例如 `llama.py`，并不会自己完整实现量化、LoRA、Tensor Parallel、Pipeline Parallel、Expert Parallel 的全部细节；它主要通过 layer 选型、`quant_config` 传递、`prefix` 命名、权重加载映射、接口标记和 forward 形态，把这些通用能力 hook 进模型结构。
 
@@ -61,21 +61,17 @@ LlamaForCausalLM
 
 ### 2.1 Attention 里的 hook
 
-源码位置：`code/vllm/vllm/model_executor/models/llama.py:122`
+源码位置：`vllm/model_executor/models/llama.py` 中的 `LlamaAttention.__init__()`
 
 `LlamaAttention.__init__()` 里没有使用普通 `nn.Linear`，而是使用：
 
 ```python
 self.qkv_proj = QKVParallelLinear(..., quant_config=quant_config, prefix=f"{prefix}.qkv_proj")
 self.o_proj = RowParallelLinear(..., quant_config=quant_config, prefix=f"{prefix}.o_proj")
-self.attn = Attention(..., quant_config=quant_config, prefix=f"{prefix}.attn")
+self.attn = attn_cls(..., quant_config=quant_config, prefix=f"{prefix}.attn")
 ```
 
-源码位置：
-
-- `code/vllm/vllm/model_executor/models/llama.py:162`
-- `code/vllm/vllm/model_executor/models/llama.py:172`
-- `code/vllm/vllm/model_executor/models/llama.py:218`
+其中 `attn_cls` 在 `AttentionType.ENCODER_ONLY` 时是 `EncoderOnlyAttention`，否则是 `Attention`。
 
 这三处分别接入：
 
@@ -86,27 +82,27 @@ QKVParallelLinear：
 RowParallelLinear：
   output projection + Tensor Parallel all-reduce + quantized linear hook。
 
-Attention：
+Attention / EncoderOnlyAttention：
   attention backend、KV cache、KV cache scale、attention quantization 相关 hook。
 ```
 
 ### 2.2 MLP 里的 hook
 
-源码位置：`code/vllm/vllm/model_executor/models/llama.py:79`
+源码位置：`vllm/model_executor/models/llama.py` 中的 `LlamaMLP.__init__()`
 
 `LlamaMLP.__init__()` 使用：
 
 ```python
-self.gate_up_proj = MergedColumnParallelLinear(..., quant_config=quant_config)
-self.down_proj = RowParallelLinear(..., quant_config=quant_config)
+self.gate_up_proj = MergedColumnParallelLinear(
+    input_size=hidden_size,
+    output_sizes=[intermediate_size] * 2,
+    quant_config=quant_config,
+    prefix=f"{prefix}.gate_up_proj",
+)
+self.down_proj = RowParallelLinear(..., quant_config=quant_config, prefix=f"{prefix}.down_proj")
 ```
 
-源码位置：
-
-- `code/vllm/vllm/model_executor/models/llama.py:92`
-- `code/vllm/vllm/model_executor/models/llama.py:100`
-
-这里的含义是：
+`LlamaMLP.forward()` 用 `maybe_fused_act_quant(self.act_fn, x, self.down_proj)` 串起激活与量化：
 
 ```text
 gate_proj + up_proj 在运行时融合成 gate_up_proj；
@@ -117,19 +113,27 @@ quant_config 会继续传到每个并行线性层内部。
 
 ### 2.3 顶层模型里的 hook
 
-源码位置：`code/vllm/vllm/model_executor/models/llama.py:446`
+源码位置：`vllm/model_executor/models/llama.py` 中的 `LlamaForCausalLM`
 
 `LlamaForCausalLM` 继承：
 
 ```python
-class LlamaForCausalLM(..., SupportsLoRA, SupportsPP, ...):
+class LlamaForCausalLM(
+    LocalArgmaxMixin,
+    nn.Module,
+    SupportsLoRA,
+    SupportsPP,
+    SupportsEagle,
+    SupportsEagle3,
+    SupportsQuant,
+):
 ```
-
-源码位置：`code/vllm/vllm/model_executor/models/llama.py:446`
 
 并声明：
 
 ```python
+hf_to_vllm_mapper = LlamaModel.hf_to_vllm_mapper
+
 packed_modules_mapping = {
     "qkv_proj": ["q_proj", "k_proj", "v_proj"],
     "gate_up_proj": ["gate_proj", "up_proj"],
@@ -141,8 +145,6 @@ embedding_modules = {
 }
 ```
 
-源码位置：`code/vllm/vllm/model_executor/models/llama.py:455` 到 `code/vllm/vllm/model_executor/models/llama.py:463`
-
 这些字段是 LoRA 和权重加载最关键的模型侧声明之一：
 
 ```text
@@ -150,7 +152,8 @@ hf_to_vllm_mapper：
   告诉 AutoWeightsLoader 如何把 HF 的 q_proj / gate_proj 等名称映射到 qkv_proj / gate_up_proj，并携带 shard_id。
 
 packed_modules_mapping：
-  告诉 LoRA / adapter 工具：运行时的 fused module 对应 PEFT 里的哪些子模块。
+  告诉 LoRA / adapter 工具：运行时的 fused module 对应 PEFT 里的哪些子模块；
+  SupportsQuant 也会把它写进 quant_config.packed_modules_mapping。
 
 embedding_modules：
   告诉 LoRA：输入 embedding 和输出 lm_head 可以作为特殊 embedding LoRA 目标处理。
@@ -162,7 +165,7 @@ embedding_modules：
 
 量化不是模型文件里写一堆 `if GPTQ / AWQ / FP8`，而是抽象成 `QuantizationConfig` 和 `QuantizeMethodBase`。
 
-核心接口位置：`code/vllm/vllm/model_executor/layers/quantization/base_config.py:20`
+核心接口位置：`vllm/model_executor/layers/quantization/base_config.py`
 
 ### 3.1 两个核心抽象
 
@@ -175,11 +178,12 @@ create_weights(layer, ...)：
 apply(layer, x, bias)：
   forward 时用对应 kernel 或计算路径执行线性层。
 
+embedding(layer, ...) / tie_weights(...)：
+  embedding 类 layer 的查表与前向，以及 tied embedding 处理。
+
 process_weights_after_loading(layer)：
   权重加载后做 repack、transpose、online quantize、kernel 格式转换等后处理。
 ```
-
-源码位置：`code/vllm/vllm/model_executor/layers/quantization/base_config.py:20`
 
 `QuantizationConfig` 定义每种量化配置必须实现：
 
@@ -192,15 +196,21 @@ from_config()
 get_quant_method(layer, prefix)
 ```
 
-源码位置：`code/vllm/vllm/model_executor/layers/quantization/base_config.py:87`
+此外还提供若干可选 hook：
+
+```text
+get_cache_scale_mapper()        # KV cache scale 名称映射
+get_checkpoint_weight_mapper()  # checkpoint 中应丢弃的权重名（如 .g_idx）
+get_kv_cache_dtype(prefix)
+apply_vllm_mapper(hf_to_vllm_mapper)
+maybe_update_config(...)
+```
 
 其中最关键的是：
 
 ```python
 def get_quant_method(self, layer: torch.nn.Module, prefix: str) -> QuantizeMethodBase | None:
 ```
-
-源码位置：`code/vllm/vllm/model_executor/layers/quantization/base_config.py:180`
 
 这表示：
 
@@ -210,7 +220,7 @@ def get_quant_method(self, layer: torch.nn.Module, prefix: str) -> QuantizeMetho
 
 ### 3.2 LinearBase 如何接入 quant_config
 
-源码位置：`code/vllm/vllm/model_executor/layers/linear.py:228`
+源码位置：`vllm/model_executor/layers/linear.py` 中的 `LinearBase.__init__()`
 
 所有 vLLM linear layer 都继承 `LinearBase`。
 
@@ -219,36 +229,39 @@ def get_quant_method(self, layer: torch.nn.Module, prefix: str) -> QuantizeMetho
 ```python
 if quant_config is None:
     self.quant_method = UnquantizedLinearMethod()
-elif quant_method := quant_config.get_quant_method(self, prefix=prefix):
+elif quant_method := resolve_quant_method(quant_config, self, prefix=prefix):
     self.quant_method = quant_method
 else:
     raise ValueError("All linear layers should support quant method.")
 ```
 
-源码位置：`code/vllm/vllm/model_executor/layers/linear.py:269`
+其中 `resolve_quant_method()` 在 `base_config.py` 里，负责把 checkpoint 自带的 quant method 与配置里的 online quantization 合并后再返回。
 
 这就是量化 hook 的入口：
 
 ```text
 模型传 quant_config
-  → layer 调 quant_config.get_quant_method(self, prefix)
+  → layer 调 resolve_quant_method(quant_config, self, prefix)
   → 得到具体 quant_method
   → 后续创建参数、加载权重、forward 都委托 quant_method。
 ```
 
 如果没有量化，`UnquantizedLinearMethod` 也走同一套接口，只是创建普通 weight 并执行普通 GEMM。
 
-源码位置：`code/vllm/vllm/model_executor/layers/linear.py:179`
-
 ### 3.3 create_weights：量化参数在哪里创建
 
 以 `ColumnParallelLinear` 为例。
 
-源码位置：`code/vllm/vllm/model_executor/layers/linear.py:394`
+源码位置：`vllm/model_executor/layers/linear.py` 中的 `ColumnParallelLinear.__init__()`
 
 构造时会调用：
 
 ```python
+weight_loader = (
+    self.weight_loader_v2
+    if quant_method.__class__.__name__ in WEIGHT_LOADER_V2_SUPPORTED
+    else self.weight_loader
+)
 self.quant_method.create_weights(
     layer=self,
     input_size_per_partition=self.input_size_per_partition,
@@ -256,11 +269,9 @@ self.quant_method.create_weights(
     input_size=self.input_size,
     output_size=self.output_size,
     params_dtype=self.params_dtype,
-    weight_loader=...
+    weight_loader=weight_loader,
 )
 ```
-
-源码位置：`code/vllm/vllm/model_executor/layers/linear.py:461`
 
 这一步的意义是：
 
@@ -287,25 +298,23 @@ Attention / MLA / MMEncoderAttention 的量化相关参数
 以 `ColumnParallelLinear.forward()` 为例：
 
 ```python
-output_parallel = self.quant_method.apply(self, input_, bias)
+apply = partial(self.quant_method.apply, self, bias=bias)
+output_parallel = apply_flattened(apply, input_)
 ```
-
-源码位置：`code/vllm/vllm/model_executor/layers/linear.py:555`
 
 以 `RowParallelLinear.forward()` 为例：
 
 ```python
-output_parallel = self.quant_method.apply(self, input_parallel, bias_)
+apply = partial(self.quant_method.apply, self, bias=bias_)
+output_parallel = apply_flattened(apply, input_parallel)
 ```
-
-源码位置：`code/vllm/vllm/model_executor/layers/linear.py:1644`
 
 因此 forward 链路是：
 
 ```text
 模型 forward
   → qkv_proj / gate_up_proj / down_proj 等 layer.forward()
-  → quant_method.apply(layer, input, bias)
+  → apply_flattened(partial(quant_method.apply, layer, bias=...), input)
   → 具体量化 kernel / 反量化 GEMM / unquantized GEMM
   → TP gather 或 all-reduce
 ```
@@ -323,7 +332,6 @@ zero_points
 packed_factor
 block scale
 Marlin tile
-bitsandbytes 4bit shard
 per-tensor scale array
 ```
 
@@ -333,20 +341,15 @@ per-tensor scale array
 
 ```text
 - output_dim / input_dim 决定沿哪一维切 shard；
-- tp_rank 决定当前 rank 加载哪一段；
+- tp_rank / tp_size 决定当前 rank 加载哪一段；
 - packed_dim / packed_factor 修正量化打包后的切片大小；
-- BlockQuantScaleParameter 根据 block size 修正 scale 切片；
+- adjust_block_scale_shard() 按 weight_block_size 修正 BlockQuantScaleParameter 的切片；
+- adjust_marlin_shard() 修正 Marlin 布局的 shard；
 - QKVParallelLinear 按 q / k / v 的 shard_id 计算 offset；
 - MergedColumnParallelLinear 按 gate / up 等 shard_id 计算 offset。
 ```
 
-源码位置：
-
-- `code/vllm/vllm/model_executor/layers/linear.py:517`
-- `code/vllm/vllm/model_executor/layers/linear.py:662`
-- `code/vllm/vllm/model_executor/layers/linear.py:1078`
-- `code/vllm/vllm/model_executor/layers/linear.py:1125`
-- `code/vllm/vllm/model_executor/layers/linear.py:1597`
+相关实现分布在 `vllm/model_executor/layers/linear.py` 的 `ColumnParallelLinear.weight_loader`、`MergedColumnParallelLinear.weight_loader`、`QKVParallelLinear.weight_loader_v2`、`RowParallelLinear.weight_loader`，以及模块顶部的 `adjust_marlin_shard()` / `adjust_block_scale_shard()`。
 
 一句话：
 
@@ -356,15 +359,21 @@ weight_loader 是“checkpoint tensor → 当前 rank 的 vLLM 参数”的落�
 
 ### 3.6 process_weights_after_loading：加载后的量化后处理
 
-模型加载完成后，vLLM 会遍历所有 module：
+模型加载完成后，`process_weights_after_loading()` 会遍历 module（优先用 `_ckpt_modules`）：
 
 ```python
-quant_method = getattr(module, "quant_method", None)
-if isinstance(quant_method, QuantizeMethodBase):
-    quant_method.process_weights_after_loading(module)
+for name, module in (
+    ckpt_modules.items() if ckpt_modules else model.named_modules()
+):
+    quant_method = getattr(module, "quant_method", None)
+    if isinstance(quant_method, QuantizeMethodBase):
+        with loading_context, timing_context:
+            quant_method.process_weights_after_loading(module)
+        if hasattr(module, "update_param_tp_status"):
+            module.update_param_tp_status()
 ```
 
-源码位置：`code/vllm/vllm/model_executor/model_loader/utils.py:101` 到 `code/vllm/vllm/model_executor/model_loader/utils.py:127`
+来源：`vllm/model_executor/model_loader/utils.py` 中的 `process_weights_after_loading()`。
 
 这一步用于：
 
@@ -376,13 +385,15 @@ if isinstance(quant_method, QuantizeMethodBase):
 - 为 reload / offload 保留必要元数据。
 ```
 
-随后 Attention / MLA / MM encoder attention 也会执行自己的 post-load 逻辑，HPC module 也会在这里统一处理：
+其中 `loading_context` 由 `quant_method.requires_device_loading` 决定是否用 `device_loading_context()` 把参数临时搬到目标 device；`quant_method` 换掉参数后，会调用 `module.update_param_tp_status()` 重新对齐 TP 信息。
+
+随后 `finalize_model_weights()`（`model_loader/weight_utils.py`）会 children-first 地调用各 module 自己的 `process_weights_after_loading()`，Attention / MLA / MM encoder attention 的 post-load 逻辑在这里执行（量化 layer 跳过）：
 
 ```python
-module.process_weights_after_loading(model_config.dtype)
+hook = getattr(module, "process_weights_after_loading", None)
+if callable(hook):
+    hook()
 ```
-
-源码位置：`code/vllm/vllm/model_executor/model_loader/utils.py:118` 到 `code/vllm/vllm/model_executor/model_loader/utils.py:136`
 
 因此量化完整生命周期是：
 
@@ -402,15 +413,13 @@ VllmConfig.quant_config
 
 LoRA 的核心不是模型 forward 手写 `x + BAx`，而是运行时把支持 LoRA 的 layer 替换为 LoRA wrapper。
 
-入口在 `LoRAModelManager`。
-
-源码位置：`code/vllm/vllm/lora/model_manager.py:71`
+入口在 `LoRAModelManager`（`vllm/lora/model_manager.py`），Engine 侧由 `WorkerLoRAManager.create_lora_manager()`（`vllm/lora/worker_manager.py`）构造。
 
 ### 4.1 模型如何声明支持 LoRA
 
 模型类需要满足 `SupportsLoRA`。
 
-接口位置：`code/vllm/vllm/model_executor/models/interfaces.py:538`
+接口位置：`vllm/model_executor/models/interfaces.py` 中的 `SupportsLoRA`
 
 关键字段：
 
@@ -438,7 +447,7 @@ class LlamaForCausalLM(..., SupportsLoRA, ...):
     }
 ```
 
-源码位置：`code/vllm/vllm/model_executor/models/llama.py:446`
+源码位置：`vllm/model_executor/models/llama.py` 中的 `LlamaForCausalLM`
 
 这告诉 LoRA 系统：
 
@@ -455,25 +464,22 @@ class LlamaForCausalLM(..., SupportsLoRA, ...):
 
 ```python
 self.supported_lora_modules = get_supported_lora_modules(self.model)
-self.packed_modules_mapping = process_packed_modules_mapping(self.model, ...)
+self.packed_modules_mapping = process_packed_modules_mapping(
+    self.model,
+    force_2d_moe=self._enable_mixed_moe_lora_format,
+    enable_moe_shared_loras=self._enable_moe_shared_loras,
+)
+self._init_punica_wrapper(max_num_batched_tokens, vllm_config)
 self._create_lora_modules()
 ```
 
-源码位置：
-
-- `code/vllm/vllm/lora/model_manager.py:96`
-- `code/vllm/vllm/lora/model_manager.py:131`
-- `code/vllm/vllm/lora/model_manager.py:139`
-
-`get_supported_lora_modules()` 会扫描模型：
+`get_supported_lora_modules()`（`vllm/lora/utils.py`）会扫描模型：
 
 ```text
-- embedding_modules 中声明的模块；
+- 各 module 上声明了 embedding_modules 的模块名；
 - 所有 LinearBase 子类；
 - MoERunner；
 ```
-
-源码位置：`code/vllm/vllm/lora/utils.py:219`
 
 这意味着：
 
@@ -483,31 +489,39 @@ self._create_lora_modules()
 
 ### 4.3 LoRA wrapper 如何替换原 layer
 
-`_create_lora_modules()` 会遍历 `model.named_modules()`：
+`_create_lora_modules()` 会遍历 `model.named_modules(remove_duplicate=False)`：
 
 ```text
 1. 跳过 PPMissingLayer；
-2. 判断模块名是否匹配 supported_lora_modules；
-3. 判断是否被 LoRAConfig.target_modules 允许；
-4. 根据 module 类型选择对应 LoRA wrapper；
-5. replace_submodule() 替换原模块；
-6. register_module() 记录到 manager；
-7. set_mapping() 注入 punica_wrapper。
+2. 跳过 disabled_embedding_modules；
+3. 对 target_modules 为 None 的情况用 is_supported_lora_module() 判断；
+   否则用 _match_target_modules() 匹配；
+4. 取 punica_wrapper，找不到则跳过；
+5. 根据 module 类型选择 from_layer() / from_layer_classification()；
+6. replace_submodule() 替换原模块；
+7. lm_head 额外替换 logits_processor；
+8. register_module() 记录到 manager；
+9. set_mapping(punica_wrapper) 注入 punica_wrapper。
 ```
-
-源码位置：`code/vllm/vllm/lora/model_manager.py:382`
 
 真正选择 wrapper 的函数是：
 
 ```python
-from_layer(module, max_loras, lora_config, packed_moduled_lst, self.model.config)
+from_layer(module, self.lora_slots, self.lora_config, packed_moduled_lst, self.model.config)
 ```
 
-源码位置：`code/vllm/vllm/lora/utils.py:106`
+源码位置：`vllm/lora/utils.py` 中的 `from_layer()`
 
-`from_layer()` 会按顺序尝试多个 LoRA wrapper：
+它按 `_all_lora_classes` 的顺序尝试：
 
 ```text
+DeepseekV4CompressorKVScoreWithLoRA
+DeepseekV4GroupedWoAWithLoRA
+Step5FusedQKVIndexerWithLoRA
+Step5SparseIndexerWWithLoRA
+Glm5NextIndexerWkWeightsWithLoRA
+MLAKVBProjWithLoRA
+MLAKVBProjWithShardedLoRA
 VocabParallelEmbeddingWithLoRA
 ColumnParallelLinearWithLoRA
 MergedColumnParallelLinearWithLoRA
@@ -519,22 +533,22 @@ LogitsProcessorWithLoRA
 ColumnParallelLinearWithShardedLoRA
 QKVParallelLinearWithShardedLoRA
 MergedColumnParallelLinearWithShardedLoRA
+MergedColumnParallelLinearVariableSliceWithLoRA
+MergedQKVParallelLinearWithShardedLoRA
 RowParallelLinearWithShardedLoRA
 FusedMoEWithLoRA
 FusedMoE3DWithLoRA
 ```
 
-源码位置：`code/vllm/vllm/lora/utils.py:76`
-
 每个 wrapper 通过 `can_replace_layer()` 判断自己是否能替换当前 layer。
 
-源码位置：`code/vllm/vllm/lora/layers/base.py:69`
+源码位置：`vllm/lora/layers/base.py` 中的 `BaseLayerWithLoRA.can_replace_layer`
 
 ### 4.4 LoRA wrapper 如何保留 base quantization
 
 以 linear LoRA wrapper 为例。
 
-源码位置：`code/vllm/vllm/lora/layers/base_linear.py:70`
+源码位置：`vllm/lora/layers/base_linear.py` 中的 `BaseLinearLayerWithLoRA`
 
 `BaseLinearLayerWithLoRA` 持有原始 layer：
 
@@ -544,16 +558,15 @@ self.tp_size = self.base_layer.tp_size
 self.tp_rank = self.base_layer.tp_rank
 ```
 
-源码位置：`code/vllm/vllm/lora/layers/base_linear.py:71`
-
 forward 时先走 base layer 的量化方法：
 
 ```python
-output = self._get_quant_method().apply(self.base_layer, x, bias)
+apply = partial(self._get_quant_method().apply, self.base_layer, bias=bias)
+output = apply_flattened(apply, x)
 return self._apply_lora_to_output(x, output)
 ```
 
-源码位置：`code/vllm/vllm/lora/layers/base_linear.py:204`
+源码位置：`vllm/lora/layers/base_linear.py` 中的 `_apply_sync()`，由 `apply()` 调用
 
 这点非常关键：
 
@@ -575,21 +588,21 @@ quantized base weight forward
 
 `create_lora_weights()` 会根据 base layer 类型决定 LoRA A/B buffer 的形状。
 
-源码位置：`code/vllm/vllm/lora/layers/base_linear.py:100`
+源码位置：`vllm/lora/layers/base_linear.py` 中的 `BaseLinearLayerWithLoRA.create_lora_weights()`
 
 核心规则：
 
 ```text
 ReplicatedLinear：
-  A/B 都按完整形态保存。
+  A 的 rank 维用 max_lora_rank，B 输出维用完整 output。
 
 ColumnParallelLinear：
   B 的输出维跟随 column parallel 的本地 output；
-  fully_sharded_loras 时 A 的 rank 维也会按 TP 切。
+  fully_sharded_loras 时 A 的 rank 维按 TP 切。
 
 RowParallelLinear：
-  A 输入侧匹配当前输入分片；
-  fully_sharded_loras 时 B 输出侧也会按 TP 切。
+  A 的 rank 维保持 max_lora_rank；
+  fully_sharded_loras 时 B 输出侧按 TP 切。
 ```
 
 实际拷贝 adapter 时：
@@ -600,7 +613,7 @@ if self.tp_size > 1:
     lora_b = self.slice_lora_b(lora_b)
 ```
 
-源码位置：`code/vllm/vllm/lora/layers/base_linear.py:175`
+源码位置：`vllm/lora/layers/base_linear.py` 中的 `set_lora()`
 
 这说明：
 
@@ -612,7 +625,7 @@ LoRA wrapper 必须知道 base layer 的 TP rank / TP size，否则 adapter 权�
 
 LoRA checkpoint 先被加载为 `LoRAModel`。
 
-源码位置：`code/vllm/vllm/lora/lora_model.py:60`
+源码位置：`vllm/lora/lora_model.py` 中的 `LoRAModel`
 
 `LoRAModel.from_local_checkpoint()` 支持：
 
@@ -620,10 +633,7 @@ LoRA checkpoint 先被加载为 `LoRAModel`。
 adapter_model.safetensors
 adapter_model.bin
 adapter_model.pt
-tensorizer adapter
 ```
-
-源码位置：`code/vllm/vllm/lora/lora_model.py:166`
 
 加载时会：
 
@@ -632,19 +642,15 @@ tensorizer adapter
 - 解析 lora_A / lora_B 名称；
 - 应用 weights_mapper；
 - 跳过 base embedding weights；
-- 按需跳过 lora_skip_prefixes；
+- 按需跳过 skip_prefixes；
 - MoE + EP 时跳过非本 rank expert。
 ```
 
-源码位置：`code/vllm/vllm/lora/lora_model.py:212`
-
-真正激活时：
+真正激活时，`activate_adapter()` 会逐模块：
 
 ```python
 module.set_lora(index, module_lora.lora_a, module_lora.lora_b)
 ```
-
-源码位置：`code/vllm/vllm/lora/model_manager.py:292`
 
 含义是：
 
@@ -656,21 +662,23 @@ batch 运行时通过 mapping 决定每个 token / request 使用哪个 LoRA slo
 
 ### 4.7 LoRA mapping 如何作用到 forward
 
-`LoRAModelManager.set_adapter_mapping()` 会把当前 batch 的 LoRA 映射写入 Punica wrapper：
+`LoRAModelManager.set_adapter_mapping()` 会检查 mapping 或 slot 布局是否变化，变化时调用 `_set_adapter_mapping()`，把当前 batch 的 LoRA 映射写入 Punica wrapper：
 
 ```python
-punica_wrapper.update_metadata(mapping, self.lora_index_to_id, self.lora_slots + 1, self.vocab_size)
+punica_wrapper.update_metadata(
+    mapping, self.lora_index_to_id, self.lora_slots + 1, self.vocab_size
+)
 ```
-
-源码位置：`code/vllm/vllm/lora/model_manager.py:351`
 
 LoRA layer forward 时会调用：
 
 ```python
-self.punica_wrapper.add_lora_linear(output, x, self.lora_a_stacked, self.lora_b_stacked, ...)
+self.punica_wrapper.add_lora_linear(
+    output, x, self.lora_a_stacked, self.lora_b_stacked, 1.0, self.output_slices
+)
 ```
 
-源码位置：`code/vllm/vllm/lora/layers/base_linear.py:227`
+源码位置：`vllm/lora/layers/base_linear.py` 中的 `_apply_lora_to_output()`
 
 因此运行时链路是：
 
@@ -694,17 +702,9 @@ q_proj / k_proj / v_proj
 gate_proj / up_proj
 ```
 
-所以 manager 会用 `packed_modules_mapping` 把多个 LoRA 子模块合并为一个 runtime module 的 packed LoRA。
+所以 manager 会用 `packed_modules_mapping` 把多个 LoRA 子模块合并为一个 runtime module 的 packed LoRA：`_register_packed_modules()` 记录 packed 关系，`_create_merged_loras_inplace()` 在加载 adapter 时合并。
 
-源码位置：`code/vllm/vllm/lora/model_manager.py:718`
-
-合并逻辑在：
-
-```python
-_create_merged_loras_inplace()
-```
-
-源码位置：`code/vllm/vllm/lora/model_manager.py:731`
+源码位置：`vllm/lora/model_manager.py` 中的 `_register_packed_modules()` / `_create_merged_loras_inplace()`
 
 这就是为什么模型类必须声明：
 
@@ -725,7 +725,7 @@ Tensor Parallel 主要通过 vLLM 的并行 layer 接入，而不是模型 forwa
 
 ### 5.1 ColumnParallelLinear
 
-源码位置：`code/vllm/vllm/model_executor/layers/linear.py:394`
+源码位置：`vllm/model_executor/layers/linear.py` 中的 `ColumnParallelLinear`
 
 含义：
 
@@ -741,19 +741,16 @@ A 按输出维切分：A = [A1, A2, ..., Ap]
 self.output_size_per_partition = divide(output_size, self.tp_size)
 ```
 
-源码位置：`code/vllm/vllm/model_executor/layers/linear.py:438`
-
 forward 时：
 
 ```python
-output_parallel = self.quant_method.apply(self, input_, bias)
+apply = partial(self.quant_method.apply, self, bias=bias)
+output_parallel = apply_flattened(apply, input_)
 if self.gather_output and self.tp_size > 1:
     output = tensor_model_parallel_all_gather(output_parallel)
 else:
     output = output_parallel
 ```
-
-源码位置：`code/vllm/vllm/model_executor/layers/linear.py:548`
 
 常见用途：
 
@@ -765,7 +762,7 @@ gate_up_proj
 
 ### 5.2 RowParallelLinear
 
-源码位置：`code/vllm/vllm/model_executor/layers/linear.py:1491`
+源码位置：`vllm/model_executor/layers/linear.py` 中的 `RowParallelLinear`
 
 含义：
 
@@ -781,23 +778,22 @@ A 按输入维切分；如果输入还没切，则先 split input；
 self.input_size_per_partition = divide(input_size, self.tp_size)
 ```
 
-源码位置：`code/vllm/vllm/model_executor/layers/linear.py:1546`
-
 forward 时：
 
 ```python
 if self.input_is_parallel:
     input_parallel = input_
 else:
-    input_parallel = split_tensor_along_last_dim(...)[self.tp_rank]
+    input_parallel = split_tensor_along_last_dim(input_, num_partitions=self.tp_size)[self.tp_rank].contiguous()
 
-output_parallel = self.quant_method.apply(self, input_parallel, bias_)
+apply = partial(self.quant_method.apply, self, bias=bias_)
+output_parallel = apply_flattened(apply, input_parallel)
 
 if self.reduce_results and self.tp_size > 1:
     output = tensor_model_parallel_all_reduce(output_parallel)
 ```
 
-源码位置：`code/vllm/vllm/model_executor/layers/linear.py:1628`
+注意 bias 只由 `tp_rank == 0` 加进 GEMM，避免 TP>1 时重复相加。
 
 常见用途：
 
@@ -808,7 +804,7 @@ down_proj
 
 ### 5.3 QKVParallelLinear
 
-源码位置：`code/vllm/vllm/model_executor/layers/linear.py:914`
+源码位置：`vllm/model_executor/layers/linear.py` 中的 `QKVParallelLinear`
 
 `QKVParallelLinear` 是 attention Q/K/V 的 fused + TP 版本。
 
@@ -831,17 +827,13 @@ else:
     self.num_kv_head_replicas = 1
 ```
 
-源码位置：`code/vllm/vllm/model_executor/layers/linear.py:966`
-
-weight loading 时，`loaded_shard_id` 可以是：
+类属性 `shard_ids = ("q", "k", "v")`，weight loading 时 `loaded_shard_id` 可以是：
 
 ```text
 q
 k
 v
 ```
-
-源码位置：`code/vllm/vllm/model_executor/layers/linear.py:999`
 
 这让模型加载可以把 HF 的：
 
@@ -859,7 +851,7 @@ qkv_proj.weight
 
 ### 5.4 MergedColumnParallelLinear
 
-源码位置：`code/vllm/vllm/model_executor/layers/linear.py:577`
+源码位置：`vllm/model_executor/layers/linear.py` 中的 `MergedColumnParallelLinear`
 
 它用于 MLP 中多个 column-parallel projection 的融合。
 
@@ -876,7 +868,7 @@ gate_proj + up_proj → gate_up_proj
 1：up_proj
 ```
 
-源码位置：`code/vllm/vllm/model_executor/models/llama.py:345` 到 `code/vllm/vllm/model_executor/models/llama.py:354`
+该映射来自 `LlamaModel.hf_to_vllm_mapper` 的 `orig_to_new_stacked`（`vllm/model_executor/models/llama.py`）。
 
 这样可以让运行时使用 fused GEMM，但 checkpoint 仍然按原始 HF 名称加载。
 
@@ -894,7 +886,7 @@ Pipeline Parallel 主要通过三类东西接入模型架构：
 
 ### 6.1 SupportsPP 接口
 
-接口位置：`code/vllm/vllm/model_executor/models/interfaces.py:617`
+接口位置：`vllm/model_executor/models/interfaces.py` 中的 `SupportsPP`
 
 模型需要：
 
@@ -904,18 +896,18 @@ make_empty_intermediate_tensors(batch_size, dtype, device)
 forward(..., intermediate_tensors=...)
 ```
 
-`supports_pp()` 还会检查 forward 是否接受 `intermediate_tensors` 参数。
-
-源码位置：`code/vllm/vllm/model_executor/models/interfaces.py:686`
+`supports_pp()` 同时检查 attributes（`supports_pp` / `make_empty_intermediate_tensors`）与 `forward` 是否接受 `intermediate_tensors` 参数；两者不一致会打 warning。
 
 ### 6.2 make_layers 如何切分层
 
-源码位置：`code/vllm/vllm/model_executor/models/utils.py:640`
+源码位置：`vllm/model_executor/models/utils.py` 中的 `make_layers()`
 
 `make_layers()` 会根据 PP rank 计算：
 
 ```python
-start_layer, end_layer = get_pp_indices(num_hidden_layers, pp_rank, pp_world_size)
+start_layer, end_layer = get_pp_indices(
+    num_hidden_layers, get_pp_group().rank_in_group, get_pp_group().world_size
+)
 ```
 
 然后构造：
@@ -926,8 +918,6 @@ start_layer, end_layer = get_pp_indices(num_hidden_layers, pp_rank, pp_world_siz
 [end_layer, N)           → PPMissingLayer
 ```
 
-源码位置：`code/vllm/vllm/model_executor/models/utils.py:660`
-
 这带来两个结果：
 
 ```text
@@ -937,16 +927,15 @@ start_layer, end_layer = get_pp_indices(num_hidden_layers, pp_rank, pp_world_siz
 
 ### 6.3 PPMissingLayer 的意义
 
-源码位置：`code/vllm/vllm/model_executor/models/utils.py:627`
+源码位置：`vllm/model_executor/models/utils.py` 中的 `PPMissingLayer`
 
-`PPMissingLayer` 是一个占位层：
+`PPMissingLayer` 是 `torch.nn.Identity` 的子类，是一个占位层：
 
 ```python
 def forward(self, *args, **kwargs):
-    return args[0] if args else next(iter(kwargs.values()))
+    """Return the first input that is not `None`."""
+    return next((x for x in (*args, *kwargs.values()) if x is not None), None)
 ```
-
-源码位置：`code/vllm/vllm/model_executor/models/utils.py:635`
 
 它的作用是：
 
@@ -964,26 +953,29 @@ if isinstance(module, PPMissingLayer):
     continue
 ```
 
-源码位置：`code/vllm/vllm/lora/model_manager.py:392`
-
-权重加载也会跳过缺失参数：
+`AutoWeightsLoader._load_module()` 遇到 `PPMissingLayer` / `StageMissingLayer` 直接返回；手写 `load_weights()` 则用：
 
 ```python
 if is_pp_missing_parameter(name, self):
     continue
 ```
 
-源码位置：`code/vllm/vllm/model_executor/models/llama.py:464`
+源码位置：`vllm/model_executor/models/utils.py` 中的 `is_pp_missing_parameter()`
+
+注意：Llama / Qwen3 现在用 `AutoWeightsLoader`，不再手写这段跳过逻辑。
 
 ### 6.4 LLaMA forward 如何适配 PP
 
-源码位置：`code/vllm/vllm/model_executor/models/llama.py:400`
+源码位置：`vllm/model_executor/models/llama.py` 中的 `LlamaModel.forward()`
 
 PP first rank：
 
 ```python
 if get_pp_group().is_first_rank:
-    hidden_states = self.embed_input_ids(input_ids)
+    if inputs_embeds is not None:
+        hidden_states = inputs_embeds
+    else:
+        hidden_states = self.embed_input_ids(input_ids)
     residual = None
 ```
 
@@ -996,24 +988,29 @@ else:
     residual = intermediate_tensors["residual"]
 ```
 
-源码位置：`code/vllm/vllm/model_executor/models/llama.py:408` 到 `code/vllm/vllm/model_executor/models/llama.py:417`
+源码位置：`vllm/model_executor/models/llama.py` 中的 `LlamaModel.forward()`（从 `intermediate_tensors` 取输入的分支）
 
-非 last rank 返回：
+非 last rank 返回（aux hidden states 场景会额外带上打包后的 hidden states）：
 
 ```python
-return IntermediateTensors({"hidden_states": hidden_states, "residual": residual})
+return IntermediateTensors(
+    {
+        "hidden_states": hidden_states,
+        "residual": residual,
+        **self.pack_local_aux_hidden_states(aux_hidden_states),
+    }
+)
 ```
-
-源码位置：`code/vllm/vllm/model_executor/models/llama.py:430` 到 `code/vllm/vllm/model_executor/models/llama.py:433`
 
 last rank 才执行最终 norm 并返回 hidden states：
 
 ```python
 hidden_states, _ = self.norm(hidden_states, residual)
+
+if len(aux_hidden_states) > 0:
+    return hidden_states, aux_hidden_states
 return hidden_states
 ```
-
-源码位置：`code/vllm/vllm/model_executor/models/llama.py:435` 到 `code/vllm/vllm/model_executor/models/llama.py:439`
 
 因此 PP 模型 forward 的结构是：
 
@@ -1033,13 +1030,15 @@ PP rank N-1：
 LLaMA 中：
 
 ```python
-if get_pp_group().is_first_rank:
+if (
+    get_pp_group().is_first_rank
+    or (config.tie_word_embeddings and get_pp_group().is_last_rank)
+    or spec_decode_needs_target_embed(vllm_config)
+):
     self.embed_tokens = VocabParallelEmbedding(...)
 else:
     self.embed_tokens = PPMissingLayer()
 ```
-
-源码位置：`code/vllm/vllm/model_executor/models/llama.py:373` 到 `code/vllm/vllm/model_executor/models/llama.py:382`
 
 ```python
 if get_pp_group().is_last_rank:
@@ -1048,21 +1047,21 @@ else:
     self.norm = PPMissingLayer()
 ```
 
-源码位置：`code/vllm/vllm/model_executor/models/llama.py:388` 到 `code/vllm/vllm/model_executor/models/llama.py:391`
-
 ```python
 if get_pp_group().is_last_rank:
     self.lm_head = ParallelLMHead(...)
+    if config.tie_word_embeddings:
+        self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
 else:
     self.lm_head = PPMissingLayer()
 ```
 
-源码位置：`code/vllm/vllm/model_executor/models/llama.py:484` 到 `code/vllm/vllm/model_executor/models/llama.py:499`
+源码位置：`vllm/model_executor/models/llama.py` 中的 `LlamaModel.__init__()` 与 `LlamaForCausalLM.__init__()`
 
 这说明：
 
 ```text
-embedding 通常在 first PP rank；如果 tied word embeddings 且当前是 last rank，也会创建 embed_tokens 供 lm_head 共享；
+embedding 通常在 first PP rank；如果 tied word embeddings 且当前是 last rank，也会创建 embed_tokens 供 lm_head 共享；spec decode 需要复用 target embedding 时同样会创建；
 norm / lm_head / logits_processor 通常只在 last PP rank；
 中间 rank 只处理 transformer blocks 和 IntermediateTensors。
 ```
@@ -1078,22 +1077,21 @@ Expert Parallel 主要不是普通 dense 模型的路径，而是在 MoE 层和 
 LoRA 对 MoE 的 packed mapping 来自：
 
 ```python
-process_packed_modules_mapping(model)
+process_packed_modules_mapping(model, ...)
 ```
 
-源码位置：`code/vllm/vllm/lora/utils.py:371`
+源码位置：`vllm/lora/utils.py` 中的 `process_packed_modules_mapping()`
 
 如果模型包含 `MoERunner`，它会要求模型能提供 expert mapping：
 
 ```python
-if moe_packed_mapping := get_moe_expert_mapping(model):
-    packed_modules_mapping = get_packed_modules_mapping(model)
-    packed_modules_mapping["experts"] = [...]
-else:
-    raise AttributeError("To support LoRA for MoE model, 'get_expert_mapping' must be implemented")
+packed_modules_mapping = get_packed_modules_mapping(model)
+packed_modules_mapping["experts"] = [
+    weight_name.rstrip(".") for _, weight_name, _, _ in get_moe_expert_mapping(model)
+]
 ```
 
-源码位置：`code/vllm/vllm/lora/utils.py:374`
+`get_moe_expert_mapping()`（`vllm/model_executor/utils.py`）会找第一个带 `get_expert_mapping` 的模块（通常是 `RoutedExperts`）；都找不到时抛 `ValueError`。
 
 这表示：
 
@@ -1106,8 +1104,6 @@ checkpoint / adapter 中的 expert 权重名如何映射到运行时 fused exper
 
 `LoRAModel.from_local_checkpoint()` 支持 `moe_ep_spec`。
 
-源码位置：`code/vllm/vllm/lora/lora_model.py:166`
-
 如果启用 EP，加载 safetensors 时可以跳过非本 rank 的 expert：
 
 ```python
@@ -1115,15 +1111,17 @@ if moe_ep_spec is not None and _is_remote_expert_key(module, moe_ep_spec):
     continue
 ```
 
-源码位置：`code/vllm/vllm/lora/lora_model.py:273`
-
-`LoRAModelManager` 会构造这个 spec：
+`LoRAModelManager._build_moe_ep_load_spec()` 会构造这个 spec：
 
 ```python
-return MoEEPLoadSpec(ep_rank=module.ep_rank, local_num_experts=module.local_num_experts, global_num_experts=module.global_num_experts)
+return MoEEPLoadSpec(
+    ep_rank=module.ep_rank,
+    local_num_experts=module.local_num_experts,
+    global_num_experts=module.global_num_experts,
+)
 ```
 
-源码位置：`code/vllm/vllm/lora/model_manager.py:1091`
+只在 `enable_expert_parallel` 且存在 2D `FusedMoEWithLoRA`（非 3D）时非空。
 
 这说明：
 
@@ -1141,8 +1139,6 @@ FusedMoEWithLoRA
 FusedMoE3DWithLoRA
 ```
 
-源码位置：`code/vllm/vllm/lora/utils.py:93`
-
 相关逻辑包括：
 
 ```text
@@ -1150,15 +1146,11 @@ FusedMoE3DWithLoRA
 - enable_mixed_moe_lora_format：允许 2D / 3D adapter 混用；
 - _stack_moe_lora_weights()：把 3D MoE LoRA 权重整理到 wrapper 需要的格式；
 - _convert_3d_to_2d_moe_lora()：混合模式下把 3D adapter 转成 2D pack layout；
-- _slice_moe_lora_ep()：EP 下把 LoRA tensor 切到本 rank local experts。
+- _slice_moe_lora_ep()：EP 下把 LoRA tensor 切到本 rank local experts；
+- _restrict_to_local_experts()：`*.experts` 的 packed 子模块列表先收窄到本 rank 的 expert。
 ```
 
-源码位置：
-
-- `code/vllm/vllm/lora/model_manager.py:120`
-- `code/vllm/vllm/lora/model_manager.py:824`
-- `code/vllm/vllm/lora/model_manager.py:919`
-- `code/vllm/vllm/lora/model_manager.py:1012`
+源码位置：`vllm/lora/model_manager.py`
 
 一句话：
 
@@ -1177,6 +1169,7 @@ MoE / EP 的 hook 比 dense layer 多一层 expert mapping，因为 adapter 名�
 ```python
 hf_to_vllm_mapper = WeightsMapper(
     orig_to_new_stacked={
+        # weight_name: (param_name, shard_id)
         ".q_proj": (".qkv_proj", "q"),
         ".k_proj": (".qkv_proj", "k"),
         ".v_proj": (".qkv_proj", "v"),
@@ -1186,7 +1179,7 @@ hf_to_vllm_mapper = WeightsMapper(
 )
 ```
 
-源码位置：`code/vllm/vllm/model_executor/models/llama.py:345` 到 `code/vllm/vllm/model_executor/models/llama.py:354`
+源码位置：`vllm/model_executor/models/llama.py` 中的 `LlamaModel.hf_to_vllm_mapper`
 
 加载时交给 `AutoWeightsLoader` 应用 mapper：
 
@@ -1195,7 +1188,7 @@ loader = AutoWeightsLoader(self)
 return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 ```
 
-源码位置：`code/vllm/vllm/model_executor/models/llama.py:441` 到 `code/vllm/vllm/model_executor/models/llama.py:443`
+源码位置：`vllm/model_executor/models/llama.py` 中的 `LlamaModel.load_weights()`
 
 这做了几件事：
 
@@ -1203,7 +1196,7 @@ return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 HF checkpoint name：model.layers.0.self_attn.q_proj.weight
   → vLLM runtime param：model.layers.0.self_attn.qkv_proj.weight
   → shard_id="q"
-  → QKVParallelLinear.weight_loader(..., loaded_shard_id="q")
+  → QKVParallelLinear.weight_loader_v2(..., loaded_shard_id="q")
   → 当前 TP rank 只取自己负责的 q shard。
 ```
 
@@ -1221,21 +1214,17 @@ HF checkpoint gate_proj / up_proj
 模型构造 layer 时传入 `prefix`：
 
 ```python
-prefix=f"{prefix}.self_attn.qkv_proj"
-prefix=f"{prefix}.mlp.gate_up_proj"
+prefix=f"{prefix}.qkv_proj"
+prefix=f"{prefix}.gate_up_proj"
 prefix=maybe_prefix(prefix, "lm_head")
 ```
 
-源码位置：
-
-- `code/vllm/vllm/model_executor/models/llama.py:169`
-- `code/vllm/vllm/model_executor/models/llama.py:98`
-- `code/vllm/vllm/model_executor/models/llama.py:489`
+源码位置：`vllm/model_executor/models/llama.py`
 
 `prefix` 影响：
 
 ```text
-- quant_config.get_quant_method(layer, prefix) 判断该层是否量化；
+- resolve_quant_method(quant_config, layer, prefix) 判断该层是否量化；
 - layer 参数名和 checkpoint 名称对齐；
 - LoRA module_name 匹配；
 - packed_modules_mapping 的父子模块合并；
@@ -1249,11 +1238,13 @@ prefix=maybe_prefix(prefix, "lm_head")
 `LlamaForCausalLM.load_weights()` 使用：
 
 ```python
-loader = AutoWeightsLoader(self, skip_prefixes=(['lm_head.'] if tie_word_embeddings else None))
+loader = AutoWeightsLoader(self)
 return loader.load_weights(weights)
 ```
 
-源码位置：`code/vllm/vllm/model_executor/models/llama.py:535` 到 `code/vllm/vllm/model_executor/models/llama.py:540`
+源码位置：`vllm/model_executor/models/llama.py` 中的 `LlamaForCausalLM.load_weights()`
+
+tied embedding 的重复写入由 `AutoWeightsLoader` 内部的别名检测处理，不需要在外层手写 `skip_prefixes`。
 
 而 `LlamaModel.load_weights()` 展示了 `WeightsMapper.orig_to_new_stacked` + `AutoWeightsLoader` 的模式。
 
@@ -1299,7 +1290,7 @@ BaseLinearLayerWithLoRA
   → punica_wrapper.add_lora_linear(...)
 ```
 
-源码位置：`code/vllm/vllm/lora/layers/base_linear.py:204`
+源码位置：`vllm/lora/layers/base_linear.py`
 
 因此：
 
@@ -1320,7 +1311,7 @@ fully_sharded_loras
 base_layer.tp_rank / tp_size
 ```
 
-源码位置：`code/vllm/vllm/lora/layers/base_linear.py:100`
+源码位置：`vllm/lora/layers/base_linear.py` 与 `vllm/lora/layers/column_parallel_linear.py` / `row_parallel_linear.py`
 
 不同 base layer 的切法不同：
 
@@ -1342,7 +1333,7 @@ Embedding / lm_head：还要处理 vocab parallel 和 extra vocab。
 - 非 first rank 没有真实 embed_tokens，不会包装 embedding LoRA。
 ```
 
-源码位置：`code/vllm/vllm/lora/model_manager.py:392`
+源码位置：`vllm/lora/model_manager.py` 中的 `_create_lora_modules()`
 
 因此：
 
@@ -1374,18 +1365,22 @@ make_layers()：
 Attention 层也接收 `quant_config`：
 
 ```python
-self.attn = Attention(..., quant_config=quant_config, ...)
+self.attn = attn_cls(..., quant_config=quant_config, ...)
 ```
 
-源码位置：`code/vllm/vllm/model_executor/models/llama.py:218`
+源码位置：`vllm/model_executor/models/llama.py` 中的 `LlamaAttention.__init__()`
 
-加载后 attention 会执行：
+加载后 attention 会执行自己的 post-load 逻辑（由 `finalize_model_weights()` 统一调用）：
 
 ```python
-module.process_weights_after_loading(model_config.dtype)
+hook = getattr(module, "process_weights_after_loading", None)
+if callable(hook):
+    device = target_device if is_deferred_attention_layer(module) else None
+    with device_loading_context(module, device):
+        hook()
 ```
 
-源码位置：`code/vllm/vllm/model_executor/model_loader/utils.py:118` 到 `code/vllm/vllm/model_executor/model_loader/utils.py:127`
+源码位置：`vllm/model_executor/model_loader/weight_utils.py` 中的 `finalize_model_weights()`
 
 这主要服务：
 
@@ -1403,7 +1398,7 @@ module.process_weights_after_loading(model_config.dtype)
 以量化 + LoRA + TP + PP 的 LLaMA serving 为例，可以串成：
 
 ```text
-initialize_model(vllm_config)
+initialize_model(vllm_config, model_config, prefix)
   → set_current_vllm_config(vllm_config, ...)
   → LlamaForCausalLM(vllm_config, prefix)
   → LlamaModel(...)
@@ -1457,7 +1452,7 @@ quant_method 返回错了：create_weights / apply / post-load 会不匹配。
    prefix 要和 checkpoint 名称、runtime module name、LoRA target name 保持可映射。
 
 4. 声明 SupportsLoRA：
-   包括 packed_modules_mapping、embedding_modules、必要时的 MoE expert mapping / skip prefixes。
+   包括 packed_modules_mapping、embedding_modules、必要时的 MoE expert mapping / lora_skip_prefixes。
 
 5. 声明 SupportsPP：
    包括 make_empty_intermediate_tensors，forward 支持 intermediate_tensors。
@@ -1498,7 +1493,7 @@ quant_method 返回错了：create_weights / apply / post-load 会不匹配。
 
 ```text
 同一个 quant_config 会被传给多个 layer；
-每个 layer 再调用 get_quant_method(layer, prefix)；
+每个 layer 再调用 resolve_quant_method(quant_config, layer, prefix)；
 量化配置可以根据 layer 类型和 prefix 做选择。
 ```
 
@@ -1525,7 +1520,7 @@ self.down_proj(...)
 linear LoRA wrapper 会先调用：
 
 ```text
-base_layer.quant_method.apply(base_layer, x, bias)
+apply_flattened(partial(self._get_quant_method().apply, self.base_layer, bias=bias), x)
 ```
 
 再叠加 LoRA delta。
@@ -1540,7 +1535,7 @@ base_layer.quant_method.apply(base_layer, x, bias)
 运行时 fused module 名称 → adapter / checkpoint 中的 unfused 子模块名称
 ```
 
-但 fused module 的 weight_loader 同时也会处理量化 packed 参数，所以在实际加载链路里它们会交汇。
+但 `SupportsQuant` 会把 `packed_modules_mapping` 写进 `quant_config.packed_modules_mapping`，fused module 的 weight_loader 同时也会处理量化 packed 参数，所以在实际加载链路里它们会交汇。
 
 ### 12.5 PP 下为什么还保留完整 layers 列表？
 
@@ -1567,9 +1562,9 @@ TP 再决定这些层内部的矩阵如何分片。
 
 GQA / MQA 模型里 KV heads 可能少于 TP size。
 
-当 `tp_size >= total_num_kv_heads` 时，KV heads 无法继续均分，只能在多个 TP rank 上复制。
+当 `tp_size >= total_num_kv_heads` 时，KV heads 无法继续均分，只能在多个 TP rank 上复制（`num_kv_head_replicas > 1`）。
 
-源码位置：`code/vllm/vllm/model_executor/layers/linear.py:968`
+源码位置：`vllm/model_executor/layers/linear.py` 中的 `QKVParallelLinear.__init__()`
 
 ### 12.9 为什么量化权重加载要处理 packed_factor？
 
@@ -1577,14 +1572,14 @@ GQA / MQA 模型里 KV heads 可能少于 TP size。
 
 因此原始 shard size / offset 不能直接用于 qweight，需要按 `packed_factor` 修正。
 
-源码位置：`code/vllm/vllm/model_executor/layers/linear.py:720`
+源码位置：`vllm/model_executor/layers/linear.py` 中的 `PackedColumnParameter.adjust_shard_indexes_for_packing()` 与各 `weight_loader()` 里的 `packed_dim == output_dim` 分支
 
 ### 12.10 为什么 prefix 对 LoRA 和量化都重要？
 
 因为它同时参与：
 
 ```text
-quant_config.get_quant_method(layer, prefix)
+resolve_quant_method(quant_config, layer, prefix)
 module.named_modules() 的 LoRA 匹配
 checkpoint name 到 runtime param name 的映射
 compile / tracing / debug 的层名标识

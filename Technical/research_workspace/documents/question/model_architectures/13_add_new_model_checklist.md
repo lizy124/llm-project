@@ -2,17 +2,17 @@
 
 源码位置：
 
-- `code/vllm/vllm/model_executor/models/`
-- `code/vllm/vllm/model_executor/models/registry.py`
-- `code/vllm/vllm/model_executor/models/interfaces.py`
-- `code/vllm/vllm/model_executor/models/utils.py`
-- `code/vllm/vllm/model_executor/models/config.py`
-- `code/vllm/vllm/model_executor/model_loader/`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/tests/models/registry.py`
-- `code/vllm/tests/models/`
-- `code/vllm/docs/contributing/model/`
-- `code/vllm/docs/models/supported_models.md`
+- `vllm/model_executor/models/`
+- `vllm/model_executor/models/registry.py`
+- `vllm/model_executor/models/interfaces.py`
+- `vllm/model_executor/models/utils.py`
+- `vllm/model_executor/models/config.py`
+- `vllm/model_executor/model_loader/`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `tests/models/registry.py`
+- `tests/models/`
+- `docs/contributing/model/`
+- `docs/models/supported_models.md`
 
 本问题关注：向 vLLM 新增一个模型架构时，到底需要实现哪些类、方法、注册项、权重加载逻辑、并行/量化/多模态适配，以及如何验证它真的能被 vLLM 加载和执行。
 
@@ -81,8 +81,8 @@ model_loader/default_loader.py:
   load_weights()
   model.load_weights(...)
 
-v1/worker/gpu_model_runner.py:
-  _model_forward()
+v1/worker/gpu/model_runner.py:
+  prepare_attn()
   execute_model()
   sample_tokens()
 ```
@@ -104,7 +104,7 @@ ModelRunner 负责准备输入、attention metadata、调用模型和采样。
 
 ```text
 1. 确认 HF config 中的 architectures 名称。
-2. 选择相似模型作为模板，例如 llama.py / qwen2.py / mistral.py。
+2. 选择相似模型作为模板，例如 llama.py / qwen3.py / mistral.py。
 3. 在 vllm/model_executor/models/ 下新增或复用模型文件。
 4. 实现 Attention / MLP / DecoderLayer / BaseModel / ForCausalLM。
 5. 所有 vLLM 子模块构造时传入正确 prefix。
@@ -150,16 +150,18 @@ vLLM 默认从 HuggingFace config 里读取：
 例如：
 
 ```text
-"LlamaForCausalLM"
-  → registry.py: _TEXT_GENERATION_MODELS["LlamaForCausalLM"]
-  → ("llama", "LlamaForCausalLM")
-  → vllm.model_executor.models.llama.LlamaForCausalLM
+"Qwen3ForCausalLM"
+  → registry.py: _TEXT_GENERATION_MODELS["Qwen3ForCausalLM"]
+  → ("qwen3", "Qwen3ForCausalLM")
+  → vllm.model_executor.models.qwen3.Qwen3ForCausalLM
 
-"Qwen2ForCausalLM"
-  → registry.py: _TEXT_GENERATION_MODELS["Qwen2ForCausalLM"]
-  → ("qwen2", "Qwen2ForCausalLM")
-  → vllm.model_executor.models.qwen2.Qwen2ForCausalLM
+"DeepseekV4ForCausalLM"
+  → registry.py: _TEXT_GENERATION_MODELS["DeepseekV4ForCausalLM"]
+  → ("vllm.models.deepseek_v4", "DeepseekV4ForCausalLM")
+  → vllm.models.deepseek_v4.DeepseekV4ForCausalLM
 ```
+
+注意：`LlamaForCausalLM` / `Qwen2ForCausalLM` 目前在 `_TRANSFORMERS_SUPPORTED_MODELS` 里映射到 `("transformers", "TransformersForCausalLM")`，即走 Transformers backend；原生实现示例应参考 `Qwen3ForCausalLM`（`qwen3.py`）。
 
 如果一个 HF repo 的 config 中有多个 architecture：
 
@@ -237,7 +239,7 @@ _VLLM_MODELS = {
 }
 ```
 
-位置：`registry.py:688` 到 `registry.py:699`
+位置：`vllm/model_executor/models/registry.py` 中的 `_VLLM_MODELS`
 
 注册项格式是：
 
@@ -248,20 +250,18 @@ _VLLM_MODELS = {
 例如：
 
 ```python
-"LlamaForCausalLM": ("llama", "LlamaForCausalLM")
-"Qwen2ForCausalLM": ("qwen2", "Qwen2ForCausalLM")
+"Qwen3ForCausalLM": ("qwen3", "Qwen3ForCausalLM")
+"LlamaBidirectionalModel": ("llama", "LlamaBidirectionalModel")
 ```
-
-位置：`registry.py:143`、`registry.py:190`
 
 含义是：
 
 ```text
-module_name = llama
-  → vllm.model_executor.models.llama
+module_name = qwen3
+  → vllm.model_executor.models.qwen3
 
-class_name = LlamaForCausalLM
-  → getattr(module, "LlamaForCausalLM")
+class_name = Qwen3ForCausalLM
+  → getattr(module, "Qwen3ForCausalLM")
 ```
 
 如果 module_name 以 `vllm.` 开头，则会按完整模块路径解析：
@@ -270,9 +270,7 @@ class_name = LlamaForCausalLM
 "DeepseekV4ForCausalLM": ("vllm.models.deepseek_v4", "DeepseekV4ForCausalLM")
 ```
 
-`_resolve_module_name()` 会处理这个逻辑。
-
-位置：`registry.py:1396` 到 `registry.py:1402`
+`_resolve_module_name()` 会处理这个逻辑（非 `vllm.` 前缀时拼上 `vllm.model_executor.models.`）。
 
 ---
 
@@ -294,20 +292,20 @@ ModelRegistry = _ModelRegistry(
 )
 ```
 
-位置：`registry.py:1405` 到 `registry.py:1413`
+位置：`vllm/model_executor/models/registry.py` 中的 `ModelRegistry = _ModelRegistry({...})`
 
 解析模型类时：
 
 ```text
 ModelConfig.architectures
   → ModelRegistry.resolve_model_cls(architectures, model_config)
+  → （model_impl == "transformers" / "terratorch" 时先尝试对应 backend）
   → _normalize_arch()
   → _try_load_model_cls()
   → importlib.import_module(module_name)
   → getattr(module, class_name)
+  → 全部失败时可能 fallback 到 _try_resolve_transformers()
 ```
-
-位置：`registry.py:1253` 到 `registry.py:1305`
 
 inspect 模型能力时：
 
@@ -318,8 +316,6 @@ ModelRegistry.inspect_model_cls()
   → 判断是否 generation / pooling / multimodal / PP / hybrid 等
 ```
 
-位置：`registry.py:1201` 到 `registry.py:1251`
-
 `_ModelInfo` 会读取这些能力：
 
 ```text
@@ -329,16 +325,20 @@ attn_type
 default_seq_pooling_type / default_tok_pooling_type / score_type
 supports_multimodal / supports_multimodal_raw_input_only
 requires_raw_input_tokens / supports_multimodal_encoder_tp_data
-supports_pp
+supports_pp / supports_lora / supports_hc_sp
+supports_multi_kv_head_dcp
 has_inner_state
 is_attention_free
 is_hybrid
 has_noops
-supports_mamba_prefix_caching
+supports_replayssm
 supports_transcription / supports_transcription_only
+supports_kv_cache_grouping
+supported_video_pruning_methods
+supports_mm_device_do_normalize
+speculator_config_class
+may_use_target_embed
 ```
-
-位置：`registry.py:755` 到 `registry.py:805`
 
 所以新增模型类的继承和 class attributes 会直接影响：
 
@@ -376,14 +376,14 @@ LlamaModel
 LlamaForCausalLM
 ```
 
-参考 `qwen2.py`：
+参考 `qwen3.py`：
 
 ```text
-Qwen2MLP
-Qwen2Attention
-Qwen2DecoderLayer
-Qwen2Model
-Qwen2ForCausalLM
+Qwen3MLP
+Qwen3Attention
+Qwen3DecoderLayer
+Qwen3Model
+Qwen3ForCausalLM
 ```
 
 推荐结构：
@@ -445,7 +445,7 @@ self.qkv_proj = QKVParallelLinear(
     prefix=f"{prefix}.qkv_proj",
 )
 
-self.attn = Attention(
+self.attn = attn_cls(
     self.num_heads,
     self.head_dim,
     self.scaling,
@@ -456,9 +456,7 @@ self.attn = Attention(
 )
 ```
 
-Llama 的 attention 初始化就是这个模式。
-
-位置：`llama.py:162` 到 `llama.py:219`
+Llama 的 attention 初始化就是这个模式（`vllm/model_executor/models/llama.py` 中的 `LlamaAttention.__init__()`）。
 
 常见错误：
 
@@ -475,7 +473,7 @@ Llama 的 attention 初始化就是这个模式。
 maybe_prefix(prefix, "model")
 ```
 
-位置：`utils.py:771` 到 `utils.py:781`
+源码位置：`vllm/model_executor/models/utils.py` 中的 `maybe_prefix()`
 
 ---
 
@@ -508,7 +506,7 @@ down_proj / o_proj
   → ReplicatedLinear
 ```
 
-Llama / Qwen2 的典型组合：
+Llama / Qwen3 的典型组合：
 
 ```text
 Attention:
@@ -560,8 +558,10 @@ vLLM 的模型 forward 中通常不显式传 attention metadata。
 attention metadata 来自：
 
 ```text
-GPUModelRunner._build_attention_metadata()
-  → set_forward_context(attn_metadata, ...)
+GPUModelRunner.execute_model()
+  → attn_metadata = self.model_state.prepare_attn(...)
+  → with set_forward_context(attn_metadata, self.vllm_config, ...):
+       self.model(**model_inputs)
   → 模型内部 Attention layer 从 forward context 使用 metadata
 ```
 
@@ -592,7 +592,7 @@ attn_output = self.attn(q, k, v)
 output, _ = self.o_proj(attn_output)
 ```
 
-位置：`llama.py:221` 到 `llama.py:231`
+源码位置：`vllm/model_executor/models/llama.py` 中的 `LlamaAttention.forward()`
 
 这说明：
 
@@ -628,17 +628,17 @@ self.rotary_emb = get_rope(
 )
 ```
 
-位置：`llama.py:233` 到 `llama.py:245`
+源码位置：`vllm/model_executor/models/llama.py` 中的 `LlamaAttention._init_rotary_emb()`
 
-Qwen2 还会处理：
+Qwen3 还会处理：
 
 ```text
 set_default_rope_theta(config, default_theta=1000000)
-dual_chunk_attention_config
-qk_norm
+qk_norm（q_norm / k_norm）
+mrope_positions_factor
 ```
 
-位置：`qwen2.py:244` 到 `qwen2.py:287`
+源码位置：`vllm/model_executor/models/qwen3.py` 中的 `Qwen3DecoderLayer` / `Qwen3Attention`
 
 需要检查：
 
@@ -648,21 +648,11 @@ qk_norm
 3. 是否是 neox style；
 4. 是否支持 partial rotary；
 5. 是否有 M-RoPE，多维 positions；
-6. 是否有 dual chunk attention；
-7. 是否有 interleaved sliding window；
-8. max_position_embeddings 是否需要修正。
+6. 是否有 interleaved sliding window；
+7. max_position_embeddings 是否需要修正。
 ```
 
 如果 position 形状不是一维，例如多模态 M-RoPE，`support_torch_compile` 的 dynamic_arg_dims 也要跟着改。
-
-Qwen2 的注释：
-
-```text
-positions is of shape (3, seq_len) if mrope is enabled for qwen2-vl,
-otherwise (seq_len, ).
-```
-
-位置：`qwen2.py:313` 到 `qwen2.py:317`
 
 ---
 
@@ -715,7 +705,7 @@ LlamaModel 的处理方式：
   final norm 后返回 hidden_states。
 ```
 
-位置：`llama.py:400` 到 `llama.py:439`
+源码位置：`vllm/model_executor/models/llama.py` 中的 `LlamaModel.forward()`
 
 对应心智模型：
 
@@ -757,7 +747,7 @@ def forward(
     return model_output
 ```
 
-位置：`llama.py:516` 到 `llama.py:526`
+源码位置：`vllm/model_executor/models/llama.py` 中的 `LlamaForCausalLM.forward()`
 
 logits：
 
@@ -767,7 +757,7 @@ def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
     return logits
 ```
 
-位置：`llama.py:528` 到 `llama.py:533`
+源码位置：`vllm/model_executor/models/llama.py` 中的 `LlamaForCausalLM.compute_logits()`（同文件还有 `compute_logits_local()`，用于本地 argmax 场景）
 
 注意：
 
@@ -791,7 +781,7 @@ GPUModelRunner 会先取 hidden_states[logits_indices]；
 loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
 ```
 
-位置：`default_loader.py:414` 到 `default_loader.py:428`
+源码位置：`vllm/model_executor/model_loader/default_loader.py` 中的 `DefaultModelLoader.load_weights()`
 
 `load_weights()` 的输入是：
 
@@ -812,14 +802,13 @@ set[str]
 普通情况可以用：
 
 ```python
-loader = AutoWeightsLoader(
-    self,
-    skip_prefixes=(["lm_head."] if self.config.tie_word_embeddings else None),
-)
+loader = AutoWeightsLoader(self)
 return loader.load_weights(weights)
 ```
 
-位置：`llama.py:535` 到 `llama.py:540`
+源码位置：`vllm/model_executor/models/llama.py` 中的 `LlamaForCausalLM.load_weights()`
+
+注意：`AutoWeightsLoader.__init__()` 只接受 `ignore_unexpected_prefixes` / `ignore_unexpected_suffixes`，没有 `skip_prefixes` 参数；tied embedding 的重复参数由内部的别名检测处理。
 
 但是如果 checkpoint 名字和 vLLM 参数名字不一致，就要自定义映射。
 
@@ -862,18 +851,16 @@ hf_to_vllm_mapper = WeightsMapper(
 )
 ```
 
-位置：`llama.py:344` 到 `llama.py:354`
+源码位置：`vllm/model_executor/models/llama.py` 中的 `LlamaModel.hf_to_vllm_mapper`
 
 加载时核心逻辑：
 
 ```text
 1. 在 LlamaModel.hf_to_vllm_mapper 声明 q/k/v 与 gate/up 的 stacked 映射；
 2. LlamaModel.load_weights() 调 AutoWeightsLoader.load_weights(..., mapper=...)；
-3. LlamaForCausalLM 复用同一个 mapper，并在 tied embedding 时跳过 lm_head.；
+3. LlamaForCausalLM.load_weights() 用同一个 AutoWeightsLoader 流程，tied embedding 的重复参数由别名检测处理；
 4. AutoWeightsLoader 根据 mapper、参数自己的 weight_loader 和量化映射完成实际分片加载。
 ```
-
-位置：`llama.py:441` 到 `llama.py:443`，`llama.py:535` 到 `llama.py:540`
 
 检查点：
 
@@ -883,7 +870,7 @@ hf_to_vllm_mapper = WeightsMapper(
 - gate/up 的顺序是否和激活函数实现一致；
 - bias 是否存在；
 - GPTQ / AWQ / FP8 的 scale / zero_point 是否需要重命名；
-- tied embeddings 时 lm_head 是否跳过。
+- tied embeddings 时 lm_head 是否被别名检测跳过。
 ```
 
 ---
@@ -909,7 +896,7 @@ self.start_layer, self.end_layer, self.layers = make_layers(
 )
 ```
 
-位置：`llama.py:383` 到 `llama.py:387`
+源码位置：`vllm/model_executor/models/llama.py` 中的 `LlamaModel.__init__()`
 
 `make_layers()` 会根据当前 PP rank 创建：
 
@@ -919,16 +906,16 @@ self.start_layer, self.end_layer, self.layers = make_layers(
 后面缺失层：PPMissingLayer
 ```
 
-位置：`utils.py:687` 到 `utils.py:719`
+源码位置：`vllm/model_executor/models/utils.py` 中的 `make_layers()`
 
-所以 load_weights 时必须跳过当前 rank 不存在的参数：
+用 `AutoWeightsLoader` 时，`_load_module()` 遇到 `PPMissingLayer` / `StageMissingLayer` 会直接返回；只有手写 `load_weights()` 才需要显式跳过：
 
 ```python
 if is_pp_missing_parameter(name, self):
     continue
 ```
 
-位置：`utils.py:744` 到 `utils.py:752`
+源码位置：`vllm/model_executor/models/utils.py` 中的 `is_pp_missing_parameter()`
 
 否则 PP 启动时会出现：
 
@@ -961,24 +948,16 @@ if config.tie_word_embeddings:
     self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
 ```
 
-或：
+`ParallelLMHead.tie_weights()` 定义在 `vllm/model_executor/layers/vocab_parallel_embedding.py`。
 
-```python
-if config.tie_word_embeddings:
-    self.lm_head = self.model.embed_tokens
+Llama 与 Qwen3 都使用这种写法：
+
+```text
+vllm/model_executor/models/llama.py 中的 LlamaForCausalLM.__init__()
+vllm/model_executor/models/qwen3.py 中的 Qwen3ForCausalLM.__init__()
 ```
 
-Llama 位置：`llama.py:484` 到 `llama.py:492`
-
-Qwen2 位置：`qwen2.py:452` 到 `qwen2.py:463`
-
-load_weights 时通常跳过：
-
-```python
-skip_prefixes=(["lm_head."] if self.config.tie_word_embeddings else None)
-```
-
-位置：`llama.py:535` 到 `llama.py:540`
+tied 情况下不需要在外层手写 `skip_prefixes`：`AutoWeightsLoader` 会通过 `_get_tied_embedding_params()` 找出别名参数，只加载第一个名字。
 
 检查点：
 
@@ -987,7 +966,7 @@ skip_prefixes=(["lm_head."] if self.config.tie_word_embeddings else None)
 2. tied 情况是否重复加载；
 3. PP last rank 是否需要 lm_head；
 4. first rank 是否需要 embed_tokens；
-5. vocab size padding 后的权重 shape 是否兼容。
+5. tied 且 PP last rank 时 embed_tokens 是否也被创建。
 ```
 
 ---
@@ -1025,7 +1004,7 @@ Llama attention 中的 KV head 逻辑：
   KV heads 在多个 TP rank 上复制。
 ```
 
-位置：`llama.py:140` 到 `llama.py:158`
+源码位置：`vllm/model_executor/models/llama.py` 中的 `LlamaAttention.__init__()`
 
 典型问题：
 
@@ -1048,7 +1027,7 @@ Llama attention 中的 KV head 逻辑：
 SupportsPP
 ```
 
-位置：`interfaces.py:623` 到 `interfaces.py:740`
+源码位置：`vllm/model_executor/models/interfaces.py` 中的 `SupportsPP`
 
 还需要：
 
@@ -1059,14 +1038,14 @@ SupportsPP
 4. last rank 返回 hidden_states；
 5. 实现 make_empty_intermediate_tensors；
 6. embedding / norm / lm_head 在非对应 rank 用 PPMissingLayer；
-7. load_weights 跳过 PP missing parameter。
+7. load_weights 跳过 PP missing parameter（AutoWeightsLoader 自动处理）。
 ```
 
 LlamaModel 中：
 
 ```text
 embed_tokens:
-  first rank 或 tied embedding 的 last rank 才创建真实层；否则 PPMissingLayer。
+  first rank、tied embedding 的 last rank、或 spec decode 需要复用 target embed 时才创建真实层；否则 PPMissingLayer。
 
 layers:
   make_layers 切分。
@@ -1078,18 +1057,20 @@ lm_head:
   last rank 才创建真实 lm_head；否则 PPMissingLayer。
 ```
 
-位置：`llama.py:373` 到 `llama.py:391`，`llama.py:484` 到 `llama.py:500`
+源码位置：`vllm/model_executor/models/llama.py` 中的 `LlamaModel.__init__()` / `LlamaForCausalLM.__init__()`
 
-PP forward 返回：
+PP forward 返回（aux hidden states 场景会额外带上打包结果）：
 
 ```python
 if not get_pp_group().is_last_rank:
     return IntermediateTensors(
-        {"hidden_states": hidden_states, "residual": residual}
+        {
+            "hidden_states": hidden_states,
+            "residual": residual,
+            **self.pack_local_aux_hidden_states(aux_hidden_states),
+        }
     )
 ```
-
-位置：`llama.py:430` 到 `llama.py:433`
 
 ---
 
@@ -1101,7 +1082,7 @@ if not get_pp_group().is_last_rank:
 SupportsLoRA
 ```
 
-位置：`interfaces.py:544` 到 `interfaces.py:620`
+源码位置：`vllm/model_executor/models/interfaces.py` 中的 `SupportsLoRA`
 
 并提供：
 
@@ -1117,9 +1098,7 @@ embedding_modules = {
 }
 ```
 
-Llama 示例：
-
-位置：`llama.py:446` 到 `llama.py:464`
+Llama / Qwen3 示例见 `vllm/model_executor/models/llama.py`、`vllm/model_executor/models/qwen3.py` 的 `*ForCausalLM`。
 
 这些字段告诉 LoRA：
 
@@ -1161,27 +1140,18 @@ self.embed_tokens = VocabParallelEmbedding(..., quant_config=quant_config)
 self.lm_head = ParallelLMHead(..., quant_config=quant_config)
 ```
 
-权重加载中常见处理：
+`hf_to_vllm_mapper` 与 `packed_modules_mapping` 会由 `SupportsQuant.__new__` 写进 `quant_config`；未继承 `SupportsQuant` 的模型由 `initialize_model()` 里的 `configure_quant_config()` 补齐。
 
-```python
-if "scale" in name or "zero_point" in name:
-    name = maybe_remap_kv_scale_name(name, params_dict)
-    if name is None:
-        continue
-```
+`AutoWeightsLoader.load_weights()` 会自动叠加 `quant_config.get_cache_scale_mapper()`（KV cache scale 名称）和 `get_checkpoint_weight_mapper()`（如丢弃 `.g_idx`），模型侧不需要手写 `maybe_remap_kv_scale_name()`；只有手写 `load_weights()` 的模型才自行调用。
 
-位置：`llama.py:344` 到 `llama.py:354`，`llama.py:441` 到 `llama.py:443`
-
-`AutoWeightsLoader` 也会根据 quant_config 的 cache scale mapper 处理映射。
-
-位置：`utils.py:46` 起，`utils.py:172` 起，`utils.py:397` 起
+源码位置：`vllm/model_executor/layers/quantization/base_config.py` 中的 `get_cache_scale_mapper()` / `get_checkpoint_weight_mapper()`，以及 `vllm/model_executor/models/utils.py` 中的 `AutoWeightsLoader.load_weights()`
 
 检查点：
 
 ```text
 - FP8 KV scale 名称是否匹配；
 - GPTQ extra bias 是否要跳过；
-- AWQ / GPTQ / bitsandbytes loader 是否需要特殊逻辑；
+- AWQ / GPTQ / compressed-tensors 是否需要特殊逻辑；
 - fused QKV 的 scale 是否对应 shard；
 - lm_head 是否量化；
 - reload from high precision weights 是否可用。
@@ -1203,7 +1173,7 @@ _TOKEN_CLASSIFICATION_MODELS
 _SEQUENCE_CLASSIFICATION_MODELS
 ```
 
-位置：`registry.py:210` 到 `registry.py:328`
+源码位置：`vllm/model_executor/models/registry.py`
 
 这类模型通常不走：
 
@@ -1231,7 +1201,7 @@ class LlamaBidirectionalModel(as_embedding_model(LlamaForCausalLM)):
     pass
 ```
 
-位置：`llama.py:543` 到 `llama.py:552`
+源码位置：`vllm/model_executor/models/llama.py` 末尾，以及 `vllm/model_executor/models/adapters.py` 中的 `as_embedding_model()` / `as_seq_cls_model()`
 
 这类模型要额外检查：
 
@@ -1254,7 +1224,7 @@ class LlamaBidirectionalModel(as_embedding_model(LlamaForCausalLM)):
 SupportsMultiModal
 ```
 
-位置：`interfaces.py:100` 到 `interfaces.py:415`
+源码位置：`vllm/model_executor/models/interfaces.py` 中的 `SupportsMultiModal`
 
 核心要求：
 
@@ -1265,7 +1235,7 @@ SupportsMultiModal
 4. _mark_language_model()
 5. _mark_tower_model()
 6. configure_mm_token_handling() 处理 OOV multimodal token
-7. 按需声明 supports_multimodal_raw_input_only / requires_raw_input_tokens / supports_encoder_tp_data
+7. 按需声明 supports_multimodal_raw_input_only / requires_raw_input_tokens / supports_encoder_tp_data / supports_tower_connector_lora
 8. 多模态 processor / processing info / dummy inputs
 9. placeholder token 和 multimodal embeddings 合并逻辑
 ```
@@ -1327,7 +1297,7 @@ IsAttentionFree
 IsHybrid
 ```
 
-位置：`interfaces.py:743` 到 `interfaces.py:850`
+源码位置：`vllm/model_executor/models/interfaces.py`
 
 这类模型通常要实现：
 
@@ -1341,9 +1311,9 @@ IsHybrid
 7. block size / page size 对齐。
 ```
 
-`models/config.py` 中有 Mamba / Hybrid 相关默认配置。
+`models/config.py` 中有 Mamba / Hybrid 相关默认配置，例如 `MambaModelConfig`、`HybridAttentionMambaModelConfig`。
 
-位置：`config.py:402` 起，`config.py:545` 起，`config.py:829` 起
+源码位置：`vllm/model_executor/models/config.py`
 
 普通 Llama/Qwen 类模型不需要这些，但如果模型有 recurrent state，不补这些会导致：
 
@@ -1366,15 +1336,15 @@ state copy / preemption 异常；
 ```python
 class VerifyAndUpdateConfig:
     @staticmethod
-    def verify_and_update_config(vllm_config):
+    def verify_and_update_config(vllm_config) -> None:
         return
 
     @staticmethod
-    def verify_and_update_model_config(model_config):
+    def verify_and_update_model_config(model_config) -> None:
         return
 ```
 
-位置：`config.py:17` 到 `config.py:24`
+源码位置：`vllm/model_executor/models/config.py` 中的 `VerifyAndUpdateConfig`
 
 最后通过：
 
@@ -1382,7 +1352,7 @@ class VerifyAndUpdateConfig:
 MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {...}
 ```
 
-位置：`config.py:829`
+源码位置：`vllm/model_executor/models/config.py` 中的 `MODELS_CONFIG_MAP`
 
 适合放这里的逻辑：
 
@@ -1423,7 +1393,7 @@ _TRANSFORMERS_SUPPORTED_MODELS
 _TRANSFORMERS_BACKEND_MODELS
 ```
 
-位置：`registry.py:639` 到 `registry.py:686`
+源码位置：`vllm/model_executor/models/registry.py`
 
 如果模型的 Transformers 实现已兼容 vLLM Transformers backend，可以先通过这条路径接入。
 
@@ -1436,8 +1406,6 @@ model_config.model_impl == "transformers"
 model_config.model_impl == "auto"
   → native registry 不命中时 fallback 到 transformers impl
 ```
-
-位置：`registry.py:1105` 到 `registry.py:1173`
 
 适合 Transformers backend 的情况：
 
@@ -1469,7 +1437,7 @@ Whenever you add an architecture to this page, please also update
 tests/models/registry.py with example HuggingFace models for it.
 ```
 
-位置：`registry.py:3` 到 `registry.py:6`
+位置：`vllm/model_executor/models/registry.py` 文件头 docstring
 
 测试 registry 的作用是：
 
@@ -1483,16 +1451,10 @@ tests/models/registry.py with example HuggingFace models for it.
 测试样例结构：
 
 ```python
-"Qwen2ForCausalLM": _HfExamplesInfo(
-    "Qwen/Qwen2-0.5B-Instruct",
-    extras={
-        "2.5": "Qwen/Qwen2.5-0.5B-Instruct",
-        "2.5-1.5B": "Qwen/Qwen2.5-1.5B-Instruct",
-    },
-)
+"Qwen3ForCausalLM": _HfExamplesInfo("Qwen/Qwen3-8B"),
 ```
 
-位置：`tests/models/registry.py:496` 到 `tests/models/registry.py:502`
+源码位置：`tests/models/registry.py`
 
 `_HfExamplesInfo` 支持：
 
@@ -1503,6 +1465,7 @@ tokenizer
 tokenizer_mode
 speculative_model
 speculative_method
+num_speculative_tokens
 min_transformers_version
 max_transformers_version
 transformers_version_reason
@@ -1519,8 +1482,6 @@ revision
 max_num_seqs
 use_original_num_layers
 ```
-
-位置：`tests/models/registry.py:16` 到 `tests/models/registry.py:121`
 
 选择 example model 时优先：
 
@@ -1588,7 +1549,7 @@ Multimodal processing:
   text + data / tokens + data / cached data 等输入组合一致性
 ```
 
-位置：`docs/contributing/model/tests.md:27` 到 `docs/contributing/model/tests.md:57`
+源码位置：`docs/contributing/model/tests.md`
 
 新增模型至少建议跑：
 
@@ -1618,7 +1579,7 @@ Multimodal processing:
 入口：
 
 ```text
-vllm/docs/models/supported_models.md
+docs/models/supported_models.md
 ```
 
 常见 section：
@@ -1626,18 +1587,17 @@ vllm/docs/models/supported_models.md
 ```text
 List of Text-only Language Models
 List of Multimodal Language Models
-Embedding Models
-Reward Models
+Pooling Models
 ```
 
 例如：
 
 ```text
+Qwen3ForCausalLM
 LlamaForCausalLM
-Qwen2ForCausalLM
 ```
 
-位置：`supported_models.md:324` 起，`supported_models.md:406`，`supported_models.md:439`，`supported_models.md:472` 起
+位置：`docs/models/supported_models.md`
 
 表格通常要说明：
 
@@ -1686,7 +1646,7 @@ model_cls 是 nn.Module class；
 model_cls 是 "<module>:<class>" 字符串。
 ```
 
-位置：`registry.py:1014` 到 `registry.py:1058`
+源码位置：`vllm/model_executor/models/registry.py` 中的 `_ModelRegistry.register_model()`
 
 插件适合：
 
@@ -1745,7 +1705,7 @@ class YourModel(nn.Module):
 外层：
 
 ```python
-class YourForCausalLM(nn.Module, SupportsLoRA, SupportsPP):
+class YourForCausalLM(nn.Module, SupportsLoRA, SupportsPP, SupportsQuant):
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -1844,9 +1804,9 @@ per_layer_sliding_window；
 interleaved sliding window 是否被支持。
 ```
 
-LlamaAttention 会按 layer_types 判断某层是否 sliding，并把 sliding_window 传给 Attention。
+LlamaAttention 会按 `layer_types` 判断某层是否 sliding，并把 `config.sliding_window` 作为 `per_layer_sliding_window` 传给 Attention。
 
-位置：`llama.py:182` 到 `llama.py:219`
+源码位置：`vllm/model_executor/models/llama.py` 中的 `LlamaAttention.__init__()`
 
 ### 33.2 MLA
 
@@ -1877,7 +1837,7 @@ routed_experts 输出是否需要回传。
 
 相关协议：`MixtureOfExperts`。
 
-位置：`interfaces.py:853` 起
+源码位置：`vllm/model_executor/models/interfaces.py` 中的 `MixtureOfExperts`
 
 ### 33.4 Speculative / MTP / EAGLE
 
@@ -1899,7 +1859,7 @@ SupportsEagle
 SupportsEagle3
 ```
 
-位置：`llama.py:446` 到 `llama.py:454`
+源码位置：`vllm/model_executor/models/llama.py` 中的 `LlamaForCausalLM` 类声明
 
 ### 33.5 Encoder-decoder / ASR / transcription
 
@@ -1938,7 +1898,6 @@ processor / tokenizer 是否特殊。
 ```bash
 .venv/bin/python -m pytest tests/models/registry.py -v
 .venv/bin/python -m pytest tests/models/language/generation/test_common.py -v
-.venv/bin/python -m pytest tests/models/language/generation/test_qwen.py -v
 .venv/bin/python -m pytest tests/models/multimodal/generation/test_common.py -v
 ```
 

@@ -2,14 +2,16 @@
 
 源码位置：
 
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\layers\vocab_parallel_embedding.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\layers\logits_processor.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\models\llama.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\models\interfaces.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\lora\layers\vocal_parallel_embedding.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\lora\layers\logits_processor.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\v1\worker\gpu_model_runner.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\v1\worker\gpu\model_runner.py`
+- `vllm/model_executor/layers/vocab_parallel_embedding.py`
+- `vllm/model_executor/layers/logits_processor.py`
+- `vllm/model_executor/models/llama.py`
+- `vllm/model_executor/models/interfaces.py`
+- `vllm/model_executor/models/utils.py`
+- `vllm/lora/layers/vocab_parallel_embedding.py`
+- `vllm/lora/layers/logits_processor.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/model_states/interface.py`
+- `vllm/renderers/embed_utils.py`
 
 本问题关注：输入 embedding、输出 LM head、tie weights、LoRA added vocab、多模态 / prompt embeds 覆盖、logits gather / soft cap / scale，以及这些模块如何接入 ModelRunner 的 forward / sampling 链路。
 
@@ -57,7 +59,7 @@ self.embed_tokens = VocabParallelEmbedding(
 )
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:373` 到 `llama.py:380`
+位置：`vllm/model_executor/models/llama.py` 中 `LlamaModel.__init__`
 
 然后封装成：
 
@@ -66,7 +68,7 @@ def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
     return self.embed_tokens(input_ids)
 ```
 
-位置：`llama.py:397` 到 `llama.py:398`
+位置：`vllm/model_executor/models/llama.py` 中 `LlamaModel.embed_input_ids`
 
 ### 2.2 forward 中使用 embedding
 
@@ -81,7 +83,7 @@ if get_pp_group().is_first_rank:
     residual = None
 ```
 
-位置：`llama.py:400` 到 `llama.py:413`
+位置：`vllm/model_executor/models/llama.py` 中 `LlamaModel.forward`
 
 这说明：
 
@@ -106,7 +108,7 @@ self.lm_head = ParallelLMHead(
 )
 ```
 
-位置：`llama.py:484` 到 `llama.py:490`
+位置：`vllm/model_executor/models/llama.py` 中 `LlamaForCausalLM.__init__`
 
 然后创建 logits processor：
 
@@ -117,7 +119,7 @@ self.logits_processor = LogitsProcessor(
 )
 ```
 
-位置：`llama.py:494` 到 `llama.py:497`
+位置：同上
 
 最终通过 `compute_logits()` 暴露给 ModelRunner：
 
@@ -127,7 +129,9 @@ def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
     return logits
 ```
 
-位置：`llama.py:528` 到 `llama.py:533`
+位置：`vllm/model_executor/models/llama.py` 中 `LlamaForCausalLM.compute_logits`
+
+LLaMA 还提供 `compute_logits_local()`，它调用 `logits_processor(..., skip_gather=True)`，只算本 TP rank 的局部 logits，供 batch sharding 采样路径使用。
 
 ---
 
@@ -137,29 +141,23 @@ def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
 
 ```text
 SchedulerOutput
-  → ModelRunner 准备 input_ids / positions
-  → model.forward(input_ids=..., inputs_embeds=None)
+  → ModelRunner 准备 input_ids / positions / inputs_embeds
+  → model.forward()
   → LlamaModel.forward()
   → embed_input_ids(input_ids)
   → VocabParallelEmbedding.forward()
   → hidden_states
 ```
 
-关键点是：ModelRunner 只负责准备 `input_ids` / `inputs_embeds`，具体查 embedding 的逻辑在模型架构类里。
+关键点是：ModelRunner 只负责准备输入张量，具体查 embedding 的逻辑在模型架构类里。
 
-V1 `GPUModelRunner._model_forward()` 只是把输入传给模型：
+`GPUModelRunner.execute_model()` 构造 `model_inputs` 后，eager 分支直接调用模型：
 
 ```python
-return self.model(
-    input_ids=input_ids,
-    positions=positions,
-    intermediate_tensors=intermediate_tensors,
-    inputs_embeds=inputs_embeds,
-    **model_kwargs,
-)
+model_output = self.model(**model_inputs)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:3834` 到 `gpu_model_runner.py:3840`
+`model_inputs` 里包含 `input_ids`、`positions`、`inputs_embeds`、`intermediate_tensors`；`model_state.prepare_inputs()` 可以覆盖 `positions`（例如 M-RoPE 的 3D positions）。
 
 所以 embedding 接入点不是 ModelRunner 的特殊分支，而是模型 `forward()` 内部对 `inputs_embeds` 和 `input_ids` 的选择。
 
@@ -167,7 +165,9 @@ return self.model(
 
 ## 4. VocabParallelEmbedding 做什么
 
-`VocabParallelEmbedding` 定义在：`vocab_parallel_embedding.py:198`
+`VocabParallelEmbedding` 定义在：`vllm/model_executor/layers/vocab_parallel_embedding.py`
+
+它是 `PluggableLayer`，注册名为 `vocab_parallel_embedding`。
 
 它的核心职责是：
 
@@ -229,28 +229,32 @@ num_added_embeddings_per_partition
 shard_indices
 ```
 
-位置：`vocab_parallel_embedding.py:254` 到 `vocab_parallel_embedding.py:315`
+`shard_indices` 的类型是 `VocabParallelEmbeddingShardIndices`，由 `_get_indices()` 构造，保存 padded / 非 padded 的 base 与 added vocab 起止下标。
+
+位置：`vllm/model_executor/layers/vocab_parallel_embedding.py` 中 `VocabParallelEmbedding.__init__`、`_get_indices`
 
 ### 4.3 mask + all-reduce 的 forward
 
 核心 forward：
 
 ```python
-if self.tp_size > 1:
-    masked_input, input_mask = get_masked_input_and_mask(...)
+if self.tp_size == 1:
+    return self.quant_method.embedding(self, input_.long())
+
+if self.use_fused_embedding:
+    output_parallel = ops.vocab_parallel_embedding(...)
 else:
-    masked_input = input_
+    masked_input, input_mask = get_masked_input_and_mask(...)
+    output_parallel = self.quant_method.embedding(self, masked_input.long())
 
-output_parallel = self.quant_method.embedding(self, masked_input.long())
-
-if self.tp_size > 1:
+if not self.use_fused_embedding:
     output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
-
-output = tensor_model_parallel_all_reduce(output_parallel)
-return output
+if self.reduce_results:
+    output_parallel = tensor_model_parallel_all_reduce(output_parallel)
+return output_parallel
 ```
 
-位置：`vocab_parallel_embedding.py:472` 到 `vocab_parallel_embedding.py:492`
+位置：`vllm/model_executor/layers/vocab_parallel_embedding.py` 中 `VocabParallelEmbedding.forward`
 
 含义是：
 
@@ -262,24 +266,43 @@ return output
   all-reduce 求和 → 得到完整 hidden states
 ```
 
+两个实现细节：
+
+```text
+use_fused_embedding：
+  TP > 1、CUDA、非量化权重时启用 ops.vocab_parallel_embedding，
+  一个 kernel 内完成 mask、偏移和 gather。
+
+reduce_results / parallel_group：
+  reduce_results=False 时跳过 all-reduce，交给上游融合；
+  传入 parallel_group 时用该 group 做 all-reduce，而不是全局 TP group。
+```
+
+当输出 dtype 是 FP8 时，forward 会先按 `torch.int8` 视图做 all-reduce，再切回原 dtype。
+
 ### 4.4 quantized embedding
 
 `VocabParallelEmbedding` 支持 quantization config：
 
 ```python
-quant_method = quant_config.get_quant_method(self, prefix=prefix)
+if quant_method is None and quant_config is not None:
+    quant_method = resolve_quant_method(quant_config, self, prefix=prefix)
+if quant_method is None:
+    quant_method = UnquantizedEmbeddingMethod()
 ```
 
-位置：`vocab_parallel_embedding.py:276` 到 `vocab_parallel_embedding.py:280`
+位置：`vllm/model_executor/layers/vocab_parallel_embedding.py` 中 `VocabParallelEmbedding.__init__`
 
-但如果这个层本身就是 `VocabParallelEmbedding`，量化方法必须实现 `embedding()`：
+但如果这个层本身就是 embedding（不是 `ParallelLMHead`），量化方法必须实现 `embedding()`：
 
 ```python
+is_embedding_layer = not isinstance(self, ParallelLMHead)
+quant_method_implements_embedding = method_has_implemented_embedding(
+    type(quant_method)
+)
 if is_embedding_layer and not quant_method_implements_embedding:
     raise NotImplementedError(...)
 ```
-
-位置：`vocab_parallel_embedding.py:282` 到 `vocab_parallel_embedding.py:293`
 
 也就是说：
 
@@ -314,7 +337,7 @@ inputs_embeds → hidden_states
 input_ids → embed_tokens → hidden_states
 ```
 
-LLaMA 的逻辑见：`llama.py:400` 到 `llama.py:413`
+LLaMA 的逻辑见：`vllm/model_executor/models/llama.py` 中 `LlamaModel.forward`
 
 ### 5.2 prompt_embeds 从请求进入
 
@@ -329,14 +352,14 @@ LLaMA 的逻辑见：`llama.py:400` 到 `llama.py:413`
 ```text
 必须是 2D tensor: (num_tokens, hidden_size)；
 hidden_size 必须等于模型 hidden_size；
-dtype 必须能安全转换到模型 dtype；
-进程间传输前放到 CPU。
+dtype 必须是浮点类型；
+base64 payload 解码后再反序列化。
 ```
 
 位置：
 
-- `vllm/vllm/renderers/embed_utils.py:16` 到 `embed_utils.py:80`：反序列化 base64 payload，并校验 2D shape、hidden size、dtype。
-- `vllm/vllm/renderers/base.py:804` 到 `base.py:832`：处理已传入的 `prompt_embeds` tensor，校验 2D shape 并转到 CPU 便于进程间传输。
+- `vllm/renderers/embed_utils.py` 中 `safe_load_prompt_embeds()`：解码 base64 payload，并校验 2D shape、hidden size、dtype。
+- `vllm/v1/worker/gpu/model_states/prompt_embeds.py` 中 `PromptEmbedsState`：在 worker 侧把预计算 embedding 覆盖到 `inputs_embeds` 的 token-id 位置上。
 
 这类输入最终会作为 embedding 形态进入后续执行链路。
 
@@ -366,11 +389,9 @@ return _merge_multimodal_embeddings(
 )
 ```
 
-位置：`vllm/vllm/model_executor/models/interfaces.py:397` 到 `interfaces.py:415`
+位置：`vllm/model_executor/models/interfaces.py` 中 `SupportsMultiModal.embed_input_ids`；`_merge_multimodal_embeddings` 定义在 `vllm/model_executor/models/utils.py`。
 
-如果多模态 token 超出 vocab，vLLM 会先把这些 token id mask 成 0 再做文本 embedding，避免 embedding lookup 越界；随后多模态 embedding 会覆盖对应位置。
-
-位置：`interfaces.py:361` 到 `interfaces.py:378`
+如果多模态 token 超出 vocab（`_has_oov_mm_tokens=True`），`_embed_text_input_ids()` 会先把这些 token id mask 成 0 再做文本 embedding，避免 embedding lookup 越界；随后多模态 embedding 会覆盖对应位置。
 
 ---
 
@@ -383,15 +404,17 @@ PP 下不是每个 rank 都拥有完整的 embedding / lm_head。
 LLaMA 中：
 
 ```python
-if get_pp_group().is_first_rank or (
-    config.tie_word_embeddings and get_pp_group().is_last_rank
+if (
+    get_pp_group().is_first_rank
+    or (config.tie_word_embeddings and get_pp_group().is_last_rank)
+    or spec_decode_needs_target_embed(vllm_config)
 ):
     self.embed_tokens = VocabParallelEmbedding(...)
 else:
     self.embed_tokens = PPMissingLayer()
 ```
 
-位置：`llama.py:373` 到 `llama.py:382`
+位置：`vllm/model_executor/models/llama.py` 中 `LlamaModel.__init__`
 
 含义是：
 
@@ -401,6 +424,9 @@ else:
 
 如果 tie_word_embeddings=True：
   last PP rank 也可能需要 embed_tokens，用于给 lm_head tie weights。
+
+spec decode 需要 target embedding 时：
+  last PP rank 也会构造 embed_tokens。
 
 其他 rank：
   embed_tokens 是 PPMissingLayer 占位。
@@ -413,11 +439,12 @@ LLaMA 中：
 ```python
 if get_pp_group().is_last_rank:
     self.lm_head = ParallelLMHead(...)
+    ...
 else:
     self.lm_head = PPMissingLayer()
 ```
 
-位置：`llama.py:484` 到 `llama.py:500`
+位置：`vllm/model_executor/models/llama.py` 中 `LlamaForCausalLM.__init__`
 
 因此 PP 链路是：
 
@@ -434,25 +461,24 @@ PP last rank：
 
 ### 6.3 非最后 PP rank 不算 logits
 
-V1 ModelRunner 中：
+`GPUModelRunner.execute_model()` 在非最后 PP rank 上直接返回中间张量：
 
 ```python
-if not get_pp_group().is_last_rank:
-    assert isinstance(hidden_states, IntermediateTensors)
-    self.kv_connector_output = kv_connector_output
-    return hidden_states
+if not self.is_last_pp_rank:
+    ...
+    return self.pp_handler.send_positions(...)[: input_batch.num_tokens]
 ```
 
-位置：`gpu_model_runner.py:4399` 到 `gpu_model_runner.py:4403`
-
-只有最后 PP rank 会继续：
+只有最后 PP rank 才在后续 `sample_tokens()` 中继续：
 
 ```python
-sample_hidden_states = hidden_states[logits_indices]
-logits = self.model.compute_logits(sample_hidden_states)
+sample_hidden_states = hidden_states[input_batch.logits_indices]
+logits = self.model_state.compute_sample_logits(sample_hidden_states)
 ```
 
-位置：`gpu_model_runner.py:4414` 到 `gpu_model_runner.py:4415`
+位置：`vllm/v1/worker/gpu/model_runner.py` 中 `GPUModelRunner.execute_model`、`GPUModelRunner.sample`
+
+`compute_sample_logits()` 的默认实现调用模型的 `compute_logits()`。
 
 ---
 
@@ -473,7 +499,7 @@ if config.tie_word_embeddings:
     self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
 ```
 
-位置：`llama.py:491` 到 `llama.py:492`
+位置：`vllm/model_executor/models/llama.py` 中 `LlamaForCausalLM.__init__`
 
 `ParallelLMHead.tie_weights()` 内部调用 quant method：
 
@@ -482,7 +508,7 @@ def tie_weights(self, embed_tokens: VocabParallelEmbedding):
     return self.quant_method.tie_weights(self, embed_tokens)
 ```
 
-位置：`vocab_parallel_embedding.py:555` 到 `vocab_parallel_embedding.py:557`
+位置：`vllm/model_executor/layers/vocab_parallel_embedding.py` 中 `ParallelLMHead.tie_weights`
 
 默认未量化实现是：
 
@@ -492,7 +518,7 @@ def tie_weights(self, layer, embed_tokens):
     return layer
 ```
 
-位置：`vocab_parallel_embedding.py:80` 到 `vocab_parallel_embedding.py:84`
+位置：`vllm/model_executor/layers/vocab_parallel_embedding.py` 中 `UnquantizedEmbeddingMethod.tie_weights`
 
 所以 tied embeddings 的本质是：
 
@@ -500,13 +526,7 @@ def tie_weights(self, layer, embed_tokens):
 lm_head.weight 与 embed_tokens.weight 指向同一个 Parameter。
 ```
 
-加载权重时也会配合跳过 `lm_head.` 前缀，避免重复加载 tied weight：
-
-```python
-skip_prefixes=(["lm_head."] if self.config.tie_word_embeddings else None)
-```
-
-位置：`llama.py:535` 到 `llama.py:540`
+LLaMA 的 `load_weights()` 直接交给 `AutoWeightsLoader(self)`，tied weight 由加载器按参数别名处理。
 
 ---
 
@@ -522,7 +542,7 @@ def forward(self, input_):
     raise RuntimeError("LMHead's weights should be used in the sampler.")
 ```
 
-位置：`vocab_parallel_embedding.py:559` 到 `vocab_parallel_embedding.py:561`
+位置：`vllm/model_executor/layers/vocab_parallel_embedding.py` 中 `ParallelLMHead.forward`
 
 原因是：
 
@@ -545,33 +565,45 @@ LM head 在 vLLM 中只是“输出投影权重容器”；
 
 ## 9. LogitsProcessor 做什么
 
-`LogitsProcessor` 定义在：`logits_processor.py:19`
+`LogitsProcessor` 定义在 `vllm/model_executor/layers/logits_processor.py`，是 `PluggableLayer`，注册名为 `logits_processor`。
 
-它的职责有三步：
+它对外的主要职责是：
 
 ```text
 1. 用 lm_head weight 从 hidden_states 计算本 rank logits；
-2. TP gather / all-gather 成完整 vocab logits；
-3. 应用 soft cap 和 scale。
+2. TP > 1 时 gather / all-gather 成完整 vocab logits；
+3. 删除 padding vocab；
+4. 应用 soft cap 和 scale。
 ```
+
+构造函数还接收 `org_vocab_size`、`logits_as_input`、`soft_cap`，并从当前 vllm config 读取 `head_dtype`。
 
 ### 9.1 logits 计算
 
 ```python
-logits = lm_head.quant_method.apply(lm_head, hidden_states, bias=embedding_bias)
+logits = self._apply_head(lm_head, hidden_states, embedding_bias)
 ```
 
-位置：`logits_processor.py:96`
+`_apply_head()` 有两种路径：
 
-这里会走普通 GEMM 或量化 GEMM，取决于 `lm_head.quant_method`。
+```text
+head_dtype 为空或与 hidden_states 相同：
+  直接调用 lm_head.quant_method.apply(lm_head, hidden_states, bias=embedding_bias)。
+
+head_dtype 不同（例如 fp32 lm_head）：
+  仅允许未量化 lm_head；
+  CUDA / XPU 上用 torch.mm(..., out_dtype=head_dtype) 直接累加到目标 dtype；
+  其他平台退回 F.linear + 权重 cast。
+```
+
+位置：`vllm/model_executor/layers/logits_processor.py` 中 `LogitsProcessor._apply_head`、`_get_logits`
 
 ### 9.2 TP gather
 
 ```python
-logits = self._gather_logits(logits)
+if lm_head.tp_size > 1:
+    logits = self._gather_logits(logits)
 ```
-
-位置：`logits_processor.py:98` 到 `logits_processor.py:99`
 
 `_gather_logits()` 有两种路径：
 
@@ -581,8 +613,6 @@ if self.use_all_gather:
 else:
     logits = tensor_model_parallel_gather(logits)
 ```
-
-位置：`logits_processor.py:75` 到 `logits_processor.py:87`
 
 区别是：
 
@@ -594,14 +624,14 @@ all-gather：
   每个 rank 都得到完整 logits，某些平台如 XLA / TPU 需要严格 SPMD。
 ```
 
+位置：`vllm/model_executor/layers/logits_processor.py` 中 `LogitsProcessor._gather_logits`
+
 ### 9.3 删除 padding vocab
 
 ```python
 if logits is not None:
     logits = logits[..., : self.org_vocab_size]
 ```
-
-位置：`logits_processor.py:101` 到 `logits_processor.py:104`
 
 这一步把为了 TP / kernel 对齐而加的 padding vocab 去掉，保证输出 logits 的最后一维对应真实原始词表。
 
@@ -610,16 +640,17 @@ if logits is not None:
 `LogitsProcessor.forward()` 中：
 
 ```python
-if self.soft_cap is not None:
-    logits = logits / self.soft_cap
-    logits = torch.tanh(logits)
-    logits = logits * self.soft_cap
+if logits is not None:
+    if self.soft_cap is not None:
+        if self.logits_as_input:
+            logits = logits / self.soft_cap
+        else:
+            logits.div_(self.soft_cap)
+        logits.tanh_().mul_(self.soft_cap)
 
-if self.scale != 1.0:
-    logits *= self.scale
+    if self.scale != 1.0:
+        logits *= self.scale
 ```
-
-位置：`logits_processor.py:65` 到 `logits_processor.py:72`
 
 含义：
 
@@ -631,6 +662,23 @@ scale：
   模型配置里的 logit_scale，用于整体缩放 logits。
 ```
 
+当调用者自己持有 logits 时，soft cap 会走非 in-place 的除法，避免额外复制。
+
+### 9.5 不做全量 gather 的 top-k / argmax 路径
+
+`LogitsProcessor` 还提供：
+
+```text
+get_top_tokens()：
+  每个 TP rank 先做局部 argmax，再 all-gather (value, index)，通信量 O(batch * 2 * tp_size)。
+
+get_top_k_tokens()：
+  每个 rank 先做局部 top-k，再 all-gather 值和 id 后归并；
+  可选 return_log_probs 用全词表 log-partition。
+```
+
+`_mask_outside_vocab()` 会把本 shard 的 padding 行和超出 `org_vocab_size` 的行置为 `-inf`，保证局部 argmax / top-k 不会选到非法 token。
+
 ---
 
 ## 10. logits_indices 为什么在 LM head 之前
@@ -640,20 +688,24 @@ ModelRunner 不会对所有 hidden states 都算 logits。
 V1 中：
 
 ```python
-sample_hidden_states = hidden_states[logits_indices]
-logits = self.model.compute_logits(sample_hidden_states)
+sample_hidden_states = hidden_states[input_batch.logits_indices]
+logits = self.model_state.compute_sample_logits(sample_hidden_states)
 ```
 
-位置：`gpu_model_runner.py:4414` 到 `gpu_model_runner.py:4415`
+位置：`vllm/v1/worker/gpu/model_runner.py` 中 `GPUModelRunner.sample`
 
-V2 中：
+当启用 batch sharding 时，采样输入会按 rank 归属重排：
 
 ```python
-sample_hidden_states = hidden_states[input_batch.logits_indices]
-logits = self.model.compute_logits(sample_hidden_states)
+sample_hidden_states = hidden_states[sorted_logits_indices]
+local_logits = self.model.compute_logits_local(sample_hidden_states)
+logits = all_to_all_vocab_shards(
+    local_logits,
+    shard_metadata.num_logits_per_rank,
+    shard_metadata.num_local_logits,
+)
+logits = logits[:, : self.vocab_size]
 ```
-
-位置：`vllm/vllm/v1/worker/gpu/model_runner.py:1069` 到 `model_runner.py:1070`
 
 这表示：
 
@@ -669,7 +721,7 @@ prefill：
   通常只需要最后一个 prompt token 的 logits 用于采样。
 
 prompt logprobs：
-  需要额外 prompt token 位置的 logits。
+  需要额外 prompt token 位置的 logits，由 PromptLogprobsWorker 单独调用 compute_logits。
 
 chunked prefill：
   中间 chunk 可能不需要采样 logits。
@@ -686,7 +738,7 @@ spec decode：
 ```text
 hidden_states
   → hidden_states[logits_indices]
-  → compute_logits()
+  → compute_sample_logits()
   → logits_processor(lm_head, sample_hidden_states)
   → logits
 ```
@@ -704,7 +756,7 @@ embedding_modules = {
 }
 ```
 
-位置：`llama.py:461` 到 `llama.py:464`
+位置：`vllm/model_executor/models/llama.py` 中 `LlamaForCausalLM.embedding_modules`
 
 含义是：
 
@@ -715,9 +767,19 @@ lm_head 可以被 LoRA 作为 output_embeddings 处理。
 
 ### 11.1 embedding LoRA
 
-`VocabParallelEmbeddingWithLoRA.forward()` 先调用原始 embedding：
+`VocabParallelEmbeddingWithLoRA` 定义在 `vllm/lora/layers/vocab_parallel_embedding.py`。
+
+`forward()` 先用 `punica_wrapper._embeddings_indices` 计算每个 token 对应的 LoRA slot 偏移：
 
 ```python
+embeddings_indices = self.punica_wrapper._embeddings_indices[:num_tokens]
+offsets = embeddings_indices.view_as(x) * self.base_layer.org_vocab_size
+
+full_lora_a_embeddings = F.embedding(
+    x + offsets,
+    self.lora_a_stacked_2d,
+)
+
 full_output = self.base_layer.forward(x)
 ```
 
@@ -729,23 +791,18 @@ lora_output = self.punica_wrapper.add_lora_embedding(
 )
 ```
 
-位置：`vllm/vllm/lora/layers/vocal_parallel_embedding.py:96` 到 `vocal_parallel_embedding.py:126`
+位置：`vllm/lora/layers/vocab_parallel_embedding.py` 中 `VocabParallelEmbeddingWithLoRA.forward`
 
-如果存在 added vocab，LoRA wrapper 会把 base layer 中 added vocab 对应的权重暂存到 `embeddings_weights`，并清零 base layer 对应区域，避免重复叠加。
-
-位置：`vocal_parallel_embedding.py:30` 到 `vocal_parallel_embedding.py:47`
+LoRA 的 A 矩阵形状是 `(max_loras, org_vocab_size, max_lora_rank)`，因此 added vocab 不会进入 LoRA embedding lookup，added vocab 仍由 base layer 在 TP 布局统一处理。
 
 ### 11.2 logits LoRA
 
-`LogitsProcessorWithLoRA._get_logits()` 先按基础 LM head 算 logits：
+`LogitsProcessorWithLoRA._get_logits()` 先把 base projection 交给基础 `LogitsProcessor`：
 
 ```python
-logits = actual_lm_head.quant_method.apply(actual_lm_head, hidden_states)
-```
-
-再 gather：
-
-```python
+logits = self.base_layer._apply_head(
+    actual_lm_head, hidden_states, embedding_bias
+)
 logits = self.base_layer._gather_logits(logits)
 ```
 
@@ -763,7 +820,9 @@ lora_output = self.punica_wrapper.add_lora_logits(
 logits = logits[:, : self.base_layer.vocab_size]
 ```
 
-位置：`vllm/vllm/lora/layers/logits_processor.py:141` 到 `logits_processor.py:190`
+位置：`vllm/lora/layers/logits_processor.py` 中 `LogitsProcessorWithLoRA._get_logits`
+
+注意：带 lm_head LoRA 时不支持 `skip_gather=True`，因为 LoRA 增量要累加到完整 gathered logits 上。
 
 ### 11.3 sharded_to_full_mapping
 
@@ -773,17 +832,23 @@ LoRA logits 里还有一个重要重排：
 logits = logits[:, self.sharded_to_full_mapping_gpu]
 ```
 
-位置：`vllm/vllm/lora/layers/logits_processor.py:162` 到 `logits_processor.py:180`
+`sharded_to_full_mapping_gpu` 在 `create_lora_weights()` 中由 `sharded_to_full_mapping` 构造；该列表来自 `VocabParallelEmbedding.get_sharded_to_full_mapping()`。
 
-原因是：TP gather 后的 logits 顺序可能仍然保持“每个 shard 内 base / added / padding”的布局，不一定满足：
+原因是：TP gather 后的 logits 顺序可能仍然是“每个 shard 内 base / padding / added / padding”的布局，不一定满足：
 
 ```text
 logits[..., token_id] 对应 token_id
 ```
 
-`VocabParallelEmbedding.get_sharded_to_full_mapping()` 会构造重排索引，让 gather 后的 logits 恢复为 token id 顺序。
+`get_sharded_to_full_mapping()` 会构造重排索引，把 base embeddings、added embeddings、padding 重新排成：
 
-位置：`vocab_parallel_embedding.py:365` 到 `vocab_parallel_embedding.py:428`
+```text
+[0, 1, ..., org_vocab_size-1, added tokens..., padding...]
+```
+
+让 gather 后的 logits 恢复为 token id 顺序。
+
+位置：`vllm/model_executor/layers/vocab_parallel_embedding.py` 中 `VocabParallelEmbedding.get_sharded_to_full_mapping`
 
 ---
 
@@ -795,7 +860,7 @@ logits[..., token_id] 对应 token_id
 quant_config: QuantizationConfig | None = None
 ```
 
-位置：`vocab_parallel_embedding.py:523` 到 `vocab_parallel_embedding.py:542`
+同时可以接收预先选定的 `quant_method: QuantizeMethodBase | None`，避免模型特定层被通用 config dispatch 覆盖。
 
 区别是：
 
@@ -810,10 +875,8 @@ quant_config: QuantizationConfig | None = None
 源码里专门判断了：
 
 ```python
-is_embedding_layer = type(self) is VocabParallelEmbedding
+is_embedding_layer = not isinstance(self, ParallelLMHead)
 ```
-
-位置：`vocab_parallel_embedding.py:282` 到 `vocab_parallel_embedding.py:285`
 
 所以量化 LM head 的关键路径是：
 
@@ -840,7 +903,8 @@ lm_head.quant_method.apply(...)
 hidden_states dtype；
 lm_head weight / quant method；
 底层 GEMM 或量化 kernel 输出 dtype；
-embedding_bias dtype。
+embedding_bias dtype；
+head_dtype（模型配置里的 head_dtype，例如 fp32 lm_head）。
 ```
 
 随后 `LogitsProcessor` 会执行：
@@ -851,7 +915,7 @@ soft_cap / scale
 
 这些操作可能保持原 dtype，也可能因 PyTorch 类型提升而变化。
 
-真正采样时，Sampler 通常会把 logits 按采样需要转成 float32 或计算 float32 logprobs。比如 V1 采样文档中提到的采样阶段，会先处理 raw logits / logprobs，再做 penalties、temperature、top-k/top-p 等逻辑。
+真正采样时，Sampler 通常会把 logits 按采样需要转成 float32 或计算 float32 logprobs。
 
 因此可以记成：
 
@@ -886,45 +950,54 @@ hidden_states → lm_head → logits → sampler
 
 ### 14.1 Pooler 接口
 
-`Pooler` 定义：
+`Pooler` 定义在 `vllm/model_executor/layers/pooler/abstract.py`：
 
 ```python
-def forward(
-    self,
-    hidden_states: torch.Tensor,
-    pooling_metadata: PoolingMetadata,
-) -> PoolerOutput:
-    ...
+class Pooler(nn.Module, ABC):
+    def get_supported_tasks(self) -> Set[PoolingTask]: ...
+    def get_pooling_updates(self, task: PoolingTask) -> PoolingParamsUpdate: ...
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        pooling_metadata: PoolingMetadata,
+    ) -> PoolerOutput: ...
 ```
-
-位置：`vllm/vllm/model_executor/layers/pooler/abstract.py:30` 到 `abstract.py:36`
 
 ### 14.2 embedding model mixin
 
-Transformers pooling backend 中：
+模型侧通常通过 `vllm/model_executor/models/adapters.py` 的 `as_embedding_model()` / `as_seq_cls_model()` 包装成 pooling 模型；Transformers 后端则在 `vllm/model_executor/models/transformers/pooling.py` 中直接构造。
+
+两种路径都会创建：
 
 ```python
 self.pooler = DispatchPooler.for_embedding(pooler_config)
 ```
 
-位置：`vllm/vllm/model_executor/models/transformers/pooling.py:33` 到 `pooling.py:46`
-
 ### 14.3 ModelRunner 中 pooling 分支
 
-V1 ModelRunner：
+`GPUModelRunner` 初始化时记录：
 
 ```python
-if self.is_pooling_model:
-    return self._pool(...)
+self.is_pooling_model = self.model_config.runner_type == "pooling"
 ```
 
-位置：`gpu_model_runner.py:4405` 到 `gpu_model_runner.py:4412`
+Worker 在模型 forward 后分流：
+
+```python
+output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+if self.model_runner.is_pooling_model and output is None:
+    output = self.model_runner.pool()
+```
+
+`GPUModelRunner.pool()` 再调用 `PoolingRunner.pool()`，最终执行 `model.pooler(hidden_states, pooling_metadata)`。
+
+位置：`vllm/v1/worker/gpu_worker.py` 中 `Worker.execute_model`；`vllm/v1/worker/gpu/model_runner.py` 中 `GPUModelRunner.pool`；`vllm/v1/worker/gpu/pool/pooling_runner.py` 中 `PoolingRunner.pool`
 
 所以：
 
 ```text
 生成模型：
-  hidden_states[logits_indices] → compute_logits() → sampler
+  hidden_states[logits_indices] → compute_sample_logits() → sampler
 
 pooling / embedding 任务模型：
   hidden_states → pooler → pooler_output
@@ -947,16 +1020,16 @@ pooling / embedding 任务模型：
       → decoder layers
       → final norm
       → hidden_states
-  → hidden_states[logits_indices]
-  → model.compute_logits(sample_hidden_states)
-      → logits_processor(lm_head, sample_hidden_states)
-      → lm_head.quant_method.apply(...)
-      → TP gather / all-gather
-      → remove vocab padding
-      → soft_cap / scale
   → ExecuteModelState
   → sample_tokens()
-  → Sampler
+      → hidden_states[logits_indices]
+      → compute_sample_logits(sample_hidden_states)
+          → logits_processor(lm_head, sample_hidden_states)
+          → lm_head.quant_method.apply(...)
+          → TP gather / all-gather
+          → remove vocab padding
+          → soft_cap / scale
+      → Sampler
   → ModelRunnerOutput
 ```
 
@@ -1015,7 +1088,7 @@ LogitsProcessor：
   hidden_states + lm_head weight → local logits → TP gather → remove padding → soft_cap / scale
 
 ModelRunner：
-  只对 logits_indices 对应 hidden states 调 compute_logits()，再交给 sampler
+  只对 logits_indices 对应 hidden states 调 compute_sample_logits()，再交给 sampler
 ```
 
 一句话总结：

@@ -2,19 +2,19 @@
 
 源码位置：
 
-- `E:\lizy\code\vllm-project\vllm\vllm\config\model.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\tasks.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\models\registry.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\models\interfaces.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\models\interfaces_base.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\models\adapters.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\models\utils.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\models\module_mapping.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\model_loader\utils.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\model_loader\default_loader.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\layers\`
-- `E:\lizy\code\vllm-project\vllm\vllm\model_executor\models\llama.py`
-- `E:\lizy\code\vllm-project\vllm\vllm\v1\worker\gpu_model_runner.py`
+- `vllm/config/model.py`
+- `vllm/tasks.py`
+- `vllm/model_executor/models/registry.py`
+- `vllm/model_executor/models/interfaces.py`
+- `vllm/model_executor/models/interfaces_base.py`
+- `vllm/model_executor/models/adapters.py`
+- `vllm/model_executor/models/utils.py`
+- `vllm/model_executor/models/module_mapping.py`
+- `vllm/model_executor/model_loader/utils.py`
+- `vllm/model_executor/model_loader/default_loader.py`
+- `vllm/model_executor/layers/`
+- `vllm/model_executor/models/llama.py`
+- `vllm/v1/worker/gpu/model_runner.py`
 
 本文按“先定边界，再走模型识别和构造，再拆 forward 接口、layer 组件、权重加载和扩展点”的方式，梳理 vLLM 中 model architecture 适配机制。
 
@@ -31,7 +31,7 @@ ModelConfig / HF config
       → Attention / MLAAttention / MMEncoderAttention
       → MLP / MoE / FusedMoE
       → RMSNorm / LayerNorm
-      → RotaryEmbedding / M-RoPE / XD-RoPE
+      → RotaryEmbedding / M-RoPE
   → model.load_weights(...)
   → ModelRunner 调 model.forward(...)
   → hidden states / logits / pooler output
@@ -98,12 +98,12 @@ EngineArgs / model path
       → model_class(vllm_config=vllm_config, prefix=prefix)
   → model_loader.load_weights()
       → model.load_weights(weights_iterator)
-  → GPUModelRunner._model_forward()
-      → self.model(input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs)
+  → GPUModelRunner.execute_model()
+      → self.model(**model_inputs)
   → generation model
-      → model.compute_logits(hidden_states)
+      → sample_tokens() → model.compute_logits(hidden_states)
   → pooling model
-      → pooler(hidden_states)
+      → pool() → pooler(hidden_states)
 ```
 
 这层解决的是：
@@ -148,19 +148,18 @@ EngineArgs / model path
       → 模型类处理 fused weight、TP shard、PP missing layer、tie weights、name mapping
 
   → GPUModelRunner.execute_model(...)
-      → _update_states()
-      → _prepare_inputs()
-      → _build_attention_metadata()
-      → _preprocess()
-      → _model_forward()
+      → prepare_inputs()
+      → prepare_attn()
+      → set_forward_context()
+      → self.model(**model_inputs)
 
   → model.forward(...)
       → inner model / decoder layers
       → hidden_states 或 IntermediateTensors
 
   → 后处理
-      → generation: compute_logits()
-      → pooling: pooler()
+      → generation: sample_tokens() → compute_sample_logits()
+      → pooling: pool() → pooler()
       → multimodal / encoder-decoder / PP / LoRA / quant hooks 按能力接入
 ```
 
@@ -180,7 +179,7 @@ EngineArgs / model path
   根据 HF architectures 找到 vLLM model class，并 inspect 这个 class 支持哪些能力。
 
 模型架构层：
-  vllm/model_executor/models/*.py
+  vllm/model_executor/models/*.py，以及 vllm/models/<name>/ 下的独立模型包
   定义每个模型如何构造 embedding、layers、attention、MLP、norm、lm_head、pooler、tower，以及 forward / load_weights。
 
 基础 layer 层：
@@ -216,7 +215,7 @@ architectures = self.architectures
 registry = self.registry
 ```
 
-位置：`model.py:555` 到 `model.py:580`
+符号：`ModelConfig.__post_init__`
 
 `architectures` 通常来自 `hf_config.architectures`，例如：
 
@@ -239,7 +238,7 @@ is_generative_model = registry.is_text_generation_model(architectures, self)
 is_pooling_model = registry.is_pooling_model(architectures, self)
 ```
 
-位置：`model.py:578` 到 `model.py:581`
+符号：`ModelConfig.__post_init__`、`_ModelRegistry.is_text_generation_model`、`_ModelRegistry.is_pooling_model`
 
 这两个判断最终来自 `ModelRegistry.inspect_model_cls()` 返回的 `_ModelInfo`。
 
@@ -252,7 +251,7 @@ self.runner_type = self._get_runner_type(architectures, self.runner, self.conver
 self.convert_type = self._get_convert_type(architectures, self.runner_type, self.convert)
 ```
 
-位置：`model.py:583` 到 `model.py:588`
+符号：`ModelConfig._get_runner_type`、`ModelConfig._get_convert_type`
 
 这里的含义是：
 
@@ -277,7 +276,7 @@ CausalLM + --runner pooling --convert embed
   → runner_type=pooling, convert_type=none
 ```
 
-如果 runner 和模型能力不匹配，`ModelConfig` 会在这里直接报错。相关检查见 `model.py:590` 到 `model.py:612`。
+如果 runner 和模型能力不匹配，`ModelConfig` 会在这里直接报错。相关检查在 `ModelConfig.__post_init__` 中。
 
 ### 4.4 inspect model class，固化 `_model_info`
 
@@ -290,7 +289,7 @@ self._architecture = arch
 logger.info("Resolved architecture: %s", arch)
 ```
 
-位置：`model.py:614` 到 `model.py:619`
+符号：`ModelConfig.__post_init__`
 
 这一步很重要，因为后续很多配置都依赖 `_model_info`：
 
@@ -307,11 +306,11 @@ transcription / Mamba / hybrid / noops 等能力。
 
 如果 `runner_type == "pooling"`，会初始化 `PoolerConfig`，并从 `_model_info` 拿默认 pooling type：
 
-位置：`model.py:639` 到 `model.py:656`
+符号：`ModelConfig.__post_init__`、`PoolerConfig`
 
 如果 `_model_info.supports_multimodal` 为 True，则初始化 `MultiModalConfig`：
 
-位置：`model.py:682` 到 `model.py:721`
+符号：`ModelConfig.__post_init__`、`MultiModalConfig`
 
 所以 architecture 选择不是只为了构造 model class，它还会反过来影响配置对象本身。
 
@@ -337,18 +336,26 @@ class _ModelInfo:
     requires_raw_input_tokens: bool
     supports_multimodal_encoder_tp_data: bool
     supports_pp: bool
+    supports_lora: bool
+    supports_hc_sp: bool
+    supports_multi_kv_head_dcp: bool
     has_inner_state: bool
     is_attention_free: bool
     is_hybrid: bool
     has_noops: bool
-    supports_mamba_prefix_caching: bool
+    supports_replayssm: bool
     supports_transcription: bool
     supports_transcription_only: bool
+    supports_kv_cache_grouping: bool
+    supported_video_pruning_methods: tuple[str, ...]
+    supports_mm_device_do_normalize: bool
+    speculator_config_class: str | None
+    may_use_target_embed: bool
 ```
 
-位置：`registry.py:755` 到 `registry.py:775`
+符号：`_ModelInfo`
 
-`from_model_cls()` 会调用一组接口判断函数：
+`_ModelInfo.from_model_cls()` 会调用一组接口判断函数：
 
 ```python
 is_text_generation_model(model)
@@ -357,11 +364,12 @@ get_attn_type(model)
 get_score_type(model)
 supports_multimodal(model)
 supports_pp(model)
+supports_lora(model)
 supports_transcription(model)
 ...
 ```
 
-位置：`registry.py:777` 到 `registry.py:805`
+符号：`_ModelInfo.from_model_cls`
 
 这说明 vLLM 不是只靠类名判断模型类型，而是把模型类的协议能力统一 inspect 成 `_ModelInfo`。
 
@@ -378,7 +386,7 @@ _LazyRegisteredModel：
   inspect 时再 import，并把 _ModelInfo 缓存到磁盘。
 ```
 
-位置：`registry.py:818` 到 `registry.py:972`
+符号：`_RegisteredModel`、`_LazyRegisteredModel`
 
 lazy inspect 会在子进程中执行，避免主进程初始化 CUDA：
 
@@ -386,7 +394,7 @@ lazy inspect 会在子进程中执行，避免主进程初始化 CUDA：
 mi = _run_in_subprocess(lambda: _ModelInfo.from_model_cls(self.load_model_cls()))
 ```
 
-位置：`registry.py:960` 到 `registry.py:963`
+符号：`_LazyRegisteredModel.inspect_model_cls`、`_run_in_subprocess`
 
 ### 5.3 resolve 有三条主要路径
 
@@ -400,7 +408,7 @@ model_impl == "transformers"
   → _try_inspect_model_cls / _try_load_model_cls
 ```
 
-位置：`registry.py:1211` 到 `registry.py:1217`，以及 `registry.py:1263` 到 `registry.py:1269`
+符号：`_ModelRegistry.inspect_model_cls`、`_ModelRegistry.resolve_model_cls`
 
 第二类：Terratorch：
 
@@ -409,7 +417,7 @@ model_impl == "terratorch"
   → arch = "Terratorch"
 ```
 
-位置：`registry.py:1218` 到 `registry.py:1220`，以及 `registry.py:1270` 到 `registry.py:1274`
+符号：`_ModelRegistry.inspect_model_cls`、`_ModelRegistry.resolve_model_cls`
 
 第三类：默认 vLLM / auto：
 
@@ -419,11 +427,11 @@ for arch in architectures:
   model_info / model_cls = _try_inspect_model_cls / _try_load_model_cls(normalized_arch)
 ```
 
-位置：`registry.py:1234` 到 `registry.py:1238`，以及 `registry.py:1288` 到 `registry.py:1292`
+符号：`_ModelRegistry._normalize_arch`、`_ModelRegistry._try_inspect_model_cls`、`_ModelRegistry._try_load_model_cls`
 
-如果 vLLM 没有实现，并且 `model_impl == "auto"`，会尝试 fallback 到 Transformers backend：
+如果 vLLM 没有实现，并且 `model_impl == "auto"`（且 `convert_type == "none"` 时先尝试一次），会 fallback 到 Transformers backend：
 
-位置：`registry.py:1222` 到 `registry.py:1232`，以及 `registry.py:1276` 到 `registry.py:1303`。
+符号：`_ModelRegistry._try_resolve_transformers`
 
 ### 5.4 `_normalize_arch()` 处理 architecture defaults
 
@@ -437,7 +445,7 @@ match = try_match_architecture_defaults(
 )
 ```
 
-位置：`registry.py:1175` 到 `registry.py:1199`
+符号：`_ModelRegistry._normalize_arch`、`try_match_architecture_defaults`
 
 这和 `convert_type=embed/classify` 配合，用于把同一个基础模型类复用到 pooling / classify 等任务。
 
@@ -447,7 +455,7 @@ match = try_match_architecture_defaults(
 
 ### 6.1 `get_model_architecture()` 是 loader 侧入口
 
-`model_loader/utils.py` 中：
+`model_loader/utils.py` 中的 `_get_model_architecture()`：
 
 ```python
 architectures = getattr(model_config.hf_config, "architectures", None) or []
@@ -458,9 +466,9 @@ model_cls, arch = model_config.registry.resolve_model_cls(
 )
 ```
 
-位置：`model_loader/utils.py:193` 到 `model_loader/utils.py:201`
+符号：`_get_model_architecture`
 
-如果 `convert_type` 不是 none，会包一层 adapter：
+如果 `convert_type` 不是 none，`convert_model_cls()` 会包一层 adapter：
 
 ```python
 if convert_type == "embed":
@@ -469,11 +477,11 @@ elif convert_type == "classify":
     model_cls = as_seq_cls_model(model_cls)
 ```
 
-位置：`model_loader/utils.py:213` 到 `model_loader/utils.py:223`
+符号：`convert_model_cls`、`as_embedding_model`、`as_seq_cls_model`
 
-结果会按 model / convert / runner / trust_remote_code / model_impl / architectures 做缓存：
+结果会按 model / convert_type / runner_type / trust_remote_code / model_impl / architectures 做缓存：
 
-位置：`model_loader/utils.py:228` 到 `model_loader/utils.py:244`。
+符号：`get_model_architecture`、`_MODEL_ARCH_BY_HASH`
 
 ### 6.2 `initialize_model()` 要求新式 model class 接收 `vllm_config` 和 `prefix`
 
@@ -494,7 +502,7 @@ def initialize_model(vllm_config, *, prefix="", model_class=None, model_config=N
             return model
 ```
 
-位置：`model_loader/utils.py:41` 到 `model_loader/utils.py:65`
+符号：`initialize_model`
 
 这是新增模型架构时最基础的构造契约：
 
@@ -504,7 +512,9 @@ class XxxForCausalLM(nn.Module):
         ...
 ```
 
-旧式 model class 仍有兼容路径，但源码会 warning，提示应迁移到 `vllm_config` / `prefix` 风格。位置：`model_loader/utils.py:67` 到 `model_loader/utils.py:98`。
+旧式 model class 仍有兼容路径，但源码会 warning，提示应迁移到 `vllm_config` / `prefix` 风格。
+
+符号：`initialize_model`
 
 ### 6.3 loader 只调用统一 `load_weights()`
 
@@ -514,7 +524,7 @@ class XxxForCausalLM(nn.Module):
 loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
 ```
 
-位置：`default_loader.py:414` 到 `default_loader.py:445`
+符号：`DefaultModelLoader.load_weights`、`DefaultModelLoader.get_all_weights`
 
 所以 checkpoint 命名差异、fused QKV/gate_up、PP missing layer、tie lm_head、quant scale 名称等，主要由模型类自己的 `load_weights()` 或 `AutoWeightsLoader` 配置处理。
 
@@ -538,7 +548,7 @@ self.start_layer, self.end_layer, self.layers = make_layers(
 self.norm = RMSNorm(...)
 ```
 
-位置：`llama.py:344` 到 `llama.py:391`
+符号：`LlamaModel.__init__`
 
 它还考虑 pipeline parallel：
 
@@ -556,7 +566,7 @@ last PP rank：
   对不属于本 rank 的模块放 PPMissingLayer。
 ```
 
-位置：`llama.py:373` 到 `llama.py:391`
+符号：`LlamaModel.__init__`、`PPMissingLayer`
 
 ### 7.2 inner model forward
 
@@ -573,7 +583,7 @@ def forward(
 ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
 ```
 
-位置：`llama.py:400` 到 `llama.py:407`
+符号：`LlamaModel.forward`
 
 first rank 从 `input_ids` 或 `inputs_embeds` 得到 hidden states：
 
@@ -584,11 +594,7 @@ else:
     hidden_states = self.embed_input_ids(input_ids)
 ```
 
-位置：`llama.py:408` 到 `llama.py:413`
-
-中间 rank 从 `IntermediateTensors` 接收上一段 pipeline 输出：
-
-位置：`llama.py:414` 到 `llama.py:417`。
+中间 rank 从 `IntermediateTensors` 接收上一段 pipeline 输出。
 
 如果不是最后 PP rank，返回 `IntermediateTensors`：
 
@@ -596,11 +602,11 @@ else:
 return IntermediateTensors({"hidden_states": hidden_states, "residual": residual})
 ```
 
-位置：`llama.py:430` 到 `llama.py:433`
+符号：`LlamaModel.forward`
 
-最后 rank 才做 final norm 并返回 hidden states：
+最后 rank 才做 final norm 并返回 hidden states；若启用了 auxiliary hidden states，则返回 `(hidden_states, aux_hidden_states)`。
 
-位置：`llama.py:435` 到 `llama.py:439`。
+符号：`LlamaModel.forward`
 
 ### 7.3 outer model：CausalLM 包装
 
@@ -618,7 +624,7 @@ class LlamaForCausalLM(
 ):
 ```
 
-位置：`llama.py:446` 到 `llama.py:454`
+符号：`LlamaForCausalLM`
 
 它声明 LoRA / packed mapping：
 
@@ -634,7 +640,7 @@ embedding_modules = {
 }
 ```
 
-位置：`llama.py:455` 到 `llama.py:464`
+符号：`LlamaForCausalLM.packed_modules_mapping`、`LlamaForCausalLM.embedding_modules`
 
 构造时：
 
@@ -644,7 +650,7 @@ self.lm_head = ParallelLMHead(...)
 self.logits_processor = LogitsProcessor(...)
 ```
 
-位置：`llama.py:466` 到 `llama.py:503`
+符号：`LlamaForCausalLM.__init__`、`LlamaForCausalLM._init_model`
 
 ### 7.4 outer model forward / logits / weights
 
@@ -655,7 +661,7 @@ model_output = self.model(input_ids, positions, intermediate_tensors, inputs_emb
 return model_output
 ```
 
-位置：`llama.py:516` 到 `llama.py:526`
+符号：`LlamaForCausalLM.forward`
 
 `compute_logits()` 委托 logits processor：
 
@@ -664,19 +670,16 @@ logits = self.logits_processor(self.lm_head, hidden_states)
 return logits
 ```
 
-位置：`llama.py:528` 到 `llama.py:533`
+符号：`LlamaForCausalLM.compute_logits`
 
 `load_weights()` 使用 `AutoWeightsLoader`：
 
 ```python
-loader = AutoWeightsLoader(
-    self,
-    skip_prefixes=(["lm_head."] if self.config.tie_word_embeddings else None),
-)
+loader = AutoWeightsLoader(self)
 return loader.load_weights(weights)
 ```
 
-位置：`llama.py:535` 到 `llama.py:540`
+符号：`LlamaForCausalLM.load_weights`
 
 inner `LlamaModel` 则通过 `hf_to_vllm_mapper` 声明 fused mapping，并把映射交给 `AutoWeightsLoader`：
 
@@ -692,32 +695,26 @@ hf_to_vllm_mapper = WeightsMapper(
 )
 ```
 
-位置：`llama.py:344` 到 `llama.py:354`，以及 `llama.py:441` 到 `llama.py:443`
+符号：`LlamaModel.hf_to_vllm_mapper`、`LlamaForCausalLM.hf_to_vllm_mapper`
 
 ---
 
 ## 8. ModelRunner 对模型 forward 的统一契约
 
-从 `GPUModelRunner._model_forward()` 看，执行层最终只做统一调用，位置：`gpu_model_runner.py:3810` 到 `gpu_model_runner.py:3840`：
+从 `GPUModelRunner.execute_model()` 看，执行层最终把准备好的 `model_inputs` 统一交给模型，符号：`GPUModelRunner.execute_model`：
 
 ```python
-self.model(
-    input_ids=input_ids,
-    positions=positions,
-    intermediate_tensors=intermediate_tensors,
-    inputs_embeds=inputs_embeds,
-    **model_kwargs,
-)
+self.model(**model_inputs)
 ```
 
-这个约定要求 model class 至少支持：
+`model_inputs` 至少包含：
 
 ```text
 input_ids：
   文本 token ids。多模态或 prompt embeds 路径下可能为 None。
 
 positions：
-  本轮 token 的 position ids。可能是一维，也可能是 M-RoPE / XD-RoPE 的多维位置。
+  本轮 token 的 position ids。可能是一维，也可能是 M-RoPE 的多维位置。
 
 intermediate_tensors：
   pipeline parallel 非 first rank 的输入，或非 last rank 的输出。
@@ -725,7 +722,7 @@ intermediate_tensors：
 inputs_embeds：
   多模态 / prompt embeddings 路径下直接传入 embedding。
 
-**model_kwargs：
+其他 kwargs：
   encoder_outputs、cross attention 输入、multimodal kwargs、Mamba state、特殊模型参数等。
 ```
 
@@ -813,11 +810,10 @@ MoE：
 ```text
 RoPE：普通 decoder-only 模型主流路径。
 M-RoPE：视觉语言模型按 text/image/video grid 计算多维位置。
-XD-RoPE：部分模型使用额外维度位置。
 ALiBi / absolute position / sliding window：由具体模型适配。
 ```
 
-模型类或接口会通过 `supports_mrope`、`supports_xdrope`、`get_mrope_input_positions()` 等暴露特殊位置需求。
+模型类或接口会通过 `SupportsMRoPE`、`supports_mrope()`、`get_mrope_input_positions()` 暴露特殊位置需求。
 
 ### 9.5 输出差异
 
@@ -887,24 +883,28 @@ SupportsTranscription：
 SupportsEagle / SupportsEagle3：
   speculative decoding 相关能力。
 
-SupportsMambaPrefixCaching：
-  Mamba prefix caching。
+SupportsMambaPrefixCaching / SupportsReplaySSM：
+  Mamba prefix caching 与 SSM 重放能力。
 
-SupportsMRoPE / SupportsXDRoPE / SupportsEncoderCudaGraph：
+SupportsMRoPE / SupportsEncoderCudaGraph：
   多模态位置和 encoder cudagraph 相关能力。
+
+SupportsKVCacheGrouping / SupportsHCSP：
+  KV cache 分组与 hybrid chunked sequence parallel 能力。
 ```
 
-对应定义分布在 `interfaces.py`，例如：
+对应定义分布在 `interfaces.py` 和 `interfaces_base.py`，例如：
 
 ```text
-SupportsMultiModal：interfaces.py:100 开始
-SupportsLoRA：interfaces.py:544 开始
-SupportsPP：interfaces.py:623 开始
-SupportsQuant：interfaces.py:1006 开始
-SupportsTranscription：interfaces.py:1084 开始
-SupportsEagle：interfaces.py:1362 开始
-SupportsMRoPE：interfaces.py:1467 开始
-SupportsEncoderCudaGraph：interfaces.py:1567 开始
+SupportsMultiModal：interfaces.py
+SupportsLoRA：interfaces.py
+SupportsPP：interfaces.py
+SupportsQuant：interfaces.py
+SupportsTranscription：interfaces.py
+SupportsEagle：interfaces.py
+SupportsMRoPE：interfaces.py
+SupportsEncoderCudaGraph：interfaces.py
+VllmModelForPooling：interfaces_base.py
 ```
 
 这些接口不是文档标签，而是运行时判断的依据。例如 `_ModelInfo.from_model_cls()` 会调用 `supports_multimodal(model)`、`supports_pp(model)` 等函数。
@@ -986,7 +986,7 @@ Multimodal：
 2. 处理 q/k/v、gate/up 等 checkpoint 到 runtime fused 参数的映射。
 3. TP 参数调用对应 param.weight_loader，并传 shard_id。
 4. PP missing parameter 跳过。
-5. tie_word_embeddings 时跳过重复 lm_head。
+5. tie_word_embeddings 时避免重复加载同一份 embedding 权重。
 6. 如有 HF/vLLM 前缀差异，提供 WeightsMapper / hf_to_vllm_mapper。
 ```
 
@@ -1010,7 +1010,7 @@ MoE：
   - 提供 expert mapping / packed mapping。
 
 特殊位置编码：
-  - 正确接入 RoPE / M-RoPE / XD-RoPE。
+  - 正确接入 RoPE / M-RoPE。
 ```
 
 ---

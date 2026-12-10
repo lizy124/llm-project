@@ -2,23 +2,23 @@
 
 源码位置：
 
-- `code/vllm/vllm/engine/arg_utils.py`
-- `code/vllm/vllm/config/vllm.py`
-- `code/vllm/vllm/config/model.py`
-- `code/vllm/vllm/config/cache.py`
-- `code/vllm/vllm/config/parallel.py`
-- `code/vllm/vllm/config/scheduler.py`
-- `code/vllm/vllm/config/device.py`
-- `code/vllm/vllm/config/load.py`
-- `code/vllm/vllm/config/compilation.py`
-- `code/vllm/vllm/config/observability.py`
-- `code/vllm/vllm/config/profiler.py`
-- `code/vllm/vllm/config/kv_events.py`
-- `code/vllm/vllm/config/kv_transfer.py`
-- `code/vllm/vllm/v1/engine/core.py`
-- `code/vllm/vllm/v1/executor/abstract.py`
-- `code/vllm/vllm/v1/worker/worker_base.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
+- `vllm/engine/arg_utils.py`
+- `vllm/config/vllm.py`
+- `vllm/config/model.py`
+- `vllm/config/cache.py`
+- `vllm/config/parallel.py`
+- `vllm/config/scheduler.py`
+- `vllm/config/device.py`
+- `vllm/config/load.py`
+- `vllm/config/compilation.py`
+- `vllm/config/observability.py`
+- `vllm/config/profiler.py`
+- `vllm/config/kv_events.py`
+- `vllm/config/kv_transfer.py`
+- `vllm/v1/engine/core.py`
+- `vllm/v1/executor/abstract.py`
+- `vllm/v1/worker/worker_base.py`
+- `vllm/v1/worker/gpu/model_runner.py`
 
 这个问题关注：`VllmConfig` 如何作为 vLLM V1 的全局配置总线，把用户输入的平铺参数拆成模型、缓存、并行、调度、加载、编译、LoRA、KV transfer 等子配置；这些子配置如何互相派生和校验；以及 EngineCore、Scheduler、Executor、Worker、ModelRunner、KV cache、Attention、Sampler 等运行时模块如何消费同一个配置对象。
 
@@ -34,7 +34,7 @@
 1. 持有所有子配置对象；
 2. 在 __post_init__ 中做跨配置校验；
 3. 根据模型、平台、并行方式、投机解码、KV connector 等信息补默认值；
-4. 生成会影响计算图的 config hash；
+4. 生成会影响计算图的 compile factors；
 5. 把同一份配置传给 EngineCore、Executor、Worker、ModelRunner、Scheduler 等模块。
 ```
 
@@ -65,15 +65,20 @@ EngineCore / Executor / Worker / ModelRunner 负责“按最终配置运行”�
 CLI / Python API 参数
   → EngineArgs
   → EngineArgs.create_engine_config()
+      → LoggingConfig
+      → DeviceConfig
       → ModelConfig
       → CacheConfig
       → ParallelConfig
+      → SpeculativeConfig / DiffusionConfig / WatermarkConfig
       → SchedulerConfig
-      → LoadConfig
+      → LoRAConfig
       → AttentionConfig / MambaConfig / KernelConfig
-      → LoRAConfig / SpeculativeConfig / DiffusionConfig
-      → ObservabilityConfig / CompilationConfig
-      → KVTransferConfig / KVEventsConfig / ECTransferConfig
+      → LoadConfig
+      → StructuredOutputsConfig / ObservabilityConfig
+      → CompilationConfig / OffloadConfig
+      → KVTransferConfig / KVEventsConfig / ECEventsConfig / ECTransferConfig / EncoderCacheManagerConfig
+      → AuxOutputConfig / EngramConfig / WatchdogConfig / WeightTransferConfig
   → VllmConfig(...)
       → VllmConfig.__post_init__()
           → 跨配置校验
@@ -86,7 +91,7 @@ CLI / Python API 参数
   → ModelRunner(vllm_config)
 ```
 
-核心入口在 `arg_utils.py:1833`：
+核心入口是 `EngineArgs.create_engine_config()`：
 
 ```python
 def create_engine_config(
@@ -96,7 +101,7 @@ def create_engine_config(
 ) -> VllmConfig:
 ```
 
-最终构造点在 `arg_utils.py:2355`：
+最终构造点是：
 
 ```python
 config = VllmConfig(
@@ -108,23 +113,30 @@ config = VllmConfig(
     load_config=load_config,
     offload_config=offload_config,
     attention_config=attention_config,
+    aux_output_config=self.aux_output_config,
+    engram_config=self.engram_config,
     mamba_config=mamba_config,
     kernel_config=kernel_config,
     lora_config=lora_config,
     speculative_config=speculative_config,
+    watermark_config=watermark_config,
     diffusion_config=diffusion_config,
     structured_outputs_config=self.structured_outputs_config,
     observability_config=observability_config,
+    logging_config=logging_config,
     compilation_config=compilation_config,
     kv_transfer_config=self.kv_transfer_config,
     kv_events_config=self.kv_events_config,
+    ec_events_config=self.ec_events_config,
     ec_transfer_config=self.ec_transfer_config,
+    ec_manager_config=self.ec_manager_config,
     reasoning_config=self.reasoning_config,
     profiler_config=self.profiler_config,
     additional_config=self.additional_config,
     optimization_level=self.optimization_level,
     performance_mode=self.performance_mode,
     weight_transfer_config=self.weight_transfer_config,
+    watchdog_config=self.watchdog_config,
     shutdown_timeout=self.shutdown_timeout,
 )
 ```
@@ -133,7 +145,7 @@ config = VllmConfig(
 
 ## 3. VllmConfig 本身包含什么
 
-`VllmConfig` 定义在 `vllm/config/vllm.py:288`。
+`VllmConfig` 定义在 `vllm/config/vllm.py`。
 
 核心字段可以分成几类：
 
@@ -143,6 +155,7 @@ config = VllmConfig(
   load_config
   offload_config
   quant_config
+  engram_config
   weight_transfer_config
 
 执行与资源：
@@ -162,24 +175,29 @@ config = VllmConfig(
 功能扩展：
   lora_config
   speculative_config
+  watermark_config
   diffusion_config
   structured_outputs_config
   reasoning_config
   profiler_config
   observability_config
+  logging_config
+  aux_output_config
 
 分布式 KV / 事件：
   kv_transfer_config
   kv_events_config
+  ec_events_config
   ec_transfer_config
+  ec_manager_config
 
 其它：
   additional_config
   instance_id
+  num_hash_lookahead_tokens
+  watchdog_config
   shutdown_timeout
 ```
-
-对应源码在 `vllm.py:295` 到 `vllm.py:382`。
 
 这说明 `VllmConfig` 不是一个轻量参数包，而是全系统配置的根对象。后续模块拿到的通常不是一堆散装参数，而是同一个 `VllmConfig`，再从里面取自己需要的子配置。
 
@@ -187,7 +205,7 @@ config = VllmConfig(
 
 ## 4. EngineArgs 为什么要先平铺再拆分
 
-`EngineArgs` 定义在 `arg_utils.py:411`。
+`EngineArgs` 定义在 `vllm/engine/arg_utils.py`。
 
 它把 CLI / API 暴露出来的参数平铺在一个 dataclass 中，例如：
 
@@ -198,7 +216,7 @@ pipeline_parallel_size / tensor_parallel_size / data_parallel_size
 block_size / kv_cache_dtype / gpu_memory_utilization
 max_num_batched_tokens / max_num_seqs / enable_chunked_prefill
 compilation_config / cudagraph_capture_sizes
-kv_transfer_config / kv_events_config
+kv_transfer_config / kv_events_config / ec_transfer_config
 ```
 
 这样做的原因是：
@@ -216,21 +234,19 @@ kv_transfer_config / kv_events_config
 
 `create_engine_config()` 的顺序很重要，因为很多子配置不是独立构造的。
 
-### 5.1 先注册平台并创建 DeviceConfig
-
-位置：`arg_utils.py:1843` 到 `arg_utils.py:1847`
+### 5.1 先建 LoggingConfig、注册平台并创建 DeviceConfig
 
 ```text
-1. current_platform.pre_register_and_update();
-2. DeviceConfig(device=current_platform.device_type);
-3. envs.validate_environ(...);
+1. logging_config = self.create_logging_config();
+2. configure_logging_if_needed(logging_config);
+3. current_platform.pre_register_and_update();
+4. DeviceConfig(device=current_platform.device_type);
+5. current_platform.validate_environ(self.fail_on_environ_validation);
 ```
 
 这一步会把平台信息提前固定下来。后续默认值和兼容性判断会依赖平台，例如 CUDA / ROCm / CPU / TPU 是否支持 static graph、hybrid KV cache、特定 kernel 等。
 
 ### 5.2 再创建 ModelConfig
-
-位置：`arg_utils.py:1866`
 
 ```python
 model_config = self.create_model_config()
@@ -249,31 +265,30 @@ SchedulerConfig.max_model_len
 ParallelConfig.is_moe_model
 SpeculativeConfig.target_model_config
 LoRAConfig 校验
-V2 ModelRunner 是否可用
+ModelRunner 能力校验
 ```
 
 ### 5.3 根据模型能力设置 chunked prefill 和 prefix caching 默认值
-
-位置：`arg_utils.py:1871` 到 `arg_utils.py:1873`，具体逻辑在 `arg_utils.py:2515`。
 
 ```text
 enable_chunked_prefill 为空：使用 model_config.is_chunked_prefill_supported
 启用/禁用与模型能力冲突：给 warning
 enable_prefix_caching 为空：使用 model_config.is_prefix_caching_supported
-部分 CPU 架构不支持：强制关闭
+RISC-V CPU 不支持：强制关闭
 ```
+
+同时 `_set_default_reasoning_config_args()` 会在设置了 `reasoning_parser` 时创建并写入 `ReasoningConfig`。
 
 这说明这两个开关不是纯用户参数，而是模型能力 + 平台能力 + 用户显式配置共同决定。
 
 ### 5.4 构造 CacheConfig
-
-位置：`arg_utils.py:1890`
 
 ```python
 cache_config = CacheConfig(
     block_size=self.block_size,
     gpu_memory_utilization=self.gpu_memory_utilization,
     kv_cache_memory_bytes=self.kv_cache_memory_bytes,
+    enable_extensible_kv_cache=self.enable_extensible_kv_cache,
     cache_dtype=resolved_cache_dtype,
     is_attention_free=model_config.is_attention_free,
     num_gpu_blocks_override=self.num_gpu_blocks_override,
@@ -295,13 +310,11 @@ sliding_window:
 is_attention_free:
   来自 ModelConfig，用来影响 KV cache 规格和执行路径。
 
-TurboQuant KV cache:
-  如果 resolved_cache_dtype 以 turboquant_ 开头，会自动补充 boundary skip layers。
+packed KV backend:
+  resolved_cache_dtype 以 turboquant_ 开头或等于 ultraquant_4bit 时，会自动补充 boundary skip layers。
 ```
 
 ### 5.5 构造 ParallelConfig
-
-位置：`arg_utils.py:2094`
 
 `ParallelConfig` 不是简单复制 `tp/pp/dp`，还会处理多节点、外部 LB、Ray runtime env、placement group、DP rank 推导等。
 
@@ -327,9 +340,7 @@ KV cache 每 rank 容量估算；
 CUDA graph / sequence parallel 兼容性。
 ```
 
-### 5.6 构造 SpeculativeConfig / DiffusionConfig
-
-位置：`arg_utils.py:2145` 到 `arg_utils.py:2149`
+### 5.6 构造 SpeculativeConfig / DiffusionConfig / WatermarkConfig
 
 `SpeculativeConfig` 构造时会把 target model 和 target parallel config 注入进去：
 
@@ -340,9 +351,9 @@ speculative_config.target_parallel_config = parallel_config
 
 这意味着投机解码不是独立配置，它要知道目标模型和目标并行拓扑。
 
-### 5.7 设置 max_num_seqs 和 max_num_batched_tokens
+`diffusion_config` 和 `watermark_config` 由对应的 JSON/dict 字段创建；未提供时为 `None`。
 
-位置：`arg_utils.py:2151` 到 `arg_utils.py:2167`
+### 5.7 设置 max_num_seqs 和 max_num_batched_tokens
 
 `SchedulerConfig` 需要的两个核心 token budget 字段会在这里补齐：
 
@@ -355,20 +366,19 @@ max_num_seqs
 
 ```text
 usage_context：LLM_CLASS / OPENAI_API_SERVER
-硬件显存和设备名：例如 H100 / MI300x 等大显存设备默认更大
+硬件显存和设备名：例如 B200/H100 等大显存设备默认更大
 平台：TPU / CPU 有单独默认值
 world_size：CPU 默认值会乘 world_size
-模型类型：多模态模型可能要求更高的 token budget
+模型类型：多模态 prefix-LM 模型可能要求更高的 token budget
 ```
 
 ### 5.8 构造 SchedulerConfig
-
-位置：`arg_utils.py:2167`
 
 ```python
 scheduler_config = SchedulerConfig(
     runner_type=model_config.runner_type,
     max_num_batched_tokens=self.max_num_batched_tokens,
+    max_num_scheduled_tokens=self.max_num_scheduled_tokens,
     max_num_seqs=self.max_num_seqs,
     max_model_len=model_config.max_model_len,
     enable_chunked_prefill=self.enable_chunked_prefill,
@@ -391,20 +401,16 @@ max_model_len
 
 ### 5.9 构造 LoRAConfig
 
-位置：`arg_utils.py:2196`
-
 只有 `enable_lora` 为真时才创建 `LoRAConfig`，否则为 `None`。
 
 额外校验：
 
 ```text
 非多模态模型不能传 default_mm_loras；
-LoRA + speculative decoding 时，max_num_batched_tokens 必须容纳 seqs * (spec_tokens + 1)。
+LoRA + speculative decoding 的兼容性在 VllmConfig.__post_init__ 中校验。
 ```
 
 ### 5.10 处理 Attention / Mamba / Kernel / Load / Compilation 覆盖
-
-位置：`arg_utils.py:2233` 到 `arg_utils.py:2350`
 
 这部分处理“顶层便捷参数”和“完整 config JSON”之间的互斥关系，并在最终 `VllmConfig` 构造前创建 `LoadConfig` 和 `OffloadConfig`。
 
@@ -428,15 +434,13 @@ LoRA + speculative decoding 时，max_num_batched_tokens 必须容纳 seqs * (sp
 
 ### 5.11 最后实例化 VllmConfig
 
-位置：`arg_utils.py:2355` 到 `arg_utils.py:2382`
-
 一旦调用 `VllmConfig(...)`，就会进入 `VllmConfig.__post_init__()`，进行第二阶段的全局校验和默认值补全。
 
 ---
 
 ## 6. VllmConfig.__post_init__ 做了什么
 
-入口在 `vllm.py:917`：
+入口在 `vllm/config/vllm.py`：
 
 ```python
 def __post_init__(self):
@@ -447,22 +451,28 @@ def __post_init__(self):
 
 ### 6.1 设置 instance_id 并做模型特定修正
 
-位置：`vllm.py:920` 到 `vllm.py:932`
-
 ```text
-1. 生成 instance_id；
-2. try_verify_and_update_config();
-3. model_config.verify_with_parallel_config(parallel_config);
-4. model_config.verify_dual_chunk_attention_config(load_config);
-5. parallel_config.is_moe_model = model_config.is_moe。
+1. 生成 instance_id（time.time_ns() 字符串）；
+2. 对 submodel config 提前返回，避免重复校验；
+3. _resolve_specialized_decode_switch() / _resolve_mm_encoder_only()；
+4. mm encoder-only 实例关闭 prefix caching；
+5. _limit_max_model_len_to_draft()；
+6. try_verify_and_update_config()；
+7. _reject_mismatched_float_kv_cache()；
+8. _resolve_and_verify_engram_config()；
+9. _check_supports_watermarking()；
+10. parallel_config.set_dcp_defaults()；
+11. parallel_config.compute_eplb_num_redundant_experts(...)；
+12. model_config.verify_with_parallel_config(parallel_config)；
+13. parallel_config.is_moe_model = model_config.is_moe。
 ```
 
-`try_verify_and_update_config()` 在 `vllm.py:2110`，会根据模型 architecture 调用模型专属配置修正：
+`try_verify_and_update_config()` 会根据模型 architecture 调用模型专属配置修正：
 
 ```text
 MODELS_CONFIG_MAP[architecture].verify_and_update_config(self)
 HybridAttentionMambaModelConfig.verify_and_update_config(self)
-SequenceClassificationConfig.verify_and_update_config(self)
+SequenceClassificationConfig.verify_and_update_config(self)（convert_type == "classify"）
 Run:ai object storage 模型会修正 load_format
 ```
 
@@ -473,25 +483,26 @@ Run:ai object storage 模型会修正 load_format
 典型规则：
 
 ```text
-enable_return_routed_experts 不兼容 PP > 1；
-enable_return_routed_experts 不兼容 KV connectors；
-LoRAConfig 需要 verify_with_model_config；
-Mamba stochastic rounding 要求 mamba_ssm_cache_dtype=float16；
+aux output（enable_return_routed_experts）只支持 generate runner、MoE 模型、开启 prefix caching；
+aux output 不兼容 adaptive speculative verification；
+aux output 不兼容 PP > 1；
+LoRAConfig 需要 verify_with_model_config / verify_with_parallel_config / verify_with_kernel_config / verify_with_compilation_config / verify_with_speculative_config；
+Mamba stochastic rounding 要求 SSM cache dtype 为 float16/int8/fp8；
+per-request spec decode metrics 必须开启 speculative decoding；
+NIXL connector 要求 DCP size 为 1 或等于 transfer parallel size；
 KV connector 与 expandable_segments 组合可能被拒绝。
 ```
 
-对应位置：
+对应实现分散在：
 
 ```text
-vllm.py:934 到 vllm.py:957
-vllm.py:958 到 vllm.py:971
-vllm.py:874 到 vllm.py:915
-vllm.py:1641
+_verify_aux_output_compatibility()
+LoRAConfig.verify_with_*()
+VllmConfig.__post_init__() 中的 mamba / NIXL / kv_transfer 检查
+_verify_kv_transfer_compat()
 ```
 
 ### 6.3 补充 QuantizationConfig
-
-位置：`vllm.py:973` 到 `vllm.py:976`
 
 ```python
 if self.quant_config is None and self.model_config is not None:
@@ -509,13 +520,9 @@ if self.quant_config is None and self.model_config is not None:
 4. 调用 quant_config.maybe_update_config() 根据 HF config 做更新。
 ```
 
-位置：`vllm.py:651` 到 `vllm.py:684`。
-
 这说明量化配置是 ModelConfig、LoadConfig、平台能力共同决定的。
 
 ### 6.4 决定 async scheduling
-
-位置：`vllm.py:997` 到 `vllm.py:1119`
 
 `VllmConfig` 会取 executor class：
 
@@ -529,7 +536,7 @@ executor_supports_async_sched = executor_class.supports_async_scheduling()
 
 ```text
 用户显式开启：不兼容就直接报错；
-用户未指定：能开则开，遇到 pooling、部分 speculative method、executor 不支持、ROCm DeepEP high-throughput DBO 等情况则关闭；
+用户未指定：能开则开，遇到 pooling、executor 不支持、ROCm DeepEP high-throughput DBO 等情况则关闭；
 用户显式关闭：保持关闭。
 ```
 
@@ -537,7 +544,7 @@ executor_supports_async_sched = executor_class.supports_async_scheduling()
 
 ```text
 async scheduling 开启时，DP synchronization 默认禁用 NCCL；
-async speculative decoding 会关闭 cascade attention。
+fault tolerance 开启时，DP synchronization 也禁用 NCCL。
 ```
 
 这就是典型的跨配置派生：
@@ -545,30 +552,27 @@ async speculative decoding 会关闭 cascade attention。
 ```text
 SchedulerConfig.async_scheduling
   受 ParallelConfig.distributed_executor_backend
-  受 SpeculativeConfig.method
   受 ModelConfig.runner_type
   受 Executor.supports_async_scheduling()
+  受 ParallelConfig.enable_dbo / all2all_backend
   共同决定
 ```
 
 ### 6.5 应用 enforce_eager / TORCH_COMPILE_DISABLE / breakable cudagraph
 
-位置：`vllm.py:1143` 到 `vllm.py:1197`
-
 规则包括：
 
 ```text
 model_config.enforce_eager=True：关闭 torch.compile 和 CUDA graph；
+  非 fault tolerance 场景还会关闭 kernel JIT warmup；
 TORCH_COMPILE_DISABLE=1：关闭 torch.compile；
-VLLM_USE_BREAKABLE_CUDAGRAPH：关闭 vLLM torch.compile pipeline；
+VLLM_USE_BREAKABLE_CUDAGRAPH 等条件会决定是否启用 breakable cudagraph；
 compilation_config.backend=eager 或 mode 非 VLLM_COMPILE：提示 Inductor-only 优化会被忽略。
 ```
 
 所以编译配置不是单独由 `CompilationConfig` 决定，也会被模型执行模式和环境变量覆盖。
 
 ### 6.6 应用平台默认值和 optimization level
-
-位置：`vllm.py:1215` 到 `vllm.py:1245`
 
 ```text
 1. current_platform.apply_config_platform_defaults(self);
@@ -579,7 +583,7 @@ compilation_config.backend=eager 或 mode 非 VLLM_COMPILE：提示 Inductor-onl
 6. 根据 optimization_level 应用 compilation/kernel 默认优化。
 ```
 
-`optimization_level` 映射在 `vllm.py:203` 到 `vllm.py:293`。
+`optimization_level` 由 `OptimizationLevel` 枚举定义（O0/O1/O2/O3，默认 O2），并通过 `OPTIMIZATION_LEVEL_TO_CONFIG` 映射到具体默认值。
 
 大致含义：
 
@@ -591,25 +595,21 @@ O2/O3：开启更完整的 cudagraph 和更多 fusion 默认值。
 
 ### 6.7 设置 scheduled tokens 与 CUDA graph sizes
 
-`_set_max_num_scheduled_tokens()` 在 `vllm.py:1668`。
-
-如果启用 speculative decoding，需要给 draft tokens 预留 batch slots：
+`_set_max_num_scheduled_tokens()` 在启用 speculative decoding 时生效：
 
 ```text
-scheduled_token_delta = max_num_new_slots_for_drafting * max_num_seqs
-max_num_scheduled_tokens = max_num_batched_tokens - scheduled_token_delta
+max_num_scheduled_tokens 未设置时，默认等于 max_num_batched_tokens；
+结果 <= 0 时直接报错；
+max_num_batched_tokens 必须大于 num_lookahead_tokens；
+draft pass 的 max_num_draft_seqs 小于 max_num_active_seqs 时，会下调 max_num_active_seqs。
 ```
 
-如果结果小于等于 0，会报错。
-
-`_set_cudagraph_sizes()` 在 `vllm.py:1718`。
-
-它会根据：
+`_set_cudagraph_sizes()` 会根据：
 
 ```text
 scheduler_config.max_num_seqs
 scheduler_config.max_num_batched_tokens
-num_speculative_tokens
+uniform_decode_query_len / num_speculative_tokens
 performance_mode
 compilation_config.max_cudagraph_capture_size
 compilation_config.cudagraph_capture_sizes
@@ -629,7 +629,7 @@ compilation_config.cudagraph_capture_sizes
 1, 2, 4,
 8 到 256 之间步长 8，
 256 之后步长 16，
-如果 max_num_batched_tokens 不在列表中且不超过 max_cudagraph_capture_size，也会追加捕获，
+max_num_batched_tokens 在允许范围内时也会追加捕获，
 并受 max_num_batched_tokens 和 max_cudagraph_capture_size 截断。
 ```
 
@@ -637,9 +637,7 @@ compilation_config.cudagraph_capture_sizes
 
 ### 6.8 处理 KV offloading 到 KVTransferConfig
 
-位置：`vllm.py:838` 到 `vllm.py:872`，调用点在 `vllm.py:1541` 到 `vllm.py:1543`。
-
-如果 `cache_config.kv_offloading_size` 不为空：
+`_post_init_kv_transfer_config()` 会在 `cache_config.kv_offloading_size` 不为空时：
 
 ```text
 kv_transfer_config 为空：创建默认 KVTransferConfig；
@@ -652,13 +650,11 @@ kv_role 固定为 kv_both。
 
 ### 6.9 Hybrid KV cache manager 默认值
 
-位置：`vllm.py:1545` 到 `vllm.py:1617`
-
 `SchedulerConfig.disable_hybrid_kv_cache_manager` 会根据平台、模型和 KV connector 自动决定：
 
 ```text
 平台不支持 hybrid KV cache：禁用；
-chunked local attention + EAGLE：禁用；
+chunked local attention 且未设置 VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE：禁用；
 KV connector 不支持 HMA：禁用并 warning；
 用户显式强制启用但当前组合不支持：报错；
 否则默认启用。
@@ -666,21 +662,31 @@ KV connector 不支持 HMA：禁用并 warning；
 
 这又是一个跨配置字段：最终落在 SchedulerConfig，但判断依赖 platform、ModelConfig、SpeculativeConfig、KVTransferConfig。
 
-### 6.10 最终平台检查与 V2 ModelRunner 判断
+### 6.10 最终平台检查与 ModelRunner 能力校验
 
-位置：`vllm.py:1433` 到 `vllm.py:1436`，以及 `vllm.py:531` 到 `vllm.py:572`。
-
-`use_v2_model_runner` 会受这些因素影响：
+`__post_init__` 末尾会调用 `current_platform.check_and_update_config(self)`，然后执行：
 
 ```text
-VLLM_USE_V2_MODEL_RUNNER 环境变量；
-模型是否 diffusion；
-模型 architecture 是否在默认支持集合；
-是否有 Triton；
-是否使用 V2 暂不支持的特性，例如部分 spec decode、sequence parallel、DBO、external_launcher + PP 等。
+resolve_unchunked_prefill()
+_resolve_mm_embedding_inputs() / _resolve_mm_processor_device() / _resolve_mm_video_decode_device()
+_disable_cudagraphs_for_stock_torch_compile()
+_validate_model_runner()
+_resolve_extensible_kv_cache()
+_validate_profiler_config()
+_validate_batch_sharded_sampling()
+_validate_adaptive_verification()
+_validate_kv_checksum()
+_set_compile_ranges()
 ```
 
-如果 `use_v2_model_runner` 为真，还会执行 `_validate_v2_model_runner()`。
+`_validate_model_runner()` 会通过 `_get_model_runner_unsupported_features()` 拒绝 GPU model runner 不支持的组合，例如：
+
+```text
+external_launcher + pipeline parallelism；
+ubatching 与不支持的 all2all backend / 特性组合。
+```
+
+如果当前平台使用 standalone CPU model runner，还会通过 `_get_standalone_cpu_model_runner_unsupported_features()` 拒绝它暂不支持的特性，例如 multimodal encoder-only、speculative decoding、prompt embeddings、diffusion、DCP/PCP、batch-sharded sampling、EPLB、aux output 等。
 
 ---
 
@@ -730,7 +736,7 @@ num_gpu_blocks_override
 sliding_window
 enable_prefix_caching
 prefix_caching_hash_algo
-mamba_cache_dtype / mamba_ssm_cache_dtype / mamba_cache_mode
+mamba_cache_dtype / mamba_ssm_cache_dtype / mamba_block_size
 kv_offloading_size / kv_offloading_backend
 ```
 
@@ -799,7 +805,7 @@ disable_hybrid_kv_cache_manager
 2. Scheduler 用 max_num_batched_tokens / max_num_seqs 做 token budget；
 3. ModelRunner 用 max_num_batched_tokens 预分配输入、logits、采样缓冲；
 4. CUDA graph capture sizes 会根据 SchedulerConfig 计算；
-5. speculative decoding 会降低 max_num_scheduled_tokens。
+5. speculative decoding 会限制 max_num_scheduled_tokens。
 ```
 
 ### 7.5 LoadConfig
@@ -821,10 +827,9 @@ pt_load_map_location
 运行时影响：
 
 ```text
-1. bitsandbytes quantization 会把 load_format 改成 bitsandbytes；
-2. tensorizer load_format 会填 tensorizer_config；
-3. Run:ai / object storage 模型会约束 load_format；
-4. Worker.load_model() 和 model_loader 根据它选择加载器。
+1. tensorizer load_format 会填 tensorizer_config；
+2. Run:ai / object storage 模型会约束 load_format；
+3. Worker.load_model() 和 model_loader 根据它选择加载器。
 ```
 
 ### 7.6 CompilationConfig / KernelConfig
@@ -860,7 +865,7 @@ ProfilerConfig：影响 Worker profile() 时创建 torch/cuda profiler。
 
 ### 8.1 EngineCore
 
-`EngineCore.__init__()` 在 `vllm/v1/engine/core.py:99`。
+`EngineCore.__init__()` 在 `vllm/v1/engine/core.py`。
 
 它做的第一件关键事是保存配置：
 
@@ -868,25 +873,22 @@ ProfilerConfig：影响 Worker profile() 时创建 torch/cuda profiler。
 self.vllm_config = vllm_config
 ```
 
-位置：`core.py:112`。
-
 随后它用同一份配置创建执行层和调度层：
 
 ```text
 executor_class(vllm_config)
 _initialize_kv_caches(vllm_config)
 StructuredOutputManager(vllm_config)
-Scheduler(vllm_config=vllm_config, ...)
-MULTIMODAL_REGISTRY.engine_receiver_cache_from_config(vllm_config)
+Scheduler = vllm_config.scheduler_config.get_scheduler_cls()
+Scheduler(vllm_config=vllm_config, kv_cache_config=..., ...)
+engine_receiver_cache_from_config(vllm_config)
 ```
-
-对应位置：`core.py:123` 到 `core.py:168`。
 
 这说明 EngineCore 是 `VllmConfig` 的第一个大消费方，它把配置继续传给下游模块。
 
 ### 8.2 Executor
 
-`Executor.__init__()` 在 `vllm/v1/executor/abstract.py:95`。
+`Executor.__init__()` 在 `vllm/v1/executor/abstract.py`。
 
 它会缓存常用子配置：
 
@@ -902,8 +904,6 @@ self.speculative_config = vllm_config.speculative_config
 self.observability_config = vllm_config.observability_config
 ```
 
-位置：`abstract.py:99` 到 `abstract.py:108`。
-
 执行后端选择也来自 `VllmConfig.parallel_config`：
 
 ```python
@@ -911,12 +911,10 @@ parallel_config = vllm_config.parallel_config
 distributed_executor_backend = parallel_config.distributed_executor_backend
 ```
 
-位置：`abstract.py:48` 到 `abstract.py:52`。
-
 选择规则：
 
 ```text
-ray → RayDistributedExecutor / RayExecutorV2
+ray → RayExecutorV2
 mp → MultiprocExecutor
 uni → UniProcExecutor
 external_launcher → ExecutorWithExternalLauncher
@@ -926,7 +924,7 @@ Executor 子类 → 直接使用
 
 ### 8.3 WorkerBase / Worker
 
-`WorkerBase.__init__()` 在 `vllm/v1/worker/worker_base.py:45`。
+`WorkerBase.__init__()` 在 `vllm/v1/worker/worker_base.py`。
 
 它也缓存同一批子配置：
 
@@ -944,28 +942,23 @@ kv_transfer_config
 compilation_config
 ```
 
-位置：`worker_base.py:64` 到 `worker_base.py:75`。
-
 并且它会修改 rank：
 
 ```python
 self.parallel_config.rank = rank
 ```
 
-位置：`worker_base.py:81`。
-
 这意味着 worker 里的 `parallel_config` 是同一配置对象在具体 rank 上的运行态视角。
 
 ### 8.4 GPUModelRunner
 
-`GPUModelRunner.__init__()` 在 `vllm/v1/worker/gpu_model_runner.py:448`。
+`GPUModelRunner.__init__()` 在 `vllm/v1/worker/gpu/model_runner.py`。
 
 它缓存：
 
 ```text
 model_config
 cache_config
-offload_config
 compilation_config
 lora_config
 load_config
@@ -975,7 +968,7 @@ speculative_config
 observability_config
 ```
 
-位置：`gpu_model_runner.py:453` 到 `gpu_model_runner.py:463`。
+同时创建 `JitWarmupRegistry(vllm_config)`，并根据 `cache_config.cache_dtype` 决定 `kv_cache_dtype`。
 
 关键使用包括：
 
@@ -983,28 +976,19 @@ observability_config
 cache_config.cache_dtype → kv_cache_dtype
 scheduler_config.max_num_batched_tokens → max_num_tokens
 parallel_config.decode_context_parallel_size → DCP world size
-parallel_config.distributed_executor_backend → external_launcher PP broadcast
-model_config.disable_cascade_attn → cascade attention 开关
+parallel_config.enable_batch_sharded_sampling → BatchSharder
 scheduler_config.async_scheduling → async scheduling 路径
 model_config.logprobs_mode / use_fp64_gumbel → Sampler 初始化
 model_config.get_vocab_size() → sampling metadata / buffers
-reasoning_config → logits processor 是否需要 output_token_ids
+model_config.logits_processors → custom logits processors
+vllm_config.watermark_config → GPUWatermarkSampler
 ```
-
-位置集中在 `gpu_model_runner.py:465` 到 `gpu_model_runner.py:529`，以及后续采样与 metadata 初始化段。
 
 ### 8.5 KV cache 相关模块
 
-`vllm/v1/kv_cache_interface.py` 会直接从 `VllmConfig` 读取：
+KV cache 规格由 `vllm/v1/kv_cache_interface.py` 与 `EngineCore._initialize_kv_caches(vllm_config)` 共同决定。
 
-```text
-model_config.max_model_len
-scheduler_config.max_num_batched_tokens
-parallel_config.decode_context_parallel_size
-parallel_config.prefill_context_parallel_size
-cache_config.mamba_cache_mode
-scheduler_config.max_num_encoder_input_tokens
-```
+`kv_cache_interface.py` 中的 `max_memory_usage_bytes(vllm_config)`、`max_allocated_blocks_per_request(vllm_config)`、`block_table_width(vllm_config, max_len)` 会直接从 `VllmConfig` 读取 `model_config.max_model_len` 等字段。
 
 这说明 KV cache 规格不是只由 CacheConfig 决定，而是模型长度、调度 token budget、并行切分方式共同决定。
 
@@ -1040,14 +1024,14 @@ scheduler_config.max_num_encoder_input_tokens
   → resolve_kv_cache_dtype_string(self.kv_cache_dtype, model_config)
   → CacheConfig(cache_dtype=resolved_cache_dtype)
   → VllmConfig.cache_config.cache_dtype
-  → GPUModelRunner 用 kv_cache_dtype_str_to_dtype(cache_config.cache_dtype, model_config)
+  → GPUModelRunner 用 cache_config.cache_dtype 决定 kv_cache_dtype
   → Attention/KV cache 初始化使用最终 dtype
 ```
 
-如果是 TurboQuant KV cache：
+如果是 TurboQuant / UltraQuant KV cache：
 
 ```text
-resolved_cache_dtype.startswith("turboquant_")
+resolved_cache_dtype.startswith("turboquant_") 或 == "ultraquant_4bit"
   → 自动补 kv_cache_dtype_skip_layers
   → 如果 FlashAttention >= 3，attention_config.flash_attn_version 被改成 2
 ```
@@ -1074,7 +1058,7 @@ resolved_cache_dtype.startswith("turboquant_")
 ```text
 async scheduling 是否可用；
 structured output 是否使用 async grammar compilation；
-external_launcher + PP 时 ModelRunner 是否需要 broadcast_pp_output；
+external_launcher + PP 会被 ModelRunner 能力校验拒绝；
 多进程 / Ray worker 创建方式；
 pipeline parallel 是否支持。
 ```
@@ -1099,7 +1083,7 @@ ModelConfig / CacheConfig / ParallelConfig / SchedulerConfig / CompilationConfig
 ```text
 ModelConfig + ParallelConfig
 ModelConfig + LoadConfig
-LoRAConfig + ModelConfig
+LoRAConfig + ModelConfig / ParallelConfig / KernelConfig / CompilationConfig / SpeculativeConfig
 SpeculativeConfig + SchedulerConfig
 ParallelConfig + Executor capability
 CompilationConfig + Platform + ModelConfig
@@ -1111,35 +1095,39 @@ KV connector + PyTorch allocator env
 
 ---
 
-## 13. compute_hash 的作用
+## 13. compile_factors 的作用
 
-`VllmConfig.compute_hash()` 在 `vllm.py:384`。
+`VllmConfig.compile_factors()` 在 `vllm/config/vllm.py`。
 
 它收集会影响计算图结构的配置因素：
 
 ```text
 vLLM version
-model_config.compute_hash()
-cache_config.compute_hash()
-parallel_config.compute_hash()
-scheduler_config.compute_hash()
-device_config.compute_hash()
-load_config.compute_hash()
-offload_config.compute_hash()
-attention_config.compute_hash()
-lora_config.compute_hash()
-speculative_config.compute_hash()
-structured_outputs_config.compute_hash()
-profiler_config.compute_hash()
-observability_config.compute_hash()
-compilation_config.compute_hash()
-kernel_config.compute_hash()
-kv_transfer_config.compute_hash()
-ec_transfer_config.compute_hash()
-additional_config hash
+model_config.compile_factors()
+cache_config.compile_factors()
+parallel_config.compile_factors()
+scheduler_config.compile_factors()
+device_config.compile_factors()
+load_config.compile_factors()
+offload_config.compile_factors()
+attention_config.compile_factors()
+engram_config.compile_factors()
+lora_config.compile_factors()
+speculative_config.compile_factors()
+structured_outputs_config.compile_factors()
+profiler_config.compile_factors()
+observability_config.compile_factors()
+compilation_config.compile_factors()
+kernel_config.compile_factors()
+kv_transfer_config.compile_factors()
+ec_transfer_config.compile_factors()
+aux_output_config.compile_factors()
+additional_config factors
 ```
 
-它不只是为了日志，而是为了标识“从 input ids / embeddings 到 final hidden states 的计算图结构”。注释明确要求：新增字段如果影响计算图，必须加入 hash factors。
+如果启用了 multimodal encoder 编译，还会额外加入 multimodal config 的 compile factors；`kernel_config` 在“无 compile 且不编译 MM encoder”时会用 `compile_factors(include_ir_impls=False)`。
+
+它不只是为了日志，而是为了标识“从 input ids / embeddings 到 final hidden states 的计算图结构”。注释明确要求：新增字段如果影响计算图，必须加入 factors 列表。
 
 ---
 

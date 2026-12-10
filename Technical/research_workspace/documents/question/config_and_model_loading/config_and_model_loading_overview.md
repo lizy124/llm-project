@@ -2,19 +2,19 @@
 
 源码位置：
 
-- `code/vllm/vllm/engine/arg_utils.py`
-- `code/vllm/vllm/config/model.py`
-- `code/vllm/vllm/config/load.py`
-- `code/vllm/vllm/config/vllm.py`
-- `code/vllm/vllm/transformers_utils/config.py`
-- `code/vllm/vllm/model_executor/models/registry.py`
-- `code/vllm/vllm/model_executor/model_loader/__init__.py`
-- `code/vllm/vllm/model_executor/model_loader/base_loader.py`
-- `code/vllm/vllm/model_executor/model_loader/default_loader.py`
-- `code/vllm/vllm/model_executor/model_loader/utils.py`
-- `code/vllm/vllm/model_executor/layers/quantization/`
-- `code/vllm/vllm/v1/worker/gpu_worker.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
+- `vllm/engine/arg_utils.py`
+- `vllm/config/model.py`
+- `vllm/config/load.py`
+- `vllm/config/vllm.py`
+- `vllm/transformers_utils/config.py`
+- `vllm/model_executor/models/registry.py`
+- `vllm/model_executor/model_loader/__init__.py`
+- `vllm/model_executor/model_loader/base_loader.py`
+- `vllm/model_executor/model_loader/default_loader.py`
+- `vllm/model_executor/model_loader/utils.py`
+- `vllm/model_executor/layers/quantization/`
+- `vllm/v1/worker/gpu_worker.py`
+- `vllm/v1/worker/gpu/model_runner.py`
 
 本文按“先定边界，再走主链路，再拆关键阶段，最后总结接口和数据结构”的方式，梳理 vLLM 的配置系统与模型加载链路。
 
@@ -125,16 +125,16 @@ EngineArgs 收拢用户参数，VllmConfig 贯穿全系统，ModelConfig 决定�
 
 对应源码主入口：
 
-- `code/vllm/vllm/engine/arg_utils.py:417`
-- `code/vllm/vllm/engine/arg_utils.py:1833`
-- `code/vllm/vllm/config/model.py:478`
-- `code/vllm/vllm/config/vllm.py:288`
-- `code/vllm/vllm/v1/worker/gpu_worker.py:297`
-- `code/vllm/vllm/v1/worker/gpu_worker.py:424`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:5231`
-- `code/vllm/vllm/model_executor/model_loader/__init__.py:122`
-- `code/vllm/vllm/model_executor/model_loader/base_loader.py:43`
-- `code/vllm/vllm/model_executor/model_loader/utils.py:42`
+- `vllm/engine/arg_utils.py` 中的 `EngineArgs`
+- `vllm/engine/arg_utils.py` 中的 `EngineArgs.create_engine_config()`
+- `vllm/config/model.py` 中的 `ModelConfig`
+- `vllm/config/vllm.py` 中的 `VllmConfig`
+- `vllm/v1/worker/gpu_worker.py` 中的 `Worker.init_device()`
+- `vllm/v1/worker/gpu_worker.py` 中的 `Worker.load_model()`
+- `vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.load_model()`
+- `vllm/model_executor/model_loader/__init__.py` 中的 `get_model_loader()`
+- `vllm/model_executor/model_loader/base_loader.py` 中的 `BaseModelLoader.load_model()`
+- `vllm/model_executor/model_loader/utils.py` 中的 `initialize_model()`
 
 ---
 
@@ -144,7 +144,7 @@ EngineArgs 收拢用户参数，VllmConfig 贯穿全系统，ModelConfig 决定�
 
 `EngineArgs` 是用户参数进入内部配置系统的聚合入口。
 
-源码位置：`code/vllm/vllm/engine/arg_utils.py:417`
+源码位置：`vllm/engine/arg_utils.py`
 
 它负责：
 
@@ -178,7 +178,7 @@ EngineArgs 负责“把用户参数收口成内部配置”。
 
 `VllmConfig` 是 vLLM 运行时的配置总线。
 
-源码位置：`code/vllm/vllm/config/vllm.py:288`
+源码位置：`vllm/config/vllm.py`
 
 它聚合的核心子配置包括：
 
@@ -191,18 +191,23 @@ EngineArgs 负责“把用户参数收口成内部配置”。
 - LoadConfig
 - OffloadConfig
 - AttentionConfig
+- AuxOutputConfig
+- EngramConfig
 - MambaConfig
 - KernelConfig
 - LoRAConfig
 - SpeculativeConfig
+- WatermarkConfig
 - DiffusionConfig
 - StructuredOutputsConfig
 - ObservabilityConfig
+- LoggingConfig
 - CompilationConfig
-- KVTransferConfig / KVEventsConfig / ECTransferConfig
+- KVTransferConfig / KVEventsConfig / ECEventsConfig / ECTransferConfig / EncoderCacheManagerConfig
 - ReasoningConfig
 - ProfilerConfig
 - WeightTransferConfig
+- WatchdogConfig
 - additional_config / optimization_level / performance_mode
 ```
 
@@ -210,8 +215,8 @@ EngineArgs 负责“把用户参数收口成内部配置”。
 
 ```text
 - 作为 Engine / Executor / Worker / ModelRunner / model_loader 之间共享的配置对象；
-- 计算影响计算图结构的 hash；
-- 提供一些跨配置派生属性，例如 max_concurrent_batches、num_speculative_tokens、use_v2_model_runner；
+- 计算影响计算图结构的 compile factors；
+- 提供一些跨配置派生属性，例如 max_concurrent_batches、num_speculative_tokens、max_in_flight_tokens；
 - 让后续模块不再传一堆零散参数。
 ```
 
@@ -225,7 +230,7 @@ VllmConfig 负责“把所有运行时配置装进一个可传递的上下文”
 
 `ModelConfig` 描述模型本身以及与模型能力强相关的运行约束。
 
-源码位置：`code/vllm/vllm/config/model.py:107`
+源码位置：`vllm/config/model.py`
 
 它负责：
 
@@ -239,7 +244,7 @@ VllmConfig 负责“把所有运行时配置装进一个可传递的上下文”
 - 解析 dtype；
 - 推导并校验 max_model_len；
 - 初始化 multimodal config / pooler config；
-- 校验 quantization、CUDA graph、bitsandbytes 等限制；
+- 校验 quantization、CUDA graph、masked token ids 等限制；
 - 暴露 is_multimodal_model / is_encoder_decoder / is_moe / is_attention_free 等能力判断。
 ```
 
@@ -263,7 +268,7 @@ ModelConfig 负责“理解这个模型是什么、能做什么、需要哪些�
 
 `LoadConfig` 描述权重从哪里来、以什么格式加载。
 
-源码位置：`code/vllm/vllm/config/load.py:27`
+源码位置：`vllm/config/load.py`
 
 它负责：
 
@@ -283,7 +288,7 @@ ModelConfig 负责“理解这个模型是什么、能做什么、需要哪些�
 
 ```text
 auto / hf / safetensors / pt / npcache / dummy / tensorizer
-bitsandbytes / sharded_state / mistral / fastsafetensors / instanttensor
+sharded_state / mistral / fastsafetensors / instanttensor / ipc_cache
 runai_streamer / runai_streamer_sharded / modelexpress
 ```
 
@@ -297,7 +302,7 @@ LoadConfig 负责“告诉 vLLM 用哪种 loader 和文件格式拿权重”。
 
 `ModelRegistry` 负责从 HF config 的 `architectures` 解析出 vLLM 模型类。
 
-源码位置：`code/vllm/vllm/model_executor/models/registry.py:1405`
+源码位置：`vllm/model_executor/models/registry.py`（`_ModelRegistry` 类，模块级实例名为 `ModelRegistry`）
 
 它负责：
 
@@ -323,9 +328,9 @@ ModelRegistry 负责“把 architectures 字符串变成可实例化的模型类
 
 源码位置：
 
-- `code/vllm/vllm/model_executor/model_loader/__init__.py:122`
-- `code/vllm/vllm/model_executor/model_loader/base_loader.py:25`
-- `code/vllm/vllm/model_executor/model_loader/default_loader.py:43`
+- `vllm/model_executor/model_loader/__init__.py`
+- `vllm/model_executor/model_loader/base_loader.py`
+- `vllm/model_executor/model_loader/default_loader.py`
 
 它负责：
 
@@ -352,9 +357,9 @@ ModelLoader 负责“把配置变成真实模型和真实权重”。
 
 源码位置：
 
-- `code/vllm/vllm/v1/worker/gpu_worker.py:297`
-- `code/vllm/vllm/v1/worker/gpu_worker.py:424`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:5231`
+- `vllm/v1/worker/gpu_worker.py` 中的 `Worker.init_device()`
+- `vllm/v1/worker/gpu_worker.py` 中的 `Worker.load_model()`
+- `vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.load_model()`
 
 它们负责：
 
@@ -364,13 +369,16 @@ Worker.init_device():
   - 初始化 distributed environment；
   - 设置随机种子；
   - 做初始显存快照；
-  - 创建 GPUModelRunner。
+  - 初始化 workspace manager；
+  - 创建 GPUModelRunner（mm encoder-only 时创建 MMEncoderModelRunner）。
 
 Worker.load_model():
   - 进入权重 memory pool；
   - 设置 current_vllm_config；
+  - 临时调整 CUDA allocator max_split_size；
   - 调用 model_runner.load_model()；
-  - 必要时创建 weight transfer engine。
+  - 按需释放 checkpoint page cache；
+  - 创建 PP transport / EC transfer / weight transfer engine。
 
 GPUModelRunner.load_model():
   - 选择 model_loader；
@@ -379,8 +387,9 @@ GPUModelRunner.load_model():
   - 加载 drafter / spec decode 模型；
   - 处理 MoE / EPLB；
   - 记录模型显存占用；
+  - 初始化 Sampler / rejection sampler；
   - 准备通信 buffer；
-  - 挂接 compile / CUDA graph wrapper / offloader。
+  - 挂接 stock torch compile 或 offloader。
 ```
 
 一句话记忆：
@@ -395,30 +404,33 @@ Worker 准备设备环境，ModelRunner 在设备侧完成模型加载后的执�
 
 `EngineArgs.create_engine_config()` 是配置构造的总入口。
 
-源码位置：`code/vllm/vllm/engine/arg_utils.py:1833`
+源码位置：`vllm/engine/arg_utils.py`
 
 核心流程可以压缩成：
 
 ```text
 create_engine_config()
+  → create_logging_config()
   → current_platform.pre_register_and_update()
   → DeviceConfig(device=current_platform.device_type)
-  → validate environment
+  → current_platform.validate_environ(...)
   → maybe_override_with_speculators()
   → create_model_config()
-  → feature support check
-  → set default chunked prefill / prefix caching
-  → resolve kv_cache_dtype
+  → _check_feature_supported()
+  → set default chunked prefill / prefix caching / reasoning config
+  → resolve sliding window / kv_cache_dtype
   → CacheConfig(...)
   → infer data parallel rank / local size / backend
   → ParallelConfig(...)
   → create_speculative_config()
   → create_diffusion_config()
+  → create_watermark_config()
   → set default max_num_batched_tokens / max_num_seqs
   → SchedulerConfig(...)
   → LoRAConfig(...) if enable_lora
   → attention / mamba / kernel config overrides
   → create_load_config()
+  → create_structured_outputs_config()
   → ObservabilityConfig(...)
   → CompilationConfig overrides
   → OffloadConfig(...)
@@ -430,11 +442,10 @@ create_engine_config()
 ```text
 - ModelConfig 先构造，因为后续很多默认值依赖模型能力；
 - chunked prefill / prefix caching 默认值依赖 ModelConfig；
-- CacheConfig.sliding_window 依赖 hf_text_config；
+- CacheConfig.sliding_window 依赖 hf_text_config.layer_types；
 - SchedulerConfig.runner_type 依赖 ModelConfig.runner_type；
 - SchedulerConfig.is_multimodal_model / is_encoder_decoder 依赖 ModelConfig；
 - ParallelConfig.is_moe_model 依赖 ModelConfig.is_moe；
-- bitsandbytes quantization 会反向影响 load_format；
 - SpeculativeConfig 需要 target ModelConfig 和 target ParallelConfig；
 - CompilationConfig、AttentionConfig、KernelConfig 会合并 top-level CLI override。
 ```
@@ -454,35 +465,29 @@ create_engine_config()
 
 `ModelConfig.__post_init__()` 是模型配置最重要的入口。
 
-源码位置：`code/vllm/vllm/config/model.py:478`
+源码位置：`vllm/config/model.py`
 
 它做的事情可以分成 8 步。
 
 ### 4.1 标准化 model / tokenizer / revision
-
-源码位置：`code/vllm/vllm/config/model.py:502`
 
 ```text
 - 先确定 served_model_name；
 - 通过 maybe_model_redirect() 处理 model；
 - tokenizer 默认为 model；
 - tokenizer_revision 默认为 revision；
-- hf_config_path 也会经过 redirect。
+- hf_config_path 也会经过 redirect；
+- 解析 HF revision / tokenizer revision。
 ```
 
 这一步保证后续 HF config、tokenizer、权重路径使用一致的模型指向。
 
 ### 4.2 读取 Hugging Face config
 
-源码位置：
-
-- `code/vllm/vllm/config/model.py:555`
-- `code/vllm/vllm/transformers_utils/config.py:655`
-
 `ModelConfig` 调用 `get_config()`：
 
 ```text
-get_config(model or hf_config_path, trust_remote_code, revision, code_revision, config_format, hf_overrides, token)
+get_config(model or hf_config_path, trust_remote_code, revision, code_revision, config_format, hf_overrides_kw, hf_overrides_fn, token)
 ```
 
 `get_config()` 会：
@@ -509,8 +514,6 @@ self.hf_image_processor_config
 
 ### 4.3 解析模型能力和 runner 类型
 
-源码位置：`code/vllm/vllm/config/model.py:578`
-
 `ModelConfig` 会取出 `architectures`，然后通过 registry 判断：
 
 ```text
@@ -530,8 +533,6 @@ convert_type = _get_convert_type(architectures, runner_type, convert)
 ```
 
 ### 4.4 inspect 模型类
-
-源码位置：`code/vllm/vllm/config/model.py:616`
 
 `ModelConfig` 会调用：
 
@@ -554,23 +555,16 @@ ModelConfig 在真正 instantiate model 之前，就知道模型支持 text gene
 
 ### 4.5 设置 tokenizer mode 和 pooler config
 
-源码位置：`code/vllm/vllm/config/model.py:621`
-
 典型逻辑：
 
 ```text
-- tokenizer_mode=auto 时，根据 architecture 选择 grok2 / kimi_audio / deepseek_v32 / deepseek_v4 等特殊 tokenizer；
+- tokenizer_mode=auto 时，根据 architecture 选择 terratorch / alpamayo2_super / kimi_audio / kimi_k3 / qwen4 / hy_v4 / deepseek_v32 / deepseek_v4 / deepseek_v41 / ergo / inkling 等特殊 tokenizer；
 - pooling runner 会初始化 PoolerConfig；
-- sentence-transformers 相关 pooling 配置会从模型 repo 读取。
+- sentence-transformers 相关 pooling 配置会从模型 repo 读取；
+- 未显式设置时，从模型信息补默认 seq/tok pooling 类型。
 ```
 
 ### 4.6 推导 dtype 和 max_model_len
-
-源码位置：
-
-- `code/vllm/vllm/config/model.py:658`
-- `code/vllm/vllm/config/model.py:676`
-- `code/vllm/vllm/config/model.py:1753`
 
 主要逻辑：
 
@@ -583,8 +577,6 @@ ModelConfig 在真正 instantiate model 之前，就知道模型支持 text gene
 
 ### 4.7 初始化 multimodal config
 
-源码位置：`code/vllm/vllm/config/model.py:683`
-
 如果模型信息表明支持 multimodal，会构造 `MultiModalConfig`，并合并：
 
 ```text
@@ -593,15 +585,14 @@ ModelConfig 在真正 instantiate model 之前，就知道模型支持 text gene
 - mm_processor_kwargs
 - mm_processor_cache 参数
 - mm_encoder_tp_mode
-- mm_encoder_attn_backend / dtype
+- mm_encoder_attn_backend / dtype / fp8 scale 参数
 - interleave_mm_strings
-- video_pruning_rate
+- video_pruning_rate / video_pruning_method
 - mm_tensor_ipc
+- mm_ipc_gpu_memory_gb
 ```
 
 ### 4.8 校验模型配置
-
-源码位置：`code/vllm/vllm/config/model.py:743`
 
 最后会执行：
 
@@ -609,10 +600,10 @@ ModelConfig 在真正 instantiate model 之前，就知道模型支持 text gene
 _try_verify_and_update_model_config()
 _verify_quantization()
 _verify_cuda_graph()
-_verify_bnb_config()
+_verify_masked_token_ids()
 ```
 
-这一步会把模型自身能力和量化、CUDA graph、bitsandbytes 等限制对齐。
+这一步会把模型自身能力和量化、CUDA graph、masked token ids 等限制对齐。
 
 ---
 
@@ -625,10 +616,7 @@ inspect_model_cls()
 resolve_model_cls()
 ```
 
-源码位置：
-
-- `code/vllm/vllm/model_executor/models/registry.py:1201`
-- `code/vllm/vllm/model_executor/models/registry.py:1253`
+源码位置：`vllm/model_executor/models/registry.py`
 
 两者区别是：
 
@@ -677,28 +665,24 @@ HF config.architectures
 
 `EngineArgs.create_load_config()` 会根据用户参数创建 `LoadConfig`。
 
-源码位置：`code/vllm/vllm/engine/arg_utils.py:1704`
+源码位置：`vllm/engine/arg_utils.py`
 
 特殊逻辑包括：
 
 ```text
-- quantization == bitsandbytes 时，load_format 强制设为 bitsandbytes；
 - load_format == tensorizer 时，把 model_loader_extra_config 整理成 tensorizer_config；
 - 其他字段直接进入 LoadConfig。
 ```
 
 `get_model_loader()` 根据 `load_format` 选择 loader。
 
-源码位置：`code/vllm/vllm/model_executor/model_loader/__init__.py:122`
+源码位置：`vllm/model_executor/model_loader/__init__.py`
 
 映射关系包括：
 
 ```text
 auto / hf / safetensors / pt / npcache / mistral / fastsafetensors / instanttensor
   → DefaultModelLoader
-
-bitsandbytes
-  → BitsAndBytesModelLoader
 
 dummy
   → DummyModelLoader
@@ -714,11 +698,14 @@ runai_streamer
 
 modelexpress
   → ModelExpressModelLoader
+
+ipc_cache
+  → IpcWeightCacheLoader
 ```
 
 ### 6.2 BaseModelLoader.load_model() 的模板方法
 
-源码位置：`code/vllm/vllm/model_executor/model_loader/base_loader.py:43`
+源码位置：`vllm/model_executor/model_loader/base_loader.py`
 
 通用模板是：
 
@@ -726,36 +713,37 @@ modelexpress
 load_model(vllm_config, model_config, prefix)
   → 确定 load_device
   → set_default_torch_dtype(model_config.dtype)
-  → initialize_model(vllm_config, model_config, prefix)
-  → log_model_inspection(model)
+  → self.create_model(vllm_config, model_config, prefix)
   → self.load_weights(model, model_config)
   → finalize_layerwise_processing() if online quant
   → process_weights_after_loading(model, model_config, target_device)
-  → return model.eval()
+  → model.eval()
+  → bind_model_loader(model, self)
 ```
 
 这里的关键点是：
 
 ```text
 模型结构实例化和权重加载是分开的：
-initialize_model() 创建空模型结构；
+create_model() / initialize_model() 创建空模型结构；
 load_weights() 把 checkpoint tensor 写入模型参数。
 ```
 
 ### 6.3 initialize_model() 如何创建模型对象
 
-源码位置：`code/vllm/vllm/model_executor/model_loader/utils.py:42`
+源码位置：`vllm/model_executor/model_loader/utils.py`
 
 主线是：
 
 ```text
-initialize_model()
+initialize_model(vllm_config, prefix, model_class, model_config)
   → get_model_architecture(model_config)
   → registry.resolve_model_cls(architectures)
+  → as_expert_substitution_model(model_class, model_config)
   → 如果有 quant_config，configure_quant_config(quant_config, model_class)
   → 检查 model_class.__init__ 签名
   → 新式模型：model_class(vllm_config=vllm_config, prefix=prefix)
-  → 旧式模型：按签名猜 config/cache_config/quant_config/lora_config/scheduler_config
+  → 旧式模型：按签名猜 config/cache_config/quant_config/lora_config/scheduler_config（并给 DeprecationWarning）
   → record_metadata_for_reloading(model)
 ```
 
@@ -769,7 +757,7 @@ model_class(vllm_config=vllm_config, prefix=prefix)
 
 ### 6.4 DefaultModelLoader 如何找权重文件
 
-源码位置：`code/vllm/vllm/model_executor/model_loader/default_loader.py:128`
+源码位置：`vllm/model_executor/model_loader/default_loader.py`
 
 `_prepare_weights()` 会：
 
@@ -799,11 +787,6 @@ npcache:       *.bin
 ```
 
 ### 6.5 DefaultModelLoader 如何加载权重
-
-源码位置：
-
-- `code/vllm/vllm/model_executor/model_loader/default_loader.py:244`
-- `code/vllm/vllm/model_executor/model_loader/default_loader.py:415`
 
 主线是：
 
@@ -837,7 +820,7 @@ loader 负责“枚举和读取 checkpoint tensor”；
 
 ### 7.1 init_device() 只准备环境和 runner
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_worker.py:297`
+源码位置：`vllm/v1/worker/gpu_worker.py`
 
 `Worker.init_device()` 做的是：
 
@@ -848,15 +831,16 @@ loader 负责“枚举和读取 checkpoint tensor”；
 - 设置随机种子；
 - 清理 cache 并记录初始显存快照；
 - 初始化 workspace manager；
-- 根据 vllm_config.use_v2_model_runner 选择 V1 / V2 GPUModelRunner；
-- 创建 model_runner。
+- 通过 _make_model_runner() 创建 model_runner：
+    - mm encoder-only 实例创建 MMEncoderModelRunner；
+    - 否则创建 GPUModelRunner。
 ```
 
 注意：这一步还没有加载权重。
 
 ### 7.2 Worker.load_model() 进入权重加载区间
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_worker.py:424`
+源码位置：`vllm/v1/worker/gpu_worker.py`
 
 `Worker.load_model()` 做的是：
 
@@ -865,33 +849,33 @@ loader 负责“枚举和读取 checkpoint tensor”；
 - 设置 current_vllm_config；
 - 临时调整 CUDA allocator max_split_size；
 - 调用 self.model_runner.load_model()；
+- 按需释放 checkpoint page cache；
+- 创建 PP transport；
+- 启动 EC transfer worker services；
 - 如果启用 weight transfer，创建 WeightTransferEngine。
 ```
 
 ### 7.3 GPUModelRunner.load_model() 完成模型加载和包装
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5231`
+源码位置：`vllm/v1/worker/gpu/model_runner.py`
 
 主线是：
 
 ```text
 GPUModelRunner.load_model()
-  → logger: Starting to load model
-  → if load_dummy_weights: load_config.load_format = dummy
-  → model_loader = get_model_loader(load_config)
+  → if load_dummy_weights: load_config.load_format = "dummy"
+  → eplb.prepare_load()
+  → model_loader = get_model_loader(vllm_config.load_config)
   → self.model = model_loader.load_model(vllm_config, model_config)
-  → if lora_config: self.model = load_lora_model(...)
-  → if drafter: drafter.load_model(self.model)
+  → if lora_config: self.model = self.load_lora_model(...)
+  → if drafter: speculator.load_model(self.model)
   → setup EAGLE3 aux hidden states
-  → unwrap multimodal model to find MoE language model if needed
-  → EPLB add_model()
-  → record model_memory_usage
-  → prepare_communication_buffer_for_model()
-  → detect multimodal pruning / sequential video encoding
-  → start EPLB async loop if needed
-  → if stock torch compile: self.model.compile(...)
-  → else wrap CUDAGraphWrapper / BreakableCUDAGraphWrapper / UBatchWrapper if needed
+  → init model state / decode_query_len
+  → 初始化 Sampler / rejection sampler / structured outputs worker
+  → EPLB 注册模型并启动 async loop
+  → 分配 PP intermediate tensors
   → get_offloader().post_init()
+  → if compilation_config.mode == STOCK_TORCH_COMPILE: compile_model_with_stock_torch(...)
 ```
 
 这一步之后，worker 才持有可执行的 `self.model`。
@@ -928,6 +912,7 @@ GPUModelRunner.load_model()
 
 ```text
 ModelConfig.quantization / quantization_config
+EngineArgs.__post_init__() 中 resolve_quantization_config()
 transformers_utils.get_config() 读取 HF quantization_config
 ModelConfig._verify_quantization()
 EngineArgs.create_load_config()
@@ -954,18 +939,15 @@ HF config / 用户参数
 特殊情况：
 
 ```text
-bitsandbytes:
-  - EngineArgs.create_load_config() 会把 load_format 改成 bitsandbytes；
-  - GPUModelRunner 通过 BitsAndBytesModelLoader 加载。
+online quant:
+  - --quantization 的 online shorthand 会经 resolve_quantization_config() 转成 QuantizationConfigArgs；
+  - 某些 quant_method 使用 meta device；
+  - BaseModelLoader.load_model() 在权重加载后调用 finalize_layerwise_processing()。
 
 torchao:
   - DefaultModelLoader.load_weights() 会检查 torchao checkpoint serialization；
   - 可能把 safetensors_load_strategy 改成 torchao；
   - process_weights_after_loading() 会设置 reload 相关属性。
-
-online quant:
-  - 某些 quant_method 使用 meta device；
-  - BaseModelLoader.load_model() 在权重加载后调用 finalize_layerwise_processing()。
 ```
 
 一句话记忆：
@@ -981,8 +963,6 @@ online quant:
 ### 9.1 LoRA
 
 LoRA 配置在 `EngineArgs.create_engine_config()` 中构造。
-
-源码位置：`code/vllm/vllm/engine/arg_utils.py:2196`
 
 挂接点：
 
@@ -1014,8 +994,6 @@ ModelConfig._model_info.supports_multimodal
 
 spec decode 配置在 EngineArgs 阶段就要绑定 target model 和 target parallel config。
 
-源码位置：`code/vllm/vllm/engine/arg_utils.py:1731`
-
 挂接点：
 
 ```text
@@ -1032,15 +1010,14 @@ speculative_config / --spec-* 参数
 
 CompilationConfig 在 `create_engine_config()` 末尾合并 top-level overrides。
 
-源码位置：`code/vllm/vllm/engine/arg_utils.py:2319`
-
 挂接点：
 
 ```text
 EngineArgs.compilation_config / cudagraph_capture_sizes / max_cudagraph_capture_size
   → VllmConfig.compilation_config
   → initialize_model() 的 set_current_vllm_config(..., check_compile=True)
-  → GPUModelRunner.load_model() 中 stock torch.compile 或 CUDAGraphWrapper / UBatchWrapper
+  → GPUModelRunner.load_model() 中按 compilation_config.mode 决定 stock torch.compile
+  → 编译后端 / CUDAGraphWrapper 在 graph capture 阶段挂接
   → Worker.compile_or_warm_up_model() 中 warmup / graph capture
 ```
 
@@ -1194,7 +1171,7 @@ Worker / ModelRunner 阶段：
 
 ### 12.6 `ModelArchitectureConfig`
 
-vLLM 从 HF config 转换出的模型结构摘要，用于 max length、层数、head、attention 等能力判断。
+定义在 `vllm/config/model_arch.py`，是 vLLM 从 HF config 转换出的模型结构摘要，用于 max length、层数、head、attention 等能力判断。
 
 ### 12.7 `ModelRegistry`
 

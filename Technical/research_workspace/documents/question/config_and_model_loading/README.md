@@ -2,15 +2,21 @@
 
 源码位置：
 
-- `code/vllm/vllm/engine/arg_utils.py`
-- `code/vllm/vllm/config/`
-- `code/vllm/vllm/transformers_utils/config.py`
-- `code/vllm/vllm/transformers_utils/config_parser_base.py`
-- `code/vllm/vllm/model_executor/model_loader/`
-- `code/vllm/vllm/model_executor/models/registry.py`
-- `code/vllm/vllm/model_executor/model_loader/utils.py`
-- `code/vllm/vllm/v1/worker/gpu_worker.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
+- `vllm/engine/arg_utils.py`
+- `vllm/engine/protocol.py`
+- `vllm/config/`
+- `vllm/platforms/`
+- `vllm/transformers_utils/config.py`
+- `vllm/transformers_utils/config_parser_base.py`
+- `vllm/model_executor/model_loader/`
+- `vllm/model_executor/models/registry.py`
+- `vllm/model_executor/model_loader/utils.py`
+- `vllm/v1/engine/llm_engine.py`
+- `vllm/v1/engine/async_llm.py`
+- `vllm/v1/engine/core_client.py`
+- `vllm/v1/engine/core.py`
+- `vllm/v1/worker/gpu_worker.py`
+- `vllm/v1/worker/gpu/model_runner.py`
 
 这个目录用于梳理 vLLM 的配置系统与模型加载链路，重点回答：用户参数如何进入 `EngineArgs`，`EngineArgs` 如何构造 `VllmConfig`，`ModelConfig` 如何加载和修正 Hugging Face config，`LoadConfig` 如何选择模型权重加载器，模型类如何通过 registry 解析，最终 Worker / ModelRunner 如何触发模型实例化和权重加载。
 
@@ -30,13 +36,14 @@ CLI / Python API
   → EngineArgs.create_engine_config()
   → ModelConfig / CacheConfig / ParallelConfig / SchedulerConfig / LoadConfig / ...
   → VllmConfig
+  → LLMEngine / AsyncLLM
+  → EngineCoreClient / EngineCore
   → Executor / Worker 初始化
   → Worker.load_model()
   → GPUModelRunner.load_model()
-  → model_loader.get_model()
   → get_model_loader(load_config)
   → BaseModelLoader.load_model()
-  → initialize_model()
+  → create_model() / initialize_model()
   → ModelRegistry / architecture resolution
   → model.load_weights(weights_iterator)
   → process_weights_after_loading()
@@ -72,11 +79,11 @@ EngineArgs 和各个 Config 类是什么关系？
 ```text
 VllmConfig 聚合哪些子配置？
 为什么运行时普遍传 VllmConfig 而不是单个 config？
-compute_hash() 为什么重要？
+compile_factors() 为什么重要？
 VllmConfig 如何影响编译、CUDA graph、ModelRunner 选择？
 ```
 
-`VllmConfig` 是运行时配置总容器，集中持有 model、cache、parallel、scheduler、load、device、quantization、compilation、LoRA、多模态、spec decode、observability 等配置对象。
+`VllmConfig` 是运行时配置总容器，集中持有 model、cache、parallel、scheduler、load、device、quantization、compilation、LoRA、多模态、spec decode、observability 等配置对象，以及 aux_output、engram、watermark、diffusion、kernel、attention、offload、profiler、logging、KV/EC events、EC transfer、EC manager、weight transfer、watchdog 等能力配置。
 
 一句话记忆：
 
@@ -112,8 +119,8 @@ hf_overrides 如何生效？
 
 ```text
 load_format 支持哪些值？
-get_model_loader() 如何映射 loader？
-DefaultModelLoader / BitsAndBytesModelLoader / ShardedStateLoader / TensorizerLoader 分别什么时候用？
+get_model_loader() / get_model_loader_cls() 如何映射 loader？
+DefaultModelLoader / DummyModelLoader / ShardedStateLoader / TensorizerLoader / IpcWeightCacheLoader 分别什么时候用？
 自定义 loader 如何注册？
 ```
 
@@ -163,12 +170,12 @@ process_weights_after_loading() 为什么需要？
 
 ```text
 Executor / Worker 初始化后，谁调用 load_model？
-GPU Worker 在 load_model 前后做什么？
-GPUModelRunner.load_model() 如何调用 model_loader.get_model()？
+Worker 在 load_model 前后做什么？
+GPUModelRunner.load_model() 如何调用 model_loader.load_model()？
 load_dummy_weights 在哪里接入？
 ```
 
-配置链路和加载链路的交汇点在 Worker / ModelRunner：Worker 持有 `VllmConfig`，ModelRunner 使用其中的 ModelConfig / LoadConfig / DeviceConfig 来真正创建模型。
+配置链路和加载链路的交汇点在 Worker / ModelRunner：Worker 持有 `VllmConfig`，ModelRunner 使用其中的 ModelConfig / LoadConfig 来真正创建模型。
 
 ---
 
@@ -198,11 +205,11 @@ ModelRunner 执行时如何调用模型 forward？
 量化配置在哪里解析？
 LoRAConfig 什么时候创建？
 多模态能力如何由模型类声明并转成 MultiModalConfig？
-SpeculativeConfig 如何由 target model config 和 parallel config 构造？
+SpeculativeConfig 如何生成 speculator 配置并创建 speculator？
 CompilationConfig / AttentionConfig / KernelConfig 如何参与运行时？
 ```
 
-高级能力通常不是单独入口，而是在 ModelConfig、VllmConfig、EngineArgs.create_engine_config()、ModelRunner 或 ModelLoader 的特定挂点接入。
+高级能力通常不是单独入口，而是在 ModelConfig、VllmConfig.__post_init__()、EngineArgs.create_engine_config()、ModelRunner 或 ModelLoader 的特定挂点接入。
 
 ---
 
@@ -356,15 +363,21 @@ EngineArgs 负责接用户参数，ModelConfig 负责理解模型，VllmConfig �
 ```text
 EngineArgs.from_cli_args()
   → EngineArgs.create_engine_config()
+  → create_logging_config() / configure_logging_if_needed()
+  → current_platform.pre_register_and_update()
+  → DeviceConfig(...)
   → EngineArgs.create_model_config()
   → ModelConfig.__post_init__()
   → get_config()
   → ModelRegistry.inspect_model_cls()
   → CacheConfig(...)
   → ParallelConfig(...)
+  → EngineArgs.create_speculative_config()
   → SchedulerConfig(...)
   → EngineArgs.create_load_config()
+  → EngineArgs.create_observability_config()
   → VllmConfig(...)
+  → VllmConfig.__post_init__()
 ```
 
 ### 6.2 config parser 链
@@ -384,13 +397,13 @@ ModelConfig.__post_init__()
 ```text
 Worker.load_model()
   → GPUModelRunner.load_model()
-  → model_loader.get_model(vllm_config)
   → get_model_loader(load_config)
   → BaseModelLoader.load_model()
-  → initialize_model()
+  → create_model() → initialize_model()
   → loader.load_weights()
   → model.load_weights(weights_iterator)
   → process_weights_after_loading()
+  → bind_model_loader()
 ```
 
 ### 6.4 默认权重加载链
@@ -411,39 +424,53 @@ DefaultModelLoader.load_weights()
 
 ```text
 配置入口：
-  code/vllm/vllm/engine/arg_utils.py
+  vllm/engine/arg_utils.py
+
+引擎协议（EngineClient）：
+  vllm/engine/protocol.py
 
 配置聚合：
-  code/vllm/vllm/config/vllm.py
+  vllm/config/vllm.py
 
 模型配置：
-  code/vllm/vllm/config/model.py
+  vllm/config/model.py
 
 HF / Mistral config parser：
-  code/vllm/vllm/transformers_utils/config.py
-  code/vllm/vllm/transformers_utils/config_parser_base.py
+  vllm/transformers_utils/config.py
+  vllm/transformers_utils/config_parser_base.py
 
 核心子配置：
-  code/vllm/vllm/config/load.py
-  code/vllm/vllm/config/cache.py
-  code/vllm/vllm/config/parallel.py
-  code/vllm/vllm/config/scheduler.py
-  code/vllm/vllm/config/device.py
+  vllm/config/load.py
+  vllm/config/cache.py
+  vllm/config/parallel.py
+  vllm/config/scheduler.py
+  vllm/config/device.py
+  vllm/config/compilation.py
+  vllm/config/kv_transfer.py
+
+平台钩子：
+  vllm/platforms/interface.py
 
 模型加载入口：
-  code/vllm/vllm/model_executor/model_loader/__init__.py
+  vllm/model_executor/model_loader/__init__.py
 
 加载器基类：
-  code/vllm/vllm/model_executor/model_loader/base_loader.py
+  vllm/model_executor/model_loader/base_loader.py
 
 默认加载器：
-  code/vllm/vllm/model_executor/model_loader/default_loader.py
+  vllm/model_executor/model_loader/default_loader.py
 
 模型类解析：
-  code/vllm/vllm/model_executor/model_loader/utils.py
-  code/vllm/vllm/model_executor/models/registry.py
+  vllm/model_executor/model_loader/utils.py
+  vllm/model_executor/models/registry.py
+
+引擎与运行时：
+  vllm/v1/engine/llm_engine.py
+  vllm/v1/engine/async_llm.py
+  vllm/v1/engine/core_client.py
+  vllm/v1/engine/core.py
 
 运行时触发：
-  code/vllm/vllm/v1/worker/gpu_worker.py
-  code/vllm/vllm/v1/worker/gpu_model_runner.py
+  vllm/v1/worker/gpu_worker.py
+  vllm/v1/worker/gpu/model_runner.py
 ```
