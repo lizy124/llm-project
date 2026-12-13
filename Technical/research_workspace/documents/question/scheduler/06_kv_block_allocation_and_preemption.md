@@ -43,19 +43,19 @@ waiting 阶段调用：
 ```python
 new_blocks = self.kv_cache_manager.allocate_slots(
     request,
-    num_new_tokens,
+    num_tokens_past_hit,
     num_new_computed_tokens=num_new_local_computed_tokens,
     new_computed_blocks=new_computed_blocks,
     num_lookahead_tokens=effective_lookahead_tokens,
     num_external_computed_tokens=num_external_computed_tokens,
     delay_cache_blocks=load_kv_async,
+    skip_zeroing_group_ids=(...),
     num_encoder_tokens=num_encoder_tokens,
     full_sequence_must_fit=self.scheduler_reserve_full_isl,
     reserved_blocks=reserved_blocks,
     has_scheduled_reqs=bool(self.running),
 )
 ```
-
 
 返回值含义：
 
@@ -95,7 +95,6 @@ new_blocks = self.kv_cache_manager.allocate_slots(
 )
 ```
 
-
 running 阶段的分配比较简单，因为请求已经有一部分 blocks 绑定在自己身上，本轮只需要追加新增 token / lookahead token 所需的 slots。
 
 ### 2.2 waiting 阶段
@@ -105,12 +104,13 @@ waiting 请求第一次进入 running，或者 PREEMPTED 请求重新恢复时�
 ```python
 new_blocks = self.kv_cache_manager.allocate_slots(
     request,
-    num_new_tokens,
+    num_tokens_past_hit,
     num_new_computed_tokens=num_new_local_computed_tokens,
     new_computed_blocks=new_computed_blocks,
     num_lookahead_tokens=effective_lookahead_tokens,
     num_external_computed_tokens=num_external_computed_tokens,
     delay_cache_blocks=load_kv_async,
+    skip_zeroing_group_ids=(...),
     num_encoder_tokens=num_encoder_tokens,
     full_sequence_must_fit=self.scheduler_reserve_full_isl,
     reserved_blocks=reserved_blocks,
@@ -118,16 +118,15 @@ new_blocks = self.kv_cache_manager.allocate_slots(
 )
 ```
 
-
 waiting 阶段的分配要同时考虑：
 
 ```text
 本地 prefix cache 命中的 blocks；
 外部 KV cache 命中的 tokens；
-本轮真正要计算的 tokens；
+本轮真正要计算的 tokens（扣掉已命中范围内的 replay token）；
 spec decode lookahead tokens；
 encoder-decoder cross-attention blocks；
-async KV load 的 delayed cache blocks；
+async KV load 的 delayed cache blocks 与免清零 group；
 为其它 in-flight 请求保留的 reserved blocks；
 waiting admission watermark。
 ```
@@ -152,6 +151,7 @@ def allocate_slots(
     full_sequence_must_fit: bool = False,
     reserved_blocks: int = 0,
     has_scheduled_reqs: bool = True,
+    skip_zeroing_group_ids: tuple[int, ...] = (),
 ) -> KVCacheBlocks | None:
 ```
 
@@ -172,6 +172,7 @@ def allocate_slots(
 | `full_sequence_must_fit` | admission gate：要求完整序列能放下才接纳 |
 | `reserved_blocks` | 需要留给其它 in-flight 请求的空闲 blocks 数 |
 | `has_scheduled_reqs` | 本轮是否已经有 scheduled requests，影响 watermark 是否生效 |
+| `skip_zeroing_group_ids` | async load 会写入的 group，本轮不参与新 block 清零 |
 
 ---
 
@@ -188,7 +189,6 @@ def allocate_slots(
                               |            < to be allocated >           |
 ----------------------------------------------------------------------
 ```
-
 
 几个缩写含义：
 
@@ -220,28 +220,32 @@ lookahead：
 
 ---
 
-## 5. 为什么 `num_new_tokens = 0` 有时也能分配
+## 5. 为什么“没有新 token”有时也能分配
 
 `allocate_slots()` 开头有一个校验：
 
 ```python
-if num_new_tokens == 0 and num_external_computed_tokens == 0:
+if (
+    num_new_tokens == 0
+    and num_external_computed_tokens == 0
+    and num_new_computed_tokens == 0
+):
     raise ValueError(
         "num_new_tokens must be greater than 0 when there are no "
-        "external computed tokens"
+        "computed tokens to adopt"
     )
 ```
-
 
 这说明：
 
 ```text
 普通本地计算路径下，num_new_tokens 不能是 0；
-但 async external KV load 场景可以 num_new_tokens = 0，
-前提是 num_external_computed_tokens > 0。
+但以下两种情况可以 num_new_tokens = 0：
+1. async external KV load，前提是 num_external_computed_tokens > 0；
+2. 本轮 chunk 完全落在已命中的 replay 范围内，只接管 computed blocks。
 ```
 
-原因是 async KV load 本轮不做模型 forward，但仍然要为外部命中的 KV 分配本地 blocks 来接收远端数据。
+原因是 async KV load 本轮不做模型 forward，但仍然要为外部命中的 KV 分配本地 blocks 来接收远端数据；SWA bounded replay 的 chunk 则只有“接管已有命中块”的需求。
 
 对应 waiting 阶段：
 
@@ -250,7 +254,6 @@ if load_kv_async:
     assert num_external_computed_tokens > 0
     num_new_tokens = 0
 ```
-
 
 ---
 
@@ -268,7 +271,6 @@ if load_kv_async:
 #       sliding window
 # - Allocate new blocks for tokens to be computed (`new + lookahead`)
 ```
-
 
 可以理解为：
 
@@ -292,6 +294,14 @@ num_local_computed_tokens = (
 )
 ```
 
+如果本轮有新的本地命中，但对应块在设备上还没落盘，会直接拒绝：
+
+```python
+if num_new_computed_tokens > 0 and self.coordinator.has_unmaterialized_hit(
+    new_computed_block_list, num_local_computed_tokens
+):
+    return None
+```
 
 然后合并外部 KV 命中：
 
@@ -301,7 +311,6 @@ total_computed_tokens = min(
     self.max_model_len,
 )
 ```
-
 
 含义：
 
@@ -335,7 +344,6 @@ if has_scheduled_reqs and request.status in (
 ):
     watermark_blocks = self.watermark_blocks
 ```
-
 
 含义是：
 
@@ -372,14 +380,22 @@ if full_sequence_must_fit:
     num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
         request_id=request.request_id,
         num_tokens=full_num_tokens,
-        ...
+        new_computed_blocks=new_computed_block_list,
+        num_encoder_tokens=num_encoder_tokens,
+        total_computed_tokens=total_computed_tokens,
+        num_local_computed_tokens=num_local_computed_tokens,
+        num_tokens_main_model=full_num_tokens,
         apply_admission_cap=True,
+        prefill_end=prefill_end,
+        num_prompt_tokens=request.num_prompt_tokens,
     )
     required_blocks = num_blocks_to_allocate + watermark_blocks
-    if required_blocks > self.block_pool.get_num_free_blocks():
+    full_sequence_shortfall = (
+        required_blocks - self.block_pool.get_num_free_blocks()
+    )
+    if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
         return None
 ```
-
 
 注释说明它用于：
 
@@ -387,7 +403,6 @@ if full_sequence_must_fit:
 Only allocate blocks if the KV cache has enough free blocks to hold the full sequence,
 accounting for prefix cache hits and sliding window.
 ```
-
 
 作用是 admission gate：
 
@@ -403,7 +418,6 @@ accounting for prefix cache hits and sliding window.
 full_sequence_must_fit=self.scheduler_reserve_full_isl
 ```
 
-
 ---
 
 ## 10. `remove_skipped_blocks()`：先释放不再需要的 blocks
@@ -417,7 +431,6 @@ self.coordinator.remove_skipped_blocks(
     num_prompt_tokens=request.num_prompt_tokens,
 )
 ```
-
 
 注释说明：
 
@@ -433,7 +446,6 @@ self.coordinator.remove_skipped_blocks(
 # tokens can roll it back.
 ```
 
-
 这一步的意义是：
 
 ```text
@@ -442,7 +454,7 @@ self.coordinator.remove_skipped_blocks(
 提高当前请求或其它请求的分配成功率。
 ```
 
-注意：即使当前请求后续因为 block 不够无法调度，这些 skipped blocks 也可以先释放。但新 commit 不会按乐观的 `total_computed_tokens` 直接释放，而是扣掉 `request.num_in_flight_tokens`，避免仍在 in-flight step 中被 attention 读取的 blocks 被提前归还；spec token 后续被拒绝时也可能回滚 computed 进度。
+注意：即使当前请求后续因为 block 不够无法调度，这些 skipped blocks 也可以先释放。但不会按乐观的 `total_computed_tokens` 直接释放，而是扣掉 `request.num_in_flight_tokens`，避免仍在 in-flight step 中被 attention 读取的 blocks 被提前归还；spec token 后续被拒绝时也可能回滚 computed 进度。
 
 ---
 
@@ -460,9 +472,10 @@ num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
     + num_external_computed_tokens,
     num_local_computed_tokens=num_local_computed_tokens,
     num_tokens_main_model=num_tokens_main_model,
+    prefill_end=prefill_end,
+    num_prompt_tokens=request.num_prompt_tokens,
 )
 ```
-
 
 其中：
 
@@ -473,7 +486,6 @@ num_tokens_need_slot = min(
     self.max_model_len,
 )
 ```
-
 
 含义：
 
@@ -487,21 +499,33 @@ num_tokens_need_slot：
 
 所以 spec decode 的 lookahead token 会增加 block 需求，即使这些 token 后续可能被拒绝。
 
+`prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)` 会一并传入，让 Mamba manager 能选出可复用的 prefill checkpoint。
+
 ---
 
-## 12. `reserved_blocks` 与 `watermark_blocks`
+## 12. `reserved_blocks`、`watermark_blocks` 与 `reclaim_blocks`
 
 真正判断是否够用时：
 
 ```python
 available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
 required_blocks = num_blocks_to_allocate + watermark_blocks
-if required_blocks > available_blocks:
+deficit = required_blocks - available_blocks
+if full_sequence_shortfall > 0:
+    deficit = max(deficit, full_sequence_shortfall)
+if deficit > 0 and (
+    self.reclaim_blocks is None
+    or any(new_computed_block_list)
+    or not self.reclaim_blocks(
+        request.request_id,
+        deficit,
+        available_blocks - watermark_blocks,
+    )
+):
     return None
 ```
 
-
-这里有两个额外约束。
+这里有三个额外约束。
 
 ### 12.1 reserved_blocks
 
@@ -511,15 +535,21 @@ Scheduler waiting 阶段在 async KV load 时设置：
 
 ```python
 if load_kv_async:
-    reserved_blocks = self._inflight_prefill_reserved_blocks()
+    reserved_blocks = (
+        self._inflight_prefill_reserved_blocks()
+        + self._spec_decode_step_blocks
+    )
 ```
-
 
 原因是 async load 会持有 blocks，且在这里不可抢占。如果它把 block 占光，可能导致已经 in-flight 的 prefill 无法完成。
 
 ### 12.2 watermark_blocks
 
 `watermark_blocks` 是 waiting / preempted admission 的额外 headroom。
+
+### 12.3 reclaim_blocks 钩子
+
+`reclaim_blocks` 是一个可选回调：当分配出现缺口时，Scheduler 可以在调用前尝试回收 block。如果本轮要接管本地命中块（`any(new_computed_block_list)` 为真），则不能走这条路径，避免回收时把本请求尚未 touch 的命中块驱逐掉。
 
 所以最终判定不是：
 
@@ -534,7 +564,7 @@ num_blocks_to_allocate + watermark_blocks
   <= free_blocks - reserved_blocks
 ```
 
-这就是为什么看起来还有 free blocks，也可能分配失败。
+（并同时满足完整序列 admission gate）这就是为什么看起来还有 free blocks，也可能分配失败。
 
 ---
 
@@ -552,9 +582,10 @@ if (
         new_computed_blocks=new_computed_block_list,
         num_local_computed_tokens=num_local_computed_tokens,
         num_external_computed_tokens=num_external_computed_tokens,
+        num_tokens_main_model=num_tokens_main_model,
+        skip_zeroing_group_ids=skip_zeroing_group_ids,
     )
 ```
-
 
 这一步会：
 
@@ -585,13 +616,11 @@ new_blocks = self.coordinator.allocate_new_blocks(
 )
 ```
 
-
 返回的 `new_blocks` 会被包装成：
 
 ```python
 return self.create_kv_cache_blocks(new_blocks)
 ```
-
 
 Scheduler 会把它记录到：
 
@@ -599,7 +628,7 @@ Scheduler 会把它记录到：
 req_to_new_blocks[request_id] = new_blocks
 ```
 
-running 阶段调用 `Scheduler.schedule()` 中的 running 分支。
+running 阶段记录的是本轮新增分配的 blocks。
 
 waiting 阶段则记录完整 blocks：
 
@@ -607,18 +636,18 @@ waiting 阶段则记录完整 blocks：
 req_to_new_blocks[request_id] = self.kv_cache_manager.get_blocks(request_id)
 ```
 
+因为新进入执行流的请求需要给 Worker 完整的 block table。
 
 ---
 
 ## 15. 分配后是否立即 cache blocks
 
-如果没有启用 caching，或者是 async KV load：
+如果本轮是 async KV load：
 
 ```python
-if not self.enable_caching or delay_cache_blocks:
+if delay_cache_blocks:
     return self.create_kv_cache_blocks(new_blocks)
 ```
-
 
 `delay_cache_blocks=True` 主要用于 P/D 或 KV transfer：
 
@@ -638,7 +667,6 @@ num_tokens_to_cache = min(
 self.coordinator.cache_blocks(request, num_tokens_to_cache)
 ```
 
-
 这里会排除不可提交的 token，例如可能被拒绝的 draft token。
 
 ---
@@ -649,16 +677,38 @@ running 请求分配失败时，Scheduler 会进入抢占循环：
 
 ```python
 while True:
-    new_blocks = self.kv_cache_manager.allocate_slots(...)
+    new_blocks = self.kv_cache_manager.allocate_slots(
+        request,
+        num_new_tokens,
+        num_lookahead_tokens=self.num_lookahead_tokens,
+    )
 
     if new_blocks is not None:
+        # The request can be scheduled.
+        break
+
+    if (
+        self.connector is not None
+        and self.connector.has_pending_block_frees()
+    ):
         break
 
     # The request cannot be scheduled.
     # Preempt the lowest-priority request.
+    if self.policy == SchedulingPolicy.PRIORITY:
+        preempted_req = max(
+            self.running,
+            key=lambda r: (r.priority, r.arrival_time),
+        )
+    else:
+        preempted_req = self.running[-1]
+
+    # A deferred free will not help with immediate allocation.
+    if not self._request_blocks_can_be_freed(preempted_req):
+        break
+
     ...
 ```
-
 
 也就是说：
 
@@ -666,6 +716,8 @@ while True:
 running 阶段 allocate_slots 返回 None，并不立刻放弃；
 Scheduler 会尝试抢占其它 running 请求释放 blocks，然后重试 allocate_slots。
 ```
+
+但如果 connector 还有挂起的 block free、或者被选中的 victim 本轮还不能真正释放 block（deferred free），抢占不会立刻见效，Scheduler 会直接停止重试。
 
 这是 running 阶段和 waiting 阶段最大的不同。
 
@@ -680,9 +732,7 @@ preempted_req = max(
     self.running,
     key=lambda r: (r.priority, r.arrival_time),
 )
-self.running.remove(preempted_req)
 ```
-
 
 含义是：
 
@@ -692,7 +742,7 @@ self.running.remove(preempted_req)
 
 这里使用 `(priority, arrival_time)` 作为 key。
 
-可以理解为：
+`Request.__lt__` 规定数值更小的 `priority` 先调度，因此：
 
 ```text
 数值更大的 `priority`（调度优先级更低）/ 更晚 `arrival_time` 的请求更可能被抢占。
@@ -714,8 +764,7 @@ PRIORITY 策略下，不是简单抢占队尾，而是根据优先级和到达�
 preempted_req = self.running.pop()
 ```
 
-
-也就是抢占 running 队尾请求。
+也就是抢占 running 队尾请求（先用 `self.running[-1]` 选中，再在 else 分支 pop）。
 
 这更接近 FCFS / 队列顺序语义：
 
@@ -727,42 +776,47 @@ preempted_req = self.running.pop()
 
 ## 19. 抢占了本轮已经调度过的请求怎么办
 
-PRIORITY 模式下，有可能抢占到本轮前面已经成功调度过的 running 请求。
+PRIORITY 模式下，有可能抢占到本轮前面已经成功调度过的 running 请求。此时必须先把它从 `self.running` 中移除，并修正 `req_index`：
 
-这时 Scheduler 必须撤销它本轮的调度记录：
+```python
+victim_index = self.running.index(preempted_req)
+del self.running[victim_index]
+if victim_index < req_index:
+    req_index -= 1
+```
+
+如果它还在本轮 `scheduled_running_reqs` 中，Scheduler 必须撤销它本轮的调度记录（`preempted_encoder_inputs` 是选中 victim 时先从 `scheduled_encoder_inputs` 取到的快照）：
 
 ```python
 if preempted_req in scheduled_running_reqs:
     preempted_req_id = preempted_req.request_id
+    if self.ec_connector is not None and not self.is_encoder_decoder:
+        self.encoder_cache_manager.rollback_pending_loads(
+            preempted_req, self.ec_connector.cancel_pending_load
+        )
     scheduled_running_reqs.remove(preempted_req)
     restored = num_scheduled_tokens.pop(preempted_req_id)
     token_budget += restored
     input_budget += restored + draft_slots
     req_to_new_blocks.pop(preempted_req_id)
     scheduled_spec_decode_tokens.pop(preempted_req_id, None)
+    if preempted_encoder_inputs:
+        del scheduled_encoder_inputs[preempted_req_id]
+        num_embeds_to_restore = sum(
+            preempted_req.get_num_encoder_embeds(i)
+            for i in preempted_encoder_inputs
+        )
+        encoder_compute_budget += num_embeds_to_restore
 ```
-
-
-如果它本轮还安排了 encoder input，还要恢复 encoder budget：
-
-```python
-preempted_encoder_inputs = scheduled_encoder_inputs.pop(
-    preempted_req_id, None
-)
-if preempted_encoder_inputs:
-    num_embeds_to_restore = sum(
-        preempted_req.get_num_encoder_embeds(i)
-        for i in preempted_encoder_inputs
-    )
-    encoder_compute_budget += num_embeds_to_restore
-```
-
 
 这说明抢占不是单纯释放 block，还必须保持本轮 `SchedulerOutput` 的一致性：
 
 ```text
-已经被抢占的请求，不能继续出现在本轮 scheduled_running_reqs / num_scheduled_tokens / scheduled_encoder_inputs 中。
+已经被抢占的请求，不能继续出现在本轮 scheduled_running_reqs / num_scheduled_tokens /
+scheduled_encoder_inputs / req_to_new_blocks 中。
 ```
+
+另外，如果该请求本轮占了 encoder 输入，PRIORITY 分支会先尝试回滚这些分配；如果另一个请求本轮依赖它的 encoder 输出，则放弃这次抢占。
 
 ---
 
@@ -776,12 +830,15 @@ def _preempt_request(
 ) -> None:
 ```
 
-
 核心逻辑：
 
 ```python
+assert request.status == RequestStatus.RUNNING
+if self.aux_output_connector is not None:
+    self.aux_output_connector.request_finished(request)
 self._free_request_blocks(request)
 self.encoder_cache_manager.free(request)
+self._pending_encoder_input_ids.pop(request.request_id, None)
 self._inflight_prefills.discard(request)
 request.status = RequestStatus.PREEMPTED
 request.num_computed_tokens = 0
@@ -792,16 +849,17 @@ request.drop_stale_output = drop_stale_output or (
 )
 request.num_stale_output_tokens = request.num_in_flight_tokens
 request.num_output_placeholders = 0
+request.num_output_placeholder_steps = 0
 request.num_preemptions += 1
+...
 self.waiting.prepend_request(request)
 self.reset_preempted_req_ids.add(request.request_id)
 ```
 
-
 所以被抢占请求会发生这些变化：
 
 ```text
-1. 从 self.running 中移除；
+1. 从 self.running 中移除（由调用方负责）；
 2. 释放或延迟释放 KV blocks；
 3. 释放 encoder cache；
 4. 从 _inflight_prefills 移除；
@@ -811,7 +869,7 @@ self.reset_preempted_req_ids.add(request.request_id)
 8. num_preemptions 加 1；
 9. 记录仍在途的 stale output，按 `drop_stale_output` 决定交付或丢弃；
 10. 放回 self.waiting 队列头部；
-11. 记录到 reset_preempted_req_ids，后续通过 SchedulerOutput 通知 Worker 侧重置相关状态。
+11. 记录到 reset_preempted_req_ids，后续通过 SchedulerOutput.preempted_req_ids 通知 Worker 侧重置相关状态。
 ```
 
 状态迁移是：
@@ -832,7 +890,6 @@ RUNNING
 ```python
 request.num_computed_tokens = 0
 ```
-
 
 原因是：
 
@@ -882,11 +939,12 @@ PREEMPTED / waiting
 抢占循环中有一段：
 
 ```python
+self._preempt_request(...)
+preempted_reqs.append(preempted_req)
 if preempted_req == request:
     # No more request to preempt. Cannot schedule this request.
     break
 ```
-
 
 含义是：
 
@@ -896,16 +954,31 @@ if preempted_req == request:
 当前请求本轮无法调度。
 ```
 
-之后：
+循环结束后：
 
 ```python
 if new_blocks is None:
+    if (
+        self.policy == SchedulingPolicy.PRIORITY
+        and request.status == RequestStatus.PREEMPTED
+    ):
+        # The request was the lowest-priority running request and
+        # preempted itself. The requests after it have higher
+        # priority and may still fit (it just freed its blocks);
+        # it was removed from `self.running`, so `req_index`
+        # already points at the next one.
+        continue
     # Cannot schedule this request.
     break
 ```
 
+也就是说：
 
-running 阶段停止。
+```text
+PRIORITY 下如果当前请求抢占了自身，它后面的请求优先级更高，
+可以继续尝试调度它们；
+其它情况下 running 阶段停止。
+```
 
 ---
 
@@ -914,9 +987,9 @@ running 阶段停止。
 waiting 阶段入口是：
 
 ```python
-if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
+stopped_on_kv = bool(preempted_reqs)
+if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
 ```
-
 
 只要 running 阶段发生过抢占，`preempted_reqs` 非空，本轮就不会再调度 waiting 请求。
 
@@ -940,12 +1013,12 @@ if new_blocks is None:
     # The request cannot be scheduled.
 
     # NOTE: we need to untouch the request from the encode cache
-    # manager
-    if request.has_encoder_inputs:
+    # manager. Encoder-decoder models allocate only after scheduling.
+    if request.has_encoder_inputs and not self.is_encoder_decoder:
         self.encoder_cache_manager.free(request)
+    stopped_on_kv = True
     break
 ```
-
 
 这里没有调用 `_preempt_request()`。
 
@@ -965,6 +1038,8 @@ block 够 → 接纳 waiting 请求进入 running；
 block 不够 → 停止 waiting 阶段，等待后续 running 请求完成或释放资源。
 ```
 
+`stopped_on_kv` 会记录到 `self.prefill_kv_stopped`，供后续 DP prefill balancing 判断本轮是因为 KV 不足而停。
+
 ---
 
 ## 25. waiting async KV load 的 block 约束更严格
@@ -972,9 +1047,11 @@ block 不够 → 停止 waiting 阶段，等待后续 running 请求完成或释
 async KV load 会设置：
 
 ```python
-reserved_blocks = self._inflight_prefill_reserved_blocks()
+reserved_blocks = (
+    self._inflight_prefill_reserved_blocks()
+    + self._spec_decode_step_blocks
+)
 ```
-
 
 并传给：
 
@@ -982,23 +1059,22 @@ reserved_blocks = self._inflight_prefill_reserved_blocks()
 allocate_slots(..., reserved_blocks=reserved_blocks)
 ```
 
-
 注释说：
 
 ```python
 # An async load holds its blocks for the whole transfer with
 # no forward progress and isn't preemptible here. Admit it
-# only if it fits in (free - other in-flight reservations), to
-# avoid deadlock and predictable preemptions.
+# only if it fits in (free - other in-flight reservations)
+# plus its own spec decode step blocks, to avoid deadlock and
+# predictable preemptions.
 ```
-
 
 这说明 async KV load 请求虽然不消耗本地 forward token budget，但它对 block 资源很敏感：
 
 ```text
 它会占用 blocks 等远端 KV 到达；
 在这里不能靠抢占它来快速释放；
-所以 admission 时必须留足其它 in-flight prefill 的资源。
+所以 admission 时必须留足其它 in-flight prefill 与 spec decode 的资源。
 ```
 
 ---
@@ -1015,8 +1091,8 @@ request_id = request.request_id
 req_to_new_blocks[request_id] = new_blocks
 num_scheduled_tokens[request_id] = num_new_tokens
 token_budget -= num_new_tokens
+input_budget -= num_new_tokens + draft_slots
 ```
-
 
 这里 `req_to_new_blocks` 记录的是本轮新增分配的 blocks。
 
@@ -1030,30 +1106,28 @@ req_to_new_blocks[request_id] = self.kv_cache_manager.get_blocks(
 )
 num_scheduled_tokens[request_id] = num_new_tokens
 token_budget -= num_new_tokens
+input_budget -= num_new_tokens + draft_slots
 request.status = RequestStatus.RUNNING
 request.num_computed_tokens = num_computed_tokens
 ```
 
-
 这里记录的是请求当前完整 block 列表，因为它是新进入模型执行流的请求，需要给 Worker 足够的初始化信息。
 
-### 26.3 为什么 resumed 请求不能当普通 running 请求追加 blocks
+### 26.3 resumed 请求按新请求完整下发
 
-被抢占请求在 `_preempt_request()` 中会释放 KV blocks，并把 `num_computed_tokens` 重置为 0。之后这些旧 blocks 可能已经被其它请求复用。
+当前代码没有单独的“恢复请求”列表。被抢占请求在 `_preempt_request()` 中会释放 KV blocks，并把 `num_computed_tokens` 重置为 0；之后这些旧 blocks 可能已经被其它请求复用。
 
-所以 resumed 请求重新调度时，Worker 侧虽然可能还保留 request state，但旧 block table 已经失效：
+因此 resumed 请求重新调度时，会和新请求一样进入 `scheduled_new_reqs`：
 
 ```text
 普通 running 请求：
-  旧 blocks 仍属于该请求，新 blocks 可以 append。
+  旧 blocks 仍属于该请求，CachedRequestData.new_block_ids 追加新增 blocks。
 
 resumed 请求：
-  旧 blocks 已释放或复用，新 blocks 必须 replace 旧 block table。
+  旧 blocks 已释放或复用，作为 NewRequestData 完整重发 block table。
 ```
 
-旧 model runner 通过 `scheduled_cached_reqs.resumed_req_ids` 表达这个差异；Worker 看到请求在 `resumed_req_ids` 中，就用新的 `block_ids` 替换旧值，而不是追加。这样可以复用仍有效的 request state，只重建 KV cache 相关状态。
-
-V2 model runner 路径下，Scheduler 会把 `scheduled_resumed_reqs` 合并进 `scheduled_new_reqs`，相当于重新下发完整 request 数据，由 V2 runner 按新请求路径处理。
+被抢占这件事本身通过 `SchedulerOutput.preempted_req_ids`（来自 `self.reset_preempted_req_ids`）通知 Worker，让 Worker 丢弃旧状态。
 
 ---
 
@@ -1062,26 +1136,34 @@ V2 model runner 路径下，Scheduler 会把 `scheduled_resumed_reqs` 合并进 
 请求真正结束时会调用：
 
 ```python
-def _free_request(self, request: Request, delay_free_blocks: bool = False)
+def _free_request(
+    self, request: Request, delay_free_blocks: bool = False
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
 ```
-
 
 核心逻辑：
 
 ```python
 self._inflight_prefills.discard(request)
+self._unreserve_parked(request)
+self._set_kv_fetch_stage(request, None)
 connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
+...
+ec_xfer_params: dict[str, Any] | None = None
 if self.ec_connector is not None:
     ec_delay_free, ec_xfer_params = self.ec_connector.request_finished(request)
     connector_delay_free_blocks |= ec_delay_free
 self.encoder_cache_manager.free(request)
+request_id = request.request_id
 self.finished_req_ids.add(request_id)
+...
+if connector_delay_free_blocks:
+    self._kv_transfer_req_ids.add(request_id)
 delay_free_blocks |= connector_delay_free_blocks
 if not delay_free_blocks:
     self._free_blocks(request)
 return kv_xfer_params, ec_xfer_params
 ```
-
 
 这里有一个关键点：
 
@@ -1089,7 +1171,7 @@ return kv_xfer_params, ec_xfer_params
 请求 finished 不一定立刻释放 KV blocks。
 ```
 
-如果 KV Connector 或 EC Connector 需要异步保存 / 发送缓存，`connector_delay_free_blocks` / `ec_delay_free` 可能为 True，这时会延迟释放 blocks；函数也会把 `kv_xfer_params` 和 `ec_xfer_params` 返回给上层输出链路。
+如果 KV Connector 或 EC Connector 需要异步保存 / 发送缓存，`connector_delay_free_blocks` 可能为 True，这时会延迟释放 blocks；函数也会把 `kv_xfer_params` 和 `ec_xfer_params` 返回给上层输出链路。
 
 ---
 
@@ -1102,8 +1184,8 @@ def _free_blocks(self, request: Request):
     assert request.is_finished()
     self._free_request_blocks(request)
     del self.requests[request.request_id]
+    self._kv_transfer_req_ids.discard(request.request_id)
 ```
-
 
 所以：
 
@@ -1130,19 +1212,24 @@ finished 请求可能已经不在 running / waiting 中，
 def _free_request_blocks(self, request: Request):
 ```
 
-
 它会判断是否需要延迟释放：
 
 ```python
-if not self.defer_block_free or (
-    request.last_sched_seq <= self.processed_step_seq
-):
+def _request_blocks_can_be_freed(self, request: Request) -> bool:
+    return not self.defer_block_free or (
+        request.last_sched_seq <= self.processed_step_seq
+    )
+```
+
+如果可以立即释放：
+
+```python
+if self._request_blocks_can_be_freed(request):
     self.kv_cache_manager.free(request)
     return
 ```
 
-
-如果当前还有 in-flight GPU step 可能写这些 blocks，则不能立刻还给 block pool：
+否则只把 bookkeeping 摘出来，等 fence 过后再还块：
 
 ```python
 blocks = self.kv_cache_manager.pop_blocks_for_free(request)
@@ -1150,16 +1237,29 @@ if blocks:
     self.deferred_frees.append((self.sched_step_seq, blocks))
 ```
 
-
 原因是 async scheduling / pipeline parallel 下，Scheduler 可能提前释放某个请求，但 GPU 上一轮写 KV 的操作还没真正完成。如果此时 block 被立即复用，可能产生写入竞态。
 
-新 commit 还有 `_free_cow_retained_blocks(blocks, fence_seq)`，用于释放 partial local hit / CoW copy 中临时保留的 blocks；如果对应 copy step 仍可能 in-flight，也会进入同一个 `deferred_frees` 队列等待 fence 完成后再归还。
+`_free_cow_retained_blocks(blocks, fence_seq)` 用于释放 partial local hit / CoW copy、以及 Mamba prefill checkpoint 中临时保留的 blocks；如果对应 step 仍可能 in-flight，也会进入同一个 `deferred_frees` 队列等待 fence 完成后再归还：
+
+```python
+if not self.defer_block_free or fence_seq <= self.processed_step_seq:
+    self.kv_cache_manager.block_pool.free_blocks(blocks)
+    return
+self.deferred_frees.append((fence_seq, blocks[::-1]))
+```
 
 ---
 
 ## 30. deferred frees 如何最终归还 block pool
 
-后续 `update_from_output()` 开头会 drain deferred frees。
+后续 `update_from_output()` 开头会推进 `processed_step_seq` 并 drain deferred frees：
+
+```python
+if self.defer_block_free and scheduler_output.total_num_scheduled_tokens > 0:
+    self.processed_step_seq += 1
+    self._drain_deferred_frees()
+    self._drain_deferred_loads()
+```
 
 释放逻辑是：
 
@@ -1170,9 +1270,9 @@ def _drain_deferred_frees(self):
         if fence > self.processed_step_seq:
             break
         _, blocks = self.deferred_frees.popleft()
+        # Free in reverse order so that the tail blocks are evicted first.
         self.kv_cache_manager.block_pool.free_blocks(reversed(blocks))
 ```
-
 
 含义是：
 
@@ -1186,6 +1286,8 @@ def _drain_deferred_frees(self):
 ```text
 不会把仍可能被 GPU 写入的 KV blocks 提前复用。
 ```
+
+同一处还会调用 `_drain_deferred_loads()`，把推迟的 `update_state_after_alloc()` 补上。
 
 ---
 
@@ -1237,13 +1339,14 @@ policy = FCFS
 Scheduler 会：
 
 ```text
-1. preempted_req = self.running.pop()，即 req-c；
-2. _preempt_request(req-c)：
+1. preempted_req = self.running[-1]，即 req-c；
+2. 检查 req-c 的 block 能否立即释放；
+3. _preempt_request(req-c)：
    - 释放 req-c blocks；
    - req-c.status = PREEMPTED；
    - req-c.num_computed_tokens = 0；
    - req-c 放回 waiting 队列头部；
-3. 重新尝试 allocate_slots(req-a)。
+4. 重新尝试 allocate_slots(req-a)。
 ```
 
 如果这次成功：
@@ -1276,7 +1379,8 @@ waiting 阶段处理：
 ```text
 1. 不抢占 running；
 2. 如果 req-d 有 encoder input，释放刚 touch/allocate 的 encoder cache；
-3. break，结束 waiting 阶段。
+3. stopped_on_kv = True；
+4. break，结束 waiting 阶段。
 ```
 
 结果：
@@ -1309,7 +1413,8 @@ allocate_slots(
   num_new_tokens=0,
   num_external_computed_tokens=8000,
   delay_cache_blocks=True,
-  reserved_blocks=...
+  skip_zeroing_group_ids=(...),
+  reserved_blocks=_inflight_prefill_reserved_blocks() + _spec_decode_step_blocks
 )
 ```
 
@@ -1319,7 +1424,7 @@ allocate_slots(
 1. 为远端 KV load 分配本地接收 blocks；
 2. connector.update_state_after_alloc() 记录这些 blocks；
 3. req-e.status = WAITING_FOR_REMOTE_KVS；
-4. req-e 进入 skipped_waiting；
+4. req-e 进入 kv_holding_waiting；
 5. 本轮不进入 running。
 ```
 
@@ -1399,7 +1504,8 @@ watermark 要求保留 headroom；
 reserved_blocks 要求为 in-flight 请求保留空间；
 full_sequence_must_fit admission gate 失败；
 external KV hit 需要的承接 blocks 不够；
-lookahead tokens 额外 block 需求太大。
+lookahead tokens 额外 block 需求太大；
+本地命中块尚未在设备上落盘（has_unmaterialized_hit）。
 ```
 
 ### 35.6 finished 请求一定马上释放 block 吗？
@@ -1469,20 +1575,24 @@ block 分配入口：
 
 running 阶段：
   while allocate_slots(...) is None:
+      if connector.has_pending_block_frees(): break
       preempt one running request
+      if not _request_blocks_can_be_freed(victim): break
       _preempt_request(preempted_req)
       retry allocate_slots(...)
 
 waiting 阶段：
   if allocate_slots(...) is None:
-      if request.has_encoder_inputs:
+      if request.has_encoder_inputs and not is_encoder_decoder:
           encoder_cache_manager.free(request)
+      stopped_on_kv = True
       break
 
 allocate_slots 成功条件核心近似：
   required_blocks = num_blocks_to_allocate + watermark_blocks
   available_blocks = free_blocks - reserved_blocks
   required_blocks <= available_blocks
+  且满足 full_sequence_must_fit 的完整序列缺口检查
 
 抢占结果：
   request.status = PREEMPTED

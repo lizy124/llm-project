@@ -2,19 +2,20 @@
 
 源码位置：
 
-- `code/vllm/vllm/model_executor/layers/linear.py`
-- `code/vllm/vllm/model_executor/layers/quantization/fp8.py`
-- `code/vllm/vllm/model_executor/layers/quantization/input_quant_fp8.py`
-- `code/vllm/vllm/model_executor/layers/quantization/online/fp8.py`
-- `code/vllm/vllm/model_executor/layers/quantization/utils/quant_utils.py`
-- `code/vllm/vllm/model_executor/kernels/linear/scaled_mm/ScaledMMLinearKernel.py`
-- `code/vllm/vllm/model_executor/kernels/linear/scaled_mm/cutlass.py`
-- `code/vllm/vllm/model_executor/layers/fusion/quant_activation.py`
-- `code/vllm/vllm/compilation/passes/fusion/act_quant_fusion.py`
-- `code/vllm/vllm/compilation/passes/fusion/rms_quant_fusion.py`
-- `code/vllm/vllm/compilation/passes/fusion/attn_quant_fusion.py`
-- `code/vllm/vllm/_custom_ops.py`
-- `vllm/csrc/libtorch_stable/quantization/`
+- `vllm/model_executor/layers/linear.py`
+- `vllm/model_executor/layers/quantization/fp8.py`
+- `vllm/model_executor/layers/quantization/input_quant_fp8.py`
+- `vllm/model_executor/layers/quantization/online/fp8.py`
+- `vllm/model_executor/layers/quantization/utils/quant_utils.py`
+- `vllm/model_executor/kernels/linear/fp8/base.py`
+- `vllm/model_executor/kernels/linear/fp8/cutlass.py`
+- `vllm/model_executor/kernels/linear/int8/cutlass.py`
+- `vllm/model_executor/layers/fusion/quant_activation.py`
+- `vllm/compilation/passes/fusion/act_quant_fusion.py`
+- `vllm/compilation/passes/fusion/rms_quant_fusion.py`
+- `vllm/compilation/passes/fusion/attn_quant_fusion.py`
+- `vllm/_custom_ops.py`
+- `csrc/quantization/`
 
 本问题关注：activation quantization、dynamic quantization、per-token scaling、per-token-group / block scaling 这些运行时量化机制如何参与 forward；它们和 weight-only quantization 的区别；scale 在哪里计算；量化后的 activation 如何进入 scaled GEMM；以及 torch.compile / CUDA graph / fusion 对这条链路有什么影响。
 
@@ -60,10 +61,11 @@ dynamic activation quantization：
 
 从 linear 层看，所有量化方法最终都挂在 `LinearBase.forward()` 的 `quant_method.apply()` 上。
 
-入口：`linear.py:372`
+入口：`vllm/model_executor/layers/linear.py` 的 `LinearBase.forward()`
 
 ```python
-output = self.quant_method.apply(self, x, bias)
+apply = partial(self.quant_method.apply, self, bias=bias)
+output = apply_flattened(apply, input_)
 ```
 
 对于 FP8 linear，常见链路是：
@@ -71,7 +73,7 @@ output = self.quant_method.apply(self, x, bias)
 ```text
 LinearBase.forward()
   → Fp8LinearMethod.apply()
-  → FP8ScaledMMLinearKernel.apply_weights()
+  → Fp8LinearKernel.apply_weights()
   → QuantFP8.forward_cuda() / forward_native()
   → ops.scaled_fp8_quant()
   → _C.dynamic_per_token_scaled_fp8_quant
@@ -85,14 +87,15 @@ LinearBase.forward()
 ```text
 linear.py
   LinearBase.forward()
+  UnquantizedLinearMethod.apply()
 
 fp8.py
   Fp8LinearMethod.create_weights()
   Fp8LinearMethod.process_weights_after_loading()
   Fp8LinearMethod.apply()
 
-ScaledMMLinearKernel.py
-  FP8ScaledMMLinearKernel.apply_weights()
+kernels/linear/fp8/base.py
+  Fp8LinearKernel.apply_weights()
 
 input_quant_fp8.py
   QuantFP8
@@ -101,8 +104,8 @@ _custom_ops.py
   scaled_fp8_quant()
   scaled_int8_quant()
 
-cutlass.py
-  CutlassFP8ScaledMMLinearKernel.apply_scaled_mm()
+kernels/linear/fp8/cutlass.py
+  CutlassFp8LinearKernel.apply_scaled_mm()
 ```
 
 ---
@@ -158,8 +161,6 @@ Fp8LinearMethod.create_weights()
   → 创建 layer.input_scale
 ```
 
-位置：`fp8.py:381` 到 `fp8.py:385`
-
 forward 时：
 
 ```text
@@ -180,14 +181,12 @@ dynamic：scale 是当前 activation 的统计结果。
 
 Dynamic activation quantization 的 input scale 来自当前输入 `x`。
 
-非 group FP8 路径中：
+在 `scaled_fp8_quant()` 中：
 
 ```text
 scale is None
   → dynamic quantization
 ```
-
-位置：`_custom_ops.py:1939`
 
 如果是 dynamic per-token：
 
@@ -196,16 +195,12 @@ scale = torch.empty((shape[0], 1), device=input.device, dtype=torch.float32)
 torch.ops._C.dynamic_per_token_scaled_fp8_quant(output, input, scale, scale_ub)
 ```
 
-位置：`_custom_ops.py:1940` 到 `_custom_ops.py:1944`
-
 如果是 dynamic per-tensor：
 
 ```python
 scale = torch.empty(1, device=input.device, dtype=torch.float32)
 torch.ops._C.dynamic_scaled_fp8_quant(output, input, scale)
 ```
-
-位置：`_custom_ops.py:1945` 到 `_custom_ops.py:1947`
 
 因此：
 
@@ -224,13 +219,11 @@ dynamic per-token-group：
 
 ## 5. vLLM 如何描述 scale 粒度
 
-核心定义在 `quant_utils.py`。
+核心定义在 `vllm/model_executor/layers/quantization/utils/quant_utils.py`。
 
 ### 5.1 GroupShape
 
-`GroupShape` 用 `(row, col)` 描述 scale 覆盖的 activation / weight 分组形状。
-
-位置：`quant_utils.py:44` 到 `quant_utils.py:70`
+`GroupShape(row, col)` 用 `(row, col)` 描述 scale 覆盖的 activation / weight 分组形状，并提供 `is_per_tensor()`、`is_per_token()`、`is_per_channel()`、`is_per_group()` 判断。
 
 常见值：
 
@@ -252,8 +245,6 @@ GroupShape(1, 128)
 
 `QuantKey` 是 vLLM 对“量化格式 + scale 类型”的统一描述。
 
-位置：`quant_utils.py:99` 起
-
 它包含：
 
 ```text
@@ -261,7 +252,7 @@ dtype：
   量化后的数据类型，例如 fp8 / fp4 / int8。
 
 scale：
-  scale 的 dtype、static/dynamic、group_shape。
+  ScaleDesc(dtype, static, group_shape)，描述一级 scale。
 
 scale2：
   二级 scale，用于 NVFP4 / MXFP 等格式。
@@ -291,9 +282,7 @@ kFp8Dynamic64Sym
 
 ### 5.3 用户配置名
 
-用户侧可见名称在 `config/quantization.py`：
-
-位置：`config/quantization.py:23` 到 `config/quantization.py:34`
+用户侧可见名称在 `vllm/config/quantization.py` 的 `QUANT_KEY_NAMES`：
 
 ```text
 fp8_per_tensor_static
@@ -304,7 +293,12 @@ fp8_per_block_static
 fp8_per_block_dynamic
 mxfp8
 mxfp4
+nvfp4_per_token
 int8_per_channel_static
+lut_b
+int8_per_group_32
+int4_per_group_32
+int4_per_group_32_asym
 ```
 
 这些名称最终会解析成 `QuantKey`，再影响 linear / MoE 的 kernel 选择。
@@ -319,7 +313,7 @@ FP8 linear 的关键类是：
 Fp8LinearMethod
 ```
 
-位置：`fp8.py:267`
+定义在 `vllm/model_executor/layers/quantization/fp8.py`。
 
 它支持：
 
@@ -328,9 +322,10 @@ Fp8LinearMethod
 - static weight scale；
 - static activation scale；
 - dynamic activation scale；
-- block FP8 weight；
-- online FP8 weight quantization 场景。
+- block FP8 weight。
 ```
+
+需要注意的是：`Fp8Config.__init__()` 要求 `is_checkpoint_fp8_serialized=True`，所以 `Fp8LinearMethod` 只处理原生 FP8 checkpoint；“加载 BF16 权重再在线量化”由 `online/fp8.py` 的 online 方法负责。
 
 ### 6.1 非 block FP8
 
@@ -346,14 +341,12 @@ self.weight_quant_key = kFp8StaticTensorSym
 activation_scheme == "static"
   → kFp8StaticTensorSym
 
-activation_scheme == "dynamic" 且 cutlass_fp8_supported()
+activation_scheme == "dynamic" 且 (cutlass_fp8_supported() 或 XPU)
   → kFp8DynamicTokenSym
 
 activation_scheme == "dynamic" 且不支持 cutlass fp8
   → kFp8DynamicTensorSym
 ```
-
-位置：`fp8.py:312` 到 `fp8.py:320`
 
 含义是：
 
@@ -368,13 +361,15 @@ activation_scheme == "dynamic" 且不支持 cutlass fp8
 
 ```text
 weight_quant_key:
-  static block scale，例如 GroupShape(128, 128)
+  create_fp8_quant_key(static=True, group_shape=GroupShape(*weight_block_size))
+  例如 (128, 128)
 
 activation_quant_key:
-  dynamic per-token-group，例如 GroupShape(1, 128)
+  create_fp8_quant_key(static=False, group_shape=GroupShape(1, weight_block_size[0]))
+  即 dynamic per-token-group，例如 GroupShape(1, 128)
 ```
 
-位置：`fp8.py:301` 到 `fp8.py:311`
+`Fp8Config.__init__()` 还要求 block FP8 必须配 `activation_scheme="dynamic"`。
 
 这类路径常见于 DeepSeek 风格的 block FP8 / W8A8：
 
@@ -390,15 +385,15 @@ GEMM：block-scaled FP8 kernel。
 
 ```python
 scale = create_fp8_input_scale(output_partition_sizes, weight_loader)
+set_weight_attrs(scale, {"scale_type": "input_scale"})
 layer.register_parameter("input_scale", scale)
 ```
-
-位置：`fp8.py:381` 到 `fp8.py:385`
 
 如果是 dynamic activation quant：
 
 ```text
-layer.input_scale = None
+create_weights 不注册 input_scale；
+process_weights_after_loading 里显式 layer.input_scale = None。
 ```
 
 这会让后续 `QuantFP8` 看到 `scale=None`，从而进入 dynamic scale 计算。
@@ -409,36 +404,35 @@ layer.input_scale = None
 
 `Fp8LinearMethod.apply()` 本身很薄：
 
-位置：`fp8.py:446` 到 `fp8.py:489`
-
-普通路径是：
-
 ```python
 return self.fp8_linear.apply_weights(layer, x, bias)
 ```
 
+`VLLM_BATCH_INVARIANT` 下先判断 `fp8_scaled_mm_is_batch_invariant()`，不满足时把 weight 反量化成 BF16 再走 `torch.nn.functional.linear`。
+
 真正做 activation quant 的是 kernel 层：
 
 ```text
-FP8ScaledMMLinearKernel.apply_weights()
+Fp8LinearKernel.apply_weights()
 ```
-
-位置：`ScaledMMLinearKernel.py:135` 到 `ScaledMMLinearKernel.py:170`
 
 核心逻辑：
 
 ```text
 1. 取出 weight、weight_scale、input_scale、input_scale_ub；
-2. 判断 x 是否已经是 QuantizedActivation；
-3. 如果不是，展平成 2D；
-4. 调 QuantFP8(x_2d, x_s, x_s_ub)；
-5. 得到 x_2d_q 和 x_s；
-6. 调 apply_scaled_mm(A=x_2d_q, B=w, As=x_s, Bs=w_s)。
+2. 用 as_quantized_activation(x, self.input_quant_key()) 判断 x 是否已是 QuantizedActivation；
+3. 如果是，直接用 qa.data 和 qa.scale，并记录 qa.orig_shape / qa.orig_dtype；
+4. 如果不是，展平成 2D，x_2d = x_data.view(-1, x_data.shape[-1])；
+5. 调 self.quant_fp8(x_2d, x_s, x_s_ub)；
+6. 得到 x_2d_q 和 x_s；
+7. 调 apply_scaled_mm(A=x_2d_q, B=w, As=x_s, Bs=w_s, ...)。
 ```
 
 对应代码结构：
 
 ```python
+qa = as_quantized_activation(x, self.input_quant_key())
+...
 x_2d = x_data.view(-1, x_data.shape[-1])
 ...
 if qa is None:
@@ -446,13 +440,11 @@ if qa is None:
 return self.apply_scaled_mm(A=x_2d_q, B=w, As=x_s, Bs=w_s, ...)
 ```
 
-位置：`ScaledMMLinearKernel.py:155` 到 `ScaledMMLinearKernel.py:170`
-
 因此：
 
 ```text
 LinearMethod 决定用哪种 quant kernel；
-ScaledMMLinearKernel 决定 forward 里是否量化 activation；
+Fp8LinearKernel 决定 forward 里是否量化 activation；
 QuantFP8 负责把 x 变成低精度张量和 scale；
 Cutlass / Triton / Marlin / DeepGEMM kernel 负责实际 GEMM。
 ```
@@ -461,9 +453,7 @@ Cutlass / Triton / Marlin / DeepGEMM kernel 负责实际 GEMM。
 
 ## 8. QuantFP8 做了什么
 
-`QuantFP8` 是 activation FP8 quantization 的 Python 层 CustomOp wrapper。
-
-位置：`input_quant_fp8.py:29`
+`QuantFP8` 是 activation FP8 quantization 的 Python 层 CustomOp wrapper，注册名是 `"quant_fp8"`。
 
 它支持：
 
@@ -478,8 +468,6 @@ Cutlass / Triton / Marlin / DeepGEMM kernel 负责实际 GEMM。
 ```
 
 ### 8.1 初始化参数
-
-位置：`input_quant_fp8.py:38` 到 `input_quant_fp8.py:70`
 
 关键参数：
 
@@ -500,6 +488,13 @@ use_ue8m0：
   是否使用 UE8M0 scale 表示，常见于 DeepGEMM。
 ```
 
+构造时还会算出：
+
+```python
+self.use_per_token_if_dynamic = group_shape == GroupShape.PER_TOKEN
+self.is_group_quant = group_shape.is_per_group()
+```
+
 ### 8.2 dynamic non-group 限制
 
 非 group dynamic quant 只支持：
@@ -509,7 +504,14 @@ PER_TOKEN
 PER_TENSOR
 ```
 
-对应断言：`input_quant_fp8.py:78` 到 `input_quant_fp8.py:82`
+对应断言：
+
+```python
+assert group_shape in (GroupShape.PER_TOKEN, GroupShape.PER_TENSOR), (
+    "Only per-token or per-tensor scales are supported for dynamic "
+    "non-group quantization."
+)
+```
 
 原因是：
 
@@ -524,14 +526,15 @@ activation dynamic 主要按整个 tensor 或 token 行统计。
 `forward_cuda()` 的主要分支：
 
 ```text
-如果是 dynamic group quant：
+如果是 group dynamic 且满足 DeepGEMM UE8M0 条件：
+  → fp8_utils.per_token_group_quant_fp8_packed_for_deepgemm(...)
+
+如果是 group dynamic：
   → fp8_utils.per_token_group_quant_fp8(...)
 
 否则：
   → ops.scaled_fp8_quant(...)
 ```
-
-位置：`input_quant_fp8.py:84` 到 `input_quant_fp8.py:133`
 
 所以可以分成两类：
 
@@ -543,16 +546,16 @@ group：
   per-token-group，走 fp8_utils.per_token_group_quant_fp8 或 DeepGEMM packed kernel。
 ```
 
+ROCm 上 `forward_hip()` 会优先走 `rocm_aiter_ops` 的 group / per-tensor / per-token quant，条件不满足时回落到 `forward_cuda()`。
+
 ### 8.4 native fallback 展示了 scale 公式
 
 `forward_native()` 里能直接看到 dynamic scale 的数学逻辑。
 
-位置：`input_quant_fp8.py:184` 到 `input_quant_fp8.py:231`
-
 per-token：
 
 ```python
-x_max, _ = x.abs().max(dim=-1)
+x_max, _ = x.abs().amax(dim=-1)
 x_max = x_max.unsqueeze(-1).to(torch.float32)
 ```
 
@@ -571,7 +574,7 @@ scale = (x_max / _FP8_MAX).clamp(min=_FP8_MIN_SCALING_FACTOR)
 量化：
 
 ```python
-out = x.float() * scale.reciprocal()
+out = x.to(torch.float32) * group_broadcast(scale, x.shape[-2:]).reciprocal()
 out = out.clamp(_FP8_MIN, _FP8_MAX).to(_FP8_DTYPE)
 ```
 
@@ -590,7 +593,7 @@ out = out.clamp(_FP8_MIN, _FP8_MAX).to(_FP8_DTYPE)
 
 ## 9. `_custom_ops.scaled_fp8_quant()` 的三种路径
 
-入口：`_custom_ops.py:1885`
+入口：`vllm/_custom_ops.py` 的 `scaled_fp8_quant()`
 
 函数签名：
 
@@ -606,7 +609,7 @@ def scaled_fp8_quant(
 ):
 ```
 
-它根据 `scale` 是否存在决定 static / dynamic。
+它根据 `scale` 是否存在决定 static / dynamic。输入要求是 2D `[M, N]`。
 
 ### 9.1 dynamic per-token
 
@@ -621,12 +624,10 @@ use_per_token_if_dynamic == True
 
 ```text
 分配 scale shape = [M, 1]
-调用 _C.dynamic_per_token_scaled_fp8_quant
+调用 _C.dynamic_per_token_scaled_fp8_quant(output, input, scale, scale_ub)
 ```
 
-位置：`_custom_ops.py:1939` 到 `_custom_ops.py:1944`
-
-其中 `M` 是 flatten 后的 token 数。
+其中 `M` 是 flatten 后的 token 数（含 padding 时取 `max(num_token_padding, input.shape[0])`）。
 
 ### 9.2 dynamic per-tensor
 
@@ -641,10 +642,8 @@ use_per_token_if_dynamic == False
 
 ```text
 分配 scale shape = [1]
-调用 _C.dynamic_scaled_fp8_quant
+调用 _C.dynamic_scaled_fp8_quant(output, input, scale)
 ```
-
-位置：`_custom_ops.py:1945` 到 `_custom_ops.py:1947`
 
 ### 9.3 static
 
@@ -660,8 +659,6 @@ scale is not None
 调用 _C.static_scaled_fp8_quant(output, input, scale, group_shape)
 ```
 
-位置：`_custom_ops.py:1948` 到 `_custom_ops.py:1949`
-
 ### 9.4 scale shape 语义
 
 函数注释里明确说明：
@@ -672,12 +669,13 @@ scale is not None
 
 1D：
   需要 group_shape 区分 per-channel / per-token。
+  例如 (-1, 1) 表示 per-channel，(1, -1) 表示 per-token。
 
 2D：
   group scaling，例如 [M, N/128]。
 ```
 
-位置：`_custom_ops.py:1903` 到 `_custom_ops.py:1920`
+`group_shape` 只在 static 路径传入 `_C.static_scaled_fp8_quant`；dynamic 路径由 `use_per_token_if_dynamic` 决定粒度。
 
 ---
 
@@ -689,7 +687,16 @@ INT8 的入口是：
 _custom_ops.scaled_int8_quant()
 ```
 
-位置：`_custom_ops.py:2039`
+函数签名：
+
+```python
+def scaled_int8_quant(
+    input,
+    scale=None,
+    azp=None,
+    symmetric=True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+```
 
 它支持：
 
@@ -707,8 +714,6 @@ symmetric / asymmetric INT8。
 torch.ops._C.static_scaled_int8_quant(output, input, scale, azp)
 ```
 
-位置：`_custom_ops.py:2060` 到 `_custom_ops.py:2066`
-
 这表示：
 
 ```text
@@ -720,12 +725,9 @@ scale 外部给定；
 
 如果 `scale is None`：
 
-```python
-input_scales = torch.empty((input.numel() // input.shape[-1], 1), ...)
-torch.ops._C.dynamic_scaled_int8_quant(output, input.contiguous(), input_scales, input_azp)
+```text
+每个 token / row 一个 scale，由 dynamic_scaled_int8_quant 现场计算。
 ```
-
-位置：`_custom_ops.py:2068` 到 `_custom_ops.py:2075`
 
 所以 INT8 dynamic activation quant 默认是：
 
@@ -735,23 +737,26 @@ torch.ops._C.dynamic_scaled_int8_quant(output, input.contiguous(), input_scales,
 
 ### 10.3 INT8 scaled GEMM
 
-Cutlass INT8 kernel 中：
+`CutlassInt8LinearKernel.apply_weights()` 中：
 
-```text
-x_q, x_s, x_zp = ops.scaled_int8_quant(...)
+```python
+w_q, w_s, i_s, i_zp, azp_adj = self._get_layer_params(layer)
+symmetric = azp_adj is None
+x_q, x_s, x_zp = ops.scaled_int8_quant(
+    x.contiguous(), i_s, i_zp, symmetric=symmetric
+)
 ```
 
 然后：
 
 ```text
 symmetric：
-  ops.cutlass_scaled_mm(x_q, w_q, scale_a=x_s, scale_b=w_s)
+  ops.cutlass_scaled_mm(x_q, w_q, scale_a=x_s, scale_b=w_s, out_dtype=x.dtype, bias=bias)
 
 asymmetric：
-  ops.cutlass_scaled_mm_azp(..., azp=x_zp, azp_adj=azp_adj)
+  ops.cutlass_scaled_mm_azp(x_q, w_q, scale_a=x_s, scale_b=w_s,
+                            out_dtype=x.dtype, azp_adj=azp_adj, azp=azp, bias=bias)
 ```
-
-位置：`cutlass.py:121` 到 `cutlass.py:153`
 
 这和 FP8 的主线一致：
 
@@ -876,21 +881,18 @@ self.is_group_quant and not self.static
   → fp8_utils.per_token_group_quant_fp8(...)
 ```
 
-位置：`input_quant_fp8.py:105` 到 `input_quant_fp8.py:115`
-
-native fallback 的逻辑是：
+native fallback（`_quantize_group_native()`）的逻辑是：
 
 ```text
-1. 把 x reshape 成 [-1, num_groups, group_size]；
+1. 把 x reshape 成 [-1, num_groups, group_size]（hidden 不能整除时先 pad）；
 2. 每个 group 内做 absmax；
 3. scale = absmax / FP8_MAX；
-4. x_grouped / scale；
-5. clamp；
-6. cast 到 FP8；
-7. scale reshape 回 [tokens, num_groups]。
+4. use_ue8m0 时把 scale 取到 2 的整数次幂；
+5. x_grouped / scale；
+6. clamp；
+7. cast 到 FP8；
+8. scale reshape 回 [tokens, num_groups]。
 ```
-
-位置：`input_quant_fp8.py:233` 到 `input_quant_fp8.py:266`
 
 简化链路：
 
@@ -906,10 +908,10 @@ x: [tokens, hidden]
 如果启用 DeepGEMM / UE8M0 scale，还可能走：
 
 ```text
-per_token_group_quant_fp8_packed_for_deepgemm
+fp8_utils.per_token_group_quant_fp8_packed_for_deepgemm
 ```
 
-位置：`input_quant_fp8.py:93` 到 `input_quant_fp8.py:103`
+触发条件是 group quant、`use_ue8m0`、支持 DeepGEMM、`group_size == 128` 且 `DeepGemmQuantScaleFMT` 为 `UE8M0`。
 
 这类路径不只是“量化数值”，还涉及 scale 的物理布局、转置布局、TMA 对齐和 packed scale 表示。
 
@@ -921,7 +923,7 @@ per_token_group_quant_fp8_packed_for_deepgemm
 
 ### 13.1 apply_weights 的输入输出
 
-`FP8ScaledMMLinearKernel.apply_weights()` 负责把原始 activation 或 `QuantizedActivation` 转成 scaled GEMM 输入。
+`Fp8LinearKernel.apply_weights()` 负责把原始 activation 或 `QuantizedActivation` 转成 scaled GEMM 输入。
 
 它最终调用：
 
@@ -936,8 +938,6 @@ self.apply_scaled_mm(
     output_shape=output_shape,
 )
 ```
-
-位置：`ScaledMMLinearKernel.py:162` 到 `ScaledMMLinearKernel.py:170`
 
 这里：
 
@@ -959,7 +959,7 @@ output = ops.cutlass_scaled_mm(
 )
 ```
 
-位置：`cutlass.py:265` 到 `cutlass.py:267`
+此外 `CutlassFp8LinearKernel` 会在 `process_weights_after_loading()` 里把 weight 的 K/N 补齐到 16 对齐，运行时再对 A / bias 做同样的 padding，最后切回 `logical_output_size`。
 
 也就是说 scaled GEMM 的语义是：
 
@@ -974,10 +974,14 @@ output ≈ (A_fp8 * As) @ (B_fp8 * Bs)
 对 linear 来说，输出通常不是继续保持 FP8，而是回到模型主 dtype：
 
 ```text
-out_dtype = orig_dtype 或配置指定 dtype
+out_dtype = orig_dtype（默认）或 Fp8LinearLayerConfig.out_dtype
 ```
 
-位置：`ScaledMMLinearKernel.py:156` 到 `ScaledMMLinearKernel.py:157`
+在 `Fp8LinearKernel.apply_weights()` 中：
+
+```python
+out_dtype = orig_dtype if maybe_out_dtype is None else maybe_out_dtype
+```
 
 所以主链路是：
 
@@ -997,7 +1001,7 @@ fp16/bf16 activation
 `QuantizedActivation` 定义在：
 
 ```text
-model_executor/layers/fusion/quant_activation.py
+vllm/model_executor/layers/fusion/quant_activation.py
 ```
 
 它表示：
@@ -1026,33 +1030,35 @@ quant_key：
   描述 data + scale 的量化格式。
 ```
 
-位置：`quant_activation.py:18` 到 `quant_activation.py:35`
+它还提供 `flatten()`（把前导维度合并）和 `weak_ref()`（CUDA graph replay 用的非拥有引用）。
 
 ### 14.1 producer / consumer 如何对接
 
-consumer 侧 linear kernel 暴露自己能吃的 activation quant key：
+kernel 侧声明自己能吃哪种预量化 activation：
 
 ```python
 kernel.input_quant_key()
 ```
 
-再通过：
+再把 key 挂到 layer 上：
 
 ```python
 expose_input_quant_key(layer, kernel)
 ```
 
-挂到 layer 上。
+生产者侧通过：
 
-位置：`quant_activation.py:38` 到 `quant_activation.py:52`
+```python
+get_input_quant_key(layer)
+```
+
+读取；如果 `layer.requires_unquantized_input` 为 True，则返回 None，避免把量化输入喂给需要原始 activation 的分支。
 
 消费时：
 
 ```python
 qa = as_quantized_activation(x, self.input_quant_key())
 ```
-
-位置：`ScaledMMLinearKernel.py:145`
 
 如果 key 匹配：
 
@@ -1067,7 +1073,9 @@ qa = as_quantized_activation(x, self.input_quant_key())
 直接 assert 失败，避免错误的量化格式被静默使用。
 ```
 
-位置：`quant_activation.py:55` 到 `quant_activation.py:71`
+`Fp8LinearKernel` 默认 `input_quant_key()` 返回 None；`CutlassFp8LinearKernel` 对
+`kFp8StaticTensorSym` / `kFp8DynamicTokenSym` 返回 key，`CutlassFp8BlockLinearKernel` 在无 token padding 时对
+`kFp8Dynamic128Sym` 返回 key。
 
 ### 14.2 为什么重要
 
@@ -1104,7 +1112,7 @@ vLLM 的 torch.compile fusion pass 会把一些常见模式融合成单个 kerne
 
 ### 15.1 SiLU and Mul + quant
 
-文件：`act_quant_fusion.py`
+文件：`vllm/compilation/passes/fusion/act_quant_fusion.py`
 
 它匹配：
 
@@ -1121,7 +1129,7 @@ silu_and_mul_quant
 或 silu_and_mul_nvfp4_quant
 ```
 
-关键映射：`act_quant_fusion.py:33` 到 `act_quant_fusion.py:45`
+关键映射（`FUSED_OPS`）：
 
 ```text
 kFp8StaticTensorSym
@@ -1143,7 +1151,7 @@ MLP 中常见的 activation function + quant 可以合成一个 kernel，
 
 ### 15.2 RMSNorm + quant
 
-文件：`rms_quant_fusion.py`
+文件：`vllm/compilation/passes/fusion/rms_quant_fusion.py`
 
 它把：
 
@@ -1166,9 +1174,21 @@ rms_norm_static_fp8_quant
 fused_add_rms_norm_static_fp8_quant
 rms_norm_dynamic_per_token_quant
 rms_norm_per_block_quant
+flashinfer_fused_add_rms_norm_nvfp4_quant
 ```
 
-关键映射：`rms_quant_fusion.py:89` 到 `rms_quant_fusion.py:143`
+关键映射（`FUSED_OPS`，以 `FusedRMSQuantKey(quant, fused_add)` 为键）：
+
+```text
+kFp8StaticTensorSym + 无/有 residual
+  → rms_norm_static_fp8_quant / fused_add_rms_norm_static_fp8_quant
+
+kFp8DynamicTokenSym + 无/有 residual
+  → rms_norm_dynamic_per_token_quant
+
+kFp8Dynamic128Sym / kFp8Dynamic64Sym
+  → rms_norm_per_block_quant（CUDA-only）
+```
 
 这类 fusion 很重要，因为很多模型结构是：
 
@@ -1189,7 +1209,8 @@ RMSNorm + absmax + scale + quant
 
 ### 15.3 Attention output + quant
 
-文件：`attn_quant_fusion.py`
+文件：`vllm/compilation/passes/fusion/attn_quant_fusion.py`，以及
+`vllm/compilation/passes/fusion/mla_attn_quant_fusion.py`。
 
 它处理 attention output 后接 quant 的场景。
 
@@ -1294,8 +1315,6 @@ padding 在 compilation 中可能产生额外 Triton kernel，
 编译场景通常不使用 padding。
 ```
 
-位置：`input_quant_fp8.py:223` 到 `input_quant_fp8.py:226`
-
 ---
 
 ## 17. online FP8 和 activation quant 的关系
@@ -1312,19 +1331,31 @@ checkpoint 里的 weight 不是 FP8，
 ```text
 Fp8PerTensorOnlineLinearMethod
 Fp8PerBlockOnlineLinearMethod
+Fp8PtpcOnlineLinearMethod
 ```
 
-文件：`online/fp8.py`
+文件：`vllm/model_executor/layers/quantization/online/fp8.py`
 
 ### 17.1 online per-tensor FP8
 
-`Fp8PerTensorOnlineLinearMethod` 加载 fp16/bf16 weight，然后在 `process_weights_after_loading()` 中：
+`Fp8PerTensorOnlineLinearMethod` 的 `activation_quant_key` 是类属性：
 
-```python
-qweight, weight_scale = ops.scaled_fp8_quant(layer.weight, scale=None)
+```text
+cutlass_fp8_supported() 或 XPU → kFp8DynamicTokenSym
+否则 → kFp8DynamicTensorSym
 ```
 
-位置：`online/fp8.py:157` 到 `online/fp8.py:162`
+它在 `process_weights_after_loading()` 中：
+
+```python
+weight = self.get_weight_for_quantization(layer)
+amax = weight_amax(weight).reshape(1)
+amax = amax_for_tp_weight_quant(amax, _is_tp_sharded(layer))
+weight_scale = _fp8_scale(amax)
+qweight, _ = ops.scaled_fp8_quant(weight, scale=weight_scale)
+replace_parameter(layer, "weight", qweight.t().data)
+replace_parameter(layer, "weight_scale", weight_scale.data)
+```
 
 这一步是 weight 的 online quant，不是每次 forward 的 activation quant。
 
@@ -1341,11 +1372,12 @@ activation_fp16/bf16
 `Fp8PerBlockOnlineLinearMethod` 使用：
 
 ```text
+weight_block_size = [128, 128]
 weight_quant_key：static block scale
-activation_quant_key：dynamic per-token-group
+activation_quant_key：kFp8Dynamic128Sym
 ```
 
-位置：`online/fp8.py:203` 到 `online/fp8.py:216`
+`process_weights_after_loading()` 用 `per_block_cast_to_fp8()` 生成 `weight` 和 `weight_scale_inv`。
 
 所以它的 forward 仍然属于：
 
@@ -1365,17 +1397,18 @@ MoE FP8 路径也会设置 activation key。
 
 ```text
 block_quant：
-  weight_key = kFp8Static128BlockSym
+  weight_key = create_fp8_quant_key(static=True, group_shape=GroupShape(*moe_block_shape))
   activation_key = kFp8Dynamic128Sym
 
 非 block + static activation：
   activation_key = kFp8StaticTensorSym
 
+非 block + dynamic activation + VLLM_BATCH_INVARIANT：
+  activation_key = kFp8DynamicTokenSym
+
 非 block + dynamic activation：
   activation_key = kFp8DynamicTensorSym
 ```
-
-位置：`fp8.py:514` 到 `fp8.py:524`
 
 MoE 和普通 linear 的差别在于：
 
@@ -1588,8 +1621,7 @@ scale_b = weight scale
 先看：
 
 ```text
-linear.py:372
-  LinearBase.forward()
+LinearBase.forward()
 ```
 
 然后看具体 layer 的：
@@ -1604,8 +1636,6 @@ self.quant_method
 Fp8LinearMethod.apply()
 ```
 
-位置：`fp8.py:446`
-
 ### 22.2 看 activation key 怎么选
 
 看：
@@ -1613,8 +1643,6 @@ Fp8LinearMethod.apply()
 ```text
 Fp8LinearMethod.__init__()
 ```
-
-位置：`fp8.py:280` 到 `fp8.py:320`
 
 重点变量：
 
@@ -1640,21 +1668,20 @@ scale is not None
 核心位置：
 
 ```text
-input_quant_fp8.py:117
-_custom_ops.py:1939
+input_quant_fp8.py 的 QuantFP8.forward_cuda()
+_custom_ops.py 的 scaled_fp8_quant()
 ```
 
 ### 22.4 看 per-token 还是 per-tensor
 
-看：
+看 `QuantFP8.__init__()` 里的：
 
 ```text
-use_per_token_if_dynamic
+group_shape
+use_per_token_if_dynamic = group_shape == GroupShape.PER_TOKEN
 ```
 
-位置：`input_quant_fp8.py:64`、`_custom_ops.py:1890`
-
-如果为 True：
+如果 `use_per_token_if_dynamic` 为 True：
 
 ```text
 scale shape = [M, 1]
@@ -1676,12 +1703,14 @@ _C.dynamic_scaled_fp8_quant
 act_quant_fusion.py
 rms_quant_fusion.py
 attn_quant_fusion.py
+mla_attn_quant_fusion.py
 ```
 
 如果图中出现：
 
 ```text
 silu_and_mul_quant
+silu_and_mul_per_block_quant
 rms_norm_dynamic_per_token_quant
 rms_norm_per_block_quant
 ```

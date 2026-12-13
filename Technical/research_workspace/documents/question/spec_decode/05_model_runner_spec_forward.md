@@ -2,14 +2,20 @@
 
 源码位置：
 
-- `vllm/vllm/v1/worker/gpu_model_runner.py`
-- `vllm/vllm/v1/worker/gpu_input_batch.py`
-- `vllm/vllm/v1/spec_decode/metadata.py`
-- `vllm/vllm/v1/sample/rejection_sampler.py`
-- `vllm/vllm/v1/core/sched/output.py`
-- `vllm/vllm/forward_context.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/input_batch.py`
+- `vllm/v1/worker/gpu/states.py`
+- `vllm/v1/worker/gpu/attn_utils.py`
+- `vllm/v1/worker/gpu/model_states/`（`interface.py`、`mamba_hybrid.py`）
+- `vllm/v1/worker/gpu/spec_decode/speculator.py`
+- `vllm/v1/worker/gpu/spec_decode/rejection_sampler.py`
+- `vllm/v1/worker/gpu/spec_decode/draft_logits.py`
+- `vllm/v1/worker/gpu/spec_decode/adaptive_verification.py`
+- `vllm/v1/worker/gpu/sample/sampler.py`
+- `vllm/v1/core/sched/output.py`
+- `vllm/forward_context.py`
 
-本问题关注：`SchedulerOutput.scheduled_spec_decode_tokens` 到达 `GPUModelRunner` 后，ModelRunner 如何把 draft tokens 写入 batch、准备 input ids / positions / logits indices、构造 `SpecDecodeMetadata` 和 attention metadata、执行 target model forward、计算 target / bonus logits，并把 `spec_decode_metadata`、hidden states、attention metadata 暂存在 `ExecuteModelState` 中，交给后续 `sample_tokens()` 做 rejection sampling 和下一轮 draft proposal。
+本问题关注：`SchedulerOutput.scheduled_spec_decode_tokens` 到达 `GPUModelRunner` 后，ModelRunner 如何准备 input ids / positions / logits 行布局、构造 attention metadata、执行 target model forward、计算采样 logits，并把 `InputBatch`、hidden states、attention metadata 暂存在 `ExecuteModelState` 中，交给后续 `sample_tokens()` 做 rejection sampling 和下一轮 draft proposal。
 
 ---
 
@@ -23,15 +29,15 @@
 1. ModelRunner 在 spec decode forward 里负责什么？
 2. spec decode 在 GPUModelRunner 初始化时准备了哪些运行态？
 3. ExecuteModelState 为什么是 execute_model() 和 sample_tokens() 的桥？
-4. _update_states() 如何把 scheduled_spec_decode_tokens 落到 InputBatch？
-5. _prepare_inputs() 如何把 draft tokens 变成 input_ids / positions / logits_indices？
-6. _calc_spec_decode_metadata() 如何描述 target logits 和 bonus logits 位置？
-7. _prepare_input_ids() 在 async scheduling 下如何 scatter sampled / draft tokens？
-8. _build_attention_metadata() 如何为 spec decode 准备 attention metadata？
-9. execute_model() 如何完成 target model forward 和 compute_logits？
+4. 请求状态如何把 scheduled_spec_decode_tokens 落到 worker 侧？
+5. prepare_inputs() 如何把 draft tokens 变成 input_ids / positions / logits 行布局？
+6. cu_num_logits / logits_indices / expanded_* 如何描述 target 和 bonus 位置？
+7. decode_query_len 如何影响 cudagraph / padding 决策？
+8. prepare_attn() 与 model_state.prepare_attn() 如何为 spec decode 准备 attention metadata？
+9. execute_model() 如何完成 target model forward？
 10. 为什么 execute_model() 返回 None，并把状态留给 sample_tokens()？
 11. sample_tokens() 如何消费 forward 状态并切入 RejectionSampler？
-12. PP、Mamba、KV connector、structured output、multimodal 在 spec forward 中有哪些交互？
+12. PP、Mamba、KV connector、structured output、adaptive verification 在 spec forward 中有哪些交互？
 ```
 
 阅读顺序建议：
@@ -44,44 +50,44 @@
   → 09_output_recovery_and_scheduler_update.md
 ```
 
-本篇重点是 `GPUModelRunner.execute_model()` 中的 target model verification forward，不展开每一种 drafter / proposer 的内部算法；那些属于 draft proposal 专题。
+本篇重点是 `GPUModelRunner.execute_model()` 中的 target model verification forward，不展开每一种 speculator / proposer 的内部算法；那些属于 draft proposal 专题。
 
 ---
 
 ## 1. 一句话回答
 
-`ModelRunner` 在 spec decode forward 中负责把 Scheduler 侧的 draft tokens 转换成 target model 可以一次性验证的 forward 输入和 logits 布局。
+`ModelRunner` 在 spec decode forward 中负责把 Scheduler 侧的 draft 信息转换成 target model 可以一次性验证的 forward 输入和 logits 行布局。
 
 主线是：
 
 ```text
 SchedulerOutput.scheduled_spec_decode_tokens
-  → GPUModelRunner._update_states()
-  → InputBatch.spec_token_ids / token_ids_cpu
-  → GPUModelRunner._prepare_inputs()
-  → SpecDecodeMetadata / logits_indices
-  → GPUModelRunner._build_attention_metadata(use_spec_decode=True)
+  → GPUModelRunner.gather_batch_req_state()
+  → BatchReqState.num_draft_tokens_np
+  → GPUModelRunner.prepare_inputs()
+  → InputBatch（cu_num_logits / logits_indices / expanded_*）
+  → GPUModelRunner.prepare_attn()
+  → model_state.prepare_attn()
   → set_forward_context(...)
-  → _model_forward()
-  → hidden_states[logits_indices]
-  → model.compute_logits()
-  → ExecuteModelState(spec_decode_metadata=...)
+  → model(...) / cudagraph replay
+  → hidden_states
+  → ExecuteModelState(input_batch, hidden_states, ...)
   → sample_tokens()
 ```
 
 它负责：
 
 ```text
-1. 接收 SchedulerOutput 中本轮要验证的 draft tokens；
-2. 更新 worker-local CachedRequestState 和 InputBatch；
+1. 接收 SchedulerOutput 中本轮要验证的 draft 数；
+2. 更新 worker-local RequestState（num_computed_tokens、block table、token 历史）；
 3. 生成本轮 target forward 的 input_ids、positions、slot mappings；
-4. 计算 spec decode 需要的 logits_indices；
-5. 构造 SpecDecodeMetadata，描述 target / bonus logits 位置；
-6. 构造 attention metadata，支持普通 attention、Mamba/GDN、drafter common metadata；
-7. 执行 target model forward；
-8. 只对 logits_indices 指向的 hidden states 计算 logits；
-9. 把 logits、metadata、hidden states 暂存在 ExecuteModelState；
-10. 等 sample_tokens() 使用 RejectionSampler 做接受 / 拒绝。
+4. 计算 spec decode 需要的 logits 行布局；
+5. 构造 attention metadata，支持普通 attention、Mamba/GDN、drafter 复用；
+6. 执行 target model forward；
+7. 只对 logits_indices 指向的 hidden states 计算采样 logits；
+8. 把 input_batch、hidden states、attention metadata 暂存在 ExecuteModelState；
+9. 等 sample_tokens() 使用 RejectionSampler 做接受 / 拒绝；
+10. 把验证结果交给 speculator 生成下一轮 draft。
 ```
 
 它不负责：
@@ -96,7 +102,7 @@ SchedulerOutput.scheduled_spec_decode_tokens
 一句话压缩：
 
 ```text
-ModelRunner spec forward 的核心，是把“待验证 draft tokens”变成“target logits rows + SpecDecodeMetadata”。
+ModelRunner spec forward 的核心，是把“待验证的 draft tokens”变成“一次 forward + 一组 logits 行 + 一份 InputBatch 状态”。
 ```
 
 ---
@@ -109,53 +115,57 @@ EngineCore.step()
   → Worker.execute_model(scheduler_output)
   → GPUModelRunner.execute_model(scheduler_output)
       │
-      ├─ _update_states()
-      │    ├─ 删除 finished requests
-      │    ├─ 添加 scheduled_new_reqs
-      │    ├─ 更新 scheduled_cached_reqs
-      │    ├─ 读取 scheduler_output.scheduled_spec_decode_tokens
-      │    └─ InputBatch.update_req_spec_token_ids()
+      ├─ draft_tokens_handler.begin_step()
+      ├─ update_pp_decode_requests()
+      ├─ finish_requests()
+      ├─ free_states()
+      ├─ add_requests()
+      ├─ update_requests()
+      ├─ block_tables.apply_staged_writes()
+      ├─ aux_output_connector.begin_step()
       │
-      ├─ _prepare_inputs()
-      │    ├─ commit block table
-      │    ├─ req_indices / cu_num_tokens
-      │    ├─ positions / token_indices
-      │    ├─ input_ids.cpu ← token_ids_cpu
-      │    ├─ optimistic seq_lens
-      │    ├─ async spec decode num_computed_tokens 修正
-      │    ├─ slot mapping
-      │    ├─ _prepare_input_ids()
-      │    ├─ num_draft_tokens
-      │    ├─ _calc_spec_decode_metadata()
-      │    └─ logits_indices
+      ├─ gather_batch_req_state()
+      │    ├─ sort_batch_req_ids()
+      │    ├─ num_draft_tokens_np
+      │    └─ idx_mapping_np / prefill_len_np / is_prefilling_np
       │
-      ├─ _determine_batch_execution_and_padding()
-      ├─ _get_slot_mappings()
-      ├─ _build_attention_metadata(use_spec_decode=True)
+      ├─ dispatch_cg_and_sync_dp()
+      ├─ adaptive_verification.refill_draft_budget()
+      ├─ prepare_inputs()
+      │    ├─ num_logits = drafts + num_bonus_tokens
+      │    ├─ cu_num_logits
+      │    ├─ prepare_prefill_inputs()
+      │    ├─ prepare_pos_seq_lens()
+      │    ├─ combine_sampled_and_draft_tokens()
+      │    ├─ expand_idx_mapping()
+      │    └─ InputBatch
+      │
+      ├─ prepare_attn()
+      │    ├─ gather_block_tables()
+      │    └─ compute_slot_mappings()
+      ├─ model_state.preprocess_state()
+      ├─ model_state.prepare_attn()
       │    ├─ CommonAttentionMetadata
       │    ├─ per-layer AttentionMetadata
-      │    ├─ num_accepted_tokens / num_decode_draft_tokens_cpu
-      │    └─ spec_decode_common_attn_metadata
+      │    └─ num_accepted_tokens / num_decode_draft_tokens_cpu
       │
-      ├─ _preprocess()
-      │    ├─ input_ids / inputs_embeds
-      │    ├─ positions
-      │    ├─ model_kwargs
-      │    └─ intermediate_tensors
-      │
+      ├─ model_inputs（input_ids / positions / inputs_embeds）
       ├─ set_forward_context(...)
-      ├─ _model_forward()
-      ├─ hidden_states[logits_indices]
-      ├─ model.compute_logits(sample_hidden_states)
+      ├─ cudagraph_manager.run_fullgraph() / run_pw_graph() / model(...)
+      ├─ hidden_states = model_output
       ├─ ExecuteModelState(...)
       └─ return None
            ↓
       GPUModelRunner.sample_tokens(grammar_output)
-        ├─ apply_grammar_bitmask()
-        ├─ _sample(logits, spec_decode_metadata)
-        │    └─ RejectionSampler.forward(...)
-        ├─ _update_states_after_model_execute()
-        ├─ propose_draft_token_ids()
+        ├─ sample(hidden_states, input_batch, grammar_output)
+        │    ├─ hidden_states[logits_indices]
+        │    ├─ model_state.compute_sample_logits()
+        │    ├─ apply_grammar_bitmask()
+        │    └─ RejectionSampler(...) 或 Sampler(...)
+        ├─ AsyncOutput(...)
+        ├─ postprocess_sampled()
+        ├─ speculator.propose()
+        ├─ draft_tokens_handler.set_draft_tokens()
         └─ ModelRunnerOutput
 ```
 
@@ -163,83 +173,138 @@ EngineCore.step()
 
 ## 3. 初始化阶段：spec forward 需要哪些运行态
 
-`GPUModelRunner.__init__()` 保存 speculative 配置：
+`GPUModelRunner.__init__()` 先取 spec 相关配置：
 
 ```python
-self.speculative_config = vllm_config.speculative_config
+        self.num_speculative_steps = vllm_config.num_speculative_tokens
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:453` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:465`
-
-如果开启 spec decode 且当前是 last PP rank，会创建 drafter 和 rejection sampler：
+`num_speculative_tokens` 来自 `VllmConfig.num_speculative_tokens` 属性：
 
 ```python
-if self.speculative_config and get_pp_group().is_last_rank:
-    ...
-    self.drafter = ...
-    self.rejection_sampler = RejectionSampler(
-        self.sampler, self.speculative_config, self.device
-    )
+    @property
+    def num_speculative_tokens(self) -> int:
+        if (
+            self.speculative_config is not None
+            and self.speculative_config.num_speculative_tokens is not None
+        ):
+            return self.speculative_config.num_speculative_tokens
+        if (
+            self.diffusion_config is not None
+            and self.diffusion_config.canvas_length is not None
+        ):
+            return self.diffusion_config.canvas_length
+        return 0
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:571` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:652`
+`RequestState` 按这个步数分配 draft 槽位：
+
+```python
+        self.req_states = RequestState(
+            max_num_reqs=self.max_num_reqs,
+            max_model_len=self.max_model_len,
+            max_num_batched_tokens=self.max_num_tokens,
+            num_speculative_steps=self.num_speculative_steps,
+            vocab_size=self.vocab_size,
+            device=self.device,
+            num_prefill_lookahead=num_prefill_lookahead,
+            use_dense_all_token_ids=use_dense_all_token_ids,
+        )
+```
+
+如果开启 spec decode 且当前是 last PP rank，会创建 speculator：
+
+```python
+        self.speculator = None
+        self.use_aux_hidden_state_outputs = False
+        if self.speculative_config is not None:
+            if self.is_last_pp_rank:
+                self.speculator = init_speculator(
+                    self.vllm_config, self.device, self.req_states
+                )
+
+            self.use_aux_hidden_state_outputs = (
+                self.speculative_config.uses_aux_hidden_states
+            )
+```
+
+draft token 传播器（structured output 用）总是存在：
+
+```python
+        # Draft tokens propagation - for spec-dec + struct outputs.
+        self.draft_tokens_handler = DraftTokensHandler(self.device)
+```
+
+`load_model()` 之后才有 `decode_query_len`，因为需要知道模型每步最多采几个 token：
+
+```python
+        self.decode_query_len = (
+            self.vllm_config.num_spec_tokens_for_verification
+            + self.model_state.num_new_sampled_tokens_per_step
+        )
+```
+
+```python
+    @property
+    def num_spec_tokens_for_verification(self) -> int:
+        """Draft positions reserved in the target model's state and CUDA graphs."""
+        speculative_config = self.speculative_config
+        if (
+            speculative_config is not None
+            and speculative_config.prefill_skip_draft_verification
+        ):
+            return 0
+        return self.num_speculative_tokens
+```
+
+sampler / rejection sampler 也在 `load_model()` 中创建：
+
+```python
+            elif self.speculative_config is not None:
+                self.rejection_sampler = RejectionSampler(
+                    self.sampler,
+                    self.speculative_config,
+                    self.device,
+                    watermark_key=speculative_target_watermark_key(
+                        self.vllm_config.watermark_config
+                    ),
+                )
+```
 
 这里和 forward 直接相关的是：
 
 ```text
 1. rejection_sampler：sample_tokens() 中验证 draft tokens；
-2. drafter：sample_tokens() 后基于 forward hidden states 生成下一轮 draft tokens；
+2. speculator：sample_tokens() 后基于 target hidden states 生成下一轮 draft；
 3. use_aux_hidden_state_outputs：EAGLE3 / DFlash / extract_hidden_states 等需要额外 hidden states；
-4. num_spec_tokens / prev_num_spec_tokens：spec token 数量上限和 async 输入 scatter 需要；
-5. use_async_spec_decode：async scheduling + spec decode 的组合开关。
+4. num_speculative_steps：draft 槽位宽度（RequestState.draft_tokens 的列数）；
+5. decode_query_len：每个请求本轮最多占用的 query 行数。
 ```
-
-相关字段：
-
-```python
-self.num_spec_tokens = 0
-self.prev_num_spec_tokens = 0
-...
-if self.speculative_config:
-    self.num_spec_tokens = self.speculative_config.num_speculative_tokens
-    self.prev_num_spec_tokens = self.num_spec_tokens
-...
-self.use_async_spec_decode = (
-    self.use_async_scheduling and self.num_spec_tokens > 0
-)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:654` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:667`
 
 ---
 
 ## 4. ExecuteModelState：execute_model 和 sample_tokens 的桥
 
-`ExecuteModelState` 定义在：`vllm/vllm/v1/worker/gpu_model_runner.py:429`
+`ExecuteModelState` 定义在 `vllm/v1/worker/gpu/model_runner.py`：
 
 ```python
 class ExecuteModelState(NamedTuple):
-    """Ephemeral cached state transferred between execute_model() and
-    sample_tokens(), after execute_model() returns None."""
-
-    scheduler_output: "SchedulerOutput"
-    logits: torch.Tensor
-    spec_decode_metadata: SpecDecodeMetadata | None
-    spec_decode_common_attn_metadata: CommonAttentionMetadata | None
-    hidden_states: torch.Tensor
-    sample_hidden_states: torch.Tensor
+    input_batch: InputBatch
+    attn_metadata: dict[str, Any] | None
+    slot_mappings_by_layer: dict[str, torch.Tensor] | None
+    hidden_states: torch.Tensor | None
     aux_hidden_states: list[torch.Tensor] | None
+    dp_sync_state: DPSyncState | None
+    finished_req_ids: set[str]
     ec_connector_output: ECConnectorOutput | None
     cudagraph_stats: CUDAGraphStat | None
-    slot_mappings: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None
+    num_spec_tokens_to_schedule: int
 ```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:429` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:442`
 
 它的作用是：
 
 ```text
-execute_model() 负责 forward / logits；
+execute_model() 负责 forward；
 sample_tokens() 负责 grammar bitmask / sampling / rejection sampling / drafter；
 ExecuteModelState 把这两步之间必须共享的临时状态保存下来。
 ```
@@ -247,233 +312,285 @@ ExecuteModelState 把这两步之间必须共享的临时状态保存下来。
 spec decode 下尤其需要保存：
 
 ```text
-spec_decode_metadata：RejectionSampler 需要的 target / bonus logits 布局；
-spec_decode_common_attn_metadata：drafter 生成下一轮 draft tokens 需要；
-hidden_states / sample_hidden_states / aux_hidden_states：EAGLE / Medusa / DFlash 等 proposer 需要；
-slot_mappings：部分 proposer / ngram 路径需要。
+input_batch：logits 行布局 + positions + seq_lens + idx_mapping；
+attn_metadata / slot_mappings_by_layer：drafter 复用同一轮 attention 信息；
+hidden_states / aux_hidden_states：speculator 用来生成下一轮 draft；
+num_spec_tokens_to_schedule：本轮实际要 propose 的 draft 数（可为 0）。
 ```
 
-`execute_model()` 开头会检查上一轮 state 是否已被消费：
+配对关系体现在两处。
+
+`sample_tokens()` 开头：
 
 ```python
-if self.execute_model_state is not None:
-    raise RuntimeError(
-        "State error: sample_tokens() must be called "
-        "after execute_model() returns None."
-    )
+        if self.execute_model_state is None:
+            # The prior execute_model call must have failed.
+            return None
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4103` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4107`
+`GPUModelRunner._dummy_run()` 里复用同一份状态：
 
-这说明：
+```python
+        assert self.execute_model_state is not None
+        input_batch = self.execute_model_state.input_batch
+        ...
+        self.execute_model_state = None
+```
 
 ```text
-对于 generation 路径，execute_model() 和 sample_tokens() 是强配对调用。
+对于 generation 路径，execute_model() 和 sample_tokens() 仍然是强配对调用：
+execute_model() 写 state，sample_tokens() 读 state 后立即置 None。
 ```
 
 ---
 
-## 5. _update_states：scheduled spec tokens 先落入 InputBatch
+## 5. 请求状态：scheduled spec tokens 如何落进 worker 状态
 
-`execute_model()` 进入 preprocess 段后首先更新 worker 侧状态：
-
-```python
-deferred_state_corrections_fn = self._update_states(scheduler_output)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4134` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4141`
-
-`_update_states()` 的 docstring 明确说：
-
-```text
-The updated states are used by the _prepare_inputs function to create
-the input GPU tensors for the model.
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:1162` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:1167`
-
-也就是说：
-
-```text
-_prepare_inputs() 不直接消费原始 SchedulerOutput；
-它消费 _update_states() 后同步到 InputBatch 的 worker-local 状态。
-```
-
-### 5.1 读取 scheduled_spec_decode_tokens
-
-在更新 running / resumed 请求时：
+`execute_model()` 开头依次更新 worker 侧状态：
 
 ```python
-req_data = scheduler_output.scheduled_cached_reqs
-scheduled_spec_tokens = scheduler_output.scheduled_spec_decode_tokens
+        if not dummy_run:
+            self.draft_tokens_handler.begin_step(scheduler_output)
+            # Update the request states.
+            has_forward = scheduler_output.total_num_scheduled_tokens > 0
+            self.update_pp_decode_requests(has_forward)
+            self.finish_requests(scheduler_output)
+            self.free_states(scheduler_output)
+            self.add_requests(scheduler_output)
+            self.update_requests(scheduler_output)
+            if self.encoder_cache is not None:
+                for req_id, updates in scheduler_output.encoder_input_updates.items():
+                    self.encoder_cache.update_encoder_inputs(req_id, updates)
+            self.block_tables.apply_staged_writes()
 ```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:1304` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:1307`
-
-这些 `scheduled_spec_tokens` 是 Scheduler 本轮真正调度出来、需要 target model 验证的 draft tokens。
-
-### 5.2 ngram_gpu 可能修剪 invalid drafts
-
-ngram GPU 路径会先保存 Scheduler 分配的原始 spec 长度，并调用：
-
-```python
-update_scheduler_for_invalid_drafts(...)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:1309` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:1323`
-
-这说明：
-
-```text
-某些 drafter 会在 worker 侧异步知道有效 draft 数；
-_update_states() 需要在准备输入前修正 scheduler_output 中的 draft token 状态。
-```
-
-### 5.3 async spec decode 的乐观状态修正
-
-async spec decode 下，如果请求上一轮有 draft length：
-
-```python
-if req_state.prev_num_draft_len and self.use_async_scheduling:
-    ...
-    optimistic_num_accepted = req_state.prev_num_draft_len
-    req_state.output_token_ids.extend([-1] * optimistic_num_accepted)
-    deferred_spec_decode_corrections.append(...)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:1337` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:1369`
 
 含义：
 
 ```text
-async scheduling 下，为了不阻塞下一轮 prepare，worker 侧会先乐观假设上一轮 draft tokens 都被接受；
-真正的修正延后到 forward 后或 GPU correction kernel 中完成。
+add_requests()：新建请求，分配 request state 槽位、block table、sampling 参数；
+update_requests()：更新已有请求的 num_computed_tokens 和新 block；
+block_tables.apply_staged_writes()：让本轮 slot mapping / attention metadata 看到最新 block 映射。
 ```
 
-### 5.4 最终写入 InputBatch.spec_token_ids
+### 5.1 scheduled_spec_decode_tokens 在 worker 侧只用于“数长度”
 
-`_update_states()` 会通过 `InputBatch.update_req_spec_token_ids()` 把本轮 spec tokens 写入 batch。
+`gather_batch_req_state()` 中：
 
-对应实现见：`vllm/vllm/v1/worker/gpu_input_batch.py:486`
+```python
+        draft_tokens = scheduler_output.scheduled_spec_decode_tokens
+        ...
+        num_draft_tokens_np = None
+        if draft_tokens:
+            num_drafts_iter = (len(draft_tokens.get(req_id, ())) for req_id in req_ids)
+            num_draft_tokens_np = np.fromiter(
+                num_drafts_iter, dtype=np.int32, count=num_reqs
+            )
+            if self.adaptive_verification is not None:
+                num_toks = self.adaptive_verification.get_num_tokens(
+                    num_tokens_per_req, draft_tokens
+                )
+```
 
-核心动作：
+也就是说：
 
 ```text
-1. 清空当前 row 的 spec_token_ids；
-2. 从 scheduled_spec_tokens 取当前 req_id 的 draft tokens；
-3. request.prev_num_draft_len = num_spec_tokens；
-4. 把 spec tokens 写到 token_ids_cpu 的 num_tokens_no_spec 之后；
-5. 标记 is_token_ids；
-6. 更新 InputBatch.spec_token_ids。
+Scheduler 决定“本轮这个请求验证几个 draft”；
+draft token id 本体来自 worker 自己的 RequestState.draft_tokens。
 ```
 
-这一步完成了：
+这样做的好处是 draft token 不需要每步从 Scheduler 搬到 Worker。
 
-```text
-SchedulerOutput.scheduled_spec_decode_tokens
-  → InputBatch.token_ids_cpu
-  → InputBatch.spec_token_ids
+### 5.2 draft token id 来自 RequestState
+
+`vllm/v1/worker/gpu/states.py` 中：
+
+```python
+        # Draft tokens.
+        self.draft_tokens = torch.zeros(
+            self.max_num_reqs,
+            self.num_speculative_steps,
+            dtype=torch.int64,
+            device=device,
+        )
 ```
+
+新请求进来时清零：
+
+```python
+        if self.num_speculative_steps > 0:
+            self.draft_tokens[req_idx].zero_()
+```
+
+### 5.3 structured output 需要 draft token 回传
+
+只有 structured output + spec decode 时才需要把 draft token 传回 Scheduler：
+
+```python
+    def begin_step(self, scheduler_output: SchedulerOutput) -> None:
+        self._spec_decode_req_ids = (
+            scheduler_output.scheduled_spec_decode_tokens.keys()
+            if scheduler_output.has_structured_output_spec_decode
+            else None
+        )
+```
+
+这就是 `DraftTokensHandler` 存在的理由，细节见第 36 节。
 
 ---
 
 ## 6. execute_model 主入口：spec forward 从这里开始
 
-`GPUModelRunner.execute_model()` 定义在：`vllm/vllm/v1/worker/gpu_model_runner.py:4097`
-
-签名：
+`GPUModelRunner.execute_model()` 签名：
 
 ```python
-@torch.inference_mode()
-def execute_model(
-    self,
-    scheduler_output: "SchedulerOutput",
-    intermediate_tensors: IntermediateTensors | None = None,
-) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
+    @torch.inference_mode()
+    def execute_model(
+        self,
+        scheduler_output: SchedulerOutput,
+        intermediate_tensors: IntermediateTensors | None = None,
+        dummy_run: bool = False,
+        skip_attn_for_dummy_run: bool = False,
+        is_profile: bool = False,
+        context_len: int = 0,
+        valid_dummy_state_slots: bool = False,
+        randomize_inputs: bool = False,
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4097` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4102`
-
-spec decode 相关的第一个特殊分支是 ngram GPU：
+### 6.1 没有 scheduled token 时直接返回
 
 ```python
-if (
-    self.speculative_config is not None
-    and self.speculative_config.use_ngram_gpu()
-):
-    num_scheduled_tokens_copy = scheduler_output.num_scheduled_tokens.copy()
-    spec_decode_tokens_copy = (
-        scheduler_output.scheduled_spec_decode_tokens.copy()
-    )
-    scheduler_output = replace(...)
+            if scheduler_output.total_num_scheduled_tokens == 0:
+                # No need to run the model.
+                empty_output = self.kv_connector.no_forward(scheduler_output)
+                output = self._merge_ec_connector_no_forward(
+                    scheduler_output, empty_output
+                )
+                return self.kv_connector.add_kv_checksums(output)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4112` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4127`
+### 6.2 batch 执行决策
 
-原因：
+```python
+        num_reqs = len(scheduler_output.num_scheduled_tokens)
+        num_toks = scheduler_output.total_num_scheduled_tokens
+        max_query_len: int | None = max(scheduler_output.num_scheduled_tokens.values())
+        batch_req_state, uniform_tok_count = self.gather_batch_req_state(
+            scheduler_output, dummy_run
+        )
+        ...
+        batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
+            self.cudagraph_manager,
+            num_reqs,
+            num_toks,
+            uniform_tok_count,
+            self.dp_size,
+            self.dp_rank,
+            max_query_len=max_query_len,
+            need_eager=is_profile or skip_compiled,
+            num_active_loras=num_active_loras,
+            parallel_config=self.parallel_config,
+            allow_ubatching=(
+                self.ubatch_runner is not None and not skip_attn_for_dummy_run
+            ),
+            uniform_decode=uniform_tok_count == self.decode_query_len,
+            allow_skip_drafts=scheduler_output.skip_drafts,
+        )
+```
+
+spec decode 对这里的影响：
 
 ```text
-ngram_gpu 可能在 worker 侧修改 scheduler_output；
-为了不影响 EngineCore 进程里的原始 scheduler_output，需要 shallow copy。
+1. uniform_decode 判定用的是 decode_query_len（draft + bonus），不是 1；
+2. 有 draft 的请求被排到 batch 最前面（sort_batch_req_ids），便于 uniform decode 命中；
+3. skip_drafts 会传给 cudagraph 决策和后面的 num_spec_tokens_to_schedule。
 ```
 
-然后进入 preprocess：
+### 6.3 adaptive verification 先重填预算
 
 ```python
-with (
-    record_function_or_nullcontext("gpu_model_runner: preprocess"),
-    self.synchronize_input_prep(),
-):
-    deferred_state_corrections_fn = self._update_states(scheduler_output)
-    ...
-    logits_indices, spec_decode_metadata = self._prepare_inputs(...)
+            if self.adaptive_verification is not None and self.pcp_manager is None:
+                num_toks = self.adaptive_verification.refill_draft_budget(
+                    batch_desc,
+                    dp_sync_state,
+                    num_toks,
+                    decode_graph_eligible=batch_req_state.decode_graph_eligible,
+                )
+                batch_req_state = batch_req_state._replace(num_tokens=num_toks)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4134` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4185`
+### 6.4 真实 batch 的输入准备
+
+```python
+            input_batch = self.prepare_inputs(
+                scheduler_output, batch_req_state, batch_desc, num_active_loras
+            )
+            block_tables, slot_mappings = self.prepare_attn(input_batch)
+            # Mamba prefix-cache pre-copy: migrate recurrent state across block
+            # boundaries before the forward.
+            self.model_state.preprocess_state(
+                input_batch,
+                block_tables,
+                self.kv_cache_config,
+                self.req_states.num_computed_tokens.gpu,
+            )
+
+            if self.lora_config:
+                # Activate LoRA adapters.
+                lora_inputs = self.lora_state.make_lora_inputs(
+                    input_batch.req_ids,
+                    input_batch.idx_mapping_np,
+                    input_batch.num_scheduled_tokens,
+                    np.diff(input_batch.cu_num_logits_np),
+                )
+                self._set_active_loras(*lora_inputs)
+```
+
+其余分支（`dummy_run`）用 `InputBatch.make_dummy()` 构造无 draft 的假 batch，
+用途是 DP 同步 / cudagraph capture / 显存 profile。
 
 ---
 
-## 7. _prepare_inputs：把 batch 状态压成本轮 target forward 输入
+## 7. prepare_inputs：把 batch 状态压成本轮 target forward 输入
 
-入口：`vllm/vllm/v1/worker/gpu_model_runner.py:1930`
+入口：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.prepare_inputs`。
 
 ```python
-def _prepare_inputs(
-    self,
-    scheduler_output: "SchedulerOutput",
-    num_scheduled_tokens: np.ndarray,
-) -> tuple[torch.Tensor, SpecDecodeMetadata | None]:
+    def prepare_inputs(
+        self,
+        scheduler_output: SchedulerOutput,
+        batch_req_state: "BatchReqState",
+        batch_desc: BatchExecutionDescriptor,
+        num_active_loras: int,
+    ) -> InputBatch:
 ```
 
-返回：
+它产出一个完整的 `InputBatch`，spec decode 关心的字段：
 
 ```text
+num_draft_tokens / num_draft_tokens_per_req
+cu_num_logits / cu_num_logits_np
 logits_indices
-spec_decode_metadata
+expanded_idx_mapping / expanded_local_pos
 ```
 
-它不仅准备这两个对象，还会准备一批 persistent buffers：
+同时它还会准备：
 
 ```text
-input_ids
-positions
-query_start_loc
-seq_lens
-num_computed_tokens
-req_indices
-num_scheduled_tokens
-slot_mapping
-num_accepted_tokens
-discard_request_mask
+input_ids / positions
+query_start_loc / seq_lens
+seq_lens_cpu_upper_bound
+num_computed_tokens_np
+is_padding
 ```
 
 这些 buffer 后续会被：
 
 ```text
-_model_forward()
+target model forward
 attention metadata builders
-RejectionSampler
-proposer / drafter
+RejectionSampler / Sampler
+speculator
 Mamba / GDN backend
 ```
 
@@ -481,508 +598,398 @@ Mamba / GDN backend
 
 ---
 
-## 8. _prepare_inputs 第一段：请求索引、positions、input_ids CPU
+## 8. prepare_inputs 第一段：核对 batch 状态
 
-### 8.1 commit block table
-
-一开始先提交 block table：
+`BatchReqState` 是 `gather_batch_req_state()` 的产物，按排序后的 batch 顺序保存 CPU 状态：
 
 ```python
-self.input_batch.block_table.commit_block_table(num_reqs)
+class BatchReqState(NamedTuple):
+    """CPU request state for a scheduled batch, in batch (sorted) order."""
+
+    req_ids: list[str]
+    num_scheduled_tokens: np.ndarray  # [num_reqs]
+    # May be less than scheduler_output.total_num_scheduled_tokens:
+    # adaptive verification trims the draft budget before running.
+    num_tokens: int
+    num_draft_tokens_np: np.ndarray | None  # [num_reqs], None if no drafts
+    idx_mapping_np: np.ndarray  # [num_reqs]
+    prefill_len_np: np.ndarray  # [num_reqs]
+    num_computed_prefill_tokens_np: np.ndarray  # [num_reqs]
+    is_prefilling_np: np.ndarray  # [num_reqs]
+    max_seq_len_np: np.ndarray | None  # [num_reqs], None in non-pp case
+    has_prefill: bool
+    prefill_runs_as_decode_np: np.ndarray | None  # [num_reqs]
+    decode_graph_eligible: bool
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:1949` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:1951`
-
-它让后续 slot mapping 和 attention metadata 能看到最新 KV block 映射。
-
-### 8.2 req_indices 和 cu_num_tokens
+`prepare_inputs()` 一开始先把 `idx_mapping` 变成 GPU 张量：
 
 ```python
-req_indices = np.repeat(self.arange_np[:num_reqs], num_scheduled_tokens)
-cu_num_tokens = self._get_cumsum_and_arange(
-    num_scheduled_tokens, self.query_pos.np
-)
+        req_ids = batch_req_state.req_ids
+        num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
+        idx_mapping_np = batch_req_state.idx_mapping_np
+        idx_mapping = async_tensor_h2d(
+            idx_mapping_np, device=self.device, dtype=torch.int64
+        )
+        num_reqs = len(req_ids)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:1953` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:1959`
-
-例子：
-
-```text
-num_scheduled_tokens = [2, 5, 3]
-req_indices = [0, 0, 1, 1, 1, 1, 1, 2, 2, 2]
-cu_num_tokens = [2, 7, 10]
-query_pos = [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
-```
-
-这些值用于：
-
-```text
-1. 给每个 scheduled token 找到所属 request row；
-2. 构造 query_start_loc；
-3. 计算每个 token 在请求序列中的 position；
-4. 为 _calc_spec_decode_metadata 提供每个请求 scheduled range 的结束位置。
-```
-
-### 8.3 positions_np 和 token_indices
-
-```python
-positions_np = (
-    self.input_batch.num_computed_tokens_cpu[req_indices]
-    + self.query_pos.np[: cu_num_tokens[-1]]
-)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:1962` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:1965`
-
-然后计算 token matrix 中的索引：
-
-```python
-token_indices = (
-    positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1]
-)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:1979` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:1982`
-
-这一步回答：
-
-```text
-本轮每个 scheduled token，应该从 InputBatch.token_ids_cpu 的哪一行哪一列读 token id？
-```
-
-### 8.4 input_ids.cpu 从 token_ids_cpu gather
-
-```python
-torch.index_select(
-    self.input_batch.token_ids_cpu_tensor.flatten(),
-    0,
-    token_indices_tensor,
-    out=self.input_ids.cpu[:total_num_scheduled_tokens],
-)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:1985` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:1990`
-
-由于 `_update_states()` 已经把 scheduled spec tokens 写入 `token_ids_cpu`，这里 gather 出来的 `input_ids.cpu` 已经包含本轮要验证的 draft tokens。
+spec decode 下 `idx_mapping` 就是“batch 行 → request state 槽位”，
+后面 `expanded_idx_mapping` 是从它扩出来的行级版本。
 
 ---
 
-## 9. _prepare_inputs 第二段：query_start_loc、optimistic seq_lens、discard mask
+## 9. prepare_inputs 第二段：draft 数与 logits 行布局
 
-### 9.1 query_start_loc
+这一段是 spec forward 的核心。
 
-```python
-self.query_start_loc.np[0] = 0
-self.query_start_loc.np[1 : num_reqs + 1] = cu_num_tokens
-self.query_start_loc.np[num_reqs + 1 :].fill(cu_num_tokens[-1])
-self.query_start_loc.copy_to_gpu()
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2043` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2046`
-
-`query_start_loc` 表示每个 request 在 flatten scheduled tokens 中的区间。
-
-spec decode 下，一个 request 的区间可能包含：
-
-```text
-1. 普通 decode token；
-2. 一个或多个 draft verification tokens；
-3. 为 bonus logits 准备的位置。
-```
-
-### 9.2 optimistic_seq_lens_cpu
+### 9.1 没有 draft 且每步只采 1 个 token
 
 ```python
-torch.add(
-    self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs],
-    torch.from_numpy(num_scheduled_tokens),
-    out=self.optimistic_seq_lens_cpu[:num_reqs],
-)
+        # Get the number of draft tokens for each request.
+        draft_tokens = scheduler_output.scheduled_spec_decode_tokens
+        num_draft_tokens_per_req = None
+        if not draft_tokens and self.model_state.num_new_sampled_tokens_per_step == 1:
+            # No draft token scheduled (common case).
+            total_num_draft_tokens = 0
+            total_num_logits = num_reqs
+            cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
+            cu_num_logits = torch.arange(
+                num_reqs + 1, device=self.device, dtype=torch.int32
+            )
+            expanded_idx_mapping = idx_mapping
+            expanded_local_pos = torch.zeros(
+                num_reqs, dtype=torch.int32, device=self.device
+            )
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2053` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2057`
-
-注释说明：
-
-```text
-Compute optimistic seq_lens (assumes all draft tokens from previous iteration accepted).
-```
-
-spec decode 下这是“乐观长度”：
-
-```text
-先假设 scheduled draft tokens 都进入序列，
-用于 attention metadata 的 max_seq_len 和 discard_request_mask；
-如果 draft 被拒绝，后续状态会再修正。
-```
-
-### 9.3 discard_request_mask
+### 9.2 有 draft（或 bonus 数不为 1）
 
 ```python
-num_tokens = [self.requests[r].num_tokens for r in self.input_batch.req_ids]
-num_tokens_np = np.array(num_tokens, dtype=np.int32)
-self.discard_request_mask.np[:num_reqs] = (
-    self.optimistic_seq_lens_cpu[:num_reqs].numpy() < num_tokens_np
-)
+        else:
+            num_draft_tokens_per_req = batch_req_state.num_draft_tokens_np
+            if num_draft_tokens_per_req is None:
+                num_draft_tokens_per_req = np.zeros(num_reqs, dtype=np.int32)
+            num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
+            total_num_draft_tokens = int(num_draft_tokens_per_req.sum())
+            total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
+            num_logits = num_draft_tokens_per_req + num_bonus_tokens
+            # combine_sampled_and_draft_tokens places a request's logits rows
+            # at [query_end - num_logits, query_end). Fewer query rows than
+            # that would silently select the preceding request's hidden states.
+            assert (num_scheduled_tokens_np >= num_logits).all()
+            cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
+            cu_num_logits_np[0] = 0
+            np.cumsum(num_logits, out=cu_num_logits_np[1:])
+            cu_num_logits = async_tensor_h2d(cu_num_logits_np, device=self.device)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2069` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2072`
-
-它标记：
+注意断言的含义：
 
 ```text
-哪些请求虽然参与了本轮 forward，但不应该采样或输出。
+一个带 draft 的请求，本轮至少要被调度 draft_len + num_bonus_tokens 个 token，
+否则它的 logits 行会覆盖到前一个请求的 hidden states。
 ```
 
-例如 chunked prefill 或某些 partial request。
+### 9.3 adaptive verification 修改 CPU 侧预算
+
+```python
+        adaptive_verification = self.adaptive_verification if draft_tokens else None
+        num_scheduled_tokens_upper_bound = num_scheduled_tokens_np
+        num_admitted_draft_tokens = None
+        if adaptive_verification is not None:
+            # num_scheduled_tokens represents the draft budget evenly distributed across
+            # all verification requests, `reallocate_drafts` will unevenly assign the
+            # draft budget to requests on the GPU side only.
+            num_scheduled_tokens_np, cu_num_logits_np = (
+                adaptive_verification.compact_batch(
+                    num_draft_tokens_per_req,
+                    num_scheduled_tokens_np,
+                    cu_num_logits_np,
+                )
+            )
+```
 
 ---
 
-## 10. _prepare_inputs 第三段：num_accepted_tokens 和 async spec 修正
+## 10. prepare_inputs 第三段：prefill inputs / positions / seq_lens
 
-如果上一步采样后有 `num_accepted_tokens_event`，会同步 accepted token 数：
+### 10.1 query_start_loc
 
 ```python
-if self.num_accepted_tokens_event is not None:
-    self.num_accepted_tokens_event.synchronize()
+        num_reqs_padded = batch_desc.num_reqs or num_reqs
+        query_start_loc_np = np.empty(self.max_num_reqs + 1, dtype=np.int32)
+        query_start_loc_np[0] = 0
+        np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
+        # Pad for full CUDA graph mode.
+        query_start_loc_np[num_reqs + 1 :] = num_tokens
+        query_start_loc = self.input_buffers.query_start_loc
+        async_tensor_h2d(query_start_loc_np, out=query_start_loc)
+```
+
+adaptive verification 之后，GPU 上的 `cu_num_logits` / `query_start_loc` 会被重新写：
+
+```python
+        if adaptive_verification is not None:
+            (
+                cu_num_logits,
+                query_start_loc,
+                total_num_draft_tokens,
+                num_admitted_draft_tokens,
+            ) = adaptive_verification.reallocate_drafts(req_ids, idx_mapping)
+            total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
+```
+
+### 10.2 prefill 的 input ids
+
+只有存在 prefill 行时才跑这个 kernel：
+
+```python
+        if batch_req_state.has_prefill:
+            prepare_prefill_inputs(
+                self.input_buffers.input_ids,
+                self.req_states.next_prefill_tokens,
+                idx_mapping,
+                query_start_loc,
+                self.req_states.all_token_ids.gpu,
+                self.req_states.prefill_len.gpu,
+                self.req_states.num_computed_tokens.gpu,
+            )
+```
+
+### 10.3 positions 和 seq_lens
+
+```python
+        prepare_pos_seq_lens(
+            idx_mapping,
+            query_start_loc,
+            self.req_states.num_computed_tokens.gpu,
+            self.input_buffers.positions,
+            self.input_buffers.seq_lens,
+        )
+        seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
+```
+
+kernel 中：
+
+```python
+    seq_len = num_computed_tokens + query_len
+    tl.store(seq_lens_ptr + req_id, seq_len)
     ...
-    self.num_accepted_tokens.copy_to_gpu()
-else:
-    self.num_accepted_tokens.np.fill(1)
-    self.num_accepted_tokens.gpu.fill_(1)
+        pos = num_computed_tokens + block
+        tl.store(pos_ptr + start + block, pos, mask=mask)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2076` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2110`
+spec decode 下这仍然是“乐观 seq_lens”：
+`num_computed_tokens` 已经把本轮 scheduled draft tokens 计入，
+如果 draft 被拒绝，后面 `post_update()` 会回退。
 
-这个字段对 hybrid / Mamba / spec decode 很重要。
-
-### 10.1 async spec decode 修正 num_computed_tokens
-
-async spec decode 下，CPU 上的 `num_computed_tokens` 可能是乐观值，需要 GPU kernel 修正：
+### 10.4 CPU 侧 seq_lens 上界
 
 ```python
-if (
-    self.use_async_spec_decode
-    and self.valid_sampled_token_count_gpu is not None
-    and prev_req_id_to_index
-):
-    ...
-    update_num_computed_tokens_for_batch_change(...)
-else:
-    self.num_computed_tokens[:num_reqs].copy_(...)
+        # CPU upper bound on seq_lens; padded entries left at zero.
+        num_computed_tokens_np = self.req_states.num_computed_tokens_np[idx_mapping_np]
+        seq_lens_cpu_upper_bound_np = np.zeros(num_reqs_padded, dtype=np.int32)
+        np.add(
+            num_computed_tokens_np,
+            num_scheduled_tokens_upper_bound,
+            out=seq_lens_cpu_upper_bound_np[:num_reqs],
+        )
+        seq_lens_cpu_upper_bound = torch.from_numpy(seq_lens_cpu_upper_bound_np)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2121` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2143`
+`num_scheduled_tokens_upper_bound` 是 adaptive verification 压缩前的值，
+所以这个上界对压缩后的 batch 仍然成立。
+
+---
+
+## 11. prepare_inputs 第四段：写 input_ids 与 logits_indices
+
+```python
+        # Some input token ids are directly read from the last sampled tokens
+        # and draft tokens. Also, get the logits indices to sample tokens from.
+        logits_indices = combine_sampled_and_draft_tokens(
+            self.input_buffers.input_ids,
+            idx_mapping,
+            self.req_states.last_sampled_tokens,
+            query_start_loc,
+            seq_lens,
+            self.req_states.prefill_len.gpu,
+            self.req_states.draft_tokens,
+            cu_num_logits,
+            total_num_logits,
+            self.model_state.num_new_sampled_tokens_per_step,
+        )
+```
+
+kernel 里每个请求做三件事：
+
+```python
+    query_end = tl.load(query_start_loc_ptr + batch_idx + 1)
+    logits_start = query_end - num_logits
+    tl.store(
+        logits_indices_ptr + cu_num_logits_start + block,
+        logits_start + block,
+        mask=block < num_logits,
+    )
+```
+
+```python
+    # Write the last sampled token ID to input_ids.
+    last_token_id = tl.load(last_sampled_tokens_ptr + req_state_idx)
+    tl.store(input_ids_ptr + logits_start, last_token_id)
+```
+
+```python
+    # Write the draft tokens (if any) to input_ids.
+    draft_tokens = tl.load(
+        draft_tokens_ptr + req_state_idx * draft_tokens_stride + block,
+        mask=mask,
+    )
+    tl.store(
+        input_ids_ptr + query_end - num_draft_tokens + block,
+        draft_tokens,
+        mask=mask,
+    )
+```
+
+所以本轮 `input_ids` 由三部分构成：
+
+```text
+1. prefill 区间：从 all_token_ids 拷贝；
+2. 上下文行：上一轮最后采样的 token；
+3. draft 行：RequestState.draft_tokens。
+```
+
+如果请求仍在 prefill（`seq_len <= prefill_len`），kernel 直接返回，不改写任何 token：
+
+```python
+    if seq_len <= prefill_len:
+        # Handling prefill tokens. No sampled or draft tokens.
+        return
+```
+
+---
+
+## 12. prepare_inputs 第五段：expanded_idx_mapping / expanded_local_pos
+
+```python
+        if num_draft_tokens_per_req is not None:
+            expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
+                idx_mapping, total_num_logits, cu_num_logits, self.decode_query_len
+            )
+```
+
+`expand_idx_mapping()` 生成两个行级张量：
+
+```python
+    req_state_idx = tl.load(idx_mapping_ptr + req_idx)
+    tl.store(expanded_idx_mapping_ptr + start_idx + block, req_state_idx, mask=mask)
+    tl.store(expanded_local_pos_ptr + start_idx + block, block, mask=mask)
+```
 
 含义：
 
 ```text
-async spec decode 不能总等 CPU 知道哪些 draft tokens 被接受；
-因此用 GPU 上的 valid_sampled_token_count_gpu 和 prev_positions 做批次变化后的修正。
+expanded_idx_mapping[row] = 该 logits 行所属请求的 request state 槽位
+expanded_local_pos[row]  = 该行在所属请求 block 内的编号（0 起）
+```
+
+编号语义：
+
+```text
+0        ：上下文行，验证第 1 个 draft
+1..K-1   ：验证第 2..K 个 draft
+K        ：bonus 行
+```
+
+`decode_query_len` 作为 `BLOCK_SIZE` 的幂次上界传入，
+保证一次 kernel 覆盖一个请求的所有行。
+
+---
+
+## 13. prepare_inputs 收尾：构造 InputBatch
+
+```python
+        input_batch = InputBatch(
+            req_ids=req_ids,
+            num_reqs=num_reqs,
+            num_reqs_after_padding=num_reqs_padded,
+            idx_mapping=idx_mapping,
+            idx_mapping_np=idx_mapping_np,
+            expanded_idx_mapping=expanded_idx_mapping,
+            expanded_local_pos=expanded_local_pos,
+            num_scheduled_tokens=num_scheduled_tokens_upper_bound,
+            num_tokens=num_tokens,
+            num_tokens_after_padding=num_tokens_after_padding,
+            num_draft_tokens=total_num_draft_tokens,
+            num_draft_tokens_per_req=num_draft_tokens_per_req,
+            num_admitted_draft_tokens=num_admitted_draft_tokens,
+            query_start_loc=query_start_loc,
+            query_start_loc_np=query_start_loc_np,
+            seq_lens=seq_lens,
+            seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+            dcp_local_seq_lens=None,
+            num_computed_tokens_np=num_computed_tokens_np,
+            ...
+            input_ids=self.input_buffers.input_ids[:num_tokens_after_padding],
+            positions=self.input_buffers.positions[:num_tokens_after_padding],
+            is_padding=is_padding,
+            logits_indices=logits_indices,
+            cu_num_logits=cu_num_logits,
+            cu_num_logits_np=cu_num_logits_np,
+            ...
+        )
+```
+
+两个细节：
+
+```text
+num_scheduled_tokens 存的是压缩前的上界（adaptive verification 用）；
+num_draft_tokens 存的是实际要验证的 draft 总数。
 ```
 
 ---
 
-## 11. _prepare_inputs 第四段：positions、seq_lens、slot mapping
+## 14. decode_query_len 与 batch execution 决策
 
-设置 request indices、query positions、num scheduled tokens：
-
-```python
-self.req_indices.np[:total_num_scheduled_tokens] = req_indices
-self.req_indices.copy_to_gpu(total_num_scheduled_tokens)
-...
-self.num_scheduled_tokens.np[:num_reqs] = num_scheduled_tokens
-self.num_scheduled_tokens.copy_to_gpu(num_reqs)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2150` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2157`
-
-计算最终 GPU positions：
+`decode_query_len` 出现在多个地方，是 spec forward 的形状基准：
 
 ```python
-self.positions[:total_num_scheduled_tokens] = (
-    self.num_computed_tokens[req_indices_gpu].to(torch.int64)
-    + self.query_pos.gpu[:total_num_scheduled_tokens]
-)
+        self.decode_query_len = (
+            self.vllm_config.num_spec_tokens_for_verification
+            + self.model_state.num_new_sampled_tokens_per_step
+        )
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2158` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2161`
-
-计算 seq_lens：
-
-```python
-self.seq_lens[:num_reqs] = (
-    self.num_computed_tokens[:num_reqs] + num_scheduled_tokens_gpu
-)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2162` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2165`
-
-然后计算 slot mapping：
-
-```python
-self.input_batch.block_table.compute_slot_mapping(
-    num_reqs,
-    self.query_start_loc.gpu[: num_reqs + 1],
-    self.positions[:total_num_scheduled_tokens],
-)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2167` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2171`
-
-这一步把：
+用途：
 
 ```text
-逻辑 token position + block table
+1. dispatch_cg_and_sync_dp(uniform_decode=uniform_tok_count == self.decode_query_len)；
+2. expand_idx_mapping 的 BLOCK_SIZE；
+3. warmup / cudagraph capture 的 query 长度集合；
+4. BatchSharder 的 max_num_logits_per_req；
+5. StructuredOutputsWorker 的 mask_stride。
 ```
 
-转换成：
-
-```text
-物理 KV cache slot mapping。
-```
-
-spec decode 下，draft verification tokens 也必须有正确 slot mapping，否则 target model forward 无法写入 / 读取对应 KV。
-
----
-
-## 12. _prepare_input_ids：normal / async 下 input_ids 如何上 GPU
-
-`_prepare_inputs()` 随后调用：
+cudagraph 侧：
 
 ```python
-self._prepare_input_ids(
-    scheduler_output,
-    num_reqs,
-    total_num_scheduled_tokens,
-    cu_num_tokens,
-)
+            decode_query_lens=self.vllm_config.get_decode_cudagraph_query_lens(
+                self.decode_query_len
+            ),
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2174` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2179`
-
-### 12.1 普通路径
-
-如果没有 `prev_sampled_token_ids`：
+dummy batch 构造时也按它切分：
 
 ```python
-self.input_ids.copy_to_gpu(total_num_scheduled_tokens)
+            num_reqs = num_tokens // self.decode_query_len
+            assert num_tokens % self.decode_query_len == 0
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:1772` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:1776`
-
-这表示直接把前面 gather 好的 `input_ids.cpu` 拷贝到 GPU。
-
-### 12.2 async scheduling 路径
-
-如果有 `prev_sampled_token_ids`，说明部分 token 来自上一轮 GPU 采样结果，不一定已经写入 CPU token 矩阵。
-
-代码会构造：
-
-```text
-sample_flattened_indices：上一轮 sampled token 要 scatter 到本轮 input_ids 的位置；
-spec_flattened_indices：draft tokens 要 scatter 到本轮 input_ids 的位置；
-prev_draft_token_indices：从上一轮 _draft_token_ids flatten 后取哪些 draft tokens。
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:1782` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:1820`
-
-然后先 scatter sampled tokens：
-
-```python
-self.input_ids.gpu.scatter_(
-    dim=0,
-    index=sampled_tokens_index_tensor,
-    src=self.input_batch.prev_sampled_token_ids[
-        prev_common_req_indices_tensor, 0
-    ],
-)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:1807` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:1820`
-
-再 scatter draft tokens：
-
-```python
-draft_token_ids = self._draft_token_ids.to(dtype=torch.int32)
-self.input_ids.gpu.scatter_(
-    dim=0,
-    index=draft_tokens_index_tensor,
-    src=draft_token_ids.flatten()[prev_draft_token_indices_tensor],
-)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:1822` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:1842`
-
-这段逻辑说明：
-
-```text
-async spec decode 下，当前 step 的 input_ids 可能由三部分拼成：
-1. InputBatch.token_ids_cpu 中已有 token；
-2. 上一轮 GPU sampled token；
-3. 上一轮 GPU draft token。
-```
-
----
-
-## 13. _prepare_inputs 第五段：分支生成 SpecDecodeMetadata
-
-准备好 input ids、positions、seq_lens 后，进入 spec decode 判断：
-
-```python
-use_spec_decode = len(scheduler_output.scheduled_spec_decode_tokens) > 0
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2153`
-
-### 13.1 普通 decode 路径
-
-如果没有 spec tokens：
-
-```python
-logits_indices = query_start_loc[1:] - 1
-spec_decode_metadata = None
-num_sampled_tokens = np.ones(num_reqs, dtype=np.int32)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2154` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2162`
-
-含义：
-
-```text
-每个请求只取自己的最后一个 scheduled token 的 hidden state 算 logits。
-```
-
-### 13.2 spec decode 路径
-
-如果本轮有 scheduled spec tokens：
-
-```python
-num_draft_tokens = np.zeros(num_reqs, dtype=np.int32)
-num_decode_draft_tokens = np.full(num_reqs, -1, dtype=np.int32)
-for req_id, draft_token_ids in scheduler_output.scheduled_spec_decode_tokens.items():
-    req_idx = self.input_batch.req_id_to_index[req_id]
-    draft_len = len(draft_token_ids)
-    num_draft_tokens[req_idx] = draft_len
-    if num_scheduled_tokens[req_idx] == draft_len + 1:
-        num_decode_draft_tokens[req_idx] = draft_len
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2213` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2230`
-
-含义：`num_decode_draft_tokens` 只标记那些纯 decode（无 prefill chunk）的请求的 draft token 数，条件为 `num_scheduled_tokens[req_idx] == draft_len + 1`（即请求只调度了 draft tokens 和一个普通 token，没有额外的 prefill 区间）。
-
-然后：
-
-```python
-spec_decode_metadata = self._calc_spec_decode_metadata(
-    num_draft_tokens, cu_num_tokens
-)
-logits_indices = spec_decode_metadata.logits_indices
-num_sampled_tokens = num_draft_tokens + 1
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2229` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2233`
-
-含义：
-
-```text
-每个请求需要 K 个 target verification logits + 1 个 bonus logits；
-所以 num_sampled_tokens = K + 1。
-```
-
-### 13.3 num_decode_draft_tokens 给 attention backend 用
-
-```python
-self.num_decode_draft_tokens.np[:num_reqs] = num_decode_draft_tokens
-self.num_decode_draft_tokens.np[num_reqs:].fill(-1)
-self.num_decode_draft_tokens.copy_to_gpu()
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2234` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2237`
-
-这个字段主要给某些 decode-only CUDA graph 或 attention backend 使用，例如 GDN / Mamba 相关 builder。
-
----
-
-## 14. _calc_spec_decode_metadata：从 scheduled range 到 logits rows
-
-入口：`vllm/vllm/v1/worker/gpu_model_runner.py:2814`
-
-```python
-def _calc_spec_decode_metadata(
-    self,
-    num_draft_tokens: np.ndarray,
-    cu_num_scheduled_tokens: np.ndarray,
-) -> SpecDecodeMetadata:
-```
-
-它输入：
-
-```text
-num_draft_tokens：每个 request 本轮有几个 draft tokens；
-cu_num_scheduled_tokens：每个 request 在 flatten scheduled tokens 中的结束 offset。
-```
-
-输出：
-
-```text
-logits_indices：从 hidden_states 中取哪些 rows 来 compute logits；
-target_logits_indices：compute_logits 输出中哪些 rows 用于验证 draft tokens；
-bonus_logits_indices：compute_logits 输出中哪些 rows 用于采 bonus token；
-draft_token_ids：flatten 后要验证的 draft token ids。
-```
-
-核心步骤：
-
-```python
-num_sampled_tokens = num_draft_tokens + 1
-cu_num_sampled_tokens = self._get_cumsum_and_arange(...)
-logits_indices = np.repeat(
-    cu_num_scheduled_tokens - num_sampled_tokens, num_sampled_tokens
-)
-logits_indices += self._arange_scratch[: cu_num_sampled_tokens[-1]]
-bonus_logits_indices = cu_num_sampled_tokens - 1
-cu_num_draft_tokens = self._get_cumsum_and_arange(...)
-target_logits_indices = np.repeat(
-    cu_num_sampled_tokens - num_sampled_tokens, num_draft_tokens
-)
-target_logits_indices += self._arange_scratch[: cu_num_draft_tokens[-1]]
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2830` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2872`
-
-最后从 input ids 中取 draft token ids：
-
-```python
-draft_token_ids = self.input_ids.gpu[logits_indices]
-draft_token_ids = draft_token_ids[target_logits_indices + 1]
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2873` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2874`
-
-注意这里 `target_logits_indices + 1` 的含义：
-
-```text
-验证某个 draft token 时，需要用它前一个位置的 target logits 来判断该 draft token 是否可接受。
-```
-
-最终返回：
-
-```python
-return SpecDecodeMetadata(
-    draft_token_ids=draft_token_ids,
-    num_draft_tokens=num_draft_tokens.tolist(),
-    cu_num_draft_tokens=cu_num_draft_tokens,
-    cu_num_sampled_tokens=cu_num_sampled_tokens,
-    target_logits_indices=target_logits_indices,
-    bonus_logits_indices=bonus_logits_indices,
-    logits_indices=logits_indices,
-)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2876` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2884`
+所以 spec decode 下 CUDA graph 里“decode 形状”是
+“每请求 `num_spec_tokens_for_verification + num_bonus_tokens` 行”，
+不是“每请求 1 行”。
 
 ---
 
@@ -1006,7 +1013,7 @@ logits_indices = 每个请求 target verification positions + bonus position
 某请求本轮 scheduled tokens = [x, d1, d2, d3]
 其中 d1/d2/d3 是 draft tokens。
 
-需要的 logits rows：
+需要的 logits 行：
   row(x)  → 验 d1
   row(d1) → 验 d2
   row(d2) → 验 d3
@@ -1016,100 +1023,111 @@ logits_indices = 每个请求 target verification positions + bonus position
 所以一次 target model forward 后，不是对所有 hidden states 都算 logits，而是：
 
 ```python
-sample_hidden_states = hidden_states[logits_indices]
-logits = self.model.compute_logits(sample_hidden_states)
+        sample_hidden_states = hidden_states[input_batch.logits_indices]
+        logits = self.model_state.compute_sample_logits(sample_hidden_states)
 ```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4416` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4417`
 
 这就是 spec forward 的核心收益点之一：
 
 ```text
 target model 一次 forward 覆盖多个 draft verification 位置，
-但只对真正需要采样/验证的位置计算 logits。
+但只对真正需要采样 / 验证的位置计算 logits。
 ```
 
 ---
 
 ## 16. LoRA：num_sampled_tokens 也要考虑 spec decode
 
-`_prepare_inputs()` 末尾，如果启用 LoRA：
+`execute_model()` 里给 LoRA 传的是每请求的 logits 行数：
 
 ```python
-if self.lora_config:
-    assert (
-        np.sum(num_sampled_tokens)
-        <= self.vllm_config.scheduler_config.max_num_batched_tokens
-    )
-    self.set_active_loras(
-        self.input_batch, num_scheduled_tokens, num_sampled_tokens
-    )
+            if self.lora_config:
+                # Activate LoRA adapters.
+                lora_inputs = self.lora_state.make_lora_inputs(
+                    input_batch.req_ids,
+                    input_batch.idx_mapping_np,
+                    input_batch.num_scheduled_tokens,
+                    np.diff(input_batch.cu_num_logits_np),
+                )
+                self._set_active_loras(*lora_inputs)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2240` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2247`
+`np.diff(cu_num_logits_np)` 就是每请求的 `draft_len + num_bonus_tokens`。
 
-spec decode 下 `num_sampled_tokens = num_draft_tokens + 1`，所以 LoRA 的采样相关映射也必须知道每个请求最多会产生多少 sampled tokens。
-
----
-
-## 17. execute_model 中的 batch execution 决策
-
-`_prepare_inputs()` 之后，ModelRunner 继续决定 batch 如何执行：
-
-```python
-(
-    cudagraph_mode,
-    batch_desc,
-    should_ubatch,
-    num_tokens_across_dp,
-    cudagraph_stats,
-) = self._determine_batch_execution_and_padding(...)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4202` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4240`
-
-输入包括：
+spec decode 下 LoRA 的采样相关映射必须知道每个请求最多会产生多少 sampled token，
+原因和普通 decode 不同：
 
 ```text
-num_tokens_unpadded
-num_reqs
-num_scheduled_tokens_np
-max_num_scheduled_tokens
-是否使用 cascade attention
-encoder request 数量
-```
-
-spec decode 影响这里的方式是：
-
-```text
-1. num_tokens_unpadded 包含 scheduled draft tokens；
-2. max_num_scheduled_tokens 可能大于普通 decode 的 1；
-3. batch padding / CUDA graph / ubatching 要覆盖多个 verification tokens；
-4. 后续 attention metadata 可能使用 padded num_tokens / num_reqs。
+普通 decode：每请求 1 行 logits；
+spec decode：每请求 draft_len + num_bonus_tokens 行 logits。
 ```
 
 ---
 
-## 18. Mamba / hybrid：spec forward 前的特殊处理
+## 17. prepare_attn：block tables 与 slot mappings
 
-如果 Mamba cache mode 是 `align`：
+`execute_model()` 中：
 
 ```python
-if self.cache_config.mamba_cache_mode == "align":
-    if deferred_state_corrections_fn:
-        deferred_state_corrections_fn()
-        deferred_state_corrections_fn = None
-    ...
-    mamba_utils.preprocess_mamba(...)
+            block_tables, slot_mappings = self.prepare_attn(input_batch)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4251` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4270`
+```python
+    def prepare_attn(
+        self, input_batch: InputBatch
+    ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        if self.pcp_manager is not None:
+            return self.pcp_manager.prepare_attn(input_batch)
 
-注释说明：
+        # Block tables: num_kv_cache_groups x [num_reqs_padded, max_num_blocks].
+        block_tables = self.block_tables.gather_block_tables(
+            input_batch.idx_mapping,
+            num_reqs_padded=input_batch.num_reqs_after_padding,
+            num_computed_tokens=self.req_states.num_computed_tokens.gpu,
+        )
+        # Slot mappings: [num_kv_cache_groups, num_tokens_padded].
+        # Kernel pads beyond num_tokens with PAD_SLOT_ID.
+        slot_mappings = self.block_tables.compute_slot_mappings(
+            input_batch.idx_mapping,
+            input_batch.query_start_loc,
+            input_batch.positions,
+            num_tokens_padded=input_batch.num_tokens_after_padding,
+        )
+        return block_tables, slot_mappings
+```
+
+spec decode 下：
 
 ```text
-preprocess_mamba reads req_state.num_computed_tokens (CPU)
-to decide copy operations, so we must apply deferred corrections before it runs.
+scheduled draft tokens 和普通 tokens 一样参与 target forward，
+因此也必须拥有正确的 slot mapping。
+```
+
+由于 slot mapping 是按 `positions` 算的，而 `positions` 已经包含 draft tokens，
+这里不需要额外分支。
+
+---
+
+## 18. Mamba / hybrid：spec forward 前的 preprocess_state
+
+在 attention metadata 构造之前：
+
+```python
+            self.model_state.preprocess_state(
+                input_batch,
+                block_tables,
+                self.kv_cache_config,
+                self.req_states.num_computed_tokens.gpu,
+            )
+```
+
+注释说明了顺序要求：
+
+```text
+Mamba prefix-cache pre-copy: migrate recurrent state across block
+boundaries before the forward. Runs only on real batches, and
+before model_state.prepare_attn gathers num_accepted_tokens so the
+boundary reset is visible to the attention metadata.
 ```
 
 这和 spec decode 的关系是：
@@ -1117,1167 +1135,1200 @@ to decide copy operations, so we must apply deferred corrections before it runs.
 ```text
 spec decode 可能因为 rejected draft tokens 需要修正 num_computed_tokens；
 Mamba recurrent state 对位置和 accepted token 数敏感；
-所以在 Mamba preprocess 前必须确保状态修正到位。
+所以 state 迁移和 accepted 数收集必须先于 attention metadata 构造。
 ```
 
-如果存在 postprocess align kernel，还会 stage 每个请求的输入：
+反过来，`sample_tokens()` 结束后还有一步 `model_state.postprocess_state()`：
 
 ```python
-mamba_utils.stage_postprocess_inputs_to_gpu(...)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4285` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4295`
-
----
-
-## 19. _get_slot_mappings：spec tokens 也要映射到 KV slots
-
-执行前会计算 slot mappings：
-
-```python
-slot_mappings_by_group, slot_mappings = self._get_slot_mappings(
-    num_tokens_padded=...,
-    num_reqs_padded=...,
-    num_tokens_unpadded=num_tokens_unpadded,
-    ubatch_slices=ubatch_slices_padded,
-)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4297` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4306`
-
-spec decode 下：
-
-```text
-scheduled draft tokens 和普通 tokens 一样参与 target forward，
-因此也必须拥有正确 slot_mapping。
-```
-
-如果某些 attention backend 把 KV cache update 和 forward 分离，还可能使用 padded dimensions：
-
-```text
-has_separate_kv_update 为 True 时，slot mappings 需要按 padded dimensions 生成。
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4241` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4250`
-
----
-
-## 20. _build_attention_metadata：spec decode 如何注入 attention metadata
-
-入口：`vllm/vllm/v1/worker/gpu_model_runner.py:2254`
-
-`execute_model()` 调用：
-
-```python
-attn_metadata, spec_decode_common_attn_metadata = (
-    self._build_attention_metadata(
-        num_tokens=num_tokens_unpadded,
-        num_tokens_padded=num_tokens_padded if pad_attn else None,
-        num_reqs=num_reqs,
-        num_reqs_padded=num_reqs_padded if pad_attn else None,
-        max_query_len=max_num_scheduled_tokens,
-        ubatch_slices=ubatch_slices_attn,
-        logits_indices=logits_indices,
-        use_spec_decode=use_spec_decode,
-        num_scheduled_tokens=scheduler_output.num_scheduled_tokens,
-        cascade_attn_prefix_lens=cascade_attn_prefix_lens,
-        slot_mappings=slot_mappings_by_group,
-    )
-)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4257` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4307`
-
-这里有两个输出：
-
-```text
-attn_metadata：target model forward 使用的 per-layer metadata；
-spec_decode_common_attn_metadata：drafter / proposer 后续生成 draft tokens 使用的 common metadata。
+    def postprocess_sampled(
+        self,
+        idx_mapping: torch.Tensor,
+        sampled_tokens: torch.Tensor,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        query_start_loc: torch.Tensor | None = None,
+        draft_tokens: torch.Tensor | None = None,
+    ) -> None:
+        ...
+        self.model_state.postprocess_state(
+            idx_mapping, num_sampled, self.req_states.num_computed_tokens.gpu
+        )
 ```
 
 ---
 
-## 21. CommonAttentionMetadata 的基础字段
-
-`_build_attention_metadata()` 先构造 `CommonAttentionMetadata`：
+## 19. model_state.prepare_attn：spec decode 如何注入 attention metadata
 
 ```python
-cm_base = CommonAttentionMetadata(
-    query_start_loc=self.query_start_loc.gpu[: num_reqs_padded + 1],
-    query_start_loc_cpu=self.query_start_loc.cpu[: num_reqs_padded + 1],
-    seq_lens=self.seq_lens[:num_reqs_padded],
-    _seq_lens_cpu=seq_lens_cpu,
-    _num_computed_tokens_cpu=num_computed_tokens_cpu,
-    seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-    num_reqs=num_reqs_padded,
-    num_actual_tokens=num_tokens_padded,
-    max_query_len=max_query_len,
-    max_seq_len=max_seq_len,
-    block_table_tensor=block_table_gid_0,
-    slot_mapping=slot_mapping_gid_0,
-    causal=True,
-    is_prefilling=is_prefilling,
-    positions=self.positions[:num_tokens_padded],
-    mm_req_doc_ranges=req_doc_ranges,
-)
+            attn_metadata = self.model_state.prepare_attn(
+                input_batch,
+                batch_desc.cg_mode,
+                block_tables,
+                slot_mappings,
+                attn_groups,
+                self.kv_cache_config,
+                for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
+            )
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2394` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2412`
+spec decode 下 `prepare_attn()` 需要多传两类信息给 hybrid backend：
 
-spec decode 影响这些字段：
+```text
+num_accepted_tokens：上一轮每个请求接受了几个 draft token；
+num_decode_draft_tokens_cpu：本轮每个 decode 请求有几个 draft token。
+```
+
+普通 attention backend 只用 `CommonAttentionMetadata`，不需要这两个字段。
+
+---
+
+## 20. CommonAttentionMetadata 的基础字段
+
+`prepare_attn()` 最终走 `vllm/v1/worker/gpu/attn_utils.py` 的 `build_attn_metadata()`：
+
+```python
+        attn_metadata = build_attn_metadata(
+            attn_groups=self.attn_groups,
+            num_reqs=num_reqs_padded,
+            num_tokens=num_tokens,
+            query_start_loc_gpu=...,
+            query_start_loc_cpu=query_start_loc_cpu,
+            max_query_len=max_query_len,
+            seq_lens=...,
+            dcp_local_seq_lens=...,
+            max_seq_len=...,
+            block_tables=block_tables,
+            slot_mappings=slot_mappings,
+            kv_cache_config=self.kv_cache_config,
+            causal=causal,
+            seq_lens_cpu_upper_bound=...,
+            positions=...,
+            is_prefilling=...,
+        )
+```
+
+spec decode 对这些字段的影响：
 
 | 字段 | spec decode 影响 |
 |---|---|
 | `query_start_loc` | 每个请求 query 区间可能包含多个 draft verification tokens |
 | `seq_lens` | 使用包含 scheduled draft tokens 的乐观 seq lens |
-| `max_query_len` | 可能大于普通 decode 的 1 |
-| `max_seq_len` | 由 optimistic seq lens 决定 |
-| `slot_mapping` | draft tokens 也有 KV cache slot |
+| `max_query_len` | 可能大于普通 decode 的 1，等于 `decode_query_len` |
+| `max_seq_len` | 由 `num_computed_tokens + num_scheduled_tokens` 决定 |
+| `block_tables` | draft tokens 也要能定位 KV block |
+| `slot_mappings` | draft tokens 也有 KV cache slot |
 | `positions` | draft verification positions 也要参与 attention |
 | `is_prefilling` | 区分 prefill / decode，影响 Mamba 等 backend |
 
 ---
 
-## 22. async spec decode 下 CPU metadata 可能被置空
+## 21. Mamba / GDN attention metadata 的 spec 参数
 
-`_build_attention_metadata()` 中：
-
-```python
-if self.use_async_spec_decode:
-    # GPU tensors are authoritative in async mode.
-    seq_lens_cpu = None
-    num_computed_tokens_cpu = None
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2347` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2351`
-
-含义：
-
-```text
-async spec decode 下，CPU 侧 num_computed_tokens / seq_lens 可能是乐观或滞后的；
-GPU 上已经通过 correction kernel 得到权威值；
-因此 attention metadata 不再依赖 CPU values。
-```
-
----
-
-## 23. Mamba / GDN attention metadata 的 spec 参数
-
-构造每个 attention group 的 metadata 时，如果 `use_spec_decode` 且 builder 是 Mamba2 或 GDN：
+`MambaHybridModelState.prepare_attn()` 中：
 
 ```python
-if use_spec_decode and isinstance(
-    builder, (Mamba2AttentionMetadataBuilder, GDNAttentionMetadataBuilder,
-              BailingLinearAttentionMetadataBuilder)
-):
-    extra_attn_metadata_args = dict(
-        num_accepted_tokens=self.num_accepted_tokens.gpu[:num_reqs_padded],
-        num_decode_draft_tokens_cpu=self.num_decode_draft_tokens.cpu[
-            :num_reqs_padded
-        ],
-    )
+        # During CUDAGraph capture, num_decode_draft_tokens_cpu and num_accepted_tokens
+        # are created by attn_metadata_builder.build_for_cudagraph_capture, so we only
+        # compute them during actual (non-capture) forward execution.
+        num_accepted_tokens = None
+        num_decode_draft_tokens_cpu = None
+        if not for_capture and self.num_speculative_tokens > 0:
+            accepted_batch = self._mamba_num_accepted_tokens_batch
+            if accepted_batch is None:
+                num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
+            else:
+                num_accepted_tokens = accepted_batch[:num_reqs]
+                num_accepted_tokens[input_batch.num_reqs :].fill_(1)
+            num_accepted_tokens[: input_batch.num_reqs] = self.num_accepted_tokens_gpu[
+                input_batch.idx_mapping
+            ]
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2464` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2485`
-
-如果是 Mamba2 且有 `mamba_prev_last_scheduled_idx`，还会传：
+draft 数的判断依据是“请求状态”，不是 `num_scheduled_tokens == draft_len + 1`：
 
 ```python
-extra_attn_metadata_args["prev_last_scheduled_idx"] = (
-    self.mamba_prev_last_scheduled_idx.gpu[:num_reqs_padded]
-)
+            # GDN uses >= 0 to select spec-decode rows, so non-decode rows
+            # need the -1 sentinel. Decode rows without drafts stay spec rows:
+            # only that path applies the previous step's accepted offset.
+            num_decode_draft_tokens_np = np.full(num_reqs, -1, dtype=np.int32)
+            num_draft_tokens_per_req = input_batch.num_draft_tokens_per_req
+            if num_draft_tokens_per_req is None:
+                num_draft_tokens_per_req = np.zeros(input_batch.num_reqs, np.int32)
+            # Test request state, not num_scheduled_tokens == draft_count+1:
+            # adaptive rewrites num_scheduled_tokens to an even split, so that
+            # equality rarely holds and would demote every verify row to decode.
+            is_decode = (
+                ~is_prefilling_np
+                & (input_batch.num_scheduled_tokens > 0)
+                & (input_batch.num_scheduled_tokens <= self.num_speculative_tokens + 1)
+            )
+            num_decode_draft_tokens_np[: input_batch.num_reqs] = np.where(
+                is_decode, num_draft_tokens_per_req, -1
+            )
+            num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2486` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2492`
+然后打包成 `MambaHybridAttnMetadata`：
+
+```python
+        mamba_attn_metadata = MambaHybridAttnMetadata(
+            is_prefilling=is_prefilling,
+            num_accepted_tokens=num_accepted_tokens,
+            num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
+            mamba_prefill_checkpoints=input_batch.mamba_prefill_checkpoints,
+        )
+```
 
 这说明：
 
 ```text
 某些 state-space / hybrid backend 不能只知道 token positions，
 还需要知道上一轮接受了几个 draft tokens，
-以及本轮 decode draft token 数，才能正确更新 recurrent state。
+以及本轮该行有几个 draft token，才能正确更新 recurrent state。
 ```
 
 ---
 
-## 24. spec_decode_common_attn_metadata：给 drafter 的 attention metadata
+## 22. drafter 的 attention metadata 如何复用
 
-`_build_attention_metadata()` 会额外挑一个 common metadata 给 drafter：
+speculator 有两种拿 attention metadata 的方式。
 
-```python
-if self.speculative_config and spec_decode_common_attn_metadata is None:
-    if isinstance(
-        self.drafter,
-        (
-            EagleProposer,
-            DFlashProposer,
-            Gemma4Proposer,
-            ExtractHiddenStatesProposer,
-        ),
-    ):
-        if self.drafter.kv_cache_gid == kv_cache_gid:
-            spec_decode_common_attn_metadata = cm
-    else:
-        spec_decode_common_attn_metadata = cm
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2537` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2550`
-
-这份 metadata 不是 target model forward 的唯一 metadata，而是后续 `sample_tokens()` 中 drafter 生成下一轮 draft tokens 时会用到。
-
-如果是多 KV group proposer，还会把 per-group metadata / block table 传给 drafter：
+### 22.1 复用 target forward 的 metadata
 
 ```python
-if self.speculative_config and isinstance(self.drafter, Step3p5MTPProposer):
-    self.drafter.set_per_group_attn_metadata(...)
-elif self.speculative_config and isinstance(self.drafter, Gemma4Proposer):
-    self.drafter.set_per_group_block_table(...)
+class DraftModelSpeculator(BaseSpeculator):
+    # Draft prefill runs on the target's batch, so it can reuse the target
+    # forward's attention metadata. Otherwise the drafter rebuilds it.
+    can_reuse_target_attn_metadata: bool = True
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2552` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2560`
-
-如果 target forward 使用 padding，但 drafter 不希望使用 padded metadata，会 unpad：
+`sample_tokens()` 把 `attn_metadata` 与 `slot_mappings_by_layer` 一起传给 `propose()`：
 
 ```python
-if spec_decode_common_attn_metadata is not None and (
-    num_reqs != num_reqs_padded or num_tokens != num_tokens_padded
-):
-    spec_decode_common_attn_metadata = (
-        spec_decode_common_attn_metadata.unpadded(num_tokens, num_reqs)
-    )
+                draft_tokens = self.speculator.propose(
+                    input_batch,
+                    attn_metadata,
+                    slot_mappings_by_layer,
+                    spec_hidden_states,
+                    aux_hidden_states,
+                    num_sampled,
+                    num_rejected,
+                    ...
+                )
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2569` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:2577`
-
----
-
-## 25. _preprocess：最终 forward 输入
-
-attention metadata 构造完成后，ModelRunner 调用：
+### 22.2 自己重建
 
 ```python
-(
-    input_ids,
-    inputs_embeds,
-    positions,
-    intermediate_tensors,
-    model_kwargs,
-    ec_connector_output,
-) = self._preprocess(
-    scheduler_output, num_tokens_padded, intermediate_tensors
-)
+    def _build_drafter_attn_metadata(
+        self,
+        input_batch: InputBatch,
+        attn_metadata: dict[str, Any],
+        slot_mappings: dict[str, torch.Tensor],
+        cg_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        for_capture: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+        """Attention metadata and slot mappings for draft prefill on the target
+        batch: the target forward's when reusable, else rebuilt on the draft
+        builders from the block tables and slot mappings the target prepared.
+        Must run before draft decode steps overwrite the slot mappings.
+        """
+        if self.can_reuse_target_attn_metadata:
+            return attn_metadata, slot_mappings
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4331` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4340`
-
-`_preprocess()` 入口：`vllm/vllm/v1/worker/gpu_model_runner.py:3476`
-
-它根据模型类型决定最终 forward 输入：
-
-```text
-文本模型：input_ids = self.input_ids.gpu[:num_input_tokens]
-多模态模型：先 embed input ids + multimodal embeddings，再使用 inputs_embeds
-prompt_embeds：只对 token-id 位置做 embedding，保留外部 embeddings
-encoder-decoder：执行 encoder 并把 encoder_outputs 放入 model_kwargs
-PP 非 first rank：同步 intermediate_tensors
-M-RoPE / XD-RoPE：使用对应 positions tensor
-```
-
-文本模型路径：
+不能复用的场景：
 
 ```python
-input_ids = self.input_ids.gpu[:num_input_tokens]
-inputs_embeds = None
-model_kwargs = self._init_model_kwargs()
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:3576` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:3583`
-
-positions：
-
-```python
-if self.uses_mrope:
-    positions = self.mrope_positions.gpu[:, :num_input_tokens]
-elif self.uses_xdrope_dim > 0:
-    positions = self.xdrope_positions.gpu[:, :num_input_tokens]
-else:
-    positions = self.positions[:num_input_tokens]
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:3585` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:3592`
-
-spec decode 对 `_preprocess()` 的影响主要是：
-
-```text
-input_ids / positions 已经包含 scheduled draft verification tokens；
-_preprocess() 不再单独区分 spec tokens，而是把它们作为本轮 target forward 的普通 token 输入。
+        if vllm_config.parallel_config.use_ubatching:
+            # A microbatch target forward builds only per-microbatch metadata.
+            self.can_reuse_target_attn_metadata = False
 ```
 
 ---
 
-## 26. set_forward_context：forward 时 attention metadata 如何生效
-
-target model forward 外面包了 forward context：
+## 23. 模型输入准备：input_ids / inputs_embeds / positions / intermediate_tensors
 
 ```python
-with (
-    set_forward_context(
-        attn_metadata,
-        self.vllm_config,
-        num_tokens=num_tokens_padded,
-        num_tokens_across_dp=num_tokens_across_dp,
-        cudagraph_runtime_mode=cudagraph_mode,
-        batch_descriptor=batch_desc,
-        ubatch_slices=ubatch_slices_padded,
-        slot_mapping=slot_mappings,
-        skip_compiled=has_encoder_input,
-    ),
-    record_function_or_nullcontext("gpu_model_runner: forward"),
-    self.maybe_get_kv_connector_output(
-        scheduler_output,
-        defer_finalize=defer_kv_connector_finalize,
-    ) as kv_connector_output,
-):
-    model_output = self._model_forward(...)
+        input_ids = input_batch.input_ids
+        inputs_embeds = None
+        ec_connector_output = None
+        if self.uses_inputs_embeds and self.is_first_pp_rank:
+            ...
+                    inputs_embeds = self.model_state.prepare_inputs_embeds(
+                        scheduled_encoder_inputs, input_batch, self.req_states
+                    )
+            if inputs_embeds is not None and not requires_raw_input_tokens(self.model):
+                input_ids = None
+
+        model_inputs = {
+            "input_ids": input_ids,
+            "positions": input_batch.positions,
+            "inputs_embeds": inputs_embeds,
+            "intermediate_tensors": None,
+            # NOTE: Values returned by `prepare_inputs` will override the default
+            # values above.
+            **self.model_state.prepare_inputs(input_batch, self.req_states),
+        }
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4366` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4390`
-
-这个 context 让模型内部 attention 层可以读取：
+spec decode 对这一段的唯一影响：
 
 ```text
-attn_metadata
-num_tokens
-cudagraph mode
-batch descriptor
-ubatch slices
-slot mappings
+input_ids / positions 的长度包含 draft tokens；
+模型一次 forward 就覆盖了所有待验证位置。
 ```
 
-spec decode 下，attention 层看到的是一个包含 draft verification tokens 的普通 forward batch。
+非 first PP rank 还要处理 `intermediate_tensors`：
+
+```python
+        if not self.is_first_pp_rank:
+            if not requires_raw_input_tokens(self.model):
+                model_inputs["input_ids"] = None
+            model_inputs["inputs_embeds"] = None
+
+            assert intermediate_tensors is not None
+            ...
+            model_inputs["intermediate_tensors"] = (
+                self.pp_handler.prepare_intermediate_tensors(...)
+            )
+```
 
 ---
 
-## 27. KV connector：spec decode 下为什么 defer finalize
+## 24. set_forward_context：forward 时 attention metadata 如何生效
 
-在 forward 前：
-
-```python
-defer_kv_connector_finalize = self.speculative_config is not None
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4359` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4363`
-
-传给：
+三种执行方式：
 
 ```python
-self.maybe_get_kv_connector_output(
-    scheduler_output,
-    defer_finalize=defer_kv_connector_finalize,
-)
+        if batch_desc.cg_mode == CUDAGraphMode.FULL:
+            # Use explicit cudagraph replay for FULL mode.
+            self.kv_connector.pre_forward(
+                scheduler_output, input_batch, attn_metadata=attn_metadata
+            )
+            model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+        else:
+            batch_descriptor = BatchDescriptor(
+                num_tokens=input_batch.num_tokens_after_padding,
+                num_active_loras=batch_desc.num_active_loras,
+            )
+
+            with set_forward_context(
+                attn_metadata,
+                self.vllm_config,
+                num_tokens=input_batch.num_tokens_after_padding,
+                cudagraph_runtime_mode=batch_desc.cg_mode,
+                num_tokens_across_dp=dp_sync_state
+                and dp_sync_state.num_tokens_across_dp,
+                batch_descriptor=batch_descriptor,
+                ubatch_slices=ubatch_slices,
+                slot_mapping=slot_mappings_by_layer,
+                skip_compiled=skip_compiled,
+                is_padding=input_batch.is_padding,
+            ):
+                self.kv_connector.pre_forward(
+                    scheduler_output, input_batch, attn_metadata=attn_metadata
+                )
+                if ubatch_state is not None:
+                    model_output = self.ubatch_runner.run(
+                        self.model, model_inputs, ubatch_state
+                    )
+                elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
+                    model_output = self.cudagraph_manager.run_pw_graph(
+                        self.model, model_inputs
+                    )
+                else:
+                    # Eager (NONE): call the raw model directly.
+                    model_output = self.model(**model_inputs)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4377` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4380`
+spec decode 下 FULL graph 的形状就是 `decode_query_len` 行/请求，
+所以 replay 能一次性跑完整批 draft verification。
 
-注释说明：
+---
 
-```text
-When spec decode is enabled, defer connector finalization
-(wait_for_save + clear metadata) until after draft model runs.
+## 25. KV connector：spec decode 下为什么 defer finalize
+
+```python
+        # Collect KV transfer results now; finalize saves after the drafter runs.
+        defer_kv_finalize = self.speculator is not None
+        model_runner_output.kv_connector_output = self.kv_connector.post_forward(
+            finished_req_ids, defer_finalize=defer_kv_finalize
+        )
+```
+
+```python
+        if defer_kv_finalize:
+            self.kv_connector.finalize_step()
 ```
 
 原因：
 
 ```text
-spec decode 中 target forward 后还要运行 drafter；
-draft model 也可能需要保存 / 使用 KV connector 状态；
-因此不能在 target forward 结束后立刻 finalize connector。
+drafter 在 sample_tokens() 里还会写 KV（draft forward），
+所以 KV connector 必须等 drafter 结束后才能 finalize 本步。
 ```
 
-真正 finalize 在 `sample_tokens()` 里 draft model 运行之后：
+如果 speculator 之后还有需要等待的流：
 
 ```python
-if spec_config is not None:
-    self.finalize_kv_connector()
+        if self.speculator is not None and self.kv_connector.requires_step_completion:
+            # The output copy was enqueued before the drafter's KV writes.
+            async_output.wait_for_stream(self.main_stream)
 ```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4688` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4692`
 
 ---
 
-## 28. _model_forward：target model 一次验证多个位置
+## 26. model forward：target model 一次验证多个位置
 
-真正模型 forward：
-
-```python
-model_output = self._model_forward(
-    input_ids=input_ids,
-    positions=positions,
-    intermediate_tensors=intermediate_tensors,
-    inputs_embeds=inputs_embeds,
-    **model_kwargs,
-)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4384` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4390`
-
-在 spec decode 场景下，`input_ids` 包含：
+forward 本身和普通 decode 没有区别，区别只在输入形状：
 
 ```text
-本轮普通 scheduled tokens
-+ 本轮要 target model 验证的 draft tokens
+num_tokens = sum(num_scheduled_tokens)
+  包含普通 token + draft tokens。
+
+num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
+  由 cudagraph / DP 决策给出。
 ```
 
-所以 target model forward 一次会产生这些 token 位置的 hidden states。
+注意力侧看到的是：
 
-这一步还没有做 rejection sampling。
+```text
+query_start_loc[i+1] - query_start_loc[i] = draft_len + num_bonus_tokens  （decode 行）
+seq_lens[i] = num_computed_tokens + num_scheduled_tokens
+```
+
+因此 target model 一次 forward 就验证了所有 draft tokens。
 
 ---
 
-## 29. forward 后：last PP rank 才计算 logits
-
-forward 后进入 postprocess：
+## 27. forward 后：last PP rank 才拿到 hidden states
 
 ```python
-if self.use_aux_hidden_state_outputs:
-    hidden_states, aux_hidden_states = model_output
-else:
-    hidden_states = model_output
-    aux_hidden_states = None
+        if self.is_last_pp_rank:
+            if self.use_aux_hidden_state_outputs:
+                if self.pp_handler is not None:
+                    model_output = self.pp_handler.add_upstream_aux_hidden_states(
+                        model_inputs["intermediate_tensors"], model_output
+                    )
+                assert isinstance(model_output, tuple)
+                hidden_states, aux_hidden_states = model_output
+            else:
+                assert isinstance(model_output, torch.Tensor)
+                hidden_states = model_output
+                aux_hidden_states = None
+            output_intermediate_tensors = None
+        else:
+            assert isinstance(model_output, IntermediateTensors)
+            hidden_states = None
+            aux_hidden_states = None
+            output_intermediate_tensors = model_output
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4392` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4399`
-
-如果当前不是 last PP rank：
-
-```python
-if not get_pp_group().is_last_rank:
-    assert isinstance(hidden_states, IntermediateTensors)
-    self.kv_connector_output = kv_connector_output
-    return hidden_states
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4401` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4407`
-
-这表示：
+注意 spec decode 下 `aux_hidden_states` 尤其重要：
 
 ```text
-PP 非 last rank 只执行自己的模型层，不计算 logits，不做 rejection sampling，不生成 draft tokens。
+EAGLE3 / DFlash / extract_hidden_states 需要 target 的中间层 hidden states。
 ```
-
-如果是 pooling model，直接返回 pooling output：
-
-```python
-if self.is_pooling_model:
-    return self._pool(...)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4409` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4416`
-
-普通 generation / spec decode 路径：
-
-```python
-sample_hidden_states = hidden_states[logits_indices]
-logits = self.model.compute_logits(sample_hidden_states)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4416` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4417`
 
 ---
 
-## 30. spec decode logits 的语义
+## 28. compute_sample_logits 的语义
 
-`logits` 的 shape 是：
+`sample_tokens()` 里：
 
-```text
-[num_draft_tokens_total + num_reqs, vocab_size]
+```python
+        sampler_output, num_sampled, num_rejected = self.sample(
+            hidden_states, input_batch, grammar_output
+        )
 ```
 
-它不是完整 scheduled tokens 的 logits，而是只包含：
+`sample()` 中：
 
-```text
-1. 每个 draft token 对应的 target verification logits；
-2. 每个请求一个 bonus token logits。
+```python
+        else:
+            sample_hidden_states = hidden_states[input_batch.logits_indices]
+            logits = self.model_state.compute_sample_logits(sample_hidden_states)
 ```
 
-对应关系由 `SpecDecodeMetadata` 描述：
+`logits` 的形状：
 
 ```text
-target_logits_indices：哪些 logits rows 用于验证 draft tokens；
-bonus_logits_indices：哪些 logits rows 用于 bonus sampling；
-draft_token_ids：target logits 要验证的 token id。
+[total_num_logits, vocab_size]
+total_num_logits = sum(draft_len) + num_reqs * num_bonus_tokens
 ```
 
-所以 `compute_logits()` 后并不会立即采样，而是先保存到 `ExecuteModelState`，等 `sample_tokens()` 调 `RejectionSampler`。
+也就是说：
+
+```text
+hidden_states：本轮所有 scheduled tokens 的 hidden states；
+sample_hidden_states：只保留需要验证 / 采样的行；
+logits：每行对应“用该位置预测下一个 token”。
+```
 
 ---
 
-## 31. ExecuteModelState 保存并返回 None
-
-postprocess 后：
+## 29. ExecuteModelState 保存并返回 None
 
 ```python
-self.execute_model_state = ExecuteModelState(
-    scheduler_output,
-    logits,
-    spec_decode_metadata,
-    spec_decode_common_attn_metadata,
-    hidden_states,
-    sample_hidden_states,
-    aux_hidden_states,
-    ec_connector_output,
-    cudagraph_stats,
-    slot_mappings,
-)
-self.kv_connector_output = kv_connector_output
+        self.execute_model_state = ExecuteModelState(
+            input_batch=input_batch,
+            attn_metadata=attn_metadata,
+            slot_mappings_by_layer=slot_mappings_by_layer,
+            hidden_states=hidden_states,
+            aux_hidden_states=aux_hidden_states,
+            dp_sync_state=dp_sync_state,
+            finished_req_ids=finished_req_ids,
+            ec_connector_output=ec_connector_output,
+            cudagraph_stats=cudagraph_stats,
+            num_spec_tokens_to_schedule=(
+                0 if skip_drafts else scheduler_output.num_spec_tokens_to_schedule
+            ),
+        )
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4448` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4460`
+`num_spec_tokens_to_schedule` 的来源：
+
+```python
+        # Dynamic speculative decoding: optimal K chosen by scheduler.
+        # Number of spec tokens to schedule for the next step.
+        num_spec_tokens_to_schedule: int = 0
+```
+
+```python
+    # Whether no scheduled request can use the drafts proposed after this step
+    # (non-final prefill chunks, or requests sure to reach max_tokens), so the
+    # drafter can skip proposing them.
+    skip_drafts: bool = False
+```
+
+所以 `skip_drafts=True` 时，这一轮直接记 0，drafter 不做无用功。
+
+last PP rank 返回 `None`：
+
+```python
+        if not self.is_last_pp_rank:
+            ...
+            return self.pp_handler.send_positions(
+                output_intermediate_tensors, model_inputs["positions"]
+            )[: input_batch.num_tokens]
+        return None
+```
+
+---
+
+## 30. sample_tokens：消费 spec forward 状态
+
+```python
+    @torch.inference_mode()
+    @step_eplb_after()
+    def sample_tokens(
+        self, grammar_output: GrammarOutput | None
+    ) -> AsyncModelRunnerOutput | ModelRunnerOutput | None:
+        if self.execute_model_state is None:
+            # The prior execute_model call must have failed.
+            return None
+
+        input_batch = self.execute_model_state.input_batch
+        ...
+        num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
+        self.execute_model_state = None
+```
+
+非 last PP rank 走广播路径：
+
+```python
+        if not self.is_last_pp_rank:
+            all_decode_next = self.pp_handler.receive(
+                input_batch, recv_drafts=num_spec_tokens > 0
+            )
+            # Optimistically update num_computed_tokens for entire batch here.
+            # Will be adjusted for rejections if necessary in update_requests.
+            self.postprocess_num_computed_tokens(input_batch)
+            ...
+```
+
+last PP rank 才真正采样：
+
+```python
+        assert hidden_states is not None
+        draft_hidden_states = hidden_states
+        if self.pcp_manager is not None:
+            hidden_states, aux_hidden_states, input_batch = (
+                self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
+            )
+
+        sampler_output, num_sampled, num_rejected = self.sample(
+            hidden_states, input_batch, grammar_output
+        )
+```
+
+PP 广播采样结果：
+
+```python
+        if self.pp_handler is not None:
+            # Broadcast to non-last PP ranks (handles spec decode multi-token).
+            self.pp_handler.broadcast(
+                sampler_output.sampled_token_ids,
+                num_sampled,
+                num_rejected,
+                input_batch,
+            )
+```
+
+---
+
+## 31. grammar bitmask 在 sampling 前应用
+
+`sample()` 中：
+
+```python
+        # A diffusion prefill has no logit rows even when a bitmask row
+        # arrived for it.
+        if grammar_output is not None and logits.shape[0] > 0:
+            # Apply grammar bitmask to the logits in-place.
+            assert self.structured_outputs_worker is not None
+            self.structured_outputs_worker.apply_grammar_bitmask(
+                logits,
+                input_batch,
+                grammar_output.structured_output_request_ids,
+                grammar_output.grammar_bitmask,
+            )
+```
+
+spec decode 下 bitmask 的 stride 就是 `decode_query_len`：
+
+```python
+                self.structured_outputs_worker = StructuredOutputsWorker(
+                    vocab_size=self.vocab_size, mask_stride=self.decode_query_len
+                )
+```
+
+也就是说，grammar mask 会按行布局逐行应用，
+这样每个 draft verification 行都在自己的语法约束下判定。
+
+---
+
+## 32. sample：从普通 sampler 切到 RejectionSampler
+
+```python
+        sampler_output: SamplerOutput | None
+        if input_batch.num_reqs == 0:
+            sampler_output = None
+        elif input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
+            assert self.sampler is not None
+            sampler_output = self.sampler(logits, input_batch)
+        else:
+            # Rejection sampling for spec decoding.
+            assert self.rejection_sampler is not None
+            assert self.speculator is not None
+            sampler_output = self.rejection_sampler(
+                logits,
+                input_batch,
+                # Draft logits are needed for probabilistic rejection sampling.
+                self.speculator.draft_logits,
+            )
+```
+
+分支条件：
+
+```text
+input_batch.num_draft_tokens == 0
+  → 普通 Sampler（每请求 1 行）
+
+input_batch.num_draft_tokens > 0
+  → RejectionSampler（每请求 draft_len + num_bonus_tokens 行）
+```
+
+---
+
+## 33. draft logits 如何和行布局对齐
+
+`DraftLogitsCache` 的语义：
+
+```python
+class DraftLogitsCache:
+    """Pre-temperature draft logits, cached by a draft step for the next
+    verification.
+    ...
+        # [num_rows, num_steps, vocab_size]
+        self.values = torch.full(
+            (num_rows, num_steps, vocab_size), fill, dtype=dtype, device=device
+        )
+```
+
+三个维度分别对应：
+
+```text
+row  ：request state（或 batch-sharded 下的本 rank 行）
+step ：第几个 draft
+vocab：draft 词表（可能小于 target 词表）
+```
+
+rejection sampler 里读它时用的是 `expanded_local_pos` 推出来的 step：
+
+```python
+                    + draft_step * draft_logits_stride_1
+```
+
+并且注释强调它存的是 pre-temperature 值：
+
+```python
+        # draft_logits is stored pre-temperature, so apply scale first.
+        draft_logit = (tl.load(...).to(tl.float32) / draft_temp)
+```
+
+贪心 draft 的 speculator 不分配这个 cache：
+
+```python
+        self.draft_logits: DraftLogitsCache | None = None
+        self.use_draft_logits = (
+            self.speculative_config.draft_sample_method == "probabilistic"
+        )
+```
+
+---
+
+## 34. sample 之后：postprocess 与状态更新
+
+`sample_tokens()` 里在构造 AsyncOutput 之后：
+
+```python
+        # Postprocess results and update request states.
+        # NOTE: This is intentionally done after creating the AsyncOutput,
+        # ensuring that `copy_event` is recorded before calling postprocess.
+        self.postprocess_sampled(
+            input_batch.idx_mapping,
+            sampler_output.sampled_token_ids,
+            num_sampled,
+            num_rejected,
+            input_batch.query_start_loc,
+        )
+```
+
+`post_update()` 会做四件事：
+
+```text
+1. 把 sampled tokens 追加到 all_token_ids；
+2. 更新 last_sampled_tokens；
+3. 更新 total_len；
+4. num_computed_tokens += query_len - num_rejected。
+```
+
+spec decode 下第 4 步是关键：
+
+```python
+    computed_delta = query_len - num_rejected
+```
+
+被拒绝的 draft token 会从 `num_computed_tokens` 中扣掉，
+保证下一轮 prefill / attention 的位置编号正确。
+
+---
+
+## 35. speculator.propose：下一轮 draft
+
+```python
+        if self.speculator is not None:
+            assert self.sampler is not None
+            if isinstance(self.speculator, DraftModelSpeculator):
+                self.speculator.prepare_propose(
+                    input_batch, num_sampled, num_rejected, self.sampler
+                )
+            spec_hidden_states = get_drafter_hidden_states(
+                self.model, draft_hidden_states
+            )
+            with self.draft_context():
+                draft_tokens = self.speculator.propose(
+                    input_batch,
+                    attn_metadata,
+                    slot_mappings_by_layer,
+                    spec_hidden_states,
+                    aux_hidden_states,
+                    num_sampled,
+                    num_rejected,
+                    self.req_states.last_sampled_tokens,
+                    self.req_states.next_prefill_tokens,
+                    self.sampler.sampling_states.draft_temperature.gpu,
+                    self.sampler.sampling_states.seeds.gpu,
+                    num_speculative_tokens=num_spec_tokens,
+                    dp_sync_state=dp_sync_state,
+                    mm_inputs=mm_inputs,
+                )
+```
+
+几个关键点：
+
+```text
+1. draft_hidden_states 用的是 target forward 的 hidden states（pcp 之前）；
+2. get_drafter_hidden_states() 允许模型把 hidden states 换成 MTP 特供残差；
+3. num_spec_tokens 是 Scheduler 给的动态 K，可能小于 num_speculative_steps；
+4. 返回的 draft_tokens 形状是 [num_reqs, num_speculative_steps]。
+```
+
+裁剪与写入：
+
+```python
+            if num_spec_tokens < self.num_speculative_steps:
+                draft_tokens[:, num_spec_tokens:] = -1
+            self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+```
+
+`-1` 表示“这个 draft 槽位没有 token”，下一轮会被当作无效 draft 拒绝。
+
+---
+
+## 36. draft tokens 如何回传 Scheduler
+
+只有 structured output + spec decode 才需要：
+
+```python
+        if self.num_speculative_steps > 0:
+            # Spec-decode and diffusion LLMs both use draft tokens but the latter does
+            # not have a speculator (i.e. self.speculator is None)
+            draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+            self.draft_tokens_handler.set_draft_tokens(
+                input_batch, draft_tokens[:, :num_spec_tokens]
+            )
+            # Drafts aren't used when none were proposed this step (e.g. skip_drafts).
+            if self.pp_handler is not None and num_spec_tokens > 0:
+                self.pp_handler.broadcast_drafts(draft_tokens)
+```
+
+`DraftTokensHandler.set_draft_tokens()` 有两条路径：
+
+```python
+        if not input_batch.has_structured_output_reqs:
+            # No draft token validation needs to be performed by
+            # the scheduler for this batch. Record draft token widths only.
+            num_draft_tokens = draft_tokens.shape[1]
+            for req_id in input_batch.req_ids:
+                self._draft_tokens_by_req[req_id] = num_draft_tokens
+            return
+```
+
+```python
+        # For spec decoding + structured outputs, we must transfer the
+        # draft tokens back to the scheduler for grammar validation.
+        copy_event = torch.Event(blocking=True)
+        ...
+            draft_tokens_np = async_copy_to_np(draft_tokens)
+```
+
+Scheduler 侧通过 `take_draft_token_ids()` 取：
+
+```python
+    def take_draft_token_ids(self) -> DraftTokenIds | None:
+        return self.draft_tokens_handler.get_draft_tokens()
+```
+
+所以：
+
+```text
+绝大多数情况：只传 draft 宽度，不传 token id；
+structured output：异步 D2H 传 token id，供 grammar bitmask 校验。
+```
+
+---
+
+## 37. num_spec_tokens_to_schedule / skip_drafts
+
+这两个字段决定了“下一轮是否要 draft、draft 几个”：
+
+```python
+        skip_drafts = (
+            dp_sync_state.skip_drafts
+            if dp_sync_state is not None
+            else scheduler_output.skip_drafts
+        )
+```
+
+```python
+            num_spec_tokens_to_schedule=(
+                0 if skip_drafts else scheduler_output.num_spec_tokens_to_schedule
+            ),
+```
+
+`sample_tokens()` 里：
+
+```python
+        num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
+```
 
 然后：
 
 ```python
-if deferred_state_corrections_fn:
-    deferred_state_corrections_fn()
-
-return None
+                    num_speculative_tokens=num_spec_tokens,
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4462` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4467`
+```python
+            if num_spec_tokens < self.num_speculative_steps:
+                draft_tokens[:, num_spec_tokens:] = -1
+```
 
-为什么返回 `None`？
+所以：
 
 ```text
-因为 generation 路径的 forward/logits 和 sampling 被拆成两步：
-execute_model() 负责 target forward + logits；
-sample_tokens() 负责 grammar bitmask + sampler / rejection sampler + output。
-```
-
-spec decode 下这个拆分更重要，因为 `sample_tokens()` 还要使用：
-
-```text
-spec_decode_metadata
-spec_decode_common_attn_metadata
-hidden_states
-sample_hidden_states
-slot_mappings
-```
-
-来完成 rejection sampling 和下一轮 draft proposal。
-
----
-
-## 32. sample_tokens：消费 spec forward 状态
-
-`sample_tokens()` 入口：`vllm/vllm/v1/worker/gpu_model_runner.py:4483`
-
-如果没有 `execute_model_state`，只返回 KV connector output：
-
-```python
-if self.execute_model_state is None:
-    ...
-    return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4486` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4494`
-
-正常路径先 unpack：
-
-```python
-(
-    scheduler_output,
-    logits,
-    spec_decode_metadata,
-    spec_decode_common_attn_metadata,
-    hidden_states,
-    sample_hidden_states,
-    aux_hidden_states,
-    ec_connector_output,
-    cudagraph_stats,
-    slot_mappings,
-) = self.execute_model_state
-self.execute_model_state = None
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4496` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4510`
-
-这一步消费了 `execute_model()` 保存的 forward 状态。
-
----
-
-## 33. grammar bitmask 在 sampling 前应用
-
-如果 Scheduler 给了 grammar output：
-
-```python
-if grammar_output is not None:
-    apply_grammar_bitmask(
-        scheduler_output, grammar_output, self.input_batch, logits
-    )
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4513` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4517`
-
-这说明 structured output 约束是在 sampling / rejection sampling 前作用到 logits 上。
-
-spec decode 下 grammar bitmask 必须理解 `scheduled_spec_decode_tokens`，否则 target verification 和 bonus sampling 可能违反结构化输出约束。
-
----
-
-## 34. _sample：从普通 sampler 切到 RejectionSampler
-
-`sample_tokens()` 调用：
-
-```python
-sampler_output = self._sample(logits, spec_decode_metadata)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4519` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4520`
-
-`_sample()` 定义在：`vllm/vllm/v1/worker/gpu_model_runner.py:3623`
-
-如果没有 spec metadata：
-
-```python
-if spec_decode_metadata is None:
-    return self.sampler(
-        logits=logits,
-        sampling_metadata=sampling_metadata,
-    )
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:3633` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:3637`
-
-如果有 spec metadata：
-
-```python
-draft_probs = self._get_spec_decode_draft_probs(spec_decode_metadata)
-sampler_output = self.rejection_sampler(
-    spec_decode_metadata,
-    draft_probs,
-    logits,
-    sampling_metadata,
-)
-return sampler_output
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:3645` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:3652`
-
-这就是 spec forward 到 rejection sampling 的衔接点。
-
----
-
-## 35. draft_probs 如何和 spec metadata 对齐
-
-`_get_spec_decode_draft_probs()` 定义在：`vllm/vllm/v1/worker/gpu_model_runner.py:4911`
-
-如果没有 cached draft probabilities：
-
-```python
-if self._draft_probs is None or self._draft_prob_req_ids is None:
-    return None
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4911` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4915`
-
-如果有，则按当前 `input_batch.req_ids` 和 `spec_decode_metadata.num_draft_tokens` 对齐：
-
-```python
-for req_id, num_draft in zip(
-    self.input_batch.req_ids, spec_decode_metadata.num_draft_tokens
-):
-    if num_draft == 0:
-        continue
-    row_idx = row_by_req_id.get(req_id)
-    ...
-    draft_probs_rows.append(self._draft_probs[row_idx, :num_draft])
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4917` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4934`
-
-最后 flatten：
-
-```python
-return torch.cat(draft_probs_rows, dim=0).contiguous()
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4936` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4938`
-
-这保证：
-
-```text
-draft_probs 的 row 顺序和 SpecDecodeMetadata.draft_token_ids / target_logits_indices 对齐。
-```
-
-如果对齐失败，会回退到 legacy behavior：
-
-```text
-Missing cached draft probabilities ... falling back to legacy speculative rejection behavior.
+skip_drafts=True → 本轮不 propose；
+num_spec_tokens=0 → propose 出 0 个 draft，全部槽位写 -1；
+num_spec_tokens<K → 只保留前 num_spec_tokens 个 draft。
 ```
 
 ---
 
-## 36. sample 后：状态更新和下一轮 draft proposal
+## 38. adaptive verification 与 acceptance estimator
 
-采样后更新 worker 侧状态：
+adaptive verification 的职责是“按预期收益分配 draft 预算”：
 
 ```python
-self._update_states_after_model_execute(
-    sampler_output.sampled_token_ids, scheduler_output
-)
+            num_scheduled_tokens_np, cu_num_logits_np = (
+                adaptive_verification.compact_batch(
+                    num_draft_tokens_per_req,
+                    num_scheduled_tokens_np,
+                    cu_num_logits_np,
+                )
+            )
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4523` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4525`
-
-然后清理旧 draft cache：
-
 ```python
-self._draft_token_ids = None
-self._draft_probs = None
-self._draft_prob_req_ids = None
-self._draft_token_req_ids = None
-self.valid_sampled_token_count_gpu = None
-self.input_batch.prev_sampled_token_ids = None
+            (
+                cu_num_logits,
+                query_start_loc,
+                total_num_draft_tokens,
+                num_admitted_draft_tokens,
+            ) = adaptive_verification.reallocate_drafts(req_ids, idx_mapping)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4536` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4541`
-
-接着定义局部函数生成下一轮 draft tokens：
+`reallocate_drafts()` 会用每个请求每个 draft 位置的存活概率排序，只保留收益最高的一段：
 
 ```python
-def propose_draft_token_ids(sampled_token_ids):
-    assert spec_decode_common_attn_metadata is not None
-    with record_function_or_nullcontext("gpu_model_runner: draft"):
-        self._draft_token_ids = self.propose_draft_token_ids(
-            scheduler_output,
-            sampled_token_ids,
-            self.input_batch.sampling_metadata,
-            hidden_states,
-            sample_hidden_states,
-            aux_hidden_states,
-            spec_decode_metadata,
-            spec_decode_common_attn_metadata,
-            slot_mappings,
+            # Rank draft slots by survival probability and admit the best prefix.
+            # capacities enters holding each request's valid draft count (the kernel
+            # uses it to bound eligible slots) and leaves holding the admitted count.
+            ...
+            if draft_budget < int(scheduled_drafts.sum()):
+                assign_draft_token_budget(
+                    self._confidence_probs,
+                    idx_mapping,
+                    capacities,
+                    draft_budget,
+                    self._draft_survival,
+                )
+                # Equal totals alone do not ensure identical request boundaries.
+                get_tp_group().broadcast(capacities, src=0)
+```
+
+存活概率由 drafter 侧预测、采样后回填：
+
+```python
+            if self.adaptive_verification is not None:
+                self.adaptive_verification.record_confidences(
+                    self.speculator.draft_token_confidence_probs, input_batch
+                )
+```
+
+```python
+        self.draft_token_confidence_probs = torch.empty_like(
+            self.draft_tokens, dtype=torch.float32
         )
-        self._copy_draft_token_ids_to_cpu(scheduler_output)
 ```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4543` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4557`
-
-这说明 `execute_model()` 保存的：
-
-```text
-hidden_states
-sample_hidden_states
-aux_hidden_states
-spec_decode_metadata
-spec_decode_common_attn_metadata
-slot_mappings
-```
-
-不仅用于 rejection sampling，也用于下一轮 drafter proposal。
-
----
-
-## 37. drafter 是否能运行：_input_fits_in_drafter
-
-在 sample 阶段会判断：
 
 ```python
-input_fits_in_drafter = self._input_fits_in_drafter(
-    spec_decode_common_attn_metadata
-)
+    def _maybe_predict_acceptance(
+        self, logits: torch.Tensor, idx_mapping: torch.Tensor, draft_step: torch.Tensor
+    ) -> None:
+        if self.acceptance_estimator is not None:
+            self.acceptance_estimator.predict(
+                logits,
+                idx_mapping,
+                draft_step,
+                self.draft_token_confidence_probs,
+                self.temperature,
+            )
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4559` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4565`
-
-`_input_fits_in_drafter()` 判断：
+验证结果回灌给 estimator：
 
 ```python
-num_drafter_query_tokens = self.num_spec_tokens + (
-    1 if self.speculative_config.use_dflash() else 0
-)
-return (
-    common_attn_metadata.max_seq_len + num_drafter_query_tokens
-    <= self.effective_drafter_max_model_len
-)
-```
+    def observe_verification(
+        self,
+        idx_mapping: torch.Tensor,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+    ) -> None:
+        """Fold the target's verdict on the last drafts into the estimator.
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4467` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4479`
-
-如果输入超过 drafter 最大长度，会 zero out draft tokens：
-
-```python
-self._draft_token_ids = torch.zeros(
-    1, device=self.device, dtype=torch.int32
-).expand(len(self.input_batch.req_ids), self.num_spec_tokens)
-...
-self._copy_draft_token_ids_to_cpu(scheduler_output, zeros_only=True)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4637` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4648`
-
-原因：
-
-```text
-不能让 Scheduler 下一轮调度 stale drafts；
-对接近 max_model_len 的序列，旧 draft tokens 可能污染 Mamba recurrent state 和 logprobs。
-```
-
----
-
-## 38. GPU draft path vs CPU bookkeeping path
-
-有些 drafter 可以直接使用 GPU sampled tokens，不必等 CPU bookkeeping：
-
-```python
-use_gpu_toks = (
-    spec_config.use_eagle()
-    or spec_config.uses_draft_model()
-    or spec_config.uses_extract_hidden_states()
-) and not spec_config.disable_padded_drafter_batch
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4566` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4585`
-
-如果 `use_gpu_toks` 且 fits in drafter：
-
-```python
-sampled_token_ids = sampler_output.sampled_token_ids
-propose_draft_token_ids(sampled_token_ids)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4584` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4598`
-
-ngram GPU 也有类似路径：
-
-```python
-elif spec_config.use_ngram_gpu() and not spec_config.disable_padded_drafter_batch:
-    ...
-    propose_draft_token_ids(sampled_token_ids)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4611` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4632`
-
-其他方法需要等 bookkeeping 后拿 CPU list：
-
-```python
-propose_drafts_after_bookkeeping = input_fits_in_drafter
-...
-if propose_drafts_after_bookkeeping:
-    propose_draft_token_ids(valid_sampled_token_ids)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4633` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4686`
-
-这说明：
-
-```text
-spec forward 的 hidden states / metadata 会被不同 proposer 以不同方式消费；
-有些走 GPU 快路径，有些等 CPU bookkeeping。
+        Must run before the next `propose`, which overwrites the per-slot
+        features the verdict grades.
+        """
+        if self.acceptance_estimator is not None:
+            self.acceptance_estimator.step(idx_mapping, num_sampled, num_rejected)
 ```
 
 ---
 
 ## 39. ModelRunnerOutput：spec forward 最终返回什么
 
-`sample_tokens()` 最后构造：
+```python
+        model_runner_output = ModelRunnerOutput(
+            req_ids=input_batch.req_ids,
+            sampled_token_ids=None,
+            prompt_logprobs_dict=prompt_logprobs_dict,  # type: ignore[arg-type]
+            prompt_token_id_logprobs_dict=prompt_token_id_logprobs_dict,
+            cudagraph_stats=cudagraph_stats,
+        )
+```
+
+`sampled_token_ids` 在 `AsyncOutput.get_output()` 里按 `num_sampled` 填：
 
 ```python
-output = ModelRunnerOutput(
-    req_ids=req_ids_output_copy,
-    req_id_to_index=req_id_to_index_output_copy,
-    sampled_token_ids=valid_sampled_token_ids,
-    logprobs=logprobs_lists,
-    prompt_logprobs_dict=prompt_logprobs_dict,
-    kv_connector_output=kv_connector_output,
-    ec_connector_output=ec_connector_output if self.supports_mm_inputs else None,
-    num_nans_in_logits=num_nans_in_logits,
-    cudagraph_stats=cudagraph_stats,
-    routed_experts=None,
-)
+        sampled_token_ids: list[list[int]] = self.sampled_token_ids.tolist()
+        num_sampled_tokens: list[int] = self.num_sampled_tokens_np.tolist()
+        for token_ids, num_tokens in zip(sampled_token_ids, num_sampled_tokens):
+            del token_ids[num_tokens:]
+        self.model_runner_output.sampled_token_ids = sampled_token_ids
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4695` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4709`
+spec 统计信息：
 
-`sampled_token_ids` 在 spec decode 下可能是：
-
-```text
-每个请求多个 token：accepted draft prefix + replacement / bonus token。
+```python
+        if self.num_drafted_tokens_per_req_np is not None:
+            assert self.num_verified_tokens_per_req_np is not None
+            num_drafted = self.num_drafted_tokens_per_req_np.tolist()
+            num_verified = self.num_verified_tokens_per_req_np.tolist()
+            self.model_runner_output.num_drafted_tokens_per_req = num_drafted
+            self.model_runner_output.num_verified_tokens_per_req = num_verified
 ```
 
-它不是 raw draft tokens，而是 rejection sampling 后真正返回给 Scheduler 的生成结果。
+`ModelRunnerOutput` 定义在 `vllm/v1/outputs.py`：
 
-Scheduler 后续会用 `scheduled_spec_decode_tokens` 和 `sampled_token_ids` 计算 accepted / rejected 数量，修正 `num_computed_tokens`。
+```python
+    sampled_token_ids: list[list[int]] = field(default_factory=list)
+    ...
+    num_drafted_tokens_per_req: list[int] | None = None
+    ...
+    num_verified_tokens_per_req: list[int] | None = None
+```
+
+其中数值来源：
+
+```python
+        num_drafted_tokens_per_req, num_verified_tokens_per_req = (
+            self._get_num_drafted_and_verified(input_batch)
+        )
+```
+
+```python
+        num_drafted = (draft_tokens != -1).sum(dim=-1)
+        num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
+        num_in_forward = input_batch.cu_num_logits.diff() - num_bonus_tokens
+        num_verified = torch.minimum(num_in_forward, num_drafted)
+```
 
 ---
 
 ## 40. 和 Scheduler 的边界
 
-### Scheduler 负责
+ModelRunner 只负责：
 
 ```text
-Request.spec_token_ids；
-num_tokens_with_spec；
-本轮 scheduled_spec_decode_tokens；
-KV lookahead allocation；
-update_from_output() 中 accepted / rejected 记账；
-下一轮 update_draft_token_ids()。
+1. 按 Scheduler 给的 draft 数布置 logits 行；
+2. forward、采样、拒绝、回写 worker 侧状态；
+3. 上报 num_drafted / num_verified / sampled_token_ids。
 ```
 
-### ModelRunner 负责
+Scheduler 负责：
 
 ```text
-把 scheduled_spec_decode_tokens 写入 InputBatch；
-把 InputBatch 转成 input_ids / positions / slot_mapping；
-构造 SpecDecodeMetadata；
-执行 target model forward；
-计算 target / bonus logits；
-在 sample_tokens() 中调用 RejectionSampler；
-生成下一轮 draft tokens。
+1. 决定本轮每个请求验证几个 draft（scheduled_spec_decode_tokens）；
+2. 统计 accepted / rejected；
+3. 回退 num_computed_tokens；
+4. 把最终 token 写入 Request.output_token_ids。
 ```
 
-边界一句话：
-
-```text
-Scheduler 决定“验证哪些 draft tokens”，ModelRunner 决定“如何把这些 tokens 跑进 target model 并产出 logits”。
+```python
+                num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+                num_rejected = len(scheduled_spec_token_ids) - num_accepted
 ```
 
 ---
 
 ## 41. 和 RejectionSampler 的边界
 
-### ModelRunner forward 提供
+ModelRunner 提供：
 
 ```text
-logits
-SpecDecodeMetadata
-SamplingMetadata
-draft_probs
+logits（[total_num_logits, vocab]）
+input_batch（行布局 + input_ids + positions）
+speculator.draft_logits（可选）
 ```
 
-### RejectionSampler 决定
+RejectionSampler 返回：
 
 ```text
-每个 draft token 是否接受；
-如果全部接受，bonus token 是什么；
-最终 sampled_token_ids 矩阵；
-可选 logprobs。
+sampled_token_ids：[num_reqs, num_speculative_steps + 1]
+num_sampled / num_rejected：[num_reqs]
+logprobs_tensors
 ```
 
-ModelRunner 不在 `_model_forward()` 中判断接受 / 拒绝；它只准备 rejection sampler 所需的输入。
+ModelRunner 不再参与“接受 / 拒绝”的具体判断，只消费这三个结果。
 
 ---
 
 ## 42. 和 attention backend 的边界
 
-attention backend 不知道“这是 speculative decoding 业务逻辑”。
-
-它看到的是：
+ModelRunner 只提供：
 
 ```text
-query_start_loc
-seq_lens
-positions
-block_table
-slot_mapping
-max_query_len
-num_accepted_tokens / num_decode_draft_tokens_cpu（部分 backend）
+CommonAttentionMetadata 所需的基础张量
++ MambaHybridAttnMetadata 里的 num_accepted_tokens / num_decode_draft_tokens_cpu
 ```
 
-也就是说：
+backend 自己决定如何使用：
 
 ```text
-ModelRunner 把 spec decode 的多 token 验证转换成 attention backend 可以执行的普通 batch metadata。
+GDN：用 num_decode_draft_tokens_cpu >= 0 选 spec decode 行；
+Mamba2：用 num_accepted_tokens 决定 recurrent state 的回退偏移。
 ```
 
-对于 Mamba / GDN 这类需要 accepted token 数的 backend，ModelRunner 会额外注入 spec decode 参数。
+spec decode 的 logits 行布局不会直接传给 attention backend。
 
 ---
 
 ## 43. 一个完整例子：单请求 3 个 draft tokens
 
-假设某请求本轮被 Scheduler 调度：
+假设：
 
 ```text
-真实上下文最后 token：x
-scheduled draft tokens：[d1, d2, d3]
-num_scheduled_tokens = 4
+num_scheduled_tokens = 4        # [x, d1, d2, d3]
+num_draft_tokens_per_req = [3]
+num_bonus_tokens = 1
+num_computed_tokens = 100
 ```
 
-### 43.1 _update_states
+### 43.1 布局
 
 ```text
-InputBatch.token_ids_cpu[row] = [..., x, d1, d2, d3]
-InputBatch.spec_token_ids[row] = [d1, d2, d3]
-```
-
-### 43.2 _prepare_inputs
-
-```text
-input_ids = [x, d1, d2, d3]
-positions = [p, p+1, p+2, p+3]
+num_logits = 3 + 1 = 4
+cu_num_logits = [0, 4]
 query_start_loc = [0, 4]
-num_draft_tokens = [3]
-```
-
-### 43.3 _calc_spec_decode_metadata
-
-```text
 logits_indices = [0, 1, 2, 3]
-target_logits_indices = [0, 1, 2]
-bonus_logits_indices = [3]
-draft_token_ids = [d1, d2, d3]
+expanded_local_pos = [0, 1, 2, 3]
 ```
 
-语义：
+### 43.2 input_ids
 
 ```text
-logits(row 0) 验 d1；
-logits(row 1) 验 d2；
-logits(row 2) 验 d3；
-logits(row 3) 采 bonus token。
+input_ids[0] = last_sampled_token
+input_ids[1] = d1
+input_ids[2] = d2
+input_ids[3] = d3
+positions = [100, 101, 102, 103]
 ```
 
-### 43.4 target forward
+### 43.3 验证语义
 
 ```text
-_model_forward(input_ids=[x,d1,d2,d3])
-  → hidden_states[0..3]
-  → sample_hidden_states = hidden_states[logits_indices]
-  → logits = compute_logits(sample_hidden_states)
+row 0（pos 100）→ 验证 d1
+row 1（pos 101）→ 验证 d2
+row 2（pos 102）→ 验证 d3
+row 3（pos 103）→ bonus
 ```
 
-### 43.5 sample_tokens
+### 43.4 三种结果
 
 ```text
-RejectionSampler(
-  draft_token_ids=[d1,d2,d3],
-  target logits rows=[0,1,2],
-  bonus logits row=[3],
-)
+全接受：   sampled = [d1, d2, d3, bonus]，num_sampled = 4，num_rejected = 0
+第二个拒： sampled = [d1, recovered, ...]，num_sampled = 2，num_rejected = 2
+第一个拒： sampled = [recovered, ...]，num_sampled = 1，num_rejected = 3
 ```
 
-如果接受 d1、d2，拒绝 d3，并采出 r：
+### 43.5 后续状态
 
 ```text
-sampled_token_ids = [d1, d2, r]
+num_computed_tokens += query_len - num_rejected
+                    = 4 - num_rejected
 ```
 
-这会通过 `ModelRunnerOutput` 返回 Scheduler。
+被拒绝的 draft 位置不会被推进，所以下一轮 prefill / attention 的 position 是连续的。
 
 ---
 
 ## 44. 容易混淆的点
 
-### 44.1 scheduled_spec_decode_tokens 会直接送给模型吗？
+### 44.1 `_update_states()` 还存在吗？
 
-不是直接送。
+不存在。
 
-```text
-scheduled_spec_decode_tokens
-  → _update_states()
-  → InputBatch.token_ids_cpu / spec_token_ids
-  → _prepare_inputs()
-  → input_ids.gpu
-```
+请求状态更新被拆成 `finish_requests()` / `add_requests()` / `update_requests()`，
+batch 侧状态由 `gather_batch_req_state()` 汇总成 `BatchReqState`。
 
-模型 forward 只看到 `input_ids / inputs_embeds / positions`，不知道这些 token 原本来自 `scheduled_spec_decode_tokens`。
+### 44.2 `scheduled_spec_decode_tokens` 的 token id 会被写进 input_ids 吗？
 
-### 44.2 SpecDecodeMetadata 是 attention metadata 吗？
+不会。
+
+`input_ids` 里的 draft token 来自 `RequestState.draft_tokens`，
+Scheduler 的 list 只用来确定“本轮验证几个”。
+
+### 44.3 spec forward 会单独跑一个 draft model 吗？
+
+不会。
+
+target model 一次 forward 覆盖所有 draft 位置；
+draft model（若有）在 `sample_tokens()` 之后的 `speculator.propose()` 里跑。
+
+### 44.4 `sample_hidden_states` 和 `draft_hidden_states` 是一回事吗？
 
 不是。
 
 ```text
-SpecDecodeMetadata：给 sampler / rejection sampler 用，描述 logits rows；
-AttentionMetadata：给 attention backend 用，描述 query、KV、slot mapping、seq lens。
+sample_hidden_states = hidden_states[logits_indices]   只含采样行；
+draft_hidden_states  = hidden_states                   全量，给 speculator 用。
 ```
 
-两者都在 `_prepare_inputs()` / `_build_attention_metadata()` 附近产生，但服务对象不同。
+代码里在 PCP 还原之前就先存了一份：
 
-### 44.3 execute_model() 为什么不直接返回 ModelRunnerOutput？
+```python
+        draft_hidden_states = hidden_states
+```
 
-因为 generation 路径需要先执行 forward/logits，再等 grammar bitmask，然后在 `sample_tokens()` 中采样。
+### 44.5 execute_model 会返回采样结果吗？
 
-spec decode 下还需要：
+不会。
+
+generation 路径下 `execute_model()` 返回 `None`，
+采样结果在 `sample_tokens()` 返回的 `AsyncModelRunnerOutput` 里。
+
+### 44.6 num_accepted_tokens 和 num_sampled 是一回事吗？
+
+不是。
 
 ```text
-RejectionSampler；
-_update_states_after_model_execute；
-drafter proposal；
-KV connector finalize；
-bookkeeping；
-ModelRunnerOutput 构造。
+num_sampled：本轮输出的 token 数（accepted + 1）；
+num_accepted_tokens：hybrid backend 用的“上一轮接受了几个”，
+                     由 ModelState 自己维护。
 ```
-
-所以 `execute_model()` 保存 `ExecuteModelState` 后返回 `None`。
-
-### 44.4 logits_indices 是 target logits indices 吗？
-
-不是同一个层级。
-
-```text
-logits_indices：从 hidden_states 中取哪些 rows 去 compute_logits；
-target_logits_indices：在 compute_logits 结果中，哪些 rows 用于验证 draft tokens。
-```
-
-### 44.5 spec decode forward 是否只发生在 last PP rank？
-
-target model 的各 PP rank 都会 forward 自己的层。
-
-但：
-
-```text
-非 last PP rank：返回 IntermediateTensors；
-last PP rank：计算 logits，保存 ExecuteModelState，后续 sample / rejection / draft。
-```
-
-### 44.6 draft proposal 属于 forward 吗？
-
-严格说不属于 target model forward。
-
-但它依赖 execute_model 保存的：
-
-```text
-hidden_states
-sample_hidden_states
-aux_hidden_states
-spec_decode_common_attn_metadata
-slot_mappings
-```
-
-所以本篇把它作为 “forward 后 sample_tokens 衔接” 来说明。
 
 ---
 
 ## 45. 从“回答问题”的角度总结
 
-如果要问：
-
 ```text
-ModelRunner 如何执行 spec decode forward？
-```
+Q: Scheduler 给了 draft 数之后，ModelRunner 做了什么？
+A: 把 draft 数变成 logits 行布局，把 draft token 写进 input_ids，
+   一次 forward 得到所有验证行的 hidden states，再交给 sample_tokens() 采样。
 
-可以回答：
+Q: 为什么一次 forward 就能验证多个 draft？
+A: query 里就包含了 draft tokens，attention 的 query_start_loc / seq_lens
+   把它们当作连续的 decode 行处理。
 
-```text
-ModelRunner 先在 _update_states() 中把 SchedulerOutput.scheduled_spec_decode_tokens 写入 worker-local InputBatch，使 draft tokens 成为本轮 target model 输入的一部分。随后 _prepare_inputs() 根据 InputBatch 构造 input_ids、positions、query_start_loc、seq_lens 和 slot mapping，并在发现本轮有 scheduled draft tokens 时，计算每个请求的 num_draft_tokens，调用 _calc_spec_decode_metadata() 生成 logits_indices、target_logits_indices、bonus_logits_indices 和 draft_token_ids。
+Q: 为什么还要单独算 logits？
+A: 只有最后 draft_len + num_bonus_tokens 行的 hidden states 需要出 logits，
+   用 logits_indices 选中这些行，省掉不必要的 vocab 投影。
 
-execute_model() 再基于这些输入构造 attention metadata，执行 target model forward，只对 logits_indices 指向的 hidden states 调 compute_logits，得到 target verification logits 和 bonus logits。它不会在这里完成采样，而是把 scheduler_output、logits、spec_decode_metadata、spec_decode_common_attn_metadata、hidden_states、sample_hidden_states、slot_mappings 等保存到 ExecuteModelState，然后返回 None。
-
-随后 sample_tokens() 取出 ExecuteModelState，先应用 grammar bitmask，再通过 _sample() 调 RejectionSampler。RejectionSampler 使用 spec_decode_metadata、draft_probs、logits 和 sampling metadata 决定接受多少 draft tokens。采样后 ModelRunner 更新 worker 侧状态，并基于 forward hidden states 和 common attention metadata 生成下一轮 draft tokens，最后构造 ModelRunnerOutput 返回 Scheduler。
-```
-
-职责关系可以概括为：
-
-```text
-Scheduler：决定本轮验证哪些 draft tokens；
-InputBatch：保存这些 draft tokens 的 worker-local token 状态；
-_prepare_inputs：把 draft tokens 变成 positions / logits_indices / SpecDecodeMetadata；
-_build_attention_metadata：把 spec batch 变成 attention backend 可执行 metadata；
-_model_forward：target model 一次验证多个位置；
-sample_tokens / RejectionSampler：决定接受 / 拒绝；
-proposer：生成下一轮 draft tokens。
+Q: 采样阶段怎么知道哪一行是 bonus？
+A: 靠 expanded_local_pos：一个请求 block 的最后一行就是 bonus 行。
 ```
 
 ---
@@ -2285,49 +2336,35 @@ proposer：生成下一轮 draft tokens。
 ## 46. 最关键流程图
 
 ```text
-SchedulerOutput.scheduled_spec_decode_tokens
-  → GPUModelRunner._update_states()
-      └─ InputBatch.update_req_spec_token_ids()
-          ├─ token_ids_cpu[row, num_tokens_no_spec:...]
-          └─ spec_token_ids[row]
-
-  → GPUModelRunner._prepare_inputs()
-      ├─ req_indices / cu_num_tokens
-      ├─ positions / token_indices
-      ├─ input_ids.cpu gather
-      ├─ _prepare_input_ids() copy/scatter to GPU
-      ├─ num_draft_tokens
-      ├─ _calc_spec_decode_metadata()
-      │    ├─ logits_indices
-      │    ├─ target_logits_indices
-      │    ├─ bonus_logits_indices
-      │    └─ draft_token_ids
-      └─ num_decode_draft_tokens
-
-  → GPUModelRunner._build_attention_metadata(use_spec_decode=True)
-      ├─ CommonAttentionMetadata
-      ├─ per-layer AttentionMetadata
-      └─ spec_decode_common_attn_metadata
-
-  → GPUModelRunner._preprocess()
-      ├─ input_ids / inputs_embeds
-      ├─ positions
-      └─ model_kwargs
-
-  → set_forward_context(attn_metadata, slot_mapping, ...)
-  → _model_forward()
-  → hidden_states[logits_indices]
-  → compute_logits()
-  → ExecuteModelState(...)
-  → return None
-
+scheduled_spec_decode_tokens（长度）
+  → gather_batch_req_state()
+      sort_batch_req_ids
+      num_draft_tokens_np
+  → prepare_inputs()
+      num_logits = drafts + bonus
+      cu_num_logits
+      prepare_prefill_inputs
+      prepare_pos_seq_lens
+      combine_sampled_and_draft_tokens
+          input_ids: [last_sampled, d1..dK]
+          logits_indices: [query_end - num_logits, query_end)
+      expand_idx_mapping
+          expanded_idx_mapping / expanded_local_pos
+  → prepare_attn()
+      block_tables / slot_mappings
+  → model_state.preprocess_state()
+  → model_state.prepare_attn()
+      CommonAttentionMetadata
+      num_accepted_tokens / num_decode_draft_tokens_cpu
+  → model(...)
+  → hidden_states
+  → ExecuteModelState
   → sample_tokens()
-      ├─ apply_grammar_bitmask()
-      ├─ _sample()
-      │    └─ RejectionSampler(spec_decode_metadata, draft_probs, logits, sampling_metadata)
-      ├─ _update_states_after_model_execute()
-      ├─ propose_draft_token_ids()
-      └─ ModelRunnerOutput(sampled_token_ids=...)
+      hidden_states[logits_indices]
+      compute_sample_logits
+      RejectionSampler / Sampler
+      post_update
+      speculator.propose
 ```
 
 ---
@@ -2335,51 +2372,47 @@ SchedulerOutput.scheduled_spec_decode_tokens
 ## 47. 最关键对象关系
 
 ```text
-SchedulerOutput.scheduled_spec_decode_tokens
-  Scheduler 发来的本轮待验证 draft tokens。
+BatchReqState
+  ├─ req_ids / num_scheduled_tokens        ← scheduler_output
+  ├─ num_draft_tokens_np                   ← len(scheduled_spec_decode_tokens)
+  └─ idx_mapping_np / prefill_len_np       ← RequestState
 
-InputBatch.spec_token_ids
-  Worker batch row 上暂存的本轮 spec tokens。
-
-input_ids.gpu
-  target model forward 的真实输入，包含 draft verification tokens。
-
-positions
-  每个 scheduled token 的模型位置，draft tokens 也有位置。
-
-logits_indices
-  从 hidden_states 中取哪些 rows 计算 logits。
-
-SpecDecodeMetadata
-  描述 draft_token_ids、target_logits_indices、bonus_logits_indices。
-
-AttentionMetadata
-  描述 attention backend 的 query / KV / slot / seq lens 信息。
-
-spec_decode_common_attn_metadata
-  给 drafter / proposer 生成下一轮 draft tokens 使用。
+InputBatch
+  ├─ idx_mapping / expanded_idx_mapping
+  ├─ expanded_local_pos
+  ├─ cu_num_logits / cu_num_logits_np
+  ├─ logits_indices
+  ├─ input_ids / positions / seq_lens
+  ├─ num_draft_tokens / num_draft_tokens_per_req
+  └─ query_start_loc / cu_num_logits
 
 ExecuteModelState
-  execute_model() 到 sample_tokens() 的临时状态桥。
+  ├─ input_batch
+  ├─ attn_metadata / slot_mappings_by_layer
+  ├─ hidden_states / aux_hidden_states
+  └─ num_spec_tokens_to_schedule
 
-ModelRunnerOutput.sampled_token_ids
-  RejectionSampler 后真正返回给 Scheduler 的 token ids。
+RequestState
+  ├─ num_computed_tokens / prefill_len
+  ├─ last_sampled_tokens
+  ├─ all_token_ids
+  └─ draft_tokens
 ```
 
 ---
 
 ## 48. 最小心智模型
 
-如果只记一条主线，可以记：
+如果只记三句话：
 
 ```text
-ModelRunner 把 Scheduler 给的 draft tokens 放进 input_ids，
-让 target model 一次 forward 产生验证这些 draft tokens 所需的 logits，
-再用 SpecDecodeMetadata 告诉 RejectionSampler 哪些 logits 验 draft、哪些 logits 采 bonus。
-```
+1. Scheduler 只告诉 ModelRunner“每个请求验证几个 draft”，
+   draft token id 是 ModelRunner 自己上一轮存下来的。
 
-再压缩成一句话：
+2. 一次 target forward 就能验证所有 draft，
+   因为 draft tokens 已经写进本轮 input_ids，
+   query_start_loc / seq_lens 把它们当连续 decode 行。
 
-```text
-ModelRunner spec forward = draft tokens 入 batch + target forward + logits row 布局 + ExecuteModelState 桥接 sampling。
+3. execute_model() 只负责 forward 和暂存状态，
+   采样、拒绝、bonus、下一轮 draft 都在 sample_tokens() 里完成。
 ```

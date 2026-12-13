@@ -2,17 +2,21 @@
 
 源码位置：
 
-- `code/vllm/vllm/v1\core\sched\output.py`
-- `code/vllm/vllm/v1\core\sched\scheduler.py`
-- `code/vllm/vllm/v1\worker\gpu_model_runner.py`
-- `code/vllm/vllm/v1\attention\backend.py`
-- `code/vllm/vllm/v1\attention\backends\utils.py`
-- `code/vllm/vllm/v1\attention\backends\flashinfer.py`
-- `code/vllm/vllm/v1\attention\backends\gdn_attn.py`
-- `code/vllm/vllm/v1\attention\backends\mamba_attn.py`
-- `code/vllm/vllm/model_executor\layers\attention\mla_attention.py`
+- `vllm/v1/core/sched/output.py`
+- `vllm/v1/core/sched/scheduler.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/input_batch.py`
+- `vllm/v1/worker/gpu/attn_utils.py`
+- `vllm/v1/worker/gpu/model_states/default.py`
+- `vllm/v1/worker/gpu/block_table.py`
+- `vllm/v1/attention/backend.py`
+- `vllm/v1/attention/backends/utils.py`
+- `vllm/v1/attention/backends/flashinfer.py`
+- `vllm/v1/attention/backends/gdn_attn.py`
+- `vllm/v1/attention/backends/mamba_attn.py`
+- `vllm/model_executor/layers/attention/mla_attention.py`
 
-本文用于梳理 prefill、decode、chunked prefill、mixed batch、spec decode 在 attention metadata 中的差异：Scheduler 如何表达“本轮每个请求跑多少 token”，ModelRunner 如何把它翻译成 `query_start_loc / seq_lens / max_query_len / max_seq_len / slot_mapping / is_prefilling`，以及具体 attention backend 如何根据这些字段选择 prefill kernel、decode kernel 或 mixed path。
+本文用于梳理 prefill、decode、chunked prefill、mixed batch、spec decode 在 attention metadata 中的差异：Scheduler 如何表达“本轮每个请求跑多少 token”，GPUModelRunner 如何把它翻译成 `query_start_loc / seq_lens / max_query_len / max_seq_len / slot_mapping / is_prefilling`，以及具体 attention backend 如何根据这些字段选择 prefill kernel、decode kernel 或 mixed path。
 
 ---
 
@@ -25,7 +29,7 @@ chunked prefill 如何表示？
 mixed prefill + decode batch 如何处理？
 spec decode tokens 如何影响 attention metadata？
 哪些 metadata 字段决定 backend 走 prefill kernel 还是 decode kernel？
-为什么有些 backend 要 reorder batch？
+为什么有些 backend 要求 batch 按 decode → prefill 排序？
 CommonAttentionMetadata 和 backend-specific metadata 如何分工？
 ```
 
@@ -48,14 +52,17 @@ block_table 说明每个 request 读哪些历史 KV blocks。
 
 ```text
 SchedulerOutput.num_scheduled_tokens
-  → GPUModelRunner._prepare_inputs()
-      → query_start_loc / positions / seq_lens / logits_indices / spec_decode_metadata
-  → GPUModelRunner._get_slot_mappings()
-      → slot_mapping
-  → GPUModelRunner._build_attention_metadata()
-      → CommonAttentionMetadata
-  → AttentionMetadataBuilder.build(...)
-      → backend-specific AttentionMetadata
+  → GPUModelRunner.gather_batch_req_state()
+      → BatchReqState（排序后的 req_ids、num_scheduled_tokens、is_prefilling_np）
+  → GPUModelRunner.prepare_inputs()
+      → query_start_loc / positions / seq_lens / logits_indices
+  → GPUModelRunner.prepare_attn()
+      → block_tables / slot_mappings
+  → GPUModelRunner.model_state.prepare_attn()
+      → build_attn_metadata()
+          → CommonAttentionMetadata
+          → AttentionMetadataBuilder.build(common_prefix_len, common_attn_metadata)
+              → backend-specific AttentionMetadata
   → set_forward_context(...)
   → Attention.forward()
 ```
@@ -72,7 +79,7 @@ prefill / decode 差异在 Scheduler 侧表现为“本轮每个请求调度几�
 
 `SchedulerOutput` 是 attention metadata 的上游源头之一。
 
-位置：`code/vllm/vllm/v1/core/sched/output.py:183`
+位置：`vllm/v1/core/sched/output.py` 中的 `SchedulerOutput`
 
 关键字段：
 
@@ -86,8 +93,8 @@ total_num_scheduled_tokens: int
 scheduled_spec_decode_tokens: dict[str, list[int]]
   req_id -> 本轮要验证的 speculative draft token ids。
 
-num_common_prefix_blocks: list[int]
-  每个 KV cache group 中所有请求共享的 prefix block 数，用于 cascade attention。
+scheduled_encoder_inputs: dict[str, list[int]]
+  encoder-decoder 模型本轮要执行的 encoder 输入。
 ```
 
 源码里写得很直接：
@@ -97,8 +104,6 @@ num_scheduled_tokens：Number of tokens scheduled for each request
 total_num_scheduled_tokens：Equal to sum(num_scheduled_tokens.values())
 scheduled_spec_decode_tokens：如果请求没有 spec decode tokens，则不在 dict 中
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/output.py:193` 到 `code/vllm/vllm/v1/core/sched/output.py:202`
 
 ### 3.1 prefill / decode 在 SchedulerOutput 中没有单独枚举
 
@@ -114,7 +119,7 @@ phase = PREFILL / DECODE
 num_scheduled_tokens[req_id]
 request.num_computed_tokens
 request.num_tokens
-request.num_prompt_tokens
+request.prefill_len
 scheduled_spec_decode_tokens
 ```
 
@@ -131,7 +136,7 @@ scheduled_spec_decode_tokens
 
 chunked prefill：
   num_scheduled_tokens[req] 可能是 1，也可能 > 1；
-  request.num_computed_tokens > 0，但仍小于 prompt 长度。
+  request.num_computed_tokens > 0，但仍小于 prefill 长度。
 
 spec decode：
   num_scheduled_tokens[req] 通常包含 target token + draft tokens；
@@ -145,8 +150,6 @@ spec decode：
 ## 4. spec decode tokens 从哪里来
 
 Scheduler 在调度 running request 时会处理 speculative decode。
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:630`
 
 核心公式：
 
@@ -164,7 +167,7 @@ num_scheduled_spec_tokens
 scheduled_spec_decode_tokens[request_id]
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:630` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:642`
+位置：`vllm/v1/core/sched/scheduler.py` 中 `Scheduler.schedule()` 的 running request 调度分支
 
 这意味着：
 
@@ -176,24 +179,26 @@ scheduled_spec_decode_tokens 表达其中哪些 token 是 draft token。
 两者会在 ModelRunner 里共同影响：
 
 ```text
-query length
-logits_indices
-SpecDecodeMetadata
-num_decode_draft_tokens
+query length / query_start_loc
+logits_indices / cu_num_logits
+num_draft_tokens_per_req
+num_decode_draft_tokens_cpu
 Mamba / GDN 这类 stateful backend 的 metadata
 ```
 
 ---
 
-## 5. _prepare_inputs() 如何生成 query_start_loc / positions / seq_lens
+## 5. prepare_inputs() 如何生成 query_start_loc / positions / seq_lens
 
-入口：`code/vllm/vllm/v1/worker/gpu_model_runner.py:1930`
+入口：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.prepare_inputs()`
 
-`_prepare_inputs()` 接收：
+它接收：
 
 ```text
 scheduler_output
-num_scheduled_tokens: np.ndarray
+batch_req_state: BatchReqState
+batch_desc: BatchExecutionDescriptor
+num_active_loras
 ```
 
 它做的核心事情是：
@@ -202,7 +207,34 @@ num_scheduled_tokens: np.ndarray
 把每个 request 本轮调度多少 token，展开成 token 级输入和 request 边界。
 ```
 
-### 5.1 req_indices：把 request 维度展开成 token 维度
+### 5.1 先排序 batch
+
+在 `GPUModelRunner.gather_batch_req_state()` 中，会先调用：
+
+```text
+sort_batch_req_ids(num_tokens_per_req, draft_tokens, decode_query_len)
+```
+
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `sort_batch_req_ids()`
+
+它的排序键是：
+
+```text
+decode / verification 请求在前；
+short_extend 次之；
+prefill 最后。
+```
+
+对应源码注释：
+
+```text
+Order verification/decode -> short_extend -> prefill;
+split_decodes_and_prefills relies on decode-like requests leading.
+```
+
+排序后的 `req_ids` 决定本轮 batch 的行顺序，后续 `idx_mapping`、`query_start_loc`、`seq_lens` 都按这个顺序排列。
+
+### 5.2 req_indices：把 request 维度展开成 token 维度
 
 如果本轮每个请求调度 token 数是：
 
@@ -210,45 +242,36 @@ num_scheduled_tokens: np.ndarray
 [2, 5, 3]
 ```
 
-那么：
+那么 `query_start_loc` 会变成：
 
 ```text
-req_indices = [0, 0, 1, 1, 1, 1, 1, 2, 2, 2]
+query_start_loc = [0, 2, 7, 10]
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:1933` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:1935`
-
-它表示：
-
-```text
-展开后的第 i 个 token 属于哪个 request。
-```
-
-### 5.2 query_pos：本轮 token 在 query 内的局部位置
-
-仍以 `[2, 5, 3]` 为例：
-
-```text
-query_pos = [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:1937` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:1941`
-
-它表示：
-
-```text
-当前 token 是本 request 本轮 query 的第几个 token。
-```
+每个 token 属于哪个 request，由 `query_start_loc` 推导。`InputBatch` 的 `idx_mapping` 则把 batch row 映射回持久请求状态行 `req_state_idx`。
 
 ### 5.3 positions：当前 token 在整条序列中的绝对位置
+
+`prepare_inputs()` 调用：
+
+```text
+prepare_pos_seq_lens(
+    idx_mapping,
+    query_start_loc,
+    req_states.num_computed_tokens.gpu,
+    input_buffers.positions,
+    input_buffers.seq_lens,
+)
+```
+
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `prepare_pos_seq_lens()`
 
 核心公式：
 
 ```text
-positions = num_computed_tokens[req_indices] + query_pos
+positions = num_computed_tokens[req_state_idx] + query_pos
+seq_lens  = num_computed_tokens + num_scheduled_tokens
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2158` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2164`
 
 含义是：
 
@@ -259,10 +282,9 @@ positions = num_computed_tokens[req_indices] + query_pos
 这个字段后面会用于：
 
 ```text
-1. 从 InputBatch.token_ids_cpu_tensor 取 input_ids；
-2. 计算 RoPE / M-RoPE / XD-RoPE positions；
-3. 计算 slot_mapping；
-4. 传入 CommonAttentionMetadata，供部分 backend 构造 mask / index / sparse metadata。
+1. 计算 RoPE / M-RoPE / XD-RoPE positions；
+2. 计算 slot_mapping；
+3. 传入 CommonAttentionMetadata，供部分 backend 构造 mask / sparse metadata。
 ```
 
 ### 5.4 query_start_loc：packed query 的 request 边界
@@ -281,8 +303,6 @@ num_scheduled_tokens = [2, 5, 3]
 query_start_loc = [0, 2, 7, 10]
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2043` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2049`
-
 它表示：
 
 ```text
@@ -291,7 +311,13 @@ request 1 的 query token 在 packed query[2:7]
 request 2 的 query token 在 packed query[7:10]
 ```
 
-如果 CUDA graph / padding 需要更多行，后面会把 `query_start_loc` padded 成非递减数组，避免 FlashAttention 这类 kernel 不接受非法边界。
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.prepare_inputs()`
+
+如果 CUDA graph / padding 需要更多行，会把 `query_start_loc` 剩余行填成 `num_tokens`，保持非递减，避免 FlashAttention 这类 kernel 不接受非法边界：
+
+```text
+query_start_loc_np[num_reqs + 1 :] = num_tokens
+```
 
 ### 5.5 seq_lens：每个 request 当前可见的总序列长度
 
@@ -301,7 +327,7 @@ request 2 的 query token 在 packed query[7:10]
 seq_lens = num_computed_tokens + num_scheduled_tokens
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2162` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2165`
+位置：`vllm/v1/worker/gpu/model_runner.py` 中 `prepare_inputs()` 的 `prepare_pos_seq_lens(...)` 调用
 
 含义是：
 
@@ -317,24 +343,23 @@ decode：seq_lens 是历史上下文 + 当前 decode token；
 spec decode：seq_lens 通常按 optimistic 方式假设 draft token 被接受。
 ```
 
-### 5.6 optimistic_seq_lens_cpu：为什么叫 optimistic
+### 5.6 seq_lens_cpu_upper_bound：为什么叫 upper bound
 
-在 `_prepare_inputs()` 中还会先计算：
+`prepare_inputs()` 中还会计算：
 
 ```text
-optimistic_seq_lens_cpu = num_computed_tokens + num_scheduled_tokens
+seq_lens_cpu_upper_bound = num_computed_tokens + num_scheduled_tokens_upper_bound
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2055` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2060`
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.prepare_inputs()`
 
-它叫 optimistic，是因为 async spec decode 中 draft token 未必都会被接受，但 metadata 构造阶段会先按“都接受”计算上界。
+它叫 upper bound，是因为 async spec decode / adaptive verification 中 draft token 未必都会被接受，但 metadata 构造阶段会先按“都接受”计算上界。
 
 这个值后面用于：
 
 ```text
 max_seq_len
-seq_lens_cpu_upper_bound
-discard_request_mask
+split_decodes_prefills_and_extends() 的 CPU 侧判断
 部分 backend 的 CPU side planning
 ```
 
@@ -344,19 +369,21 @@ discard_request_mask
 
 ### 6.1 max_query_len
 
-在普通执行路径里，`_build_attention_metadata()` 的 `max_query_len` 参数来自：
+在 `model_states/default.py` 的 `DefaultModelState.prepare_attn()` 中：
 
 ```text
-max_num_scheduled_tokens
+max_query_len = input_batch.max_query_len
+if max_query_len is None:
+    max_query_len = input_batch.num_scheduled_tokens.max()
 ```
-
-调用位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4308` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4321`
 
 也就是说：
 
 ```text
 max_query_len = max(num_scheduled_tokens_per_request)
 ```
+
+`input_batch.max_query_len` 只在 adaptive verification 或 CUDA graph descriptor 承诺更大 query 长度时被显式设置。
 
 典型含义：
 
@@ -378,13 +405,11 @@ max_query_len > 1 不等于一定是 prompt prefill。
 
 ### 6.2 max_seq_len
 
-`_build_attention_metadata()` 中普通路径计算：
+`prepare_attn()` 中普通路径计算：
 
 ```text
-max_seq_len = max(optimistic_seq_lens_cpu[:num_reqs])
+max_seq_len = seq_lens_cpu_upper_bound[:num_reqs].max()
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2285` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2293`
 
 如果是 CUDA graph capture，则会保守地使用：
 
@@ -393,6 +418,8 @@ max_seq_len = self.max_model_len
 ```
 
 原因是 capture 阶段需要更稳定的 shape 和 kernel 选择。
+
+位置：`vllm/v1/worker/gpu/model_states/default.py` 中的 `DefaultModelState.prepare_attn()`
 
 ---
 
@@ -410,9 +437,15 @@ max_seq_len = self.max_model_len
 这个 request 当前持有哪些 KV blocks？
 ```
 
-`_build_attention_metadata()` 会按 KV cache group 取出 block table：
+`GPUModelRunner.prepare_attn()` 中按 KV cache group 取出 block table：
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2295` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2311`
+```text
+block_tables = self.block_tables.gather_block_tables(
+    input_batch.idx_mapping,
+    num_reqs_padded=input_batch.num_reqs_after_padding,
+    num_computed_tokens=self.req_states.num_computed_tokens.gpu,
+)
+```
 
 不同 KV cache group 可能有不同 block table，所以后面会按 group 替换。
 
@@ -426,17 +459,18 @@ max_seq_len = self.max_model_len
 本轮第 i 个 query token 的 K/V 要写入哪个 slot？
 ```
 
-`_prepare_inputs()` 中会调用：
+`GPUModelRunner.prepare_attn()` 中会调用：
 
 ```text
-self.input_batch.block_table.compute_slot_mapping(
-    num_reqs,
-    query_start_loc,
-    positions,
+slot_mappings = self.block_tables.compute_slot_mappings(
+    input_batch.idx_mapping,
+    input_batch.query_start_loc,
+    input_batch.positions,
+    num_tokens_padded=input_batch.num_tokens_after_padding,
 )
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2167` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2171`
+输出形状是 `[num_kv_cache_groups, num_tokens_padded]`，kernel 会把真实 token 之后的区域填成 `PAD_SLOT_ID`。
 
 ### 7.3 prefill / decode 中二者的差异
 
@@ -459,7 +493,7 @@ chunked prefill：
 
 ## 8. CommonAttentionMetadata 如何承载这些字段
 
-定义位置：`code/vllm/vllm/v1/attention/backend.py:395`
+定义位置：`vllm/v1/attention/backend.py` 中的 `CommonAttentionMetadata`
 
 `CommonAttentionMetadata` 是所有 backend 的公共输入，不是最终 kernel 参数。
 
@@ -484,9 +518,11 @@ encoder_seq_lens_cpu
 dcp_local_seq_lens
 mm_req_doc_ranges
 rswa_prefix_lens
+req_idx
+mamba_prefill_checkpoints
 ```
 
-构造位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2394` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2412`
+构造位置：`vllm/v1/worker/gpu/attn_utils.py` 中的 `build_attn_metadata()`
 
 ### 8.1 query 相关字段
 
@@ -502,12 +538,12 @@ num_actual_tokens
 其中：
 
 ```text
-num_actual_tokens = metadata 当前携带的 token 数；普通路径等于本轮真实 token 总数，FULL CUDA graph / padding 路径可能包含 padded token
+num_actual_tokens = metadata 当前携带的 token 数。
 ```
 
-`num_actual_tokens` 名称有历史包袱；普通路径等于真实 token 数，FULL CUDA graph / padding 路径可能等于 padded token 数。backend 应结合 `query_start_loc`、`num_reqs`、padding slot `-1`、block table padding 行等，避免把 padding 当真实 token。
+名称有历史包袱：PIECEWISE / eager 路径下等于真实 token 数；FULL CUDA graph 路径下 `prepare_attn()` 传入的是 padded token 数，因此 `num_actual_tokens` 也会是 padded 值。backend 应结合 `query_start_loc`、`num_reqs`、padding slot `PAD_SLOT_ID`、block table padding 行等，避免把 padding 当真实 token。
 
-位置：`code/vllm/vllm/v1/attention/backend.py:412` 到 `code/vllm/vllm/v1/attention/backend.py:418`
+位置：`vllm/v1/worker/gpu/model_states/default.py` 中的 `DefaultModelState.prepare_attn()`
 
 ### 8.2 sequence 相关字段
 
@@ -526,8 +562,6 @@ num_computed_tokens = seq_lens - query_lens
 query_lens = query_start_loc[1:] - query_start_loc[:-1]
 ```
 
-位置：`code/vllm/vllm/v1/attention/backend.py:513` 到 `code/vllm/vllm/v1/attention/backend.py:517`
-
 `seq_lens_cpu_upper_bound` 的源码注释很关键：
 
 ```text
@@ -536,23 +570,27 @@ prefill rows 上是精确值；
 async spec decode 的 decode 行上是 optimistic upper bound。
 ```
 
-位置：`code/vllm/vllm/v1/attention/backend.py:447` 到 `code/vllm/vllm/v1/attention/backend.py:451`
+位置：`vllm/v1/attention/backend.py` 中 `CommonAttentionMetadata.seq_lens_cpu_upper_bound`
 
 ### 8.3 is_prefilling
 
-`is_prefilling` 在 `_build_attention_metadata()` 中计算：
+`is_prefilling` 在 `GPUModelRunner.gather_batch_req_state()` 中计算：
 
 ```text
-is_prefilling = num_computed_tokens_cpu < num_prompt_tokens_cpu
+prefill_len_np = req_states.prefill_len.np[idx_mapping_np]
+num_computed_prefill_tokens_np = req_states.num_computed_prefill_tokens[idx_mapping_np]
+is_prefilling_np = num_computed_prefill_tokens_np < prefill_len_np
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2339` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2345`
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.gather_batch_req_state()`
 
 它的语义是：
 
 ```text
-request 是否仍处于 prefill 阶段。
+request 是否仍在 prefill 阶段。
 ```
+
+注意 `prefill_len` 和 `prompt_len` 不同：`prefill_len` 是送进 model runner 的 token 总数（preemption 恢复等情况下可能大于 prompt 长度），`prompt_len` 是原始 prompt 长度。
 
 这个字段特别重要，因为：
 
@@ -654,7 +692,7 @@ request 有历史上下文，但还没完成 prompt prefill。
 
 ```text
 num_computed_tokens = 64
-num_prompt_tokens = 100
+prefill_len = 100
 num_scheduled_tokens = 16
 
 query_start_loc span = 16
@@ -667,11 +705,11 @@ is_prefilling = True
 
 ```text
 decode：
-  num_computed_tokens >= num_prompt_tokens
+  num_computed_tokens >= prefill_len
   is_prefilling = False
 
 chunked prefill：
-  num_computed_tokens < num_prompt_tokens
+  num_computed_tokens < prefill_len
   is_prefilling = True
 ```
 
@@ -727,47 +765,45 @@ is_prefilling = [False, True, True]
 
 ---
 
-## 13. 为什么有些 backend 要 reorder batch
+## 13. 为什么 backend 要求 batch 按 decode → prefill 排序
 
-很多高性能 attention kernel 对 batch 排列有要求或偏好。
+很多高性能 attention kernel 假设 batch 前部是 decode、后部是 prefill，这样才能用一个连续区间切开。
 
-vLLM 提供了工具：
-
-```text
-reorder_batch_to_split_decodes_and_prefills(...)
-split_decodes_and_prefills(...)
-```
-
-位置：
-
-- `code/vllm/vllm/v1/attention/backends/utils.py:564`
-- `code/vllm/vllm/v1/attention/backends/utils.py:663`
-
-### 13.1 目标 batch 顺序
-
-`reorder_batch_to_split_decodes_and_prefills()` 希望把 batch 排成：
+当前 runner 在 `GPUModelRunner.gather_batch_req_state()` 中通过 `sort_batch_req_ids()` 完成排序：
 
 ```text
-decode
-short_extend
-long_extend
-prefill
+decode / verification 在前
+其余按 num_scheduled_tokens 升序（short extend 在前、prefill 在后）
 ```
 
-源码注释中的分类是：
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `sort_batch_req_ids()`
+
+注意 extend 与 pure prefill 并没有被严格分成两段：`split_decodes_prefills_and_extends()` 的注释也说明 extend 段可能包含没有上下文的请求，并由 extend 路径处理。
+
+### 13.1 builder 侧的分类阈值
+
+`AttentionMetadataBuilder.reorder_batch_threshold` 表示该 builder 把多长 query 视为 decode：
+
+位置：`vllm/v1/attention/backend.py` 中的 `AttentionMetadataBuilder.reorder_batch_threshold`
+
+如果 backend 支持把 spec decode 当作 decode kernel 处理，阈值可能提升到：
 
 ```text
-decode：num_scheduled <= threshold 且已经完成 prefill
-short_extend：num_scheduled <= threshold 且仍在 chunked prefill
-long_extend：num_scheduled > threshold 且仍在 chunked prefill
-prefill：num_computed == 0
+max_decode_query_len(vllm_config)
+  = 1 + num_speculative_tokens + max_num_new_slots_for_drafting
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/utils.py:673` 到 `code/vllm/vllm/v1/attention/backends/utils.py:739`
+位置：`vllm/v1/attention/backend.py` 中的 `max_decode_query_len()`
+
+这说明：
+
+```text
+backend 可以通过 builder 的阈值反向影响 runner 对 batch 的排序与切分预期。
+```
 
 ### 13.2 split_decodes_and_prefills() 如何切边界
 
-`split_decodes_and_prefills()` 假设 batch 已经按上面的顺序排列，然后根据 query length 找 prefill / decode 边界。
+`split_decodes_and_prefills()` 假设 batch 已按上面的顺序排列，然后根据 query length 找 prefill / decode 边界。
 
 返回：
 
@@ -778,7 +814,7 @@ num_decode_tokens
 num_prefill_tokens
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/utils.py:538` 到 `code/vllm/vllm/v1/attention/backends/utils.py:607`
+位置：`vllm/v1/attention/backends/utils.py` 中的 `split_decodes_and_prefills()`
 
 核心判断包括：
 
@@ -790,41 +826,15 @@ query_len > decode_threshold
   进入 prefill 区域。
 
 require_uniform=True
-  decode 区域还要求 query_len 一致。
+  decode 区域还要求 query_len 一致（padding 行 query_len == 0 例外）。
 
 treat_short_extends_as_decodes=False
   会用 is_prefilling 把 short extend 也归入 prefill。
 ```
 
-### 13.3 reorder_batch_threshold 从哪里来
+另有 `split_decodes_prefills_and_extends()`，把 batch 拆成 decode / extend / prefill 三段：
 
-`AttentionMetadataBuilder` 有：
-
-```text
-reorder_batch_threshold
-```
-
-位置：`code/vllm/vllm/v1/attention/backend.py:537` 到 `code/vllm/vllm/v1/attention/backend.py:543`
-
-如果 backend 支持把 spec decode 当作 decode kernel 处理，阈值可能提升到：
-
-```text
-1 + num_speculative_tokens
-```
-
-或 parallel drafting 下：
-
-```text
-1 + 2 * num_speculative_tokens
-```
-
-位置：`code/vllm/vllm/v1/attention/backend.py:567` 到 `code/vllm/vllm/v1/attention/backend.py:597`
-
-这说明：
-
-```text
-backend 可以通过 builder 反向影响 ModelRunner 的 batch 排列策略。
-```
+位置：`vllm/v1/attention/backends/utils.py` 中的 `split_decodes_prefills_and_extends()`
 
 ---
 
@@ -865,7 +875,7 @@ decode = ...
 FlashAttention 更偏“用一套 varlen/paged 参数覆盖 prefill、decode、mixed batch”。
 ```
 
-具体字段和 cascade / DCP 等细节已在 `03_attention_metadata_builder.md` 中展开。
+具体字段和 DCP 等细节已在 `03_attention_metadata_builder.md` 中展开。
 
 ---
 
@@ -873,27 +883,28 @@ FlashAttention 更偏“用一套 varlen/paged 参数覆盖 prefill、decode、m
 
 FlashInfer builder 是最典型的显式拆分案例。
 
-入口：`code/vllm/vllm/v1/attention/backends/flashinfer.py:1074` 到 `code/vllm/vllm/v1/attention/backends/flashinfer.py:1101`
+入口：`vllm/v1/attention/backends/flashinfer.py` 中的 `FlashInferMetadataBuilder.build()`
 
-但这里不是无条件先 split，而是先看：
+它先判断是否走 decode 路由：
 
 ```text
-causal = common_attn_metadata.causal
+route_decode = not dynamic_causal and (causal or self.use_xqa)
 ```
 
-只有 `causal=True` 时才会调用：
+只有走 decode 路由时才调用：
 
 ```text
 split_decodes_and_prefills(
     common_attn_metadata,
     decode_threshold=self.reorder_batch_threshold,
-    require_uniform=True,
+    require_uniform=...,
+    treat_short_extends_as_decodes=...,
 )
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/flashinfer.py:1079` 到 `code/vllm/vllm/v1/attention/backends/flashinfer.py:1087`
+位置：`vllm/v1/attention/backends/flashinfer.py` 中的 `FlashInferMetadataBuilder.build()`
 
-而 `causal=False` 时不会走 decode/TRTLLM 拆分，而是直接把整批都当作 prefill：
+否则直接把整批都当作 prefill：
 
 ```text
 num_decodes = 0
@@ -902,18 +913,7 @@ num_decode_tokens = 0
 num_prefill_tokens = num_actual_tokens
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/flashinfer.py:1088` 到 `code/vllm/vllm/v1/attention/backends/flashinfer.py:1094`
-
-得到：
-
-```text
-num_decodes
-num_prefills
-num_decode_tokens
-num_prefill_tokens
-```
-
-然后构造：
+得到四个数量后构造：
 
 ```text
 FlashInferMetadata(
@@ -923,17 +923,15 @@ FlashInferMetadata(
   num_prefill_tokens=...,
   prefill=None,
   decode=None,
-  cascade_wrapper=None,
+  causal=...,
 )
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/flashinfer.py:991` 到 `code/vllm/vllm/v1/attention/backends/flashinfer.py:1006`
+位置：`vllm/v1/attention/backends/flashinfer.py` 中的 `FlashInferMetadata`
 
 ### 15.1 prefill path
 
-如果 `num_prefills > 0`，FlashInfer 会处理 prefill 区域。
-
-位置：`code/vllm/vllm/v1/attention/backends/flashinfer.py:1115` 到 `code/vllm/vllm/v1/attention/backends/flashinfer.py:1219`
+如果 `num_prefill_tokens > 0`，FlashInfer 会处理 prefill 区域。
 
 关键切片：
 
@@ -973,12 +971,11 @@ attn_metadata.prefill = FIPrefill(wrapper=prefill_wrapper)
 
 如果 `num_decodes > 0`，FlashInfer 会处理 decode 区域。
 
-位置：`code/vllm/vllm/v1/attention/backends/flashinfer.py:1221` 到 `code/vllm/vllm/v1/attention/backends/flashinfer.py:1277`
-
-如果走 TRT-LLM decode：
+如果走 TRT-LLM / XQA decode，会构造：
 
 ```text
-TRTLLMDecode(
+FlashInferTrtllmAPIDecode(
+  kernel=FlashInferDecodeKernel.XQA | TRTLLM_GEN,
   block_tables=block_table[:num_decodes],
   seq_lens=seq_lens[:num_decodes],
   max_seq_len=max_seq_len,
@@ -999,12 +996,12 @@ FlashInfer metadata 可以理解成：
 ```text
 CommonAttentionMetadata
   → 先按 query_len / threshold 拆成 decode 区域和 prefill 区域
-  → decode 区域使用 decode wrapper / TRTLLMDecode
+  → decode 区域使用 decode wrapper / FlashInferTrtllmAPIDecode
   → prefill 区域使用 prefill wrapper / TRTLLMPrefill
   → mixed batch 在一个 FlashInferMetadata 中同时携带 prefill 和 decode 子 metadata
 ```
 
-例外是 cascade attention 的保留代码路径：若 `common_prefix_len > 0`，FlashInfer metadata 会设置 `use_cascade=True` 并使用 `cascade_wrapper`，此时 prefill / decode 子 metadata 不再按普通路径填充。但当前 `FlashInferMetadataBuilder.use_cascade_attention()` 返回 `False`，所以常规调度不会自动启用 FlashInfer cascade。
+当前 FlashInfer metadata 没有 cascade 子对象，builder 也不再做 cascade 拆分。
 
 ---
 
@@ -1020,6 +1017,8 @@ MLACommonMetadata(
   decode=MLACommonDecodeMetadata | None,
 )
 ```
+
+位置：`vllm/model_executor/layers/attention/mla_attention.py` 中的 `MLACommonMetadata`
 
 prefill 和 decode 对应不同计算方式：
 
@@ -1056,19 +1055,18 @@ Mamba / GDN 不是传统 attention，但复用了 attention metadata builder 管
 is_prefilling
 num_accepted_tokens
 num_decode_draft_tokens_cpu
-prev_last_scheduled_idx
 state indices
+mamba_prefill_checkpoints
 ```
 
-`_build_attention_metadata()` 在 spec decode 且 builder 是 Mamba / GDN 时，会额外传：
+`model_states/mamba_hybrid.py` 会在 spec decode 时把：
 
 ```text
 num_accepted_tokens
 num_decode_draft_tokens_cpu
-prev_last_scheduled_idx
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2398` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2416`
+作为额外 kwargs 传给 builder。
 
 这里要分清两层语义：
 
@@ -1078,16 +1076,16 @@ prev_last_scheduled_idx
 split_decodes_and_prefills(m, decode_threshold=1)
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/gdn_attn.py:210` 到 `code/vllm/vllm/v1/attention/backends/gdn_attn.py:213`
+位置：`vllm/v1/attention/backends/gdn_attn.py` 中的 `GDNAttentionMetadataBuilder.build()`
 
-2. 但“单 token prefill 也可能被改判成 decode/update row”这个特例，当前源码里是 Mamba 的 FULL-CG 逻辑，不是通用 GDN 规则。
+2. 但“单 token prefill 也可能被改判成 decode/update row”这个特例，当前源码里是 Mamba 的 FULL-CG 逻辑。
 
-Mamba 会先检查：
+Mamba 的 `_compute_common_metadata()` 会先检查：
 
 ```text
-single_token_prefill_rows = is_prefilling & (query_lens_cpu == 1)
-has_prior_state = seq_lens_cpu > 1
-prefill_to_decode = single_token_prefill_rows & has_prior_state
+has_prior_state = seq_lens_cpu > query_lens_cpu
+stateful_prefill_rows = is_prefilling & has_prior_state
+prefill_to_decode = stateful_prefill_rows & (query_lens_cpu == 1)
 ```
 
 若命中，就把这些行的 `is_prefilling` 从 `True` 改成 `False`，再执行：
@@ -1100,7 +1098,7 @@ split_decodes_and_prefills(
 )
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/mamba_attn.py:388` 到 `code/vllm/vllm/v1/attention/backends/mamba_attn.py:415`
+位置：`vllm/v1/attention/backends/mamba_attn.py` 中的 `_compute_common_metadata()`
 
 因此它不能只看 `query_len`，因为 stateful layer 还需要区分：
 
@@ -1111,7 +1109,7 @@ spec decode：可能有 accepted / rejected draft token，需要修正 state；
 Mamba FULL-CG 下的单 token prefill：虽然仍处于 prefill 语义，但可能为了图复用被当作 decode/update row。
 ```
 
-所以 `is_prefilling` 的价值在这些 backend 上最明显，而上述单 token 改判应明确归因到 Mamba FULL-CG。
+所以 `is_prefilling` 的价值在这些 backend 上最明显，而上述单 token 改判应明确归因到 Mamba 的 FULL-CG 逻辑。
 
 ---
 
@@ -1135,76 +1133,83 @@ logits_indices 不再只是每个 request 最后一个 token；
 某些 backend 必须把 spec decode 和普通 decode / prefill 分开处理。
 ```
 
-### 18.1 _prepare_inputs() 中的 spec decode 分支
+### 18.1 prepare_inputs() 中的 spec decode 分支
 
 判断：
 
 ```text
-use_spec_decode = len(scheduler_output.scheduled_spec_decode_tokens) > 0
+draft_tokens = scheduler_output.scheduled_spec_decode_tokens
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2153`
-
-如果没有 spec decode：
+如果没有 draft token 且每步只采样一个 token：
 
 ```text
-logits_indices = query_start_loc[1:] - 1
-spec_decode_metadata = None
-num_sampled_tokens = np.ones(num_reqs)
+cu_num_logits = arange(num_reqs + 1)
+expanded_idx_mapping = idx_mapping
+expanded_local_pos = zeros(num_reqs)
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2154` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2162`
 
 如果有 spec decode：
 
 ```text
-num_draft_tokens[req_idx] = len(draft_token_ids)
-num_decode_draft_tokens[req_idx] = draft_len  # 仅对已完成 prompt 的 decode request
-spec_decode_metadata = _calc_spec_decode_metadata(...)
-logits_indices = spec_decode_metadata.logits_indices
-num_sampled_tokens = num_draft_tokens + 1
+num_draft_tokens_per_req[req] = len(draft_token_ids)
+num_bonus_tokens = model_state.num_new_sampled_tokens_per_step
+cu_num_logits = cumsum(num_draft_tokens_per_req + num_bonus_tokens)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2163` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2191`
+然后由 `combine_sampled_and_draft_tokens()` 生成 `logits_indices`，并把 last sampled token / draft token 直接填回 `input_ids`。
 
-### 18.2 SpecDecodeMetadata 不等于 AttentionMetadata
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.prepare_inputs()` 与 `combine_sampled_and_draft_tokens()`
 
-这点容易混淆。
+`InputBatch` 中会记录：
 
 ```text
-SpecDecodeMetadata
-  主要服务 sampler：draft token、bonus token、target logits、采样位置、rejection。
-
-spec_decode_common_attn_metadata
-  主要服务 speculative drafter / proposer 复用或改写 common attention layout，必要时提供 unpadded 后的 request/token 视图。
-
-CommonAttentionMetadata / AttentionMetadata
-  主要服务 attention backend：query 怎么 attend、KV 怎么读写、backend kernel 怎么切分。
+num_draft_tokens
+num_draft_tokens_per_req
+cu_num_logits
+cu_num_logits_np
+expanded_idx_mapping
+expanded_local_pos
 ```
 
-两者会同时存在。
+位置：`vllm/v1/worker/gpu/input_batch.py` 中的 `InputBatch`
 
-在 `execute_model()` 后半段，`spec_decode_metadata` 和 `spec_decode_common_attn_metadata` 都会被保存进 `ExecuteModelState`，后续 `sample_tokens()` 继续使用。
+### 18.2 SpecDecodeMetadata 已不再是独立结构
 
-### 18.3 spec_decode_common_attn_metadata
+当前代码没有 `SpecDecodeMetadata` 类。
 
-`_build_attention_metadata()` 除了返回 per-layer `attn_metadata`，还可能返回：
+sampler 需要的 draft / bonus / logits 位置信息，由：
 
 ```text
-spec_decode_common_attn_metadata
+logits_indices
+cu_num_logits / cu_num_logits_np
+num_draft_tokens_per_req
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2451` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2480`
+以及 `Speculator` / `RejectionSampler` 自己维护的状态共同表达。
 
-它用于 speculative proposer / drafter 需要复用或改写 common attention layout 的场景，而不是普通 sampler 的核心输入。
+### 18.3 execute_model() 保存的状态
 
-如果当前 metadata 做了 padding，还会 unpad：
+`execute_model()` 会把本轮执行状态保存进：
 
 ```text
-spec_decode_common_attn_metadata.unpadded(num_tokens, num_reqs)
+ExecuteModelState(
+  input_batch,
+  attn_metadata,
+  slot_mappings_by_layer,
+  hidden_states,
+  aux_hidden_states,
+  dp_sync_state,
+  finished_req_ids,
+  ec_connector_output,
+  cudagraph_stats,
+  num_spec_tokens_to_schedule,
+)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2499` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2507`
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `ExecuteModelState`
+
+后续 `sample_tokens()` 使用这份状态继续采样。
 
 ---
 
@@ -1221,12 +1226,11 @@ kernel_type = PREFILL / DECODE
 ```text
 query_lens = query_start_loc[1:] - query_start_loc[:-1]
 max_query_len
-seq_lens
+seq_lens / seq_lens_cpu_upper_bound
 is_prefilling
 reorder_batch_threshold
-scheduled_spec_decode_tokens / num_decode_draft_tokens
+scheduled_spec_decode_tokens / num_decode_draft_tokens_cpu
 require_uniform
-common_prefix_len
 cudagraph mode
 ```
 
@@ -1275,30 +1279,35 @@ FlexAttention：
 CUDA graph 希望 shape 稳定，所以 metadata 里可能出现 padded 版本：
 
 ```text
-num_tokens_padded
-num_reqs_padded
+num_tokens_after_padding
+num_reqs_after_padding
 query_start_loc padded rows
 block_table padded rows
 slot_mapping padded tokens
 seq_lens padded rows
 ```
 
-在 `_build_attention_metadata()` 中：
+在 `model_states/default.py` 中：
 
 ```text
-num_tokens_padded = num_tokens_padded or num_tokens
-num_reqs_padded = num_reqs_padded or num_reqs
+FULL：
+  num_reqs = input_batch.num_reqs_after_padding
+  num_tokens = input_batch.num_tokens_after_padding
+
+PIECEWISE / eager：
+  num_reqs = input_batch.num_reqs
+  num_tokens = input_batch.num_tokens
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2231` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2233`
+位置：`vllm/v1/worker/gpu/model_states/default.py` 中的 `DefaultModelState.prepare_attn()`
 
 对 padding 行：
 
 ```text
-block_table 使用 NULL_BLOCK_ID 填充；
-is_prefilling[num_reqs:] = False；
+block_table 用 0（null block）填充；
+is_prefilling 只按真实 request 构造，padding request 不参与 prefill 判断；
 query_start_loc 保持非递减；
-当 `pad_attn` 或存在 `forward_includes_kv_cache_update=False` 的 backend 导致 slot mapping 使用 padded token 维度时，`num_tokens_unpadded:num_tokens_padded` 区间填 `-1`。
+slot_mapping 的 padding token 区域填 `PAD_SLOT_ID`（-1）。
 ```
 
 这对 prefill / decode 判断的影响是：
@@ -1318,46 +1327,30 @@ ALWAYS
 NEVER
 ```
 
-位置：`code/vllm/vllm/v1/attention/backend.py:516` 到 `code/vllm/vllm/v1/attention/backend.py:530`
+位置：`vllm/v1/attention/backend.py` 中的 `AttentionCGSupport`
 
 ---
 
-## 21. Cascade attention 对 prefill / decode metadata 的影响
+## 21. common_prefix_len 和 cascade 的现状
 
-Cascade attention 处理的是多请求共享 prefix KV 的情况。
-
-SchedulerOutput 提供：
+`AttentionMetadataBuilder.build()` 仍然带一个 `common_prefix_len` 参数，但源码注释已经写明：
 
 ```text
-num_common_prefix_blocks
+common_prefix_len: Deprecated and always 0. Kept for compatibility
+with out-of-tree builders.
 ```
 
-`GPUModelRunner` 会计算：
+位置：`vllm/v1/attention/backend.py` 中的 `AttentionMetadataBuilder.build()`
+
+当前事实是：
 
 ```text
-cascade_attn_prefix_lens
-common_prefix_len
+SchedulerOutput 不携带 num_common_prefix_blocks；
+runner 构造 metadata 时固定传 common_prefix_len=0；
+backend metadata 中没有 cascade 子对象或 cascade wrapper。
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2511` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2576`
-
-然后传给 builder：
-
-```text
-builder.build(common_prefix_len=..., common_attn_metadata=...)
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2431` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2435`
-
-它对 prefill / decode 的影响是：
-
-```text
-公共 prefix KV 可能被拆成单独 kernel 或 wrapper；
-剩余 suffix / per-request KV 仍按 query_start_loc / seq_lens / block_table 处理；
-common_prefix_len 需要受最小 num_computed_tokens 和 block size 限制。
-```
-
-这不是 prefill / decode 分类本身，但会改变 backend metadata 的执行计划。
+因此不再有“cascade attention 改变 prefill / decode 执行计划”这条路径。
 
 ---
 
@@ -1407,7 +1400,7 @@ Mamba / GDN：按 decode 更新 state。
 
 ```text
 num_computed_tokens = [64]
-num_prompt_tokens = [200]
+prefill_len = [200]
 num_scheduled_tokens = [32]
 query_start_loc = [0, 32]
 seq_lens = [96]
@@ -1445,7 +1438,7 @@ backend 行为：
 ```text
 FlashAttention：可能统一 varlen 处理。
 FlashInfer / MLA：倾向拆 decode / prefill。
-需要时 runner 会 reorder 成 decode → short_extend → long_extend → prefill。
+runner 会先用 sort_batch_req_ids() 把 decode-like 请求排在前面，其余按 query 长度排序。
 ```
 
 ### 22.5 spec decode
@@ -1459,9 +1452,9 @@ metadata 变化：
 
 ```text
 max_query_len 可能从 1 变成 5；
-logits_indices 来自 SpecDecodeMetadata；
-num_sampled_tokens = num_draft_tokens + 1；
-num_decode_draft_tokens 只对已完成 prompt 的 decode request 有效；
+logits_indices 来自 combine_sampled_and_draft_tokens() 与 cu_num_logits；
+num_bonus_tokens = model_state.num_new_sampled_tokens_per_step；
+num_draft_tokens_per_req 记录每个 request 的 draft 数；
 backend reorder threshold 可能提升，让 spec decode 仍被视为 decode-like。
 ```
 
@@ -1473,38 +1466,42 @@ backend reorder threshold 可能提升，让 spec decode 仍被视为 decode-lik
 
 ```text
 1. Scheduler.schedule()
-   看 num_scheduled_tokens、scheduled_spec_decode_tokens、num_common_prefix_blocks。
+   看 num_scheduled_tokens、scheduled_spec_decode_tokens。
 
-2. GPUModelRunner._update_states()
-   看 InputBatch 中 num_computed_tokens、num_prompt_tokens、block_table 是否更新正确。
+2. GPUModelRunner.add_requests() / update_requests()
+   看 RequestState 中 num_computed_tokens、prefill_len、block table 是否更新正确。
 
-3. GPUModelRunner._prepare_inputs()
-   看 req_indices、positions、query_start_loc、seq_lens、logits_indices。
+3. GPUModelRunner.gather_batch_req_state()
+   看 sort_batch_req_ids() 的排序、idx_mapping_np、is_prefilling_np。
 
-4. GPUModelRunner._get_slot_mappings()
-   看 slot_mapping 是否和 positions / block_table 对齐。
+4. GPUModelRunner.prepare_inputs()
+   看 query_start_loc、positions、seq_lens、logits_indices、cu_num_logits。
 
-5. GPUModelRunner._build_attention_metadata()
+5. GPUModelRunner.prepare_attn()
+   看 block_tables 和 slot_mappings 是否与 positions / block table 对齐。
+
+6. DefaultModelState.prepare_attn() / build_attn_metadata()
    看 CommonAttentionMetadata 中 max_query_len、max_seq_len、is_prefilling、block_table、slot_mapping。
 
-6. split_decodes_and_prefills()
+7. split_decodes_and_prefills()
    看 backend 如何把 common metadata 拆成 decode / prefill 区域。
 
-7. 具体 backend builder.build()
+8. 具体 backend builder.build()
    看 FlashInfer / MLA / GDN / FlashAttention 如何生成 backend-specific metadata。
 
-8. set_forward_context() / Attention.forward()
+9. set_forward_context() / Attention.forward()
    看 layer 是否取到了正确 metadata。
 ```
 
 常看位置：
 
 ```text
-code/vllm/vllm/v1/worker/gpu_model_runner.py:1889
-code/vllm/vllm/v1/worker/gpu_model_runner.py:2208
-code/vllm/vllm/v1/attention/backend.py:393
-code/vllm/vllm/v1/attention/backends/utils.py:538
-code/vllm/vllm/v1/attention/backends/flashinfer.py:912
+vllm/v1/worker/gpu/model_runner.py 的 GPUModelRunner.prepare_inputs()
+vllm/v1/worker/gpu/model_runner.py 的 GPUModelRunner.prepare_attn()
+vllm/v1/worker/gpu/attn_utils.py 的 build_attn_metadata()
+vllm/v1/attention/backend.py 的 CommonAttentionMetadata
+vllm/v1/attention/backends/utils.py 的 split_decodes_and_prefills()
+vllm/v1/attention/backends/flashinfer.py 的 FlashInferMetadataBuilder
 ```
 
 ---
@@ -1518,7 +1515,7 @@ code/vllm/vllm/v1/attention/backends/flashinfer.py:912
 如果 request 仍然满足：
 
 ```text
-num_computed_tokens < num_prompt_tokens
+num_computed_prefill_tokens < prefill_len
 ```
 
 那么即使本轮只调度 1 个 token，它仍可能是 short chunked prefill。
@@ -1528,7 +1525,7 @@ num_computed_tokens < num_prompt_tokens
 ```text
 query_len = 1
 is_prefilling = True
-seq_lens_cpu > 1
+seq_lens_cpu > query_lens_cpu
 ```
 
 这类“已有 prior state 的单 token prefill”会先被改写 `is_prefilling`，再按 decode/update row 参与后续拆分；这属于图复用需要下的 Mamba 特例，不应推广成通用规则。
@@ -1554,6 +1551,12 @@ seq_lens = 历史已计算 tokens + 本轮 query tokens
 ```
 
 如果需要历史已计算长度，可以用：
+
+```text
+CommonAttentionMetadata.compute_num_computed_tokens()
+```
+
+即：
 
 ```text
 seq_lens - query_len
@@ -1583,12 +1586,12 @@ slot_mapping：本轮每个 token 写入哪个具体 KV slot。
 
 不会直接进入普通 attention kernel。
 
-它先在 `_prepare_inputs()` 中变成：
+它先在 `prepare_inputs()` 中变成：
 
 ```text
-SpecDecodeMetadata
 logits_indices
-num_decode_draft_tokens
+cu_num_logits
+num_draft_tokens_per_req
 ```
 
 再间接影响 attention metadata 和 backend 分类。
@@ -1614,7 +1617,7 @@ FlashAttentionMetadata / FlashInferMetadata / MLACommonMetadata / GDNAttentionMe
 | chunked prefill | 当前 chunk 的 query span | 已算 prompt + 当前 chunk | `True` | 当前 chunk 写入 slots | extend / prefill path |
 | mixed batch | 不同 request query_len 不同 | 每行独立总长度 | 混合 | 扁平 token 级映射 | 统一 varlen或拆 prefill/decode |
 | spec decode | decode 阶段也可能 `query_len > 1` | optimistic 总长度 | 通常 `False`，但要看请求状态 | target + draft token slots | spec-as-decode 或专用分流 |
-| CUDA graph padding | padded query_start_loc 非递减 | padded rows 安全填充 | padding 行置 `False` | padded slot 安全填充 | uniform decode / fixed shape path |
+| CUDA graph padding | padded query_start_loc 非递减 | padded rows 安全填充 | 只按真实 request 构造 | padded slot 填 `PAD_SLOT_ID` | uniform decode / fixed shape path |
 
 ---
 
@@ -1625,6 +1628,7 @@ Prefill / decode metadata 可以压缩成下面这条线：
 ```text
 SchedulerOutput.num_scheduled_tokens
   → 每个请求本轮 query_len
+  → sort_batch_req_ids()
   → query_start_loc / max_query_len
   → positions
   → seq_lens / max_seq_len

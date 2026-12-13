@@ -2,27 +2,28 @@
 
 源码位置：
 
-- `vllm/vllm/config/model.py`
-- `vllm/vllm/config/vllm.py`
-- `vllm/vllm/config/quantization.py`
-- `vllm/vllm/config/cache.py`
-- `vllm/vllm/platforms/interface.py`
-- `vllm/vllm/platforms/cuda.py`
-- `vllm/vllm/platforms/rocm.py`
-- `vllm/vllm/model_executor/layers/linear.py`
-- `vllm/vllm/model_executor/layers/quantization/__init__.py`
-- `vllm/vllm/model_executor/layers/quantization/base_config.py`
-- `vllm/vllm/model_executor/layers/quantization/fp8.py`
-- `vllm/vllm/model_executor/layers/quantization/auto_awq.py`
-- `vllm/vllm/model_executor/layers/quantization/auto_gptq.py`
-- `vllm/vllm/model_executor/layers/quantization/bitsandbytes.py`
-- `vllm/vllm/model_executor/layers/quantization/online/base.py`
-- `vllm/vllm/model_executor/kernels/linear/base.py`
-- `vllm/vllm/model_executor/kernels/linear/scaled_mm/`
-- `vllm/vllm/model_executor/kernels/linear/mixed_precision/`
-- `vllm/vllm/model_executor/model_loader/weight_utils.py`
-- `vllm/vllm/model_executor/model_loader/default_loader.py`
-- `vllm/vllm/v1/worker/gpu_model_runner.py`
+- `vllm/config/model.py`
+- `vllm/config/vllm.py`
+- `vllm/config/quantization.py`
+- `vllm/config/cache.py`
+- `vllm/platforms/interface.py`
+- `vllm/platforms/cuda.py`
+- `vllm/platforms/rocm.py`
+- `vllm/model_executor/layers/linear.py`
+- `vllm/model_executor/layers/quantization/__init__.py`
+- `vllm/model_executor/layers/quantization/base_config.py`
+- `vllm/model_executor/layers/quantization/fp8.py`
+- `vllm/model_executor/layers/quantization/auto_awq.py`
+- `vllm/model_executor/layers/quantization/auto_gptq.py`
+- `vllm/model_executor/layers/quantization/mxfp4.py`
+- `vllm/model_executor/layers/quantization/online/base.py`
+- `vllm/model_executor/layers/quantization/online/fp8.py`
+- `vllm/model_executor/kernels/linear/base.py`
+- `vllm/model_executor/kernels/linear/fp8/`
+- `vllm/model_executor/kernels/linear/mixed_precision/`
+- `vllm/model_executor/model_loader/weight_utils.py`
+- `vllm/model_executor/model_loader/default_loader.py`
+- `vllm/v1/kv_cache_interface.py`
 
 本问题关注：vLLM 量化常见限制来自哪里、错误通常在哪一层抛出、kernel 为什么 fallback、checkpoint scale / zero point 为什么加载失败、KV cache quantization 为什么影响精度，以及调试时应该按什么路径逐层定位。
 
@@ -97,7 +98,7 @@ vLLM 量化限制大致可以分成七层。
 
 ### 3.1 支持的量化方法列表
 
-入口：`quantization/__init__.py`
+入口：`vllm/model_executor/layers/quantization/__init__.py`
 
 核心列表是：
 
@@ -106,11 +107,12 @@ QuantizationMethods = Literal[
     "awq",
     "auto_awq",
     "fp8",
+    "w4afp8",
     "fbgemm_fp8",
-    "fp_quant",
     "modelopt",
     "modelopt_fp4",
     "modelopt_mxfp8",
+    "modelopt_int8",
     "modelopt_mixed",
     "auto_gptq",
     "gptq",
@@ -118,7 +120,6 @@ QuantizationMethods = Literal[
     "awq_marlin",
     "humming",
     "compressed-tensors",
-    "bitsandbytes",
     "experts_int8",
     "quark",
     "moe_wna16",
@@ -127,16 +128,19 @@ QuantizationMethods = Literal[
     "mxfp4",
     "gpt_oss_mxfp4",
     "deepseek_v4_fp8",
+    "inkling2",
     "online",
     "fp8_per_tensor",
     "fp8_per_block",
     "fp8_per_channel",
     "int8_per_channel_weight_only",
+    "nvfp4_per_token",
+    "nvfp4_weight_only",
     "mxfp8",
+    "lut_b_moe",
+    "mxfp4_hadamard32",
 ]
 ```
-
-位置：`quantization/__init__.py:12` 到 `quantization/__init__.py:47`
 
 如果用户传入未知方法，会在：
 
@@ -150,8 +154,6 @@ def get_quantization_config(quantization: str)
 Invalid quantization method: xxx
 ```
 
-位置：`quantization/__init__.py:108` 到 `quantization/__init__.py:110`
-
 ### 3.2 ModelConfig 如何校验 quantization
 
 入口：
@@ -160,17 +162,17 @@ Invalid quantization method: xxx
 ModelConfig._verify_quantization()
 ```
 
-位置：`config/model.py:1016`
+位置：`vllm/config/model.py` 中的 `ModelConfig._verify_quantization()`。
 
 它做几件事：
 
 ```text
 1. 读取 HF config 里的 quantization_config；
 2. 从 quantization_config["quant_method"] 推断 checkpoint 方法；
-3. 允许某些后端 override，例如 GPTQ → auto_gptq；
+3. 按 overrides 顺序尝试 override_quantization_method()；
 4. 如果用户显式传了 --quantization，则必须和 checkpoint 推断结果一致；
-5. 按 overrides + 其余 QUANTIZATION_METHODS 的顺序检查 checkpoint override；
-6. 检查最终方法是否在 QUANTIZATION_METHODS 中；
+5. 检查最终方法是否在 QUANTIZATION_METHODS 中；
+6. 解析 quantization_config / online shorthand；
 7. 调 current_platform.verify_quantization() 做平台白名单校验；
 8. 检查 deprecated quantization 是否允许。
 ```
@@ -181,33 +183,27 @@ ModelConfig._verify_quantization()
 Quantization method specified in the model config (...) does not match the quantization method specified in the `quantization` argument (...).
 ```
 
-位置：`config/model.py:1089` 到 `config/model.py:1095`
-
 未知方法会报：
 
 ```text
 Unknown quantization method: xxx. Must be one of [...]
 ```
 
-位置：`config/model.py:1097` 到 `config/model.py:1102`
-
 ### 3.3 deprecated quantization
 
-`fbgemm_fp8` 和 `fp_quant` 在：
+`fbgemm_fp8` 在：
 
 ```text
 DEPRECATED_QUANTIZATION_METHODS
 ```
 
-位置：`quantization/__init__.py:49` 到 `quantization/__init__.py:52`
+位置：`vllm/model_executor/layers/quantization/__init__.py` 中的 `DEPRECATED_QUANTIZATION_METHODS`。
 
 如果没设置允许项，会报：
 
 ```text
 The quantization method %s is deprecated and will be removed in future versions of vLLM. To bypass, set `--allow-deprecated-quantization`.
 ```
-
-位置：`config/model.py:1105` 到 `config/model.py:1118`
 
 ---
 
@@ -219,8 +215,6 @@ The quantization method %s is deprecated and will be removed in future versions 
 current_platform.verify_quantization(self.quantization)
 ```
 
-位置：`config/model.py:1103`
-
 默认实现：
 
 ```python
@@ -230,7 +224,7 @@ if cls.supported_quantization and quant not in cls.supported_quantization:
     )
 ```
 
-位置：`platforms/interface.py:956` 到 `platforms/interface.py:963`
+位置：`vllm/platforms/interface.py` 中的 `Platform.verify_quantization()`。
 
 这说明：
 
@@ -244,12 +238,14 @@ if cls.supported_quantization and quant not in cls.supported_quantization:
 awq / auto_awq / awq_marlin
 gptq / auto_gptq
 fp8 / deepseek_v4_fp8
-compressed-tensors / quark / mxfp4 / mxfp8 / gpt_oss_mxfp4
-torchao / bitsandbytes / modelopt / modelopt_fp4 / modelopt_mxfp8 / modelopt_mixed
-fp8_per_tensor / fp8_per_block / fp8_per_channel / online 等
+compressed-tensors / experts_int8 / fbgemm_fp8 / inc / quark
+mxfp4 / mxfp8 / torchao
+modelopt / modelopt_fp4 / modelopt_mxfp8 / modelopt_mixed / modelopt_int8
+fp8_per_tensor / fp8_per_block / fp8_per_channel / mxfp4_hadamard32
+lut_b_moe / nvfp4_per_token / online / gpt_oss_mxfp4 / inkling2
 ```
 
-位置：`platforms/rocm.py:459` 到 `platforms/rocm.py:483`
+位置：`vllm/platforms/rocm.py` 中的 `RocmPlatform.supported_quantization`。
 
 因此调试平台问题时要先看：
 
@@ -271,8 +267,6 @@ current_platform.is_cuda() / is_rocm() / is_xpu() / is_cpu()
 VllmConfig._get_quantization_config(model_config, load_config)
 ```
 
-位置：`config/vllm.py:651`
-
 它会：
 
 ```text
@@ -283,7 +277,7 @@ VllmConfig._get_quantization_config(model_config, load_config)
 5. 调 quant_config.maybe_update_config()。
 ```
 
-位置：`config/vllm.py:657` 到 `config/vllm.py:683`
+位置：`vllm/config/vllm.py` 中的 `VllmConfig._get_quantization_config()`。
 
 GPU capability 不满足时：
 
@@ -291,15 +285,11 @@ GPU capability 不满足时：
 The quantization method xxx is not supported for the current GPU. Minimum capability: y. Current capability: z.
 ```
 
-位置：`config/vllm.py:663` 到 `config/vllm.py:671`
-
 dtype 不满足时：
 
 ```text
 torch.xxx is not supported for quantization method xxx. Supported dtypes: [...]
 ```
-
-位置：`config/vllm.py:672` 到 `config/vllm.py:678`
 
 ### 5.2 常见后端的 capability / dtype
 
@@ -310,7 +300,7 @@ supported act dtype：bf16 / fp16
 min capability：75
 ```
 
-位置：`fp8.py:140` 到 `fp8.py:145`
+位置：`vllm/model_executor/layers/quantization/fp8.py` 中的 `Fp8Config`。
 
 注意：
 
@@ -327,7 +317,7 @@ supported act dtype：fp16 / bf16
 min capability：75
 ```
 
-位置：`auto_awq.py:226` 到 `auto_awq.py:231`
+位置：`vllm/model_executor/layers/quantization/auto_awq.py` 中的 `AutoAWQConfig`。
 
 #### AutoGPTQ
 
@@ -336,16 +326,16 @@ supported act dtype：fp16 / bf16
 min capability：60
 ```
 
-位置：`auto_gptq.py:182` 到 `auto_gptq.py:188`
+位置：`vllm/model_executor/layers/quantization/auto_gptq.py` 中的 `AutoGPTQConfig`。
 
-#### BitsAndBytes
+#### MXFP4
 
 ```text
-supported act dtype：fp32 / fp16 / bf16
-min capability：70
+supported act dtype：bf16
+min capability：80
 ```
 
-位置：`bitsandbytes.py:99` 到 `bitsandbytes.py:105`
+位置：`vllm/model_executor/layers/quantization/mxfp4.py` 中的 `Mxfp4Config`。
 
 #### Online quantization
 
@@ -354,7 +344,7 @@ supported act dtype：bf16 / fp16
 min capability：75
 ```
 
-位置：`online/base.py:96` 到 `online/base.py:104`
+位置：`vllm/model_executor/layers/quantization/online/base.py` 中的 `OnlineQuantizationConfig`。
 
 ---
 
@@ -366,7 +356,7 @@ min capability：75
 get_quant_config(model_config, load_config)
 ```
 
-位置：`model_loader/weight_utils.py:240`
+位置：`vllm/model_executor/model_loader/weight_utils.py` 中的 `get_quant_config()`。
 
 它按顺序查：
 
@@ -376,12 +366,9 @@ get_quant_config(model_config, load_config)
 3. hf_config.compression_config；
 4. hf_overrides["quantization_config_file"]；
 5. hf_overrides["quantization_config_dict_json"]；
-6. model_config.quantization_config，用于 online quantization；
-7. bitsandbytes 的 inflight config；
-8. 本地 / 远程 quant config 文件。
+6. model_config.quantization_config，用于 online quantization / 与 checkpoint 组合；
+7. 本地 / 远程 quant config 文件。
 ```
-
-位置：`weight_utils.py:247` 到 `weight_utils.py:335`
 
 如果 model_config 没有 quantization：
 
@@ -389,23 +376,17 @@ get_quant_config(model_config, load_config)
 Model quantization method is not specified in the config.
 ```
 
-位置：`weight_utils.py:243` 到 `weight_utils.py:245`
-
 如果 `hf_overrides` 不是 dict：
 
 ```text
 hf_overrides must be a dict for get_quant_config to get the quantization config from it.
 ```
 
-位置：`weight_utils.py:293` 到 `weight_utils.py:300`
-
 如果指定了 config file，但 quant class 没有实现：
 
 ```text
-from_config_file is specified in hf_override config, but quant_cls.from_config_file is not implemented
+from_config_file is specified in hf_override config, but quant_cls.from_config_file is not implemented in ...
 ```
-
-位置：`weight_utils.py:301` 到 `weight_utils.py:310`
 
 ---
 
@@ -418,8 +399,6 @@ from_config_file is specified in hf_override config, but quant_cls.from_config_f
 ```python
 DefaultModelLoader.track_weights_loading()
 ```
-
-位置：`default_loader.py:447`
 
 逻辑：
 
@@ -436,7 +415,7 @@ DefaultModelLoader.track_weights_loading()
 Following weights were not initialized from checkpoint: {...}
 ```
 
-位置：`default_loader.py:465` 到 `default_loader.py:470`
+位置：`vllm/model_executor/model_loader/default_loader.py` 中的 `DefaultModelLoader.track_weights_loading()`。
 
 这类错误常见原因：
 
@@ -456,22 +435,22 @@ KV cache quantization 和 weight quantization 是两套链路。
 
 ### 8.1 cache dtype 配置
 
-配置位置：`config/cache.py`
+配置位置：`vllm/config/cache.py`
 
 关键字段：
 
 ```text
 cache_dtype：
-  KV cache 的 dtype，例如 auto / fp8 / nvfp4 等。
-
-calculate_kv_scales：
-  已废弃；以前用于动态计算 k_scale / v_scale。
+  KV cache 的 dtype，例如 auto / fp8 / nvfp4 / turboquant_* 等。
 
 kv_cache_dtype_skip_layers：
   跳过某些层的 KV cache quantization。
+
+skip_page_size_padded：
+  跳过量化的层如何对齐 page size。
 ```
 
-位置：`cache.py:110` 到 `cache.py:117`
+位置：`vllm/config/cache.py` 中的 `CacheConfig`。
 
 如果启用 quantized KV cache，会有日志提醒：
 
@@ -479,25 +458,13 @@ kv_cache_dtype_skip_layers：
 Using xxx data type to store kv cache. It reduces the GPU memory footprint and boosts the performance. Meanwhile, it may cause accuracy drop without a proper scaling factor
 ```
 
-位置：`cache.py:274` 到 `cache.py:292`
-
 如果使用 per-token-head scales，会提示：
 
 ```text
 Dynamic per-token-head scales will be computed at runtime.
 ```
 
-位置：`cache.py:277` 到 `cache.py:283`
-
-### 8.2 calculate_kv_scales 已废弃
-
-如果设置 `--calculate-kv-scales`：
-
-```text
-The `--calculate-kv-scales` option is deprecated and will be removed in v0.19. The scales will be loaded from the model checkpoint if available, otherwise they default to 1.0.
-```
-
-位置：`cache.py:262` 到 `cache.py:272`
+位置：`vllm/config/cache.py` 中的 `CacheConfig._validate_cache_dtype()`。
 
 这意味着调试 FP8 KV cache 精度时要关注：
 
@@ -508,7 +475,7 @@ The `--calculate-kv-scales` option is deprecated and will be removed in v0.19. T
 4. 是否需要跳过某些层的 kv_cache_dtype。
 ```
 
-### 8.3 KV scale 名称 remap
+### 8.2 KV scale 名称 remap
 
 入口：
 
@@ -516,7 +483,7 @@ The `--calculate-kv-scales` option is deprecated and will be removed in v0.19. T
 maybe_remap_kv_scale_name(name, params_dict)
 ```
 
-位置：`weight_utils.py:1349`
+位置：`vllm/model_executor/model_loader/weight_utils.py` 中的 `maybe_remap_kv_scale_name()`。
 
 它支持把不同 checkpoint 格式映射到 vLLM 期望的：
 
@@ -535,46 +502,13 @@ maybe_remap_kv_scale_name(name, params_dict)
 DEPRECATED. Found kv_scale in the checkpoint. This format is deprecated in favor of separate k_scale and v_scale tensors...
 ```
 
-位置：`weight_utils.py:1371` 到 `weight_utils.py:1378`
-
 如果 remap 后模型里找不到对应参数：
 
 ```text
 Found kv_scale in the checkpoint ..., but not found the expected name in the model ... kv_scale is not loaded.
 ```
 
-位置：`weight_utils.py:1381` 到 `weight_utils.py:1388`
-
-### 8.4 wake_up 后 FP8 KV scale 重置
-
-`GPUModelRunner.post_kv_cache_wake_up()` 会调用：
-
-```python
-self.init_fp8_kv_scales()
-```
-
-位置：`gpu_model_runner.py:969` 到 `gpu_model_runner.py:970`
-
-它会：
-
-```text
-1. 如果不是 quantized KV cache，直接返回；
-2. 把 KV cache tensor 清零；
-3. 把 attention layer 的 _k_scale / k_scale 重置为 1.0；
-4. 把 _v_scale / v_scale 重置为 1.0。
-```
-
-位置：`gpu_model_runner.py:973` 到 `gpu_model_runner.py:1014`
-
-注释里说明原因：
-
-```text
-如果 wake_up 后 scale 还是 0.0，KV cache 值会被等效清零，导致 gibberish output。
-```
-
-位置：`gpu_model_runner.py:974` 到 `gpu_model_runner.py:980`
-
-### 8.5 NVFP4 KV cache 与 MLA 不兼容
+### 8.3 NVFP4 KV cache 与 MLA 不兼容
 
 配置校验：
 
@@ -582,15 +516,13 @@ self.init_fp8_kv_scales()
 validate_nvfp4_kv_cache_with_mla()
 ```
 
-位置：`config/vllm.py:2251`
+位置：`vllm/config/vllm.py` 中的 `VllmConfig.validate_nvfp4_kv_cache_with_mla()`。
 
-如果 `cache_dtype == "nvfp4"` 且模型使用 MLA：
+如果 `cache_dtype` 以 `nvfp4` 开头、不是 `nvfp4_ds_mla`，且模型使用 MLA：
 
 ```text
-nvfp4 KV cache is not supported with MLA (Multi-head Latent Attention) backends. Please use a different --kv-cache-dtype (e.g., 'fp8' or 'auto') for MLA models such as DeepSeek.
+nvfp4 KV cache is not supported with MLA (Multi-head Latent Attention) backends. Please use a different --kv-cache-dtype (e.g., 'fp8', 'auto', or 'nvfp4_ds_mla' with a sparse MLA backend) for MLA models such as DeepSeek.
 ```
-
-位置：`config/vllm.py:2254` 到 `config/vllm.py:2259`
 
 ---
 
@@ -602,7 +534,7 @@ FP8 配置类：
 Fp8Config
 ```
 
-位置：`fp8.py:95`
+位置：`vllm/model_executor/layers/quantization/fp8.py`。
 
 ### 9.1 activation_scheme 只支持 static / dynamic
 
@@ -610,22 +542,20 @@ Fp8Config
 ACTIVATION_SCHEMES = ["static", "dynamic"]
 ```
 
-位置：`fp8.py:90`
-
 如果传了其他值：
 
 ```text
 Unsupported activation scheme xxx
 ```
 
-位置：`fp8.py:110` 到 `fp8.py:111`
+位置：`vllm/model_executor/layers/quantization/fp8.py` 中的 `Fp8Config.__init__()`。
 
 ### 9.2 block-wise FP8 的限制
 
 如果配置了 `weight_block_size`：
 
 ```text
-1. 只支持 fp8-serialized checkpoint；
+1. checkpoint 必须是 fp8-serialized；
 2. weight_block_size 必须是 2 维；
 3. activation_scheme 必须是 dynamic。
 ```
@@ -633,7 +563,7 @@ Unsupported activation scheme xxx
 对应错误：
 
 ```text
-The block-wise quantization only supports fp8-serialized checkpoint for now.
+The `fp8` quantization method no longer supports online quantization. Please use `--quantization fp8_per_tensor` instead.
 ```
 
 ```text
@@ -644,7 +574,7 @@ The quantization block size of weight must have 2 dimensions...
 The block-wise quantization only supports dynamic activation scheme for now...
 ```
 
-位置：`fp8.py:116` 到 `fp8.py:130`
+位置：`vllm/model_executor/layers/quantization/fp8.py` 中的 `Fp8Config.__init__()`。
 
 ### 9.3 ignored_layers / modules_to_not_convert
 
@@ -655,8 +585,6 @@ ignored_layers
 modules_to_not_convert
 ```
 
-位置：`fp8.py:158` 到 `fp8.py:170`
-
 在 `get_quant_method()` 中，如果 layer 被 skip：
 
 ```text
@@ -664,7 +592,7 @@ LinearBase → UnquantizedLinearMethod
 RoutedExperts → UnquantizedFusedMoEMethod
 ```
 
-位置：`fp8.py:175` 到 `fp8.py:205`
+位置：`vllm/model_executor/layers/quantization/fp8.py` 中的 `Fp8Config.get_quant_method()`。
 
 因此调试“为什么某层没量化”时，要看：
 
@@ -674,23 +602,15 @@ quant_config.packed_modules_mapping
 layer prefix 是否命中 is_layer_skipped()
 ```
 
-### 9.4 FP8 online / offline 差异
+### 9.4 FP8 不再支持 checkpoint 在线量化
 
-如果 checkpoint 不是 fp8 serialized：
-
-```text
-LinearBase → Fp8PerTensorOnlineLinearMethod
-```
-
-位置：`fp8.py:185` 到 `fp8.py:192`
-
-如果 checkpoint 是 fp8 serialized：
+`Fp8Config.__init__()` 在 `is_checkpoint_fp8_serialized=False` 时直接报错：
 
 ```text
-LinearBase → Fp8LinearMethod
+The `fp8` quantization method no longer supports online quantization.
 ```
 
-位置：`fp8.py:193` 到 `fp8.py:196`
+在线 FP8 现在通过 `--quantization fp8_per_tensor` / `fp8_per_block` / `fp8_per_channel` 触发，由 `vllm/model_executor/layers/quantization/online/fp8.py` 实现（例如 `Fp8PerTensorOnlineLinearMethod`、`Fp8PerBlockOnlineLinearMethod`、`Fp8PtpcOnlineLinearMethod`）。
 
 这会影响：
 
@@ -711,7 +631,7 @@ LinearBase → Fp8LinearMethod
 AutoAWQConfig
 ```
 
-位置：`auto_awq.py`
+位置：`vllm/model_executor/layers/quantization/auto_awq.py`。
 
 ### 10.1 weight_bits 限制
 
@@ -728,19 +648,23 @@ if self.weight_bits not in self.TYPE_MAP:
 Unsupported num_bits = x. Supported: ... For 8-bit AWQ, use Marlin backend by setting backend='awq:marlin' or backend='marlin'.
 ```
 
-位置：`auto_awq.py:201` 到 `auto_awq.py:207`
+位置：`vllm/model_executor/layers/quantization/auto_awq.py` 中的 `AutoAWQConfig.__init__()`。
 
 ### 10.2 AWQ Marlin fallback
 
 AWQ 会优先尝试 Marlin：
 
 ```text
-not VLLM_BATCH_INVARIANT
-current_platform.is_cuda()
-check_marlin_supported(quant_type, group_size, zero_point)
-```
+CPU / XPU
+  → AutoAWQMarlinLinearMethod
 
-位置：`auto_awq.py:308` 到 `auto_awq.py:317`
+CUDA + not VLLM_BATCH_INVARIANT + check_marlin_supported(...)
+  → 若 check_marlin_supports_layer(...) 通过，则 AutoAWQMarlinLinearMethod
+  → 否则 fallback 到 AutoAWQLinearMethod
+
+其他
+  → AutoAWQLinearMethod
+```
 
 如果当前 layer shape 不支持 AutoAWQMarlin：
 
@@ -748,7 +672,7 @@ check_marlin_supported(quant_type, group_size, zero_point)
 Layer '%s' is not supported by AutoAWQMarlin. Falling back to unoptimized AWQ kernels.
 ```
 
-位置：`auto_awq.py:319` 到 `auto_awq.py:328`
+位置：`vllm/model_executor/layers/quantization/auto_awq.py` 中的 `AutoAWQConfig.get_quant_method()`。
 
 ### 10.3 AWQ MoE fallback
 
@@ -757,8 +681,6 @@ Layer '%s' is not supported by AutoAWQMarlin. Falling back to unoptimized AWQ ke
 ```text
 Layer 'xxx' is not supported by AutoAWQMoEMarlin. Falling back to Moe WNA16 kernels.
 ```
-
-位置：`auto_awq.py:342` 到 `auto_awq.py:355`
 
 这类不是致命错误，而是性能 fallback。
 
@@ -772,7 +694,7 @@ Layer 'xxx' is not supported by AutoAWQMoEMarlin. Falling back to Moe WNA16 kern
 AutoGPTQConfig
 ```
 
-位置：`auto_gptq.py`
+位置：`vllm/model_executor/layers/quantization/auto_gptq.py`。
 
 ### 11.1 bits / sym 限制
 
@@ -789,7 +711,7 @@ if (weight_bits, is_sym) not in self.TYPE_MAP:
 Unsupported quantization config: bits=x, sym=y
 ```
 
-位置：`auto_gptq.py:157` 到 `auto_gptq.py:160`
+位置：`vllm/model_executor/layers/quantization/auto_gptq.py` 中的 `AutoGPTQConfig.__init__()`。
 
 ### 11.2 GPTQ MoE fallback
 
@@ -799,21 +721,35 @@ Unsupported quantization config: bits=x, sym=y
 Layer 'xxx' is not supported by GPTQMoeMarlin. Falling back to Moe WNA16 kernels.
 ```
 
-位置：`auto_gptq.py:243` 到 `auto_gptq.py:253`
+位置：`vllm/model_executor/layers/quantization/auto_gptq.py` 中的 `AutoGPTQConfig.get_quant_method()`。
 
 ### 11.3 GPTQ override 顺序
 
-`ModelConfig._verify_quantization()` 中，override 列表仍先检查 GPTQ 相关项：
+`ModelConfig._verify_quantization()` 中，override 列表按偏好顺序检查：
 
 ```text
+inkling2
 auto_gptq
 gptq
 gptq_marlin
+auto_awq
+awq
+awq_marlin
+inc
+moe_wna16
+modelopt
+modelopt_fp4
+modelopt_mxfp8
+modelopt_int8
+mxfp8
+modelopt_mixed
+mxfp4
+gpt_oss_mxfp4
+deepseek_v4_fp8
+humming
 ```
 
-后面还会继续检查 AWQ、INC、MoE、ModelOpt、MXFP4、DeepSeek FP8、humming 等 override。
-
-位置：`config/model.py:1029` 到 `config/model.py:1049`
+位置：`vllm/config/model.py` 中的 `ModelConfig._verify_quantization()`。
 
 原因是：
 
@@ -826,67 +762,46 @@ gptq_marlin
 
 ---
 
-## 12. BitsAndBytes 常见限制
+## 12. 其他 weight-only 后端的常见限制
 
-配置类：
+本仓 `QuantizationMethods` 已不再包含 `bitsandbytes`；原先依赖它的 8bit / 4bit 场景应改用 `mxfp4`、`nvfp4_per_token`、`nvfp4_weight_only` 或 online 等已注册方法。
+
+### 12.1 MXFP4
 
 ```text
-BitsAndBytesConfig
+Mxfp4Config.get_min_capability() = 80
+Mxfp4Config.get_supported_act_dtypes() = [torch.bfloat16]
 ```
 
-位置：`bitsandbytes.py`
+位置：`vllm/model_executor/layers/quantization/mxfp4.py` 中的 `Mxfp4Config`。
 
-### 12.1 4bit storage 限制
+### 12.2 NVFP4 在线量化
 
-当前只支持：
+`Nvfp4WeightOnlyOnlineLinearMethod` 要求：
 
 ```text
-bnb_4bit_quant_storage == "uint8"
+input_size_per_partition % NVFP4_BLOCK_SIZE == 0
 ```
 
 否则报：
 
 ```text
-Unsupported bnb_4bit_quant_storage: xxx
+NVFP4 requires input_size_per_partition (...) to be divisible by ...
 ```
 
-位置：`bitsandbytes.py:80` 到 `bitsandbytes.py:83`
+位置：`vllm/model_executor/layers/quantization/online/nvfp4.py` 中的 `Nvfp4WeightOnlyOnlineLinearMethod.create_weights()`。
 
-### 12.2 8bit 不支持 CUDA graph
+### 12.3 kernel 回退到 emulation
 
-如果是 bitsandbytes 8bit，并且没有 enforce eager：
+如果没有任何优化 NVFP4 kernel 可用，`init_nvfp4_linear_kernel()` 会回退到 `EmulationNvFp4LinearKernel` 并打 warning：
 
 ```text
-CUDA graph is not supported on BitsAndBytes 8bit yet, fallback to the eager mode.
+NVFP4 linear falling back to the slow and unoptimized emulation backend as no optimized backend is available ...
 ```
 
-位置：`config/model.py:1131` 到 `config/model.py:1157`
+位置：`vllm/model_executor/kernels/linear/__init__.py` 中的 `init_nvfp4_linear_kernel()`。
 
-这类问题表现为：
-
-```text
-没有报错，但运行模式从 CUDA graph 退回 eager；
-性能可能下降；
-日志里会看到 fallback。
-```
-
-### 12.3 skip module
-
-BnB 支持：
-
-```text
-llm_int8_skip_modules
-```
-
-如果 prefix 命中 skip 规则：
-
-```text
-LinearBase → UnquantizedLinearMethod
-```
-
-位置：`bitsandbytes.py:160` 到 `bitsandbytes.py:168`
-
-判断逻辑：`bitsandbytes.py:178` 到 `bitsandbytes.py:192`
+这类回退通常不是正确性错误，但性能和显存表现会明显变差。
 
 ---
 
@@ -898,17 +813,17 @@ LinearBase → UnquantizedLinearMethod
 OnlineQuantizationConfig
 ```
 
-位置：`online/base.py:74`
+位置：`vllm/model_executor/layers/quantization/online/base.py`。
 
-### 13.1 必须指定 linear 或 moe
+### 13.1 必须指定 linear、moe 或 targets
 
 如果没有指定任何对象：
 
 ```text
-OnlineQuantizationConfig requires at least one of quantization_config.linear or quantization_config.moe to be set.
+OnlineQuantizationConfig requires at least one of quantization_config.linear, quantization_config.moe, or quantization_config.targets to be set.
 ```
 
-位置：`online/base.py:83` 到 `online/base.py:88`
+位置：`vllm/model_executor/layers/quantization/online/base.py` 中的 `OnlineQuantizationConfig.__init__()`。
 
 ### 13.2 不能从 checkpoint quant config 加载
 
@@ -918,8 +833,6 @@ OnlineQuantizationConfig requires at least one of quantization_config.linear or 
 OnlineQuantizationConfig does not support loading from a checkpoint config. Use quantization_config or quantization='fp8_per_tensor'/'fp8_per_block' instead.
 ```
 
-位置：`online/base.py:110` 到 `online/base.py:116`
-
 ### 13.3 weight QuantKey 支持有限
 
 online linear 支持的 weight key：
@@ -928,18 +841,24 @@ online linear 支持的 weight key：
 kFp8StaticTensorSym
 kFp8Static128BlockSym
 kFp8StaticChannelSym
-kMxfp8Dynamic
+kMxfp8Static
+kMxfp4Static
+kNvfp4Static
+kInt4Static32Asym（lm_head）
+kInt8StaticChannelSym（lm_head）
+kInt8Static32Sym（lm_head）
 ```
-
-位置：`online/base.py:58` 到 `online/base.py:63`
 
 online MoE 额外支持：
 
 ```text
 kInt8StaticChannelSym
+kInt4Static32
+kNvfp4Static
+kLutBStatic
 ```
 
-位置：`online/base.py:65` 到 `online/base.py:71`
+位置：`vllm/model_executor/layers/quantization/online/base.py` 中的 `_ONLINE_LINEAR_METHODS` 和 `_ONLINE_MOE_METHODS`。
 
 如果传了不支持的 weight key：
 
@@ -947,29 +866,35 @@ kInt8StaticChannelSym
 online quantization for LinearBase/RoutedExperts with weight=... is not supported; supported weight keys: ...
 ```
 
-位置：`online/base.py:126` 到 `online/base.py:132`
+### 13.4 activation override 只对部分 method 生效
 
-### 13.4 activation override 暂不支持
+只有声明 `accepts_activation_override = True` 的 method 才接受 activation override（例如 `Fp8PtpcOnlineLinearMethod` 只接受 `kFp8DynamicTokenSym` 或 `null`）。
 
-如果用户显式设置 activation override：
+如果 method 不支持：
 
 ```text
-activation override (activation=...) is not yet supported for online XxxMethod
+activation override is not supported for online XxxMethod
 ```
 
-位置：`online/base.py:134` 到 `online/base.py:140`
+如果 override 值不被接受：
+
+```text
+activation override for online XxxMethod supports only ...
+```
+
+位置：`vllm/model_executor/layers/quantization/online/requantization.py`、`vllm/model_executor/layers/quantization/online/fp8.py` 和 `vllm/model_executor/layers/quantization/online/mxfp8.py`。
 
 ### 13.5 FP8 PTPC online 不能走 MarlinFP8
 
 `Fp8PtpcOnlineLinearMethod` 要求 kernel 真正支持 per-token activation quant。
 
-如果选到了 MarlinFP8：
+如果选到了 MarlinFP8 / HummingFP8：
 
 ```text
-FP8 PTPC online quant requires a kernel that honors per-token activation quantization; MarlinFP8 is W8A16 weight-only. Requires SM89+ for Cutlass FP8 or ROCm MI3xx for rowwise scaled_mm.
+FP8 PTPC online quant requires a kernel that honors per-token activation quantization; XxxFp8LinearKernel is W8A16 weight-only. Requires SM89+ for Cutlass FP8 or ROCm MI3xx for rowwise scaled_mm.
 ```
 
-位置：`online/fp8.py:322` 到 `online/fp8.py:330`
+位置：`vllm/model_executor/layers/quantization/online/fp8.py` 中的 `Fp8PtpcOnlineLinearMethod.create_weights()`。
 
 ---
 
@@ -978,17 +903,15 @@ FP8 PTPC online quant requires a kernel that honors per-token activation quantiz
 量化 kernel 抽象在：
 
 ```text
-model_executor/kernels/linear/base.py
+vllm/model_executor/kernels/linear/base.py
 ```
 
 核心接口：
 
 ```text
-is_supported(compute_capability)
-can_implement(config)
+is_supported(compute_capability) -> (bool, reason)
+can_implement(config) -> (bool, reason)
 ```
-
-位置：`base.py:190` 到 `base.py:231`
 
 区别是：
 
@@ -1018,7 +941,7 @@ Marlin 是很多 W4A16 / W8A16 / FP8 fallback 的优化 kernel。
 
 ### 15.1 mixed precision Marlin
 
-文件：`mixed_precision/marlin.py`
+文件：`vllm/model_executor/kernels/linear/mixed_precision/marlin.py`
 
 限制：
 
@@ -1026,12 +949,9 @@ Marlin 是很多 W4A16 / W8A16 / FP8 fallback 的优化 kernel。
 1. 只支持 CUDA；
 2. quant type 必须在 query_marlin_supported_quant_types() 中；
 3. group_size 必须在 MARLIN_SUPPORTED_GROUP_SIZES 中；
-4. act-order / g_idx 场景需要严格 shape 检查；
-5. group 不能跨 TP partition；
-6. W8A8 不支持 Marlin kernel。
+4. group 不能跨 TP partition；
+5. W8A8 不支持 Marlin kernel。
 ```
-
-对应代码：`mixed_precision/marlin.py:40` 到 `mixed_precision/marlin.py:83`
 
 典型错误：
 
@@ -1051,17 +971,15 @@ Group size (...) not supported by Marlin
 in_features per partition ... is not divisible by group_size = ...
 ```
 
-W8A8 断言：
-
 ```text
-W8A8 is not supported by marlin kernel.
+Marlin does not support 8-bit activations
 ```
 
-位置：`mixed_precision/marlin.py:91` 到 `mixed_precision/marlin.py:96`
+位置：`vllm/model_executor/kernels/linear/mixed_precision/marlin.py` 中的 `MarlinLinearKernel.can_implement()`。
 
 ### 15.2 FP8 Marlin
 
-文件：`scaled_mm/marlin.py`
+文件：`vllm/model_executor/kernels/linear/fp8/marlin.py`
 
 FP8 Marlin 定位是：
 
@@ -1069,18 +987,15 @@ FP8 Marlin 定位是：
 给缺少 FP8 硬件支持的 GPU 提供 fast weight-only FP8 path。
 ```
 
-位置：`scaled_mm/marlin.py:29` 到 `scaled_mm/marlin.py:33`
-
 限制：
 
 ```text
 1. 只支持 CUDA；
 2. 需要 compute capability >= 7.5；
-3. 不支持 VLLM_BATCH_INVARIANT；
-4. 高能力 GPU 默认不走 FP8 Marlin，除非设置 VLLM_TEST_FORCE_FP8_MARLIN=1。
+3. 不支持 VLLM_BATCH_INVARIANT。
 ```
 
-位置：`scaled_mm/marlin.py:35` 到 `scaled_mm/marlin.py:56`
+位置：`vllm/model_executor/kernels/linear/fp8/marlin.py` 中的 `MarlinFp8LinearKernel.is_supported()`。
 
 注意：
 
@@ -1098,10 +1013,10 @@ FP8 Marlin 是 W8A16 / weight-only 风格 fallback，
 普通 Cutlass FP8 scaled mm：
 
 ```text
-requires CUDA
+需要 CUTLASS FP8 支持（cutlass_fp8_supported()）
 ```
 
-位置：`scaled_mm/cutlass.py:163` 到 `scaled_mm/cutlass.py:169`
+位置：`vllm/model_executor/kernels/linear/fp8/cutlass.py` 中的 `CutlassFp8LinearKernel.is_supported()`。
 
 它会对权重 K/N 做 16 对齐 padding：
 
@@ -1110,7 +1025,7 @@ pad_k = (16 - weight.shape[0] % 16) % 16
 pad_n = (16 - weight.shape[1] % 16) % 16
 ```
 
-位置：`scaled_mm/cutlass.py:211` 到 `scaled_mm/cutlass.py:221`
+位置：`vllm/model_executor/kernels/linear/fp8/cutlass.py` 中的 `CutlassFp8LinearKernel.process_weights_after_loading()`。
 
 这解释了为什么有些 shape 可以通过 padding 支持，而不是直接报错。
 
@@ -1130,11 +1045,11 @@ block FP8 Cutlass 限制：
 Supports only dynamic per token group activation quantization with group_shape=(1,128).
 ```
 
-位置：`scaled_mm/cutlass.py:287` 到 `scaled_mm/cutlass.py:310`
+位置：`vllm/model_executor/kernels/linear/fp8/cutlass.py` 中的 `CutlassFp8BlockLinearKernel.can_implement()`。
 
 ### 16.3 DeepGEMM FP8 block
 
-文件：`scaled_mm/deep_gemm.py`
+文件：`vllm/model_executor/kernels/linear/fp8/deep_gemm.py`
 
 限制：
 
@@ -1146,8 +1061,6 @@ Supports only dynamic per token group activation quantization with group_shape=(
 5. 某些 model_type 会自动禁用；
 6. metadata / weight_shape 必须满足 should_use_deepgemm_for_fp8_linear()。
 ```
-
-位置：`deep_gemm.py:46` 到 `deep_gemm.py:82`
 
 典型原因：
 
@@ -1167,6 +1080,8 @@ Supports only dynamic per token group activation quantization with group_shape=(
 The provided metadata is not supported.
 ```
 
+位置：`vllm/model_executor/kernels/linear/fp8/deep_gemm.py` 中的 `DeepGemmFp8BlockLinearKernel.can_implement()`。
+
 ### 16.4 FlashInfer FP8
 
 普通 FlashInfer FP8 scaled mm 限制：
@@ -1178,7 +1093,7 @@ The provided metadata is not supported.
 4. activation 和 weight 都必须是 per-tensor scale。
 ```
 
-位置：`scaled_mm/flashinfer.py:39` 到 `scaled_mm/flashinfer.py:65`
+位置：`vllm/model_executor/kernels/linear/fp8/flashinfer.py` 中的 `FlashInferFp8LinearKernel`。
 
 block-scale FlashInfer FP8 限制：
 
@@ -1189,30 +1104,28 @@ block-scale FlashInfer FP8 限制：
 4. metadata 必须满足 should_use_flashinfer_for_blockscale_fp8_gemm()。
 ```
 
-位置：`scaled_mm/flashinfer.py:88` 到 `scaled_mm/flashinfer.py:131`
+位置：`vllm/model_executor/kernels/linear/fp8/flashinfer.py` 中的 `FlashInferFp8BlockLinearKernel.can_implement()`。
 
 ---
 
 ## 17. ROCm FP8 限制
 
-文件：`scaled_mm/rocm.py`
+文件：`vllm/model_executor/kernels/linear/fp8/rocm.py`
 
 ROCm FP8 scaled mm 限制：
 
 ```text
 1. requires ROCm；
-2. requires MI3xx or gfx12x；
-3. requires VLLM_ROCM_USE_SKINNY_GEMM；
+2. 需要 CDNA3+ (gfx942/gfx950)、RDNA4 (gfx12x) 或 gfx1170/gfx1171；
+3. 需要 VLLM_ROCM_USE_SKINNY_GEMM；
 4. activation scale 必须 per-tensor；
 5. weight scale 必须 per-tensor。
 ```
 
-位置：`scaled_mm/rocm.py:74` 到 `scaled_mm/rocm.py:102`
-
 典型原因：
 
 ```text
-requires MI3xx or gfx12x
+requires CDNA3+ (gfx942/gfx950), RDNA4 (gfx12x) or gfx1170/gfx1171
 ```
 
 ```text
@@ -1223,29 +1136,19 @@ requires VLLM_ROCM_USE_SKINNY_GEMM to be enabled.
 requires per tensor activation and weight scales.
 ```
 
-此外 ROCm 平台里也有模型架构限制，例如某些 model architecture 不支持，会在：
-
 ```text
-platforms/rocm.py
+wvSplitKQ (skinny GEMM) is not built on gfx1250
 ```
 
-里通过 `verify_model_arch()` 抛出。
+位置：`vllm/model_executor/kernels/linear/fp8/rocm.py` 中的 `ROCmFp8LinearKernel.is_supported()` 和 `can_implement()`。
+
+此外 ROCm 平台里也有模型架构限制，例如某些 model architecture 不支持，会在 `vllm/platforms/rocm.py` 的 `verify_model_arch()` 里抛出。
 
 ---
 
 ## 18. CUDA graph / torch.compile 相关限制
 
-### 18.1 BitsAndBytes 8bit 强制 eager
-
-前面提到：
-
-```text
-CUDA graph is not supported on BitsAndBytes 8bit yet, fallback to the eager mode.
-```
-
-位置：`config/model.py:1131` 到 `config/model.py:1157`
-
-### 18.2 Encoder-decoder on ROCm fallback eager
+### 18.1 Encoder-decoder on ROCm fallback eager
 
 `ModelConfig._verify_cuda_graph()` 中：
 
@@ -1253,11 +1156,11 @@ CUDA graph is not supported on BitsAndBytes 8bit yet, fallback to the eager mode
 CUDA graph is not supported for encoder-decoder models on ROCm yet, fallback to eager mode.
 ```
 
-位置：`config/model.py:1120` 起
+位置：`vllm/config/model.py` 中的 `ModelConfig._verify_cuda_graph()`。
 
 这不是量化专属，但量化调试时常和性能 fallback 混在一起。
 
-### 18.3 quant custom op 与 compile
+### 18.2 quant custom op 与 compile
 
 许多 fused quant pass 会使用 custom op 和 `auto_functionalized()`。
 
@@ -1292,7 +1195,7 @@ LinearBase.forward()
 output = self.quant_method.apply(self, x, bias)
 ```
 
-位置：`linear.py:372` 到 `linear.py:379`
+位置：`vllm/model_executor/layers/linear.py` 中的 `LinearBase.forward()`。
 
 因此调试一层是否量化，要看：
 
@@ -1328,8 +1231,8 @@ AutoAWQLinearMethod：
 AutoGPTQLinearMethod：
   GPTQ path。
 
-BitsAndBytesLinearMethod：
-  BnB path。
+Nvfp4WeightOnlyOnlineLinearMethod：
+  online NVFP4 W4A16 path。
 ```
 
 ---
@@ -1413,15 +1316,14 @@ k_zero_point / v_zero_point / q_zero_point
 Invalid quantization method: xxx
 Unknown quantization method: xxx
 Quantization method specified in the model config (...) does not match ...
-quantization_config is only supported when quantization is one of ...
 ```
 
 定位：
 
 ```text
-quantization/__init__.py
-config/model.py
-config/quantization.py
+vllm/model_executor/layers/quantization/__init__.py
+vllm/config/model.py
+vllm/config/quantization.py
 ```
 
 ### 21.2 平台 / capability 错误
@@ -1435,8 +1337,8 @@ Minimum capability: y. Current capability: z.
 定位：
 
 ```text
-platforms/interface.py
-config/vllm.py
+vllm/platforms/interface.py
+vllm/config/vllm.py
 各 QuantizationConfig.get_min_capability()
 ```
 
@@ -1449,7 +1351,7 @@ torch.xxx is not supported for quantization method xxx. Supported dtypes: [...]
 定位：
 
 ```text
-config/vllm.py
+vllm/config/vllm.py
 QuantizationConfig.get_supported_act_dtypes()
 ```
 
@@ -1463,8 +1365,8 @@ Following weights were not initialized from checkpoint: {...}
 定位：
 
 ```text
-base_config.py:get_from_keys()
-model_loader/default_loader.py:track_weights_loading()
+vllm/model_executor/layers/quantization/base_config.py 中的 QuantizationConfig.get_from_keys()
+vllm/model_executor/model_loader/default_loader.py 中的 DefaultModelLoader.track_weights_loading()
 ```
 
 ### 21.5 kernel 不支持 / fallback
@@ -1480,9 +1382,9 @@ Supports only dynamic per token group activation quantization with group_shape=(
 定位：
 
 ```text
-quantization/auto_awq.py
-quantization/auto_gptq.py
-kernels/linear/*
+vllm/model_executor/layers/quantization/auto_awq.py
+vllm/model_executor/layers/quantization/auto_gptq.py
+vllm/model_executor/kernels/linear/
 ```
 
 ### 21.6 runtime / 精度问题
@@ -1500,7 +1402,7 @@ CUDA graph fallback eager
 优先看：
 
 ```text
-KV cache scale 是否加载 / 重置；
+KV cache scale 是否加载；
 activation scale 是否 static/dynamic 正确；
 是否有 fallback 到非预期 backend；
 是否用了不合适的 cache_dtype；
@@ -1526,8 +1428,8 @@ hf_config.compression_config
 关键源码：
 
 ```text
-config/model.py:1016
-model_loader/weight_utils.py:240
+vllm/config/model.py 中的 ModelConfig._verify_quantization()
+vllm/model_executor/model_loader/weight_utils.py 中的 get_quant_config()
 ```
 
 要确认：
@@ -1555,8 +1457,8 @@ quant_config.get_supported_act_dtypes()
 关键源码：
 
 ```text
-platforms/interface.py:956
-config/vllm.py:651
+vllm/platforms/interface.py 中的 Platform.verify_quantization()
+vllm/config/vllm.py 中的 VllmConfig._get_quantization_config()
 ```
 
 ### 22.3 第三步：确认 quant config 是否正确解析
@@ -1574,11 +1476,10 @@ weight_block_size / store_dtype
 关键源码：
 
 ```text
-fp8.py
-access_awq.py / auto_awq.py
-auto_gptq.py
-bitsandbytes.py
-online/base.py
+vllm/model_executor/layers/quantization/fp8.py
+vllm/model_executor/layers/quantization/auto_awq.py
+vllm/model_executor/layers/quantization/auto_gptq.py
+vllm/model_executor/layers/quantization/online/base.py
 ```
 
 ### 22.4 第四步：确认每层 quant_method
@@ -1647,11 +1548,11 @@ process_weights_after_loading()
 如果是 FP8：
 
 ```text
-CutlassFP8ScaledMMLinearKernel
-MarlinFP8ScaledMMLinearKernel
-DeepGemmFp8BlockScaledMMKernel
-FlashInferFP8ScaledMMLinearKernel
-ROCmFP8ScaledMMLinearKernel
+CutlassFp8LinearKernel
+MarlinFp8LinearKernel
+DeepGemmFp8BlockLinearKernel
+FlashInferFp8LinearKernel
+ROCmFp8LinearKernel
 ```
 
 如果是 AWQ/GPTQ：
@@ -1706,8 +1607,8 @@ logits 分布异常；
 ```text
 没有合适 scaling factor 时会有 accuracy drop；
 checkpoint 没有 k_scale/v_scale 时可能默认 1.0；
-wake_up 后 scale 会被重置为 1.0；
-nvfp4 KV cache 不支持 MLA。
+nvfp4 KV cache 不支持 MLA（除非使用 nvfp4_ds_mla）；
+q_scale / prob_scale 缺失时会有 warning。
 ```
 
 ---
@@ -1718,13 +1619,13 @@ nvfp4 KV cache 不支持 MLA。
 
 ```text
 1. 目标 kernel 没选上，fallback 到慢 kernel；
-2. BitsAndBytes 8bit fallback eager；
-3. Marlin 不支持当前 group_size / shape；
-4. FlashInfer / DeepGEMM 依赖没安装或 metadata 不支持；
-5. FP8 dynamic activation quant 的额外 kernel 开销超过 GEMM 收益；
-6. batch 太小，量化和 scale 计算开销占比高；
-7. TP shard 后 in_features 不再能被 group_size 整除；
-8. CUDA graph / compile 没启用或失败。
+2. Marlin 不支持当前 group_size / shape；
+3. FlashInfer / DeepGEMM 依赖没安装或 metadata 不支持；
+4. FP8 dynamic activation quant 的额外 kernel 开销超过 GEMM 收益；
+5. batch 太小，量化和 scale 计算开销占比高；
+6. TP shard 后 in_features 不再能被 group_size 整除；
+7. CUDA graph / compile 没启用或失败；
+8. NVFP4 回退到 emulation 后端。
 ```
 
 建议看：
@@ -1744,15 +1645,15 @@ nvfp4 KV cache 不支持 MLA。
 
 ### 25.1 `--quantization fp8` 一定代表 checkpoint 是 FP8 吗？
 
-不一定。
+是。当前 `Fp8Config.__init__()` 在 `is_checkpoint_fp8_serialized=False` 时直接报错，`fp8` 只接受序列化 FP8 checkpoint。
 
-在 FP8 config 中：
+如果 checkpoint 不是 FP8 serialized，应使用 online shorthand：
 
 ```text
-is_checkpoint_fp8_serialized = "fp8" in quant_method
+--quantization fp8_per_tensor
+--quantization fp8_per_block
+--quantization fp8_per_channel
 ```
-
-如果 checkpoint 不是 FP8 serialized，vLLM 可能走 online FP8，把 fp16/bf16 weight 在加载后量化。
 
 ### 25.2 fallback 是错误吗？
 
@@ -1763,7 +1664,7 @@ is_checkpoint_fp8_serialized = "fp8" in quant_method
 ```text
 AWQ Marlin 不支持某层 → fallback 到 unoptimized AWQ；
 GPTQ MoE Marlin 不支持 → fallback 到 MoeWNA16；
-BitsAndBytes 8bit 不支持 CUDA graph → fallback eager。
+NVFP4 没有优化 kernel → fallback 到 emulation。
 ```
 
 这些通常是性能变化，不一定是正确性错误。
@@ -1802,9 +1703,8 @@ shape padding / group_size 限制。
 ```text
 1. k_scale / v_scale 是否正确加载；
 2. 是否默认 1.0；
-3. wake_up 后是否重置；
-4. cache_dtype 是否和 attention backend 兼容；
-5. 是否使用 nvfp4 + MLA 这种不支持组合。
+3. cache_dtype 是否和 attention backend 兼容；
+4. 是否使用 nvfp4 + MLA 这种不支持组合。
 ```
 
 ### 25.6 `QuantKey` 有什么调试价值？
@@ -1815,7 +1715,6 @@ shape padding / group_size 限制。
 量化 dtype；
 scale 是 static 还是 dynamic；
 scale 粒度是 per-tensor / per-token / per-channel / per-group；
-是否有二级 scale；
 是否 symmetric。
 ```
 

@@ -2,15 +2,15 @@
 
 源码位置：
 
-- `code/vllm/v1/core/sched/scheduler.py`
-- `code/vllm/vllm/v1/core/kv_cache_manager.py`
-- `code/vllm/vllm/v1/core/sched/output.py`
-- `code/vllm/vllm/v1/outputs.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/v1/worker/gpu/model_runner.py`
-- `code/vllm/vllm/v1/worker/kv_connector_model_runner_mixin.py`
-- `code/vllm/vllm/distributed/kv_transfer/kv_connector/v1/base.py`
-- `code/vllm/vllm/distributed/kv_transfer/kv_connector/utils.py`
+- `vllm/v1/core/sched/scheduler.py`
+- `vllm/v1/core/kv_cache_manager.py`
+- `vllm/v1/core/sched/output.py`
+- `vllm/v1/outputs.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/kv_connector.py`
+- `vllm/distributed/kv_transfer/kv_connector/v1/base.py`
+- `vllm/distributed/kv_transfer/kv_connector/utils.py`
+- `vllm/distributed/kv_transfer/kv_checksum/`
 
 本文用于从 KVPool / 外部 KV Cache 视角串起完整端到端链路：查询命中、分配 block、load KV、执行 forward、save KV、完成通知、失败回退和资源释放。
 
@@ -32,15 +32,17 @@ Scheduler 侧：
 
 Worker 侧：
   接收 SchedulerOutput
-  → bind kv_connector_metadata
-  → start_load_kv / attention 中 wait_for_layer_load
-  → forward 时 save_kv_layer
-  → wait_for_save / get_finished / invalid_block_ids
+  → self.kv_connector.handle_preemptions()
+  → pre_forward()：bind kv_connector_metadata
+  → 同步 load 时在 forward 前 start_load_kv()
+  → forward 时 save_kv_layer / wait_for_layer_load
+  → post_forward()：异步 load 补启动、wait_for_save、get_transfer_results
+  → get_block_ids_with_load_errors / worker meta / stats / events
   → 生成 ModelRunnerOutput.kv_connector_output
 
 Scheduler 回收：
   update_from_output()
-  → 处理 invalid blocks
+  → 处理 failed_recving / invalid blocks
   → 处理 finished_recving / finished_sending
   → 恢复等待请求或释放 block
 ```
@@ -64,22 +66,24 @@ ModelRunnerOutput.kv_connector_output
 ```text
 new request
   → Scheduler waiting 阶段
-  → KVCacheManager 查询本地 prefix cache
+  → Scheduler._get_local_prefix_cache_hit()
+  → KVCacheManager.get_computed_blocks() 查询本地 prefix cache
   → connector.get_num_new_matched_tokens() 查询 KVPool 外部命中
   → 计算 num_computed_tokens = local hit + external hit
   → KVCacheManager.allocate_slots() 分配本地 blocks
   → connector.update_state_after_alloc() 记录 load 计划
   → SchedulerOutput.kv_connector_metadata
   → Executor / Worker / GPUModelRunner.execute_model()
-  → Worker connector bind metadata
-  → legacy context 或新版 ActiveKVConnector.pre_forward() 调 start_load_kv()
+  → KVConnector.handle_preemptions()
+  → ActiveKVConnector.pre_forward() bind metadata
+  → 同步 load：start_load_kv()
   → attention/forward 使用本地 paged KV cache
   → save_kv_layer() 可异步保存新 KV
-  → wait_for_save()
-  → get_finished() / get_block_ids_with_load_errors()
+  → post_forward()：异步 load 启动、wait_for_save()
+  → get_transfer_results() / get_block_ids_with_load_errors()
   → ModelRunnerOutput.kv_connector_output
   → Scheduler.update_from_output()
-  → _handle_invalid_blocks() / _update_from_kv_xfer_finished()
+  → _handle_failed_recving() / _handle_invalid_blocks() / _update_from_kv_xfer_finished()
   → 请求继续调度、重算、完成或释放 block
 ```
 
@@ -151,10 +155,16 @@ Scheduler 侧基础接口：
 
 ```text
 get_num_new_matched_tokens()
+may_load_async()
+on_new_request()
 update_state_after_alloc()
+get_loaded_kv_cache_group_ids()
+get_external_cache_hit_sources()
 build_connector_meta()
 request_finished() / SupportsHMA.request_finished_all_groups()
+register_finished_partial_tail()
 update_connector_output()
+has_pending_block_frees()
 has_pending_push_work()
 ```
 
@@ -163,12 +173,14 @@ has_pending_push_work()
 Worker 侧主要接口：
 
 ```text
+handle_preemptions()
 bind_connector_metadata()
 start_load_kv()
 wait_for_layer_load()
 save_kv_layer()
 wait_for_save()
-get_finished()
+finish_forward()
+get_transfer_results() / get_finished()
 get_block_ids_with_load_errors()
 build_connector_worker_meta()
 clear_connector_metadata()
@@ -184,13 +196,16 @@ clear_connector_metadata()
 
 ```text
 num_scheduled_tokens
+total_num_scheduled_tokens
 finished_req_ids
 kv_connector_metadata
 new_block_ids_to_zero
 kv_cache_block_copies
+has_sync_kv_loads
+has_pending_kv_transfers
 ```
 
-定义位置：`vllm/v1/core/sched/output.py:182`
+定义位置：`vllm/v1/core/sched/output.py` 的 `SchedulerOutput`。
 
 其中：
 
@@ -198,8 +213,12 @@ kv_cache_block_copies
 kv_connector_metadata：本轮 KV connector 的不透明元数据；
 finished_req_ids：告诉 Worker 哪些请求已经结束，可用于 connector 完成通知；
 new_block_ids_to_zero：Worker 使用新 block 前需要清零；
-kv_cache_block_copies：Worker 在 forward 前执行 CoW block copy。
+kv_cache_block_copies：Worker 在 forward 前执行 CoW block copy；
+has_sync_kv_loads：本轮存在同步外部 KV load，Worker 必须在 forward 前启动；
+has_pending_kv_transfers：仍有外部传输未完成，Worker 侧可据此决定是否轮询传输结果。
 ```
+
+Scheduler 内部还会构造 `kv_connector_block_state`，但它在 dispatch 前被清空，只服务 connector 的 `build_connector_meta()`，不会下发给 Worker。
 
 ### 3.5 KVConnectorOutput / ModelRunnerOutput
 
@@ -214,22 +233,59 @@ ModelRunnerOutput.kv_connector_output
 ```text
 finished_sending
 finished_recving
+failed_recving
 kv_connector_stats
 kv_cache_events
 kv_connector_worker_meta
 invalid_block_ids
+mrope_position_deltas
 expected_finished_count
+kv_checksums
 ```
 
-定义位置：`vllm/v1/outputs.py:196`
+定义位置：`vllm/v1/outputs.py` 的 `KVConnectorOutput`。
 
 其中最影响调度的是：
 
 ```text
 finished_recving：外部 KV load 完成，请求可恢复调度；
 finished_sending：外部 KV save / send 完成，可以释放延迟保留的 blocks；
-invalid_block_ids：外部 KV load 失败，需要 fail 或回退重算。
+failed_recving：connector 以 request 粒度报告 load 失败，不依赖 block id 唯一性；
+invalid_block_ids：外部 KV load 失败的 block，需要 fail 或回退重算。
 ```
+
+### 3.6 KVPool 在当前代码里的落地形态
+
+“KVPool”本身不是类名，当前代码里对应的具体实现分三层：
+
+```text
+connector 协议层：
+  vllm/distributed/kv_transfer/kv_connector/v1/ 下的各实现，
+  目录形态有 hf3fs、hisparse、lmcache_integration、mooncake、mooncake_store、
+  moriio、nixl、offloading、umbp；
+  单文件形态有 simple_cpu_offload_connector.py 的 SimpleCPUOffloadConnector、
+  multi_connector.py、flexkv_connector.py、decode_bench_connector.py、
+  prefill_bench_connector.py。
+
+下游插件形态：
+  vllm-ascend 的 AscendStoreConnector（vllm_ascend/distributed/kv_transfer/
+  kv_pool/ascend_store/ascend_store_connector.py）也是同一套 KVConnectorBase_V1
+  协议的实现，用于 Ascend 上的池化 KV 存取。
+
+Scheduler 侧池状态：
+  SimpleCPUOffloadScheduler（vllm/v1/simple_kv_offload/manager.py）
+  负责 CPU 命中查询、load / store 计划与 store 完成回收；
+  vllm/v1/kv_offload/ 下的 OffloadingSpec / OffloadingManager / OffloadingWorker
+  组成通用 offload 框架（cpu 主层、fs 直写层、tiering 二级层）。
+
+Worker 侧搬运：
+  vllm/v1/simple_kv_offload/worker.py 的 SimpleCPUOffloadWorker、
+  vllm/v1/kv_offload/ 下各 tier 的 worker 实现。
+```
+
+KV 校验是独立旁路：`vllm/distributed/kv_transfer/kv_checksum/` 提供
+worker 侧校验逻辑，Scheduler 侧由 `Scheduler.kv_checksum` 记录并核对，
+结果通过 `KVConnectorOutput.kv_checksums` 回传。
 
 ---
 
@@ -240,26 +296,29 @@ KVPool 查询发生在 waiting 请求第一次进入调度时。
 主逻辑在 `Scheduler.schedule()` 的 waiting 阶段：
 
 ```text
-1. 先处理 skipped_waiting / waiting 队列；
-2. 如果请求还没计算过 token，则先查本地 prefix cache；
-3. 如果配置了 connector，再查外部 KVPool 命中；
-4. local hit + external hit 合成 num_computed_tokens；
-5. 再决定本轮要不要 forward 以及 forward 多少 token。
+1. 按队列取请求：先清空 kv_holding_waiting，再在 waiting / async_kv_waiting 的队首之间按调度策略取先者；
+2. _handle_blocked_waiting_request() 处理 WAITING_FOR_REMOTE_KVS 等阻塞状态；
+3. 如果请求还没计算过 token，则先查本地 prefix cache；
+4. 如果配置了 connector，再查外部 KVPool 命中；
+5. local hit + external hit 合成 num_computed_tokens；
+6. 再决定本轮要不要 forward 以及 forward 多少 token。
 ```
 
-关键代码位置：`vllm/v1/core/sched/scheduler.py:673`
+关键符号：`Scheduler.schedule()`、`Scheduler._next_waiting_queue()`。
 
 ### 4.1 先查本地 prefix cache
 
 当 `request.num_computed_tokens == 0` 时，Scheduler 先查本地缓存：
 
 ```text
-KVCacheManager.get_computed_blocks(request)
-  → new_computed_blocks
-  → num_new_local_computed_tokens
+Scheduler._get_local_prefix_cache_hit(request, max_cache_hit_length)
+  → KVCacheManager.get_computed_blocks()
+  → new_computed_blocks / num_new_local_computed_tokens / shared_prefix_boundary
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:723` 到 `vllm/v1/core/sched/scheduler.py:763`
+当 connector 声明 `supports_divergent_local_hybrid_hits` 时，
+`_get_local_prefix_cache_hit()` 改走 `KVCacheManager.get_computed_blocks_for_connector()`，
+它会额外返回 `hit_diverged`，供后面判断混合模型各 group 的命中是否分叉。
 
 这一步回答：
 
@@ -273,11 +332,15 @@ KVCacheManager.get_computed_blocks(request)
 
 ```python
 ext_tokens, load_kv_async = self.connector.get_num_new_matched_tokens(
-    request, num_new_local_computed_tokens
+    request, block_aligned_local
 )
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:773` 到 `vllm/v1/core/sched/scheduler.py:779`
+其中 `block_aligned_local` 是本地命中长度向下取整到 block 边界的值：
+
+```text
+block_aligned_local = num_new_local_computed_tokens - num_new_local_computed_tokens % block_size
+```
 
 这个接口回答两个问题：
 
@@ -286,7 +349,11 @@ ext_tokens：外部 KVPool 还能额外命中多少 token；
 load_kv_async：这些外部 KV 是否要异步 load。
 ```
 
-注意这里传入的是 `num_new_local_computed_tokens`。
+之所以传 block 对齐后的本地命中，是为了让"严格更长的远端命中"能覆盖本地 sub-block 尾巴，
+避免为这个尾巴做 CoW；当远端命中确实更长时，Scheduler 用
+`KVCacheManager.truncate_computed_blocks()` 把该 sub-block 从本地命中里裁掉，
+并把 `num_external_computed_tokens` 设为远端命中长度。远端没有更长时保留本地尾巴、
+`num_external_computed_tokens = 0`。
 
 含义是：
 
@@ -302,13 +369,9 @@ load_kv_async：这些外部 KV 是否要异步 load。
 ext_tokens is None
 ```
 
-Scheduler 会把请求放回 skipped waiting：
-
-```text
-request cannot be scheduled because connector couldn't determine matched tokens
-```
-
-位置：`vllm/v1/core/sched/scheduler.py:781` 到 `vllm/v1/core/sched/scheduler.py:787`
+Scheduler 在 `Scheduler.schedule()` 内部用 `skip_request()` 把请求挪到 `deferred_waiting`，
+并在本轮扫描结束后放回它原来所属队列的队首（`waiting` / `kv_holding_waiting` /
+`async_kv_waiting`）。
 
 这表示：
 
@@ -324,7 +387,8 @@ Scheduler 合成：
 num_computed_tokens = num_new_local_computed_tokens + num_external_computed_tokens
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:796` 到 `vllm/v1/core/sched/scheduler.py:800`
+`assert num_computed_tokens <= request.num_tokens`，随后还可能被
+`_mark_prefix_replay()` 按 SWA 有界重放回退。
 
 从这一步开始，KVPool 命中就变成了调度可理解的普通 computed token 数。
 
@@ -344,10 +408,14 @@ num_scheduled_tokens
 
 ```text
 num_new_tokens = request.num_tokens - num_computed_tokens
-num_new_tokens = min(num_new_tokens, token_budget)
+num_new_tokens = min(num_new_tokens, request_token_budget)
+request_token_budget = min(token_budget, input_budget - draft_slots)
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:842` 到 `vllm/v1/core/sched/scheduler.py:882`
+`num_new_tokens` 还会被 long prefill 阈值、`max_model_len`、Mamba block 对齐
+和 `_reserve_prefill_lookahead()` 继续收紧。
+
+符号：`Scheduler.schedule()` 的 waiting 分支。
 
 因此：
 
@@ -371,10 +439,8 @@ num_computed_tokens = 800
 ```text
 num_scheduled_tokens[request_id] = num_new_tokens
 request.num_computed_tokens = num_computed_tokens
-request.status = RUNNING
+request.status = RequestStatus.RUNNING
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:1008` 到 `vllm/v1/core/sched/scheduler.py:1028`
 
 ---
 
@@ -385,31 +451,37 @@ request.status = RUNNING
 ```python
 new_blocks = self.kv_cache_manager.allocate_slots(
     request,
-    num_new_tokens,
+    num_tokens_past_hit,
     num_new_computed_tokens=num_new_local_computed_tokens,
     new_computed_blocks=new_computed_blocks,
     num_lookahead_tokens=effective_lookahead_tokens,
     num_external_computed_tokens=num_external_computed_tokens,
     delay_cache_blocks=load_kv_async,
+    skip_zeroing_group_ids=(
+        self.connector.get_loaded_kv_cache_group_ids(request)
+        if load_kv_async and self.connector is not None
+        else ()
+    ),
     num_encoder_tokens=num_encoder_tokens,
     full_sequence_must_fit=self.scheduler_reserve_full_isl,
     reserved_blocks=reserved_blocks,
     has_scheduled_reqs=bool(self.running),
-    ...
 )
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:942` 到 `vllm/v1/core/sched/scheduler.py:954`
+符号：`Scheduler.schedule()` waiting 分支中的 `allocate_slots()` 调用。
 
 这里有几个关键参数：
 
 ```text
+num_tokens_past_hit：num_new_tokens 扣掉 SWA 重放 token 后真正需要新 block 的 token 数；
 num_new_computed_tokens：本地 prefix cache 命中的 token 数；
 new_computed_blocks：本地已经命中的 blocks；
 num_external_computed_tokens：外部 KVPool 命中的 token 数；
 delay_cache_blocks：异步 load 时先分配 block，但暂不把它们 cache 为可复用；
+skip_zeroing_group_ids：connector 已经完整 load 过的 group，其新 block 跳过清零；
 num_encoder_tokens：encoder-decoder / 多模态场景的 encoder KV block 需求；
-reserved_blocks：异步 load 会预留其他 in-flight prefill 后续完成所需 blocks，避免 transfer 占满空闲池后造成 predictable preemption 或死锁。
+reserved_blocks：异步 load 时预留 in-flight prefill 与 spec decode step 所需 blocks，避免 transfer 占满空闲池后造成 predictable preemption 或死锁。
 ```
 
 可以理解为：
@@ -434,7 +506,21 @@ self.connector.update_state_after_alloc(
 )
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:969` 到 `vllm/v1/core/sched/scheduler.py:974`
+符号：`Scheduler.schedule()` waiting 分支中的 connector 调用。
+
+开启 `defer_async_loads`（当前只用于 HiSparse）时，这条通知会被推迟：
+
+```text
+self.deferred_loads[request_id] = (
+    sched_step_seq,
+    num_external_computed_tokens,
+    connector_prefix_cache_queries,
+    connector_prefix_cache_hits,
+)
+```
+
+等对应 step 的 GPU 工作完成、`Scheduler._drain_deferred_loads()` 执行时，
+才真正调用 `update_state_after_alloc()`，避免 load 写入被在飞 step 复用的页。
 
 这一步的含义是：
 
@@ -487,9 +573,9 @@ self.running.append(request)
 request.status = RequestStatus.RUNNING
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1008` 到 `vllm/v1/core/sched/scheduler.py:1028`
-
-Worker 在本轮 forward 前触发 connector load，attention 层使用已经 load 好的 KV。
+Worker 侧由 `scheduler_output.has_sync_kv_loads` 得知本轮有同步 load，
+`ActiveKVConnector.pre_forward()` 会在 forward 之前调用 `start_load_kv()`，
+attention 层使用已经 load 好的 KV。
 
 ### 8.2 异步 load 路径
 
@@ -498,12 +584,12 @@ Worker 在本轮 forward 前触发 connector load，attention 层使用已经 lo
 ```text
 num_new_tokens = 0
 allocate_slots(..., delay_cache_blocks=True)
-request.status = WAITING_FOR_REMOTE_KVS
-step_skipped_waiting.prepend_request(request)
+request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+self._kv_transfer_req_ids.add(request_id)
 request.num_computed_tokens = num_computed_tokens
+self._reserve_parked(request)
+skip_request(request_queue)  # 落到 kv_holding_waiting
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:834` 到 `vllm/v1/core/sched/scheduler.py:838`，以及 `vllm/v1/core/sched/scheduler.py:914` 到 `vllm/v1/core/sched/scheduler.py:1006`
 
 这表示：
 
@@ -511,15 +597,16 @@ request.num_computed_tokens = num_computed_tokens
 Scheduler 只启动外部 KV load，不让这个请求本轮 forward。
 ```
 
-这类请求之后会从 skipped waiting 中反复被检查，直到 Worker 回传 `finished_recving`。
+异步 load 请求留在 `kv_holding_waiting` 队列里，每轮调度都会经
+`_handle_blocked_waiting_request()` 检查一次，直到 Worker 回传 `finished_recving`。
+`max_num_inflight_kv_loads` / `max_async_kv_loads_per_step` 用来限制同时在飞的
+异步 load 数量；超出限制时请求留在 `async_kv_waiting` 队首。
 
 ---
 
 ## 9. SchedulerOutput.kv_connector_metadata 如何生成
 
-Scheduler 完成本轮调度后构造 `SchedulerOutput`。
-
-位置：`vllm/v1/core/sched/scheduler.py:1084` 到 `vllm/v1/core/sched/scheduler.py:1160`
+Scheduler 完成本轮调度后构造 `SchedulerOutput`（`Scheduler.schedule()` 末尾）。
 
 随后如果有 connector：
 
@@ -528,15 +615,14 @@ meta = self._build_kv_connector_meta(self.connector, scheduler_output)
 scheduler_output.kv_connector_metadata = meta
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1166` 到 `vllm/v1/core/sched/scheduler.py:1168`
-
-而 `_build_kv_connector_meta()` 本质调用：
+而 `Scheduler._build_kv_connector_meta()` 本质调用：
 
 ```python
 connector.build_connector_meta(scheduler_output)
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1186` 到 `vllm/v1/core/sched/scheduler.py:1189`
+同一步还会构造 `KVConnectorBlockState` 供 connector 解析 block id，
+它在 dispatch 前被置空，不会进入 Worker。
 
 这一步把 Scheduler 侧累计的 load / save / preemption / request lifecycle 状态封装成一个不透明 metadata。
 
@@ -580,14 +666,14 @@ scheduler_output.kv_connector_metadata
 
 ## 11. Worker 如何使用 kv_connector_metadata
 
-在 `GPUModelRunner.execute_model()` 开始阶段，如果存在 KV transfer group：
+在 `GPUModelRunner.execute_model()` 开始阶段，先处理被抢占 / 被复用页：
 
 ```python
-kv_connector_metadata = scheduler_output.kv_connector_metadata
-get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
+# Drain transfers that still read pages this step may reuse.
+self.kv_connector.handle_preemptions(scheduler_output)
 ```
 
-位置：`vllm/v1/worker/gpu_model_runner.py:4128` 到 `vllm/v1/worker/gpu_model_runner.py:4131`
+符号：`GPUModelRunner.execute_model()`、`ActiveKVConnector.handle_preemptions()`。
 
 这一步用于处理：
 
@@ -597,15 +683,17 @@ get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
 connector 需要在真正 forward 前完成的清理或保护动作。
 ```
 
-然后 ModelRunner 更新 batch 状态：
+然后 ModelRunner 更新请求状态与 block table：
 
 ```text
-_update_states(scheduler_output)
+finish_requests(scheduler_output)
+free_states(scheduler_output)
+add_requests(scheduler_output)
+update_requests(scheduler_output)
+block_tables.apply_staged_writes()
 ```
 
-位置：`vllm/v1/worker/gpu_model_runner.py:4138` 到 `vllm/v1/worker/gpu_model_runner.py:4139`
-
-这会把 Scheduler 分配的 block ids 写入 Worker 侧 InputBatch / block table。
+这会把 Scheduler 分配的 block ids 写入 Worker 侧 `InputBatch` / block table。
 
 ---
 
@@ -614,13 +702,13 @@ _update_states(scheduler_output)
 如果本轮没有 scheduled tokens：
 
 ```python
-if not num_scheduled_tokens:
-    if not has_kv_transfer_group():
-        return EMPTY_MODEL_RUNNER_OUTPUT
-    return self.kv_connector_no_forward(scheduler_output, self.vllm_config)
+if scheduler_output.total_num_scheduled_tokens == 0:
+    empty_output = self.kv_connector.no_forward(scheduler_output)
+    output = self._merge_ec_connector_no_forward(scheduler_output, empty_output)
+    return self.kv_connector.add_kv_checksums(output)
 ```
 
-位置：`vllm/v1/worker/gpu_model_runner.py:4149` 到 `vllm/v1/worker/gpu_model_runner.py:4165`
+符号：`GPUModelRunner.execute_model()`、`ActiveKVConnector.no_forward()`。
 
 含义是：
 
@@ -637,43 +725,46 @@ if not num_scheduled_tokens:
 - 上一轮异步任务完成，需要把状态带回 Scheduler。
 ```
 
-`kv_connector_no_forward()` 会：
+`ActiveKVConnector.no_forward()` 会：
 
 ```text
-set_forward_context(None)
-→ bind metadata
-→ start_load_kv()
-→ get_finished()
-→ get_block_ids_with_load_errors()
+pre_forward(scheduler_output)
+→ finish_forward()
+→ post_forward(scheduler_output.finished_req_ids)
 → 返回只有 kv_connector_output 的 ModelRunnerOutput
 ```
 
-位置：`vllm/v1/worker/kv_connector_model_runner_mixin.py:36` 到 `vllm/v1/worker/kv_connector_model_runner_mixin.py:48`
-
-注意 no-forward 路径调用 `_get_kv_connector_output(..., wait_for_save=False)`，用于推进 send/recv 状态而不在 0-token 轮次额外等待 save 完成。
+`post_forward()` 内部会补启动尚未启动的 load、`wait_for_save()`、
+`get_transfer_results()` 与 `get_block_ids_with_load_errors()`。
 
 ---
 
 ## 13. forward 前后 KVPool 如何包进执行上下文
 
-legacy GPU model runner 路径中，KV connector 被包在 forward context 里：
+在 `vllm/v1/worker/gpu/model_runner.py` 中，`self.kv_connector.pre_forward()` 在真正
+跑模型之前调用（FULL cudagraph 分支在 `run_fullgraph()` 前，piecewise / eager 分支在
+`set_forward_context()` 内），forward 结束后调用 `self.kv_connector.finish_forward()`。
 
 ```python
-with (
-    set_forward_context(...),
-    self.maybe_get_kv_connector_output(
-        scheduler_output,
-        defer_finalize=defer_kv_connector_finalize,
-    ) as kv_connector_output,
-):
-    model_output = self._model_forward(...)
+self.kv_connector.pre_forward(
+    scheduler_output, input_batch, attn_metadata=attn_metadata
+)
+model_output = ...
+self.kv_connector.finish_forward()
 ```
 
-位置：`vllm/v1/worker/gpu_model_runner.py:4362` 到 `vllm/v1/worker/gpu_model_runner.py:4378`
+`pre_forward()` 会：
 
-新版 GPU model runner 路径中，`v1/worker/gpu/model_runner.py` 在设置 forward context 后调用 `self.kv_connector.pre_forward(scheduler_output)`，在 `sample_tokens()` / `pool()` 阶段调用 `self.kv_connector.post_forward(finished_req_ids)` 收集 `KVConnectorOutput`；0-token 路径则调用 `self.kv_connector.no_forward(scheduler_output)`。
+```text
+bind_connector_metadata(scheduler_output.kv_connector_metadata)
+构建 start_load_kv() 的 kwargs（request_state_indices / request_ids / num_tokens）
+has_sync_kv_loads 为 True 时立刻 start_load_kv()
+binding kv_checksum_worker（启用校验时）
+```
 
-位置：`vllm/v1/worker/gpu/model_runner.py:1147`、`vllm/v1/worker/gpu/model_runner.py:1183`、`vllm/v1/worker/gpu/model_runner.py:1307`、`vllm/v1/worker/gpu/model_runner.py:1328`、`vllm/v1/worker/gpu/model_runner.py:1403`、`vllm/v1/worker/gpu/model_runner.py:1506`、`vllm/v1/worker/gpu/model_runner.py:1527`
+`post_forward()` 在采样阶段调用，收集 `KVConnectorOutput`；speculative decoding 时传
+`defer_finalize=True`，把 `wait_for_save()` 与 `clear_connector_metadata()` 推迟到
+`finalize_step()`。0-token 路径则调用 `self.kv_connector.no_forward(scheduler_output)`。
 
 这说明：
 
@@ -684,28 +775,34 @@ KVPool load / save 不是 forward 之后单独补的一步，
 
 ---
 
-## 14. KVConnectorModelRunnerMixin 的生命周期
+## 14. ActiveKVConnector 的生命周期
 
-`maybe_get_kv_connector_output()` 最终进入 `_get_kv_connector_output()`。
+`ActiveKVConnector`（`vllm/v1/worker/gpu/kv_connector.py`）是 GPUModelRunner 使用的
+worker 侧实现，未配置 connector 时用 `NO_OP_KV_CONNECTOR`。
 
 核心顺序是：
 
 ```text
 1. 创建 KVConnectorOutput；
-2. get_kv_transfer_group()；
-3. bind_connector_metadata(scheduler_output.kv_connector_metadata)；
-4. start_load_kv(get_forward_context())；
-5. yield 给 forward；
-6. wait_for_save()；
-7. get_finished(scheduler_output.finished_req_ids)；
-8. get_block_ids_with_load_errors()；
-9. get stats / events / worker_meta；
-10. clear_connector_metadata()。
+2. 补启动尚未启动的 load（_start_load_kv）；
+3. wait_for_save()；
+4. get_transfer_results(scheduler_output.finished_req_ids)；
+5. get_block_ids_with_load_errors()；
+6. build_connector_worker_meta()；
+7. get_kv_connector_stats() / get_kv_connector_kv_cache_events()；
+8. mrope_position_deltas / kv_checksums；
+9. clear_connector_metadata()。
 ```
 
-这是普通非 speculative 路径的顺序。开启 speculative decoding 时，`defer_finalize=True` 会让 `_get_kv_connector_output()` 跳过 `wait_for_save()` 和 `clear_connector_metadata()`，但仍然收集 `get_finished()`、invalid blocks、stats / events / worker_meta；后续 `sample_tokens()` 中的 `finalize_kv_connector()` 再执行 wait 和 clear。
+这是普通非 speculative 路径的顺序。开启 speculative decoding 时，`defer_finalize=True`
+会让 `post_forward()` 跳过 `wait_for_save()` 和 `clear_connector_metadata()`，但仍然收集
+传输结果、invalid blocks、stats / events / worker meta；随后由 `finalize_step()` 执行
+wait 与 clear。
 
-位置：`vllm/v1/worker/kv_connector_model_runner_mixin.py:78` 到 `vllm/v1/worker/kv_connector_model_runner_mixin.py:112`
+开启传输轮询（`supports_transfer_polling` 且未启用 KV checksum、PP=1、非 pooling）时，
+`post_forward()` 会把结果暂存到 `_held_results`，由
+`transfer_results_taker()` / `_take_transfer_results()` 在对应 step 的 GPU 工作完成后
+并入该 step 的 `ModelRunnerOutput`。
 
 其中：
 
@@ -713,7 +810,7 @@ KVPool load / save 不是 forward 之后单独补的一步，
 start_load_kv：把外部 KV load 到本地 paged KV buffer；
 save_kv_layer：attention layer 内部把本地 KV 保存到外部系统；
 wait_for_save：保证异步 save 完成到安全点；
-get_finished：把异步 send / recv 完成的 request id 带回 Scheduler；
+get_transfer_results：把异步 send / recv 完成、以及 failed_recving 带回 Scheduler；
 get_block_ids_with_load_errors：把失败 block id 带回 Scheduler。
 ```
 
@@ -724,14 +821,15 @@ get_block_ids_with_load_errors：把失败 block id 带回 Scheduler。
 Worker 侧 connector 的抽象接口说明了 load 的语义：
 
 ```text
-start_load_kv(forward_context)
-  从 connector / 外部 KVPool 开始加载 KV 到 vLLM paged KV buffer。
+start_load_kv(forward_context, **kwargs)
+  从 connector / 外部 KVPool 开始加载 KV 到 vLLM paged KV buffer；
+  当前 forward 需要的 load 在 forward 前完成，独立的异步 load 可以在 forward 提交后再启动。
 
 wait_for_layer_load(layer_name)
   attention layer 内等待某一层 KV load 完成。
 ```
 
-位置：`vllm/distributed/kv_transfer/kv_connector/v1/base.py:293`
+符号：`KVConnectorBase_V1.start_load_kv()` 与 `KVConnectorBase_V1.wait_for_layer_load()`。
 
 这说明外部 KVPool 的 load 目标不是一个独立 cache，而是 Scheduler 已经分配好的本地 paged KV blocks。
 
@@ -760,7 +858,7 @@ Scheduler.update_from_output()
   → _connector_finished()
 ```
 
-`_free_request()` 中：
+`Scheduler._free_request()` 中：
 
 ```python
 connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
@@ -770,17 +868,15 @@ if not delay_free_blocks:
     self._free_blocks(request)
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:2161` 到 `vllm/v1/core/sched/scheduler.py:2181`
-
-`_connector_finished()` 会：
+`Scheduler._connector_finished()` 会：
 
 ```text
-1. remove_skipped_blocks()
-2. get_block_ids(request_id)
-3. connector.request_finished() 或 request_finished_all_groups()
+1. kv_cache_manager.remove_skipped_blocks()
+2. kv_cache_manager.get_block_ids_for_computed_tokens()
+3. connector.register_finished_partial_tail()（有半块 offload 时）
+4. connector.request_finished() 或 request_finished_all_groups()
+5. kv_checksum.request_finished()（启用校验时）
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:2434` 到 `vllm/v1/core/sched/scheduler.py:2469`
 
 connector 的 `request_finished*()` 可以返回：
 
@@ -807,11 +903,12 @@ KVConnectorOutput.finished_sending = {req_id, ...}
 Scheduler 在 `_update_from_kv_xfer_finished()` 中处理：
 
 ```python
+if self.connector is not None:
+    self.connector.update_connector_output(kv_connector_output)
+...
 for req_id in kv_connector_output.finished_sending or ():
     self._free_blocks(self.requests[req_id])
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:2583` 到 `vllm/v1/core/sched/scheduler.py:2586`
 
 因此 `finished_sending` 的语义是：
 
@@ -831,8 +928,6 @@ Scheduler 可以真正释放 request blocks。
 RequestStatus.WAITING_FOR_REMOTE_KVS
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:986` 到 `vllm/v1/core/sched/scheduler.py:1006`
-
 Worker 侧 load 完成后返回：
 
 ```text
@@ -844,27 +939,22 @@ Scheduler 在 `_update_from_kv_xfer_finished()` 中：
 ```python
 if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
     self.finished_recving_kv_req_ids.add(req_id)
+    self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:2574` 到 `vllm/v1/core/sched/scheduler.py:2579`
 
 下一轮 waiting 阶段遇到这个请求时：
 
 ```text
-_try_promote_blocked_waiting_request()
+_handle_blocked_waiting_request()
   → _update_waiting_for_remote_kv()
   → status 改回 WAITING 或 PREEMPTED
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:2526` 到 `vllm/v1/core/sched/scheduler.py:2541`
 
 `_update_waiting_for_remote_kv()` 会把已经 load 好的 blocks cache 起来：
 
 ```python
 self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens)
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:2502` 到 `vllm/v1/core/sched/scheduler.py:2524`
 
 因此异步 load 的完整恢复链路是：
 
@@ -874,7 +964,7 @@ Scheduler 发起 async load
   → Worker connector 完成 load
   → ModelRunnerOutput.kv_connector_output.finished_recving
   → Scheduler.finished_recving_kv_req_ids.add(req_id)
-  → 下一轮 promote blocked waiting request
+  → 下一轮 _handle_blocked_waiting_request() promote
   → cache_blocks()
   → 请求回到 WAITING / PREEMPTED
   → 再次进入正常调度
@@ -884,9 +974,9 @@ Scheduler 发起 async load
 
 ## 19. full hit 为什么要回退最后一个 token
 
-本地 prefix cache 查询时会预先把最大命中长度限制为 `request.num_tokens - 1`，避免直接把整个 prompt 都当成本地 cache hit。
-
-位置：`vllm/v1/core/kv_cache_manager.py:226` 到 `vllm/v1/core/kv_cache_manager.py:232`
+本地 prefix cache 查询时，`Request.get_max_cache_hit_length()` 把上限压到
+`request.num_tokens - 1`（再与 `prefix_cache_hit_limit`、connector 传入的 bound 取最小），
+避免直接把整个 prompt 都当成本地 cache hit。
 
 异步外部 KVPool load 完成后，如果出现整个 prompt 都来自外部 KV：
 
@@ -900,8 +990,6 @@ request.num_computed_tokens == request.num_tokens
 if request.num_computed_tokens == request.num_tokens:
     request.num_computed_tokens = request.num_tokens - 1
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:2519` 到 `vllm/v1/core/sched/scheduler.py:2522`
 
 原因是：
 
@@ -927,36 +1015,41 @@ if request.num_computed_tokens == request.num_tokens:
 
 ---
 
-## 20. invalid_block_ids 如何触发回退或失败
+## 20. invalid_block_ids / failed_recving 如何触发回退或失败
 
-Worker connector 如果发现外部 KV load 失败，会返回：
+Worker connector 如果发现外部 KV load 失败，可以返回两种信号：
 
 ```text
-KVConnectorOutput.invalid_block_ids
+KVConnectorOutput.invalid_block_ids：block 粒度失败；
+KVConnectorOutput.failed_recving：request 粒度失败。
 ```
 
-位置：`vllm/v1/outputs.py:203`
-
-Scheduler 在 `update_from_output()` 最开始处理：
+Scheduler 在 `update_from_output()` 最开始依次处理：
 
 ```python
+if kv_connector_output and kv_connector_output.failed_recving:
+    failed_kv_load_req_ids.update(
+        self._handle_failed_recving(kv_connector_output.failed_recving)
+    )
 if kv_connector_output and kv_connector_output.invalid_block_ids:
-    failed_kv_load_req_ids = self._handle_invalid_blocks(
-        kv_connector_output.invalid_block_ids,
-        num_scheduled_tokens,
+    failed_kv_load_req_ids.update(
+        self._handle_invalid_blocks(
+            kv_connector_output.invalid_block_ids,
+            num_scheduled_tokens,
+        )
     )
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:1578` 到 `vllm/v1/core/sched/scheduler.py:1586`
 
 `_handle_invalid_blocks()` 会分别处理：
 
 ```text
-async load 请求：在 skipped_waiting / WAITING_FOR_REMOTE_KVS 中找受影响请求，先标记 failed_recving_kv_req_ids，等 recv 完成后按有效前缀 cache 或释放 blocks；
+async load 请求：在 kv_holding_waiting 中按 WAITING_FOR_REMOTE_KVS 过滤受影响请求，先标记 failed_recving_kv_req_ids，等 recv 完成后按有效前缀 cache 或释放 blocks；
 sync load 请求：在 running 中找受影响请求，当前 update loop 跳过这些请求，按策略 fail 或回退重算。
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:2691` 到 `vllm/v1/core/sched/scheduler.py:2760`
+当模型有多个 KV cache group 时，block id 只在 group 内唯一，`_handle_invalid_blocks()`
+会直接 `raise RuntimeError`，要求 connector 改用 `KVConnectorTransferResults.failed_recving`
+以 request 粒度报告失败。
 
 ### 20.1 如何找到受影响请求
 
@@ -973,8 +1066,6 @@ sync load 请求：在 running 中找受影响请求，当前 update loop 跳过
 request.num_computed_tokens = idx * self.block_size
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:2663` 到 `vllm/v1/core/sched/scheduler.py:2669`
-
 这意味着：
 
 ```text
@@ -987,9 +1078,10 @@ Scheduler 初始化时读取：
 
 ```text
 kv_transfer_config.kv_load_failure_policy
+self.recompute_kv_load_failures = kv_load_failure_policy == "recompute"
 ```
 
-如果策略是 `recompute`：
+默认值是 `fail`。如果策略是 `recompute`：
 
 ```text
 调整 num_computed_tokens，让后续调度从最长有效前缀之后重算。
@@ -1000,8 +1092,6 @@ kv_transfer_config.kv_load_failure_policy
 ```text
 把相关请求标记为失败；sync load 场景下还会 evict invalid block 及其下游依赖 blocks。
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:2733` 到 `vllm/v1/core/sched/scheduler.py:2760`
 
 ---
 
@@ -1014,13 +1104,16 @@ kv_transfer_config.kv_load_failure_policy
 ```text
 finished_sending
 finished_recving
+failed_recving
 kv_connector_stats
 kv_connector_worker_meta
 kv_cache_events
 invalid_block_ids
+mrope_position_deltas
+kv_checksums
 ```
 
-位置：`vllm/distributed/kv_transfer/kv_connector/utils.py:70` 到 `vllm/distributed/kv_transfer/kv_connector/utils.py:175`
+符号：`vllm/distributed/kv_transfer/kv_connector/utils.py` 的 `KVOutputAggregator.aggregate()`。
 
 关键逻辑是：
 
@@ -1028,11 +1121,13 @@ invalid_block_ids
 finished_sending / finished_recving：
   根据 expected_finished_count 做计数，所有需要的 worker 都完成后才对 Scheduler 暴露。
 
+failed_recving：
+  先暂存在 _failed_recving_pending，等对应请求的 finished_recving 到齐后一起暴露，
+  保证 Scheduler 不会先看到"load 完成"再看到"load 失败"。
+
 invalid_block_ids：
   对所有 worker 的 invalid_block_ids 求 union。
 ```
-
-位置：`vllm/distributed/kv_transfer/kv_connector/utils.py:116` 到 `vllm/distributed/kv_transfer/kv_connector/utils.py:120`，以及 `vllm/distributed/kv_transfer/kv_connector/utils.py:159`
 
 因此 Scheduler 看到的是聚合后的 connector output，而不是单个 rank 的局部状态。
 
@@ -1129,28 +1224,33 @@ request finished
 如果请求还在 `WAITING_FOR_REMOTE_KVS` 就被终止：
 
 ```text
-如果还没 finished_recving，则 delay_free_blocks=True；
-等 connector 后续回 finished_recving / cleanup 后再释放。
+如果 deferred load 还没真正启动（不在 deferred_loads 里），且还没 finished_recving，
+则 delay_free_blocks=True；
+等 connector 后续回 finished_recving 后再释放，请求 id 记入 _aborted_kv_loads。
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:2144` 到 `vllm/v1/core/sched/scheduler.py:2149`
+符号：`Scheduler.finish_requests()`、`Scheduler._free_request()`。
 
 ### 24.4 多 inflight batch 下 deferred free
 
-如果启用 async scheduling / PP 等多 in-flight batch，并且当前是 KV consumer：
+如果启用 async scheduling / PP 等多 in-flight batch，并且当前是 KV consumer
+或 connector 声明 `has_unordered_loads`：
 
 ```text
 self.defer_block_free = True
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:147` 到 `vllm/v1/core/sched/scheduler.py:153`
-
-这会让已经逻辑释放的 blocks 等到对应 GPU step 完成后再真正回到 BlockPool，避免：
+这会让已经逻辑释放的 blocks 等对应 GPU step 完成后再真正回到 BlockPool
+（`Scheduler._free_request_blocks()` → `Scheduler.deferred_frees` →
+`Scheduler._drain_deferred_frees()`），避免：
 
 ```text
 某个 in-flight step 仍在写旧 request 的 KV，
 另一个 async load 又把同一 block 分配给新 request。
 ```
+
+`defer_async_loads` 进一步把 async load 的启动也推迟到 fence step 之后，
+当前只在 HiSparse host pool 场景启用。
 
 ---
 
@@ -1212,19 +1312,20 @@ Scheduler 查到外部命中且 connector 要异步 load
 num_new_tokens = 0
 allocate_slots(delay_cache_blocks=True)
 request.status = WAITING_FOR_REMOTE_KVS
-如果同轮还有其他 scheduled tokens，则在普通 forward step 中随其他请求推进 load
-只有整个 batch total_num_scheduled_tokens=0 时才走 no-forward
+请求留在 kv_holding_waiting，本轮不占 running slot
+如果同轮还有其他 scheduled tokens，异步 load 在该 step 的 post_forward() 中启动
+只有整个 batch total_num_scheduled_tokens=0 时才走 no_forward
 finished_recving 回 Scheduler
 请求恢复 WAITING / PREEMPTED
 下一轮再调度 forward
 ```
 
-### 25.6 场景六：invalid block，回退重算
+### 25.6 场景六：invalid block / failed_recving，回退重算
 
 ```text
 Worker connector load 失败
-KVConnectorOutput.invalid_block_ids = {...}
-Scheduler._handle_invalid_blocks()
+KVConnectorOutput.invalid_block_ids 或 failed_recving
+Scheduler._handle_invalid_blocks() / _handle_failed_recving()
 找到受影响 request
 request.num_computed_tokens 截断到失败 block 前
 failure_policy=recompute：后续重算失败 block 之后 tokens
@@ -1264,7 +1365,7 @@ Scheduler.update_from_output()：
 
 ```text
 SchedulerOutput.finished_req_ids
-  → Worker connector.get_finished(finished_req_ids)
+  → Worker connector.get_transfer_results(finished_req_ids)
   → ModelRunnerOutput.kv_connector_output.finished_sending
   → Scheduler 释放保存完成的 blocks
 ```
@@ -1312,7 +1413,7 @@ load 完成后，KV 被放进本地 paged KV cache blocks，attention backend �
 
 不能简单跳过。
 
-如果有 KV connector，0-token step 仍可能推进异步 load/save，并返回 `finished_recving`、`finished_sending`、`invalid_block_ids`。
+如果有 KV connector，0-token step 仍可能推进异步 load/save，并返回 `finished_recving`、`finished_sending`、`failed_recving`、`invalid_block_ids`。
 
 ### 27.5 finished_recving 和 finished_sending 有什么区别？
 
@@ -1326,6 +1427,8 @@ finished_sending：本地 KV 已经 save/send 到外部，可以释放延迟保�
 因为失败发生在外部 KV block load 层面，一个 block 可能被多个请求共享。
 
 Scheduler 需要扫描请求 block table，找出受影响请求，并尽量保留最长有效前缀。
+block id 只在单个 KV cache group 内唯一，所以多 group 模型要求 connector 改用
+`failed_recving` 以 request 粒度报告失败。
 
 ### 27.7 KVPool 和 prefix cache 谁优先？
 
@@ -1347,12 +1450,12 @@ Scheduler 做账本：
   num_computed_tokens → allocate_slots → kv_connector_metadata
 
 Worker 做物理传输：
-  bind metadata → start_load_kv → forward/save_kv_layer → get_finished
+  bind metadata → start_load_kv → forward/save_kv_layer → get_transfer_results
 
 Scheduler 做回收：
   finished_recving 恢复请求
   finished_sending 释放 blocks
-  invalid_block_ids fail / recompute
+  invalid_block_ids / failed_recving fail 或 recompute
 ```
 
 如果只记住一句话：

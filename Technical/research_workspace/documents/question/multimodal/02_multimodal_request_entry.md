@@ -2,19 +2,21 @@
 
 源码位置：
 
-- `D:\lzy\project\kv_pool\code\vllm\vllm\entrypoints\openai\chat_completion\serving.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\entrypoints\openai\engine\serving.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\entrypoints\chat_utils.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\entrypoints\offline_utils.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\renderers\base.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\renderers\hf.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\inputs\llm.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\inputs\engine.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\inputs\preprocess.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\engine\input_processor.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\engine\__init__.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\request.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\engine\core.py`
+- `vllm/entrypoints/openai/chat_completion/serving.py`
+- `vllm/entrypoints/common/offline.py`
+- `vllm/entrypoints/llm.py`
+- `vllm/renderers/online_renderer.py`
+- `vllm/renderers/base.py`
+- `vllm/renderers/hf.py`
+- `vllm/renderers/chat_utils/`（`chat_message.py`、`item_tracker.py`、`content_parser.py`）
+- `vllm/renderers/inputs/preprocess.py`
+- `vllm/inputs/llm.py`
+- `vllm/inputs/engine.py`
+- `vllm/v1/engine/input_processor.py`
+- `vllm/v1/engine/__init__.py`
+- `vllm/v1/request.py`
+- `vllm/v1/engine/core.py`
+- `vllm/v1/engine/async_llm.py`
 
 本问题关注：用户通过 OpenAI-compatible API、offline LLM 或已经渲染好的 `EngineInput` 提供 image / audio / video / prompt embeds 后，这些输入如何经过 chat parser、renderer、`InputProcessor`，最终变成 `EngineCoreRequest.prompt_token_ids`、`EngineCoreRequest.prompt_embeds`、`EngineCoreRequest.prompt_is_token_ids` 和 `EngineCoreRequest.mm_features`。
 
@@ -65,15 +67,16 @@ EngineCore / Scheduler 之后只看到 token 序列和按位置排列的 mm_feat
 ```text
 ChatCompletionRequest.messages
   → OpenAIServingChat.create_chat_completion()
+  → _create_chat_completion()
   → render_chat_request()
-  → openai_serving_render.render_chat(request)
-  → BaseRenderer.render_chat_async()
-      → render_messages_async()
-      → tokenize_prompts_async()
-      → process_for_engine_async()
-      → _process_multimodal_async() / _process_embeds()
+  → OnlineRenderer.render_chat()
+  → BaseRenderer.render_chat()
+      → render_messages()
+      → tokenize_prompts()
+      → process_for_engine()
+      → _process_multimodal() / _process_embeds()
   → engine_inputs: list[EngineInput]
-  → engine_client.generate(engine_input, sampling_params, request_id, ...)
+  → engine_client.generate(engine_input, sampling_params, sub_request_id, ...)
   → AsyncLLM.add_request()
   → InputProcessor.process_inputs()
   → EngineCoreRequest
@@ -87,25 +90,30 @@ ChatCompletionRequest.messages
 关键源码位置：
 
 ```text
-chat_completion/serving.py:267
+chat_completion/serving.py
   result = await self.render_chat_request(request)
 
-chat_completion/serving.py:358
-  generator = self.engine_client.generate(engine_input, sampling_params, sub_request_id, ...)
+chat_completion/serving.py
+  generator = self.engine_client.generate(
+      engine_input,
+      sampling_params,
+      sub_request_id,
+      ...
+  )
 
-async_llm.py:349
+async_llm.py
   request = self.input_processor.process_inputs(...)
 
-input_processor.py:370
+input_processor.py
   return EngineCoreRequest(...)
 
-async_llm.py:368
+async_llm.py
   self.input_processor.assign_request_id(request)
 
-core.py:878
+core.py
   req = Request.from_engine_core_request(request, self.request_block_hasher)
 
-core.py:412
+core.py
   self.scheduler.add_request(request)
 ```
 
@@ -144,7 +152,7 @@ messages: [
 ]
 ```
 
-content part 类型在 `chat_utils.py` 中解析。
+content part 类型在 `vllm/renderers/chat_utils/chat_message.py` 的 `MM_PARSER_MAP` 中解析。
 
 支持的关键类型包括：
 
@@ -152,12 +160,10 @@ content part 类型在 `chat_utils.py` 中解析。
 text / input_text / output_text / refusal / thinking
 image_url / input_image / image_pil / image_embeds
 audio_url / input_audio / audio_embeds
-video_url
+video_url / video_embeds
 prompt_embeds
 tool_reference
 ```
-
-对应源码：`chat_utils.py:1443` 到 `chat_utils.py:1561`、`chat_utils.py:1636` 到 `chat_utils.py:1744`
 
 解析时发生两件事：
 
@@ -166,29 +172,26 @@ tool_reference
 2. 多模态 part 被 mm_parser 解析、下载或解码，并向文本里插入 placeholder。
 ```
 
-例如：
+解析分派大致是：
 
 ```python
-elif part_type in ("image_url", "input_image"):
-    mm_parser.parse_image(str_content, uuid)
-    modality = "image"
-elif part_type == "prompt_embeds":
-    if not content:
-        raise ValueError(_PROMPT_EMBEDS_MISSING_DATA_ERROR)
-    mm_parser.parse_prompt_embeds(cast(str, content))
-    modality = "prompt_embeds"
-elif part_type == "audio_url":
-    mm_parser.parse_audio(str_content, uuid)
-    modality = "audio"
-elif part_type == "input_audio":
-    mm_parser.parse_input_audio(dict_content, uuid)
-    modality = "audio"
-elif part_type == "video_url":
-    mm_parser.parse_video(str_content, uuid)
-    modality = "video"
+"image_url": lambda part: _ImageParser(part).get("image_url", {}).get("url", None),
+"image_embeds": lambda part: _ImageEmbedsParser(part).get("image_embeds", None),
+"prompt_embeds": lambda part: _PromptEmbedsParser(part).get("data", None),
+"audio_url": lambda part: _AudioParser(part).get("audio_url", {}).get("url", None),
+"input_audio": lambda part: _InputAudioParser(part).get("input_audio", None),
+"video_url": lambda part: _VideoParser(part).get("video_url", {}).get("url", None),
 ```
 
-位置：`chat_utils.py:1676` 到 `chat_utils.py:1715`
+`TEXT_PART_TYPES` 明确把纯文本 part 与多模态 part 分开：
+
+```python
+TEXT_PART_TYPES = frozenset(
+    {"text", "input_text", "output_text", "refusal", "thinking"}
+)
+_TEXT_CONTENT_PART_TYPES = TEXT_PART_TYPES | {"tool_reference"}
+_MEDIA_CONTENT_PART_KEYS = frozenset(MM_PARSER_MAP) - _TEXT_CONTENT_PART_TYPES
+```
 
 最终 `parse_chat_messages()` 返回：
 
@@ -197,8 +200,6 @@ conversation：给 chat template 使用的消息结构；
 mm_data：按 modality 聚合后的真实多模态数据；
 mm_uuids：每个多模态 item 的 uuid / hash 标识来源。
 ```
-
-位置：`chat_utils.py:1872` 到 `chat_utils.py:1908`
 
 ### 3.2 OpenAI Completion / Embeddings / Pooling
 
@@ -210,38 +211,36 @@ Completion 请求的 `prompt` 可以是文本、token ids，也可以携带 `pro
 prompt_embeds: bytes | list[bytes] | None = None
 ```
 
-位置：`completion/protocol.py:102`
-
 对 pooling / embeddings 类入口来说，最终也会走到同一类 `EngineInput` / `EngineCoreRequest`，只是 `params` 是 `PoolingParams`，`EngineCoreRequest.pooling_params` 非空，`sampling_params` 为空。
 
 ### 3.3 Offline LLM
 
 offline LLM 侧不是 HTTP request，而是 Python API 直接传入 `PromptType` 或已经渲染好的 `EngineInput`。
 
-入口在 `offline_utils.py`：
+`LLM.generate()` 本身只做参数检查和 `_run_completion()` 调用，真正的渲染和入队在 `vllm/entrypoints/common/offline.py`：
 
 ```text
-_add_completion_requests() / _add_chat_requests()
-  → _preprocess_cmpl_one() / _preprocess_chat_one()
-  → renderer.render_cmpl() / render_chat()
+LLM.generate()
+  → _run_completion()
+  → _add_completion_requests()
+  → _preprocess_cmpl_one()
+  → _preprocess_cmpl()
+  → renderer.render_cmpl()
   → EngineInput
   → _render_and_add_requests()
   → _add_request()
   → llm_engine.add_request(request_id, prompt, params, ...)
 ```
 
-位置：`offline_utils.py:145` 到 `offline_utils.py:239`、`offline_utils.py:290` 到 `offline_utils.py:324`、`offline_utils.py:387` 到 `offline_utils.py:445`、`offline_utils.py:523` 到 `offline_utils.py:571`
+`LLM.chat()` 走同一套，只是 `_preprocess_chat()` 调用 `renderer.render_chat()`。
 
-`PromptType` 定义在 `inputs/llm.py`，可以是：
+`PromptType` 定义在 `vllm/inputs/llm.py`，decoder-only 情形可以是：
 
 ```text
 str / TextPrompt
 list[int] / TokensPrompt
 EmbedsPrompt
-EncoderDecoderPrompt
 ```
-
-位置：`inputs/llm.py:99` 到 `inputs/llm.py:221`
 
 多模态离线输入一般通过 prompt dict 携带：
 
@@ -258,12 +257,13 @@ EncoderDecoderPrompt
 
 ```python
 multi_modal_data: NotRequired[MultiModalDataDict | None]
+media_io_kwargs: NotRequired[dict[str, dict[str, Any]] | None]
 mm_processor_kwargs: NotRequired[dict[str, Any] | None]
 multi_modal_uuids: NotRequired[MultiModalUUIDDict]
 cache_salt: NotRequired[str]
 ```
 
-位置：`inputs/llm.py:64` 到 `inputs/llm.py:96`
+`MultiModalDataDict` 的内置 key 包括 image / video / audio / vision_chunk。
 
 ### 3.4 已渲染 EngineInput
 
@@ -273,18 +273,25 @@ cache_salt: NotRequired[str]
 
 ```python
 if isinstance(prompt, dict) and "type" in prompt:
-    processed_inputs: EngineInput = prompt
+    ...
+    engine_input: EngineInput = prompt
 else:
-    processed_inputs = self.input_preprocessor.preprocess(prompt, ...)
+    ...
+    logger.warning_once(
+        "Passing raw prompts to InputProcessor is deprecated "
+        ...
+    )
+    (engine_input,) = renderer.render_cmpl(
+        [parsed_prompt],
+        tok_params,
+    )
 ```
-
-位置：`input_processor.py:269` 到 `input_processor.py:294`
 
 也就是说：
 
 ```text
 带 type 字段的 dict 被认为已经是 EngineInput；
-原始 PromptType 才会经过 InputPreprocessor.preprocess()。
+原始 PromptType 会被 InputProcessor 用 renderer.render_cmpl() 兜底渲染，但这条路径已标记为 deprecated。
 ```
 
 ---
@@ -293,7 +300,7 @@ else:
 
 `PromptType` 是用户 API 层输入。
 
-定义在：`inputs/llm.py:221`
+定义在：`vllm/inputs/llm.py`
 
 ```python
 PromptType: TypeAlias = DecoderOnlyPrompt | EncoderDecoderPrompt
@@ -309,9 +316,9 @@ encoder-decoder prompt；
 附带 multi_modal_data 的 prompt dict。
 ```
 
-`EngineInput` 是 renderer / preprocessor 后的 engine 输入。
+`EngineInput` 是 renderer 后的 engine 输入。
 
-定义在：`inputs/engine.py:278`
+定义在：`vllm/inputs/engine.py`
 
 ```python
 EngineInput: TypeAlias = DecoderOnlyEngineInput | EncoderDecoderInput
@@ -336,14 +343,17 @@ MultiModalInput:
   mm_kwargs
   mm_hashes
   mm_placeholders
+  skip_mm_cache?
+  mm_metadata_only?
+
+MultiModalEncDecInput（继承 MultiModalInput）:
+  encoder_prompt_token_ids
+  encoder_prompt?
 
 EncoderDecoderInput:
-  type="enc_dec"
   encoder_prompt
   decoder_prompt
 ```
-
-位置：`inputs/engine.py:29` 到 `inputs/engine.py:278`
 
 因此可以把输入演进理解为：
 
@@ -353,11 +363,13 @@ EngineInput：renderer 已经把它转成 token ids、processor kwargs、placeho
 EngineCoreRequest：V1 engine core 可以排队和调度的请求对象。
 ```
 
+编码器-解码器输入在 renderer 里由 `build_enc_dec_input()` 组装，在 `InputProcessor` 里由 `split_enc_dec_input()` 拆开。
+
 ---
 
 ## 5. OpenAI Chat 如何把 content part 变成 mm_data
 
-Chat parser 的中心对象是 `BaseMultiModalItemTracker` 和 `BaseMultiModalContentParser`。
+Chat parser 的中心对象是 `BaseMultiModalItemTracker` 和 `BaseMultiModalContentParser`（`vllm/renderers/chat_utils/item_tracker.py`、`content_parser.py`）。
 
 `BaseMultiModalItemTracker.add()` 做三件事：
 
@@ -367,66 +379,68 @@ Chat parser 的中心对象是 `BaseMultiModalItemTracker` 和 `BaseMultiModalCo
 3. 返回模型专用 placeholder string。
 ```
 
-位置：`chat_utils.py:586` 到 `chat_utils.py:651`
+关键实现：
+
+```python
+def add(self, modality: ModalityStr, item: _T) -> str | None:
+    add_info = self._validate_add(modality)
+    if add_info is None:
+        self._items_by_modality["prompt_embeds"].append(item)
+        return None
+
+    input_modality, original_modality, use_vision_chunk, num_items = add_info
+
+    if use_vision_chunk:
+        self._items_by_modality[input_modality].append(item)
+        self._modality_order["vision_chunk"].append(original_modality)
+    else:
+        self._items_by_modality[original_modality].append(item)
+
+    return self.model_cls.get_placeholder_str(modality, num_items)
+```
+
+`_validate_add()` 负责数量校验和 embedding 放行：
+
+```python
+if mm_config is not None and original_modality.endswith("_embeds"):
+    if not mm_config.is_mm_embeds_enabled(input_modality):
+        raise VLLMValidationError(...)
+    skip_validation = mm_config.get_limit_per_prompt(input_modality) == 0
+if not skip_validation:
+    self.mm_processor.info.validate_num_input_items(
+        input_modality,
+        num_items,
+        is_embedding=original_modality.endswith("_embeds"),
+    )
+```
 
 例如 image：
 
 ```python
 def parse_image(self, image_url: str | None, uuid: str | None = None) -> None:
-    image = self._connector.fetch_image(image_url) if image_url else None
-    placeholder = self._tracker.add("image", (image, uuid))
-    self._add_placeholder("image", placeholder)
 ```
-
-位置：`chat_utils.py:964` 到 `chat_utils.py:968`
 
 audio：
 
 ```python
-def parse_input_audio(self, input_audio: InputAudio | None, uuid: str | None = None) -> None:
-    if input_audio:
-        audio_data = input_audio.get("data", "")
-        audio_format = input_audio.get("format", "")
-        if audio_data:
-            audio_url = f"data:audio/{audio_format};base64,{audio_data}"
-        else:
-            audio_url = None
-    else:
-        audio_url = None
-
-    return self.parse_audio(audio_url, uuid)
+def parse_input_audio(
+    self, input_audio: InputAudio | None, uuid: str | None = None
+) -> None:
 ```
-
-位置：`chat_utils.py:1034` 到 `chat_utils.py:1048`
 
 video：
 
 ```python
 def parse_video(self, video_url: str | None, uuid: str | None = None) -> None:
-    video = self._connector.fetch_video(
-        video_url=video_url,
-        video_processor=self._tracker.video_processor_name,
-    )
-    placeholder = self._tracker.add("video", (video, uuid))
-    self._add_placeholder("video", placeholder)
 ```
-
-位置：`chat_utils.py:1050` 到 `chat_utils.py:1062`
 
 `prompt_embeds` 比较特殊：
 
 ```python
-if not self.model_config.enable_prompt_embeds:
-    raise ValueError(_ENABLE_PROMPT_EMBEDS_ERROR)
-
-tensor = safe_load_prompt_embeds(self.model_config, data.encode())
-self._tracker.add("prompt_embeds", (tensor, None))
-self._add_placeholder("prompt_embeds", PROMPT_EMBEDS_PLACEHOLDER_TOKEN)
+def parse_prompt_embeds(self, data: str) -> None:
 ```
 
-位置：`chat_utils.py:950` 到 `chat_utils.py:962`
-
-它不会走普通 HF 多模态 processor 的校验逻辑，但会先校验 `enable_prompt_embeds`，再把预计算 embedding tensor 当成一种特殊 modality 暂存。
+它不会走普通 HF 多模态 processor 的校验逻辑，而是先校验 `enable_mm_embeds`，再把预计算 embedding tensor 当成一种特殊 modality 暂存，并用 `_add_placeholder` 插入 sentinel。
 
 最后 `resolve_items()` 把 tracker 中的 item 变成：
 
@@ -435,7 +449,7 @@ mm_data: MultiModalDataDict | None
 mm_uuids: MultiModalUUIDDict | None
 ```
 
-位置：`chat_utils.py:792` 到 `chat_utils.py:809`
+如果模型启用了统一的 vision chunk modality，`_resolve_vision_chunk_items()` 会把 image / video 条目重组成 `VisionChunkImage` / `VisionChunkVideo`。
 
 ---
 
@@ -446,7 +460,11 @@ mm_uuids: MultiModalUUIDDict | None
 同步版本主流程：
 
 ```python
-rendered = [self.render_messages(conversation, chat_params) for conversation in conversations]
+if tok_params is None:
+    tok_params = self.default_chat_tok_params
+
+prompt_extras = dict(prompt_extras or {})
+req_media_io_kwargs = prompt_extras.pop("media_io_kwargs", None)
 ...
 tok_prompts = self.tokenize_prompts(dict_prompts, tok_params)
 self._apply_prompt_extras(tok_prompts, prompt_extras)
@@ -454,45 +472,34 @@ eng_prompts = [
     self.process_for_engine(prompt, arrival_time, skip_mm_cache=skip_mm_cache)
     for prompt in tok_prompts
 ]
-return out_conversations, eng_prompts
 ```
-
-位置：`renderers/base.py:1034` 到 `renderers/base.py:1068`
-
-异步版本同理：
-
-```python
-tok_prompts = await self.tokenize_prompts_async(dict_prompts, tok_params)
-...
-eng_prompts = await asyncio.gather(
-    *(self.process_for_engine_async(p, arrival_time, ...) for p in tok_prompts)
-)
-```
-
-位置：`renderers/base.py:1070` 到 `renderers/base.py:1108`
 
 `process_for_engine()` 再分流：
 
 ```python
 if "encoder_prompt" in prompt:
-    engine_input = self._process_enc_dec(prompt, ...)
+    engine_input = self._process_enc_dec(prompt, skip_mm_cache=skip_mm_cache)
 else:
-    engine_input = self._process_singleton(prompt, ...)
+    engine_input = self._process_singleton(
+        prompt, skip_mm_cache=skip_mm_cache, tok_params=tok_params
+    )
 
 engine_input["arrival_time"] = arrival_time
 ```
-
-位置：`renderers/base.py:944` 到 `renderers/base.py:981`
 
 `_process_singleton()` 再分流：
 
 ```python
 if "prompt_embeds" in prompt:
     return self._process_embeds(prompt)
-return self._process_tokens(prompt, skip_mm_cache=skip_mm_cache)
-```
 
-位置：`renderers/base.py:867` 到 `renderers/base.py:887`
+engine_input = self._process_tokens(
+    prompt,
+    skip_mm_cache=skip_mm_cache,
+)
+self._truncate_expanded_prompt(engine_input, tok_params)
+return engine_input
+```
 
 所以 renderer 层有三条主要产物路径：
 
@@ -518,35 +525,39 @@ return self._process_tokens(prompt, skip_mm_cache=skip_mm_cache)
 ```python
 mm_data_items = mm_processor.info.parse_mm_data(mm_data)
 mm_uuid_items = parse_mm_uuids(mm_uuids)
-mm_uuid_items = self._process_mm_uuids(mm_data, mm_data_items, mm_uuid_items, mm_req_id)
+mm_uuid_items = self._process_mm_uuids(
+    mm_data, mm_data_items, mm_uuid_items, mm_req_id
+)
 
 mm_processor_inputs = MMProcessorInputs(
     prompt,
     mm_data_items,
     mm_uuid_items,
     hf_processor_mm_kwargs=mm_processor_kwargs or {},
-    tokenization_kwargs=tokenization_kwargs or {},
+    media_io_kwargs=media_io_kwargs or {},
+    cache=(
+        self._mm_processor_only_cache
+        if skip_mm_cache
+        else self._mm_processor_cache
+    ),
 )
-
 mm_inputs = mm_processor.apply(mm_processor_inputs, mm_timing_ctx)
 return mm_inputs
 ```
 
-位置：`renderers/base.py:728` 到 `renderers/base.py:766`
-
-返回的 `mm_inputs` 类型是 `MultiModalInput`，字段定义在 `inputs/engine.py`：
+返回的 `mm_inputs` 类型是 `MultiModalInput`，字段定义在 `vllm/inputs/engine.py`：
 
 ```python
 class MultiModalInput(_InputOptions):
     type: Literal["multimodal"]
     prompt_token_ids: list[int]
     prompt: NotRequired[str]
-    mm_kwargs: MultiModalKwargsOptionalItems
+    mm_kwargs: "MultiModalKwargsOptionalItems"
     mm_hashes: MultiModalHashes
     mm_placeholders: MultiModalPlaceholders
+    skip_mm_cache: NotRequired[bool]
+    mm_metadata_only: NotRequired[dict[str, set[int]]]
 ```
-
-位置：`inputs/engine.py:135` 到 `inputs/engine.py:163`
 
 这几个字段分别表示：
 
@@ -556,6 +567,8 @@ class MultiModalInput(_InputOptions):
 | `mm_kwargs` | 后续模型 / encoder 需要的多模态张量或 processor 输出 |
 | `mm_hashes` | 每个多模态 item 的 cache 标识 |
 | `mm_placeholders` | 每个多模态 item 在 `prompt_token_ids` 中占据的 token 范围 |
+| `skip_mm_cache` | 本请求跳过 processor / receiver cache |
+| `mm_metadata_only` | 只提供布局 metadata、不含 encoder 输入的 item 索引 |
 
 这里最重要的是：
 
@@ -580,38 +593,47 @@ def process_inputs(
     prompt: PromptType | EngineInput,
     params: SamplingParams | PoolingParams,
     supported_tasks: tuple[SupportedTask, ...],
-    ...
+    arrival_time: float | None = None,
+    lora_request: LoRARequest | None = None,
+    tokenization_kwargs: dict[str, Any] | None = None,
+    trace_headers: Mapping[str, str] | None = None,
+    priority: int = 0,
+    data_parallel_rank: int | None = None,
+    resumable: bool = False,
+    session_id: str | None = None,
+    kv_hints: KvHintsEnvelope | None = None,
 ) -> EngineCoreRequest:
 ```
-
-位置：`input_processor.py:242` 到 `input_processor.py:255`
 
 ### 8.1 先判断输入是否已经渲染
 
 ```python
 if isinstance(prompt, dict) and "type" in prompt:
-    processed_inputs: EngineInput = prompt
+    if arrival_time is None:
+        arrival_time = prompt.get("arrival_time", time.time())
+    engine_input: EngineInput = prompt
 else:
-    processed_inputs = self.input_preprocessor.preprocess(prompt, ...)
+    ...
+    (engine_input,) = renderer.render_cmpl(
+        [parsed_prompt],
+        tok_params,
+    )
 ```
-
-位置：`input_processor.py:269` 到 `input_processor.py:294`
 
 这解释了为什么 OpenAI serving 先 render，而 raw offline prompt 也能直接传：
 
 ```text
 OpenAI path：通常传入已经 render 好的 EngineInput。
-Raw PromptType path：InputProcessor 内部再用 InputPreprocessor 兜底 preprocess。
+Raw PromptType path：InputProcessor 内部用 renderer.render_cmpl() 兜底，但已 deprecated。
 ```
 
 ### 8.2 再拆 encoder / decoder
 
 ```python
-encoder_inputs, decoder_inputs = split_enc_dec_input(processed_inputs)
-self._validate_model_inputs(encoder_inputs, decoder_inputs)
+encoder_input, decoder_input = split_enc_dec_input(engine_input)
+current_platform.validate_request(engine_input, params)
+self._validate_model_inputs(encoder_input, decoder_input)
 ```
-
-位置：`input_processor.py:298` 到 `input_processor.py:299`
 
 `split_enc_dec_input()` 逻辑很简单：
 
@@ -621,29 +643,39 @@ if inputs["type"] == "enc_dec":
 return None, inputs
 ```
 
-位置：`inputs/engine.py:379` 到 `inputs/engine.py:385`
+如果校验抛异常，会把刚记录的多模态 cache 条目登记为待失效：
+
+```python
+self.renderer.queue_mm_cache_invalidations(
+    [
+        mm_hash
+        for singleton in (encoder_input, decoder_input)
+        if singleton is not None and singleton["type"] == "multimodal"
+        for mm_hashes in singleton["mm_hashes"].values()
+        for mm_hash in mm_hashes
+    ]
+)
+```
 
 ### 8.3 再抽取 token / embeds 字段
 
 如果 decoder 是 pure embeds：
 
 ```python
-if decoder_inputs["type"] == "embeds":
-    prompt_embeds = decoder_inputs["prompt_embeds"]
-    prompt_token_ids = decoder_inputs.get("prompt_token_ids")
-    prompt_is_token_ids = decoder_inputs.get("is_token_ids")
+if decoder_input["type"] == "embeds":
+    prompt_embeds = decoder_input["prompt_embeds"]
+    prompt_token_ids = decoder_input.get("prompt_token_ids")
+    prompt_is_token_ids = decoder_input.get("is_token_ids")
 else:
-    prompt_token_ids = decoder_inputs["prompt_token_ids"]
+    prompt_token_ids = decoder_input["prompt_token_ids"]
     prompt_embeds = None
     prompt_is_token_ids = None
 ```
 
-位置：`input_processor.py:301` 到 `input_processor.py:309`
-
 因此：
 
 ```text
-纯 token / multimodal：prompt_token_ids 一定来自 decoder_inputs。
+纯 token / multimodal：prompt_token_ids 一定来自 decoder_input。
 纯 embeds：prompt_embeds 是主输入，prompt_token_ids 可以不存在。
 mixed prompt_embeds：prompt_embeds、prompt_token_ids、prompt_is_token_ids 同时存在。
 ```
@@ -654,22 +686,29 @@ mixed prompt_embeds：prompt_embeds、prompt_token_ids、prompt_is_token_ids 同
 
 ```python
 sampling_params = params.clone()
+...
+prompt_len = length_from_prompt_token_ids_or_embeds(
+    prompt_token_ids, prompt_embeds
+)
+...
 if sampling_params.max_tokens is None:
-    seq_len = length_from_prompt_token_ids_or_embeds(prompt_token_ids, prompt_embeds)
-    sampling_params.max_tokens = self.model_config.max_model_len - seq_len
-sampling_params.update_from_generation_config(...)
-sampling_params.update_from_tokenizer(...)
+    sampling_params.max_tokens = (
+        self.model_config.max_model_len - prompt_len
+    )
+...
+sampling_params.update_from_generation_config(
+    self.generation_config_fields,
+    self.renderer.get_eos_token_id(),
+)
+if self.tokenizer is not None:
+    sampling_params.update_from_tokenizer(self.tokenizer)
 ```
-
-位置：`input_processor.py:311` 到 `input_processor.py:328`
 
 pooling 请求：
 
 ```python
 pooling_params = params.clone()
 ```
-
-位置：`input_processor.py:329` 到 `input_processor.py:330`
 
 这说明多模态请求并不会绕过普通参数校验和 max token 计算，只是 prompt 长度可能来自 token ids 或 embeds。
 
@@ -680,22 +719,25 @@ pooling_params = params.clone()
 如果 decoder 输入是 `MultiModalInput`：
 
 ```python
-if decoder_inputs["type"] == "multimodal":
-    decoder_mm_inputs = decoder_inputs["mm_kwargs"]
-    decoder_mm_positions = decoder_inputs["mm_placeholders"]
-    decoder_mm_hashes = decoder_inputs["mm_hashes"]
+if decoder_input["type"] == "multimodal":
+    decoder_mm_inputs = decoder_input["mm_kwargs"]
+    decoder_mm_positions = decoder_input["mm_placeholders"]
+    decoder_mm_hashes = decoder_input["mm_hashes"]
+    skip_mm_cache = bool(decoder_input.get("skip_mm_cache", False))
+    metadata_only = decoder_input.get("mm_metadata_only", {})
 ```
-
-位置：`input_processor.py:335` 到 `input_processor.py:338`
 
 接着校验 `mm_hashes`：
 
 ```python
-if not all(isinstance(leaf, str) for leaf in json_iter_leaves(decoder_mm_hashes)):
-    raise ValueError(...)
+if not all(
+    isinstance(leaf, str) for leaf in json_iter_leaves(decoder_mm_hashes)
+):
+    raise ValueError(
+        f"mm_hashes must contain only strings, got: {decoder_mm_hashes}. "
+        ...
+    )
 ```
-
-位置：`input_processor.py:340` 到 `input_processor.py:347`
 
 然后按多模态 item 在 token 序列中的位置排序：
 
@@ -703,26 +745,30 @@ if not all(isinstance(leaf, str) for leaf in json_iter_leaves(decoder_mm_hashes)
 sorted_mm_idxs = argsort_mm_positions(decoder_mm_positions)
 ```
 
-位置：`input_processor.py:352`
-
 最后构造 `MultiModalFeatureSpec`：
 
 ```python
 mm_features = []
 for modality, idx in sorted_mm_idxs:
     base_mm_hash = decoder_mm_hashes[modality][idx]
+    mm_item = decoder_mm_inputs[modality][idx]
+    is_metadata_only = idx in metadata_only.get(modality, ())
+    item_skip_mm_cache = skip_mm_cache or (
+        mm_item is not None
+        and any(elem.skip_mm_cache for elem in mm_item.values())
+    )
     mm_features.append(
         MultiModalFeatureSpec(
-            data=decoder_mm_inputs[modality][idx],
+            data=mm_item,
             modality=modality,
             identifier=self._get_mm_identifier(base_mm_hash, lora_request),
             mm_position=decoder_mm_positions[modality][idx],
             mm_hash=base_mm_hash,
+            skip_mm_cache=item_skip_mm_cache or is_metadata_only,
+            is_metadata_only=is_metadata_only,
         )
     )
 ```
-
-位置：`input_processor.py:354` 到 `input_processor.py:368`
 
 这里的语义非常关键：
 
@@ -744,7 +790,7 @@ mm_features 是按 prompt 中出现顺序排列的 list；
 
 ## 10. EngineCoreRequest 字段映射
 
-`EngineCoreRequest` 定义在：`v1/engine/__init__.py:88`
+`EngineCoreRequest` 定义在：`vllm/v1/engine/__init__.py`
 
 核心字段：
 
@@ -770,9 +816,10 @@ class EngineCoreRequest(msgspec.Struct, ...):
     reasoning_ended: bool | None = None
     reasoning_parser_kwargs: dict[str, Any] | None = None
     abort_immediately: bool = False
+    session_id: str | None = None
+    kv_hints: KvHintsEnvelope | None = None
+    block_hashes: list[bytes] | None = None
 ```
-
-位置：`v1/engine/__init__.py:88` 到 `v1/engine/__init__.py:137`
 
 `InputProcessor.process_inputs()` 构造它时的字段映射是：
 
@@ -787,13 +834,15 @@ class EngineCoreRequest(msgspec.Struct, ...):
 | `pooling_params` | `PoolingParams.clone()` |
 | `arrival_time` | renderer 设置或 process_inputs 当前时间 |
 | `lora_request` | OpenAI model adapter / offline 参数 |
-| `cache_salt` | prompt / EngineInput 中的 prefix cache salt |
+| `cache_salt` | `decoder_input["cache_salt"]` |
 | `priority` | OpenAI request priority 或调用参数 |
 | `data_parallel_rank` | header 或调用参数 |
 | `trace_headers` | HTTP tracing headers |
 | `resumable` | streaming input / resumable 请求标记 |
+| `session_id` | 流式会话 id |
+| `kv_hints` | 前端透传的 KV 提示 |
 
-构造位置：`input_processor.py:370` 到 `input_processor.py:385`
+`external_req_id`、`client_index`、`current_wave`、`reasoning_*`、`abort_immediately`、`block_hashes` 等字段在 EngineCore 侧后续填充。
 
 ---
 
@@ -802,18 +851,21 @@ class EngineCoreRequest(msgspec.Struct, ...):
 OpenAI serving 先生成用户可见的 request id，例如 chat：
 
 ```python
-request_id = f"chatcmpl-{self._base_request_id(raw_request, request.request_id)}"
+request_id = (
+    f"chatcmpl-{self._base_request_id(raw_request, request.request_id)}"
+)
 ```
-
-位置：`chat_completion/serving.py:273` 到 `chat_completion/serving.py:275`
 
 随后传给：
 
 ```python
-self.engine_client.generate(engine_input, sampling_params, sub_request_id, ...)
+generator = self.engine_client.generate(
+    engine_input,
+    sampling_params,
+    sub_request_id,
+    ...
+)
 ```
-
-位置：`chat_completion/serving.py:358` 到 `chat_completion/serving.py:366`
 
 `InputProcessor.process_inputs()` 先把它放进 `EngineCoreRequest.request_id`。
 
@@ -823,16 +875,18 @@ self.engine_client.generate(engine_input, sampling_params, sub_request_id, ...)
 self.input_processor.assign_request_id(request)
 ```
 
-位置：`async_llm.py:368`
-
 `assign_request_id()` 会做：
 
 ```python
-request.external_req_id = request.request_id
-request.request_id = f"{request.external_req_id}-{random_uuid():.8}"
-```
+if request.external_req_id is not None:
+    raise ValueError(...)
 
-位置：`input_processor.py:222` 到 `input_processor.py:240`
+request.external_req_id = request.request_id
+if envs.VLLM_DISABLE_REQUEST_ID_RANDOMIZATION:
+    ...
+else:
+    request.request_id = f"{request.external_req_id}-{random_uuid():.8}"
+```
 
 这说明：
 
@@ -859,14 +913,17 @@ request_id：内部唯一 id，默认追加随机 8 字符，避免重复 id 干
 
 ```python
 if not self.model_config.enable_prompt_embeds:
-    raise ValueError("You must set `--enable-prompt-embeds` to input `prompt_embeds`.")
+    raise VLLMValidationError(
+        "You must set `--enable-prompt-embeds` to input `prompt_embeds`.",
+        parameter="prompt_embeds",
+    )
 ```
-
-位置：`renderers/base.py:804` 到 `renderers/base.py:808`
 
 然后把 tensor squeeze 到二维、搬到 CPU，并构造：
 
 ```python
+prompt_embeds = prompt_embeds.cpu()
+
 return embeds_input(
     prompt_embeds=prompt_embeds,
     cache_salt=prompt.get("cache_salt"),
@@ -874,8 +931,6 @@ return embeds_input(
     is_token_ids=prompt.get("prompt_is_token_ids"),
 )
 ```
-
-位置：`renderers/base.py:810` 到 `renderers/base.py:832`
 
 进入 `InputProcessor` 后：
 
@@ -898,20 +953,16 @@ parser 会：
 ```text
 1. 解码 base64 tensor；
 2. 把 tensor 存进 tracker 的 prompt_embeds modality；
-3. 在文本中放入 PROMPT_EMBEDS_PLACEHOLDER_TOKEN。
+3. 在文本中放入 prompt_embeds placeholder sentinel。
 ```
 
-位置：`chat_utils.py:950` 到 `chat_utils.py:962`、`chat_utils.py:1699` 到 `chat_utils.py:1743`
-
-之后 renderer 会把这个 sentinel 扩展为对应长度的 placeholder token span。`renderers/hf.py` 中的 mixed mode 注释说明：
+之后 renderer 会把这个 sentinel 扩展为对应长度的 placeholder token span。`vllm/renderers/hf.py` 中的 mixed mode 逻辑说明：
 
 ```text
 _process_multimodal 已经处理了 pre-expanded token ids；
 后续会定位 prompt_embeds span，
 并把 prompt_embeds entries 加进 mm_kwargs、mm_hashes、mm_placeholders。
 ```
-
-位置：`renderers/hf.py:1168` 到 `renderers/hf.py:1330`
 
 因此 chat content part 的 `prompt_embeds` 更像一种特殊 multimodal item：
 
@@ -933,43 +984,27 @@ _process_multimodal 已经处理了 pre-expanded token ids；
 3. engine_core.add_request_async(request) 发给 EngineCore。
 ```
 
-位置：`async_llm.py:368` 到 `async_llm.py:412`
-
 EngineCore 侧先做 `preprocess_add_request()`：
 
 ```python
-if self.mm_receiver_cache is not None and request.mm_features:
-    request.mm_features = self.mm_receiver_cache.get_and_update_features(
-        request.mm_features
+def preprocess_add_request(self, request: EngineCoreRequest) -> tuple[Request, int]:
+    ...
+    if self.mm_receiver_cache is not None and request.mm_features:
+        request.mm_features = self.mm_receiver_cache.get_and_update_features(
+            request.mm_features
+        )
+
+    req = Request.from_engine_core_request(
+        request, self.request_block_hasher
     )
-
-req = Request.from_engine_core_request(request, self.request_block_hasher)
+    ...
 ```
-
-位置：`core.py:864` 到 `core.py:878`
 
 `Request.from_engine_core_request()` 把字段转进调度层的 `Request`：
 
 ```python
-return cls(
-    request_id=request.request_id,
-    client_index=request.client_index,
-    prompt_token_ids=request.prompt_token_ids,
-    prompt_embeds=request.prompt_embeds,
-    prompt_is_token_ids=request.prompt_is_token_ids,
-    mm_features=request.mm_features,
-    sampling_params=request.sampling_params,
-    pooling_params=request.pooling_params,
-    arrival_time=request.arrival_time,
-    lora_request=request.lora_request,
-    cache_salt=request.cache_salt,
-    priority=request.priority,
-    trace_headers=request.trace_headers,
-    ...
-)
+mm_features=request.mm_features,
 ```
-
-位置：`request.py:213` 到 `request.py:237`
 
 `Request.__init__()` 保存：
 
@@ -977,19 +1012,17 @@ return cls(
 self.prompt_token_ids = prompt_token_ids
 self.prompt_embeds = prompt_embeds
 self.prompt_is_token_ids = prompt_is_token_ids
-self.num_prompt_tokens = length_from_prompt_token_ids_or_embeds(prompt_token_ids, prompt_embeds)
+self.num_prompt_tokens = length_from_prompt_token_ids_or_embeds(
+    prompt_token_ids, prompt_embeds
+)
 self.mm_features = mm_features or []
 ```
-
-位置：`request.py:131` 到 `request.py:172`
 
 最后 EngineCore 入队：
 
 ```python
 self.scheduler.add_request(request)
 ```
-
-位置：`core.py:412`
 
 这说明 scheduler 收到的已经不是原始 OpenAI 请求，也不是 `MultiModalInput` 字典，而是 V1 内部 `Request`：
 
@@ -1023,6 +1056,7 @@ Request.sampling_params / pooling_params
    TokensInput
    EmbedsInput
    MultiModalInput
+   MultiModalEncDecInput
    EncoderDecoderInput
 
 4. Engine client 层
@@ -1035,7 +1069,7 @@ Request.sampling_params / pooling_params
 关键字段流向：
 
 ```text
-image_url / image_pil / image_embeds
+image_url / input_image / image_pil / image_embeds
   → mm_data["image"]
   → MultiModalInput.mm_kwargs["image"]
   → MultiModalFeatureSpec(modality="image")
@@ -1047,7 +1081,7 @@ audio_url / input_audio / audio_embeds
   → MultiModalFeatureSpec(modality="audio")
   → Request.mm_features
 
-video_url
+video_url / video_embeds
   → mm_data["video"] 或 vision_chunk
   → MultiModalInput.mm_kwargs["video" / "vision_chunk"]
   → MultiModalFeatureSpec(...)
@@ -1086,8 +1120,6 @@ modality -> list[PlaceholderRange]
 MultiModalFeatureSpec.mm_position
 ```
 
-对应构造位置：`input_processor.py:358` 到 `input_processor.py:366`
-
 ### 15.2 mm_kwargs 不直接进入 EngineCoreRequest
 
 `mm_kwargs` 中的每个 item 会进入：
@@ -1105,17 +1137,18 @@ MultiModalFeatureSpec.data
 进入 `MultiModalFeatureSpec` 后：
 
 ```text
-mm_hash：原始 hash；
-identifier：用于 cache 的 identifier，可能受 LoRA 影响。
+mm_hash：原始 hash（带 content:/uuid: 来源前缀）；
+identifier：用于 encoder cache 的 identifier，可能再受 tower connector LoRA 影响。
 ```
 
-如果启用 `enable_tower_connector_lora`，`identifier` 会拼上 LoRA name：
+如果启用 `enable_tower_connector_lora`，`identifier` 会拼上 adapter hash：
 
 ```python
-return f"{lora_request.lora_name}:{mm_hash}"
+adapter_hash = hash_factors(
+    {"lora_name": lora_request.lora_name, "lora_path": lora_request.lora_path}
+)
+return f"{adapter_hash}:{mm_hash}"
 ```
-
-位置：`input_processor.py:165` 到 `input_processor.py:181`
 
 ### 15.4 prompt_token_ids 里包含 placeholder token
 
@@ -1129,16 +1162,23 @@ mm_features[i].data：对应真实多模态数据或 processor 输出。
 
 ### 15.5 encoder-decoder 多模态会被重新拆分
 
-`build_enc_dec_input()` 会把 encoder 多模态输入改造成：
+renderer 的 `_process_enc_dec()` 调用 `build_enc_dec_input()`，把 encoder 多模态输入改造成：
 
 ```text
-encoder_prompt：TokensInput
-decoder_prompt：MultiModalInput
+encoder_prompt：TokensInput / MultiModalInput
+decoder_prompt：TokensInput
 ```
 
-位置：`inputs/engine.py:329` 到 `inputs/engine.py:376`
+因此即使是 encoder-decoder 模型，`InputProcessor.process_inputs()` 最终仍然从 decoder side 的输入抽取 prompt 字段，从 encoder side 的 `MultiModalInput` 抽取 `mm_features`。
 
-因此即使是 encoder-decoder 模型，`InputProcessor.process_inputs()` 最终仍然从 decoder side 的 `MultiModalInput` 抽取 `mm_features`。
+### 15.6 skip_mm_cache 和 mm_metadata_only 不是同一件事
+
+```text
+skip_mm_cache：本请求不读写 processor / receiver cache；
+mm_metadata_only：这些 item 只提供 placeholder 布局，不含 encoder 输入。
+```
+
+后者常见于 EPD / EC 消费端：embedding 通过 connector 到达，请求里只保留 grid / size metadata。
 
 ---
 
@@ -1169,8 +1209,8 @@ OpenAI content part / Offline multi_modal_data
 Request.mm_features
   → Scheduler.scheduled_encoder_inputs
   → NewRequestData.mm_features
-  → CachedRequestState.mm_features
-  → GPUModelRunner._prepare_inputs()
+  → EncoderCache.mm_features
+  → ModelState.prepare_inputs_embeds()
   → encoder cache / inputs_embeds
   → model forward
 ```

@@ -2,16 +2,19 @@
 
 源码位置：
 
-- `code/vllm/vllm/config/speculative.py`
-- `code/vllm/vllm/v1/engine/core.py`
-- `code/vllm/vllm/v1/core/sched/scheduler.py`
-- `code/vllm/vllm/v1/core/sched/output.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/v1/worker/gpu_input_batch.py`
-- `code/vllm/vllm/v1/spec_decode/metadata.py`
-- `code/vllm/vllm/v1/sample/rejection_sampler.py`
+- `vllm/config/speculative.py`
+- `vllm/config/vllm.py`
+- `vllm/v1/engine/core.py`
+- `vllm/v1/core/sched/scheduler.py`
+- `vllm/v1/core/sched/output.py`
+- `vllm/v1/core/kv_cache_manager.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/input_batch.py`
+- `vllm/v1/worker/gpu/states.py`
+- `vllm/v1/worker/gpu/spec_decode/`
+- `vllm/v1/outputs.py`
 
-本问题关注：`Speculative Decoding` 在 vLLM V1 中到底是一条怎样的跨层链路；它如何从配置开启，如何影响 Scheduler 的 token / KV block 调度，如何把 draft tokens 放进 `SchedulerOutput`，如何在 `GPUModelRunner` 中构造 drafter 和 rejection sampler，如何准备 spec decode metadata，如何执行 target model 验证和 rejection sampling，以及最终如何把下一轮 draft tokens 回传给 Scheduler。
+本问题关注：`Speculative Decoding` 在 vLLM V1 中到底是一条怎样的跨层链路；它如何从配置开启，如何影响 Scheduler 的 token / KV block 调度，如何把 draft tokens 放进 `SchedulerOutput`，如何在 `GPUModelRunner` 中构造 speculator 和 rejection sampler，如何准备 spec decode 的 logits 布局，如何执行 target model 验证和 rejection sampling，以及最终如何把下一轮 draft tokens 回传给 Scheduler。
 
 ---
 
@@ -27,9 +30,9 @@
 3. SpeculativeConfig 如何决定方法、draft model、draft token 数？
 4. Scheduler 如何调度带 spec token 的请求？
 5. SchedulerOutput 里哪些字段承载 spec decode 状态？
-6. ModelRunner 初始化时如何创建 drafter 和 RejectionSampler？
-7. scheduled_spec_decode_tokens 如何落到 InputBatch？
-8. SpecDecodeMetadata 如何决定 logits_indices / bonus_logits_indices？
+6. ModelRunner 初始化时如何创建 speculator 和 RejectionSampler？
+7. scheduled_spec_decode_tokens 如何变成 InputBatch 的 draft 计数？
+8. cu_num_logits / logits_indices 如何决定 target / bonus logits 行？
 9. RejectionSampler 如何接受 / 拒绝 draft tokens？
 10. ModelRunner 如何提出下一轮 draft tokens？
 11. EngineCore 如何通过 take_draft_token_ids() 把 draft tokens 交回 Scheduler？
@@ -45,7 +48,7 @@ scheduler/spec_decode_token_states.md
   → spec_decode/01_spec_decode_role.md
 ```
 
-本篇重点讲 speculative decoding 的总定位和跨层主链路，不把每一种 proposer 的内部算法全部展开。后续专题可以继续拆 EAGLE、Medusa、ngram、draft model、DFlash、DSpark、suffix decoding 等具体方法。
+本篇重点讲 speculative decoding 的总定位和跨层主链路，不把每一种 speculator 的内部算法全部展开。后续专题可以继续拆 EAGLE、MTP、ngram、draft model、DFlash、DSpark、suffix decoding 等具体方法。
 
 ---
 
@@ -54,7 +57,7 @@ scheduler/spec_decode_token_states.md
 `Speculative Decoding` 是 vLLM V1 中跨 Scheduler 和 ModelRunner 的加速机制：
 
 ```text
-先用 drafter 为请求提前猜一批 draft tokens，
+先用 speculator 为请求提前猜一批 draft tokens，
 下一轮由 target model 一次性验证这些 draft tokens，
 RejectionSampler 决定接受多少个，
 再把新 draft tokens 回传给 Scheduler，形成循环。
@@ -63,12 +66,12 @@ RejectionSampler 决定接受多少个，
 它不是一个单独组件，而是一条贯穿多层的协议：
 
 ```text
-SpeculativeConfig
-  → Scheduler.num_lookahead_tokens / scheduled_spec_decode_tokens
-  → GPUModelRunner.InputBatch / SpecDecodeMetadata
+SpeculativeConfig / SpeculatorConfig
+  → Scheduler.num_spec_tokens / num_lookahead_tokens / scheduled_spec_decode_tokens
+  → GPUModelRunner.speculator / InputBatch
   → target model forward / logits
   → RejectionSampler
-  → proposer 生成下一轮 draft tokens
+  → speculator.propose() 生成下一轮 draft tokens
   → EngineCore.take_draft_token_ids()
   → Scheduler.update_draft_token_ids()
 ```
@@ -76,7 +79,7 @@ SpeculativeConfig
 它负责：
 
 ```text
-1. 用 draft model / ngram / EAGLE / Medusa 等方法提出候选 token；
+1. 用 draft model / ngram / EAGLE / MTP 等方法提出候选 token；
 2. 让 Scheduler 为候选 token 预留计算和 KV 空间；
 3. 让 target model 一次 forward 验证多个候选 token；
 4. 用 rejection sampling 决定哪些 draft tokens 被接受；
@@ -96,7 +99,7 @@ SpeculativeConfig
 最小心智模型：
 
 ```text
-Spec decode = drafter 猜 token + target model 验 token + rejection sampler 选 token + scheduler 账本回写。
+Spec decode = speculator 猜 token + target model 验 token + rejection sampler 选 token + scheduler 账本回写。
 ```
 
 ---
@@ -120,7 +123,7 @@ speculative decoding 试图把每轮变成：
   → target model forward 同时验证 sampled token + draft tokens
   → RejectionSampler 接受若干 draft tokens，必要时采 bonus token
   → ModelRunnerOutput.sampled_token_ids 可能包含多个 token
-  → proposer 基于新状态产生下一轮 draft tokens
+  → speculator.propose() 基于新状态产生下一轮 draft tokens
   → Scheduler.update_draft_token_ids()
 ```
 
@@ -135,19 +138,17 @@ EngineCore.step()
   → Executor.execute_model(scheduler_output)
   → Worker.execute_model()
   → GPUModelRunner.execute_model()
-      ├─ _update_states()
-      ├─ InputBatch.update_req_spec_token_ids()
-      ├─ _prepare_inputs()
-      ├─ _calc_spec_decode_metadata()
-      ├─ _build_attention_metadata(use_spec_decode=True)
-      ├─ _model_forward()
+      ├─ add_requests() / update_requests()
+      ├─ prepare_inputs()
+      ├─ prepare_attn()
+      ├─ execute_model() 内的 model(**model_inputs)
       └─ 保存 execute_model_state
   → GPUModelRunner.sample_tokens()
-      ├─ _sample()
-      ├─ RejectionSampler.forward()
-      ├─ _update_states_after_model_execute()
-      ├─ propose_draft_token_ids()
-      └─ ModelRunnerOutput
+      ├─ sample()
+      ├─ RejectionSampler(...)
+      ├─ postprocess_sampled()
+      ├─ speculator.propose()
+      └─ AsyncOutput / ModelRunnerOutput
   → Scheduler.update_from_output()
   → EngineCore.post_step()
   → Executor.take_draft_token_ids()
@@ -158,19 +159,16 @@ EngineCore.step()
 
 ```text
 1. 本轮被验证的 draft tokens：SchedulerOutput.scheduled_spec_decode_tokens；
-2. 下一轮要验证的 draft tokens：ModelRunner.take_draft_token_ids() 返回给 Scheduler。
+2. 下一轮要验证的 draft tokens：GPUModelRunner.take_draft_token_ids() 回传给 Scheduler。
 ```
+
+其中 `scheduled_spec_decode_tokens` 的 value 在 worker 侧只被用来取长度：真实 draft token ids 存在 worker 的 `RequestState.draft_tokens` 里，由 `combine_sampled_and_draft_tokens()` 拼进 input_ids。只有 structured output 需要 grammar 校验时，draft ids 才会真正被拷回 Scheduler 使用。
 
 ---
 
 ## 3. SpeculativeConfig：配置入口
 
-配置定义在：`code/vllm/vllm/config/speculative.py:80`
-
-```python
-class SpeculativeConfig:
-    """Configuration for speculative decoding."""
-```
+配置定义在：`vllm/config/speculative.py` 的 `SpeculativeConfig`。
 
 关键字段包括：
 
@@ -196,58 +194,48 @@ draft_sample_method
 num_speculative_tokens：每轮最多 draft 多少 token；
 model：draft model / eagle head / 附加权重；
 method：使用哪种 speculative 方法；
-draft_model_config：post-init 后生成的 draft model 配置；
-draft_parallel_config：post-init 后生成的 draft 并行配置。
+draft_model_config / draft_parallel_config：setup 阶段生成的 draft 配置；
+speculator_config：按 method 解析出的 SpeculatorConfig。
 ```
 
-### 3.1 method 决定 drafter 类型
+### 3.1 method 只决定 speculator 家族，不在 ModelRunner 里分支
 
-在 `GPUModelRunner.__init__()` 中会根据 `self.speculative_config.method` 或 helper 方法创建 drafter。
+`SpeculativeConfig.speculator_config` 是一个 property：每次访问都用 `get_speculator_config_class()` 把 `method`（或注册过的 `custom_method`）映射为 `SpeculatorConfig` 子类，再实例化成 `SpeculatorConfig(spec_config)`。
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:575` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:650`
-
-支持的分支包括：
+映射表在 `vllm/v1/worker/gpu/spec_decode/speculator_config.py` 的 `_CONFIG_BY_METHOD` 中：
 
 ```text
-custom_class
-ngram
-ngram_gpu
-draft_model
-gemma4_mtp
-step3p5_mtp
-dflash
-suffix
-eagle / eagle3
-medusa
-extract_hidden_states
+extract_hidden_states → ExtractHiddenStatesSpeculatorConfig
+draft_model           → StandaloneARSpeculatorConfig
+ngram                 → NgramSpeculatorConfig
+ngram_gpu             → NgramGPUSpeculatorConfig
+suffix                → SuffixSpeculatorConfig
+eagle                 → EagleSpeculatorConfig
+eagle3                → Eagle3SpeculatorConfig
+mtp                   → MTPSpeculatorConfig
+dflash                → DFlashSpeculatorConfig
+dspark                → DSparkSpeculatorConfig
+dfly                  → DFlySpeculatorConfig
 ```
 
-源码上对应逻辑是：
+`SpeculativeMethod` 这个 Literal 还包含大量模型特化名字（`deepseek_mtp`、`gemma4_mtp`、`step3p5_mtp` 等），它们经 checkpoint 声明解析成上面的 config 子类（例如 `Gemma4MTPSpeculatorConfig`、`MultiModuleMTPSpeculatorConfig`）。自定义方法通过 `register_speculative_method(name, config_cls)` 注册，再用 `method=name` 启用。
 
-```python
-if self.speculative_config.method == "custom_class":
-    ...
-elif self.speculative_config.method == "ngram":
-    ...
-elif self.speculative_config.uses_draft_model():
-    ...
-elif self.speculative_config.use_ngram_gpu():
-    ...
-elif self.speculative_config.use_gemma4_mtp() / use_step3p5_mtp():
-    ...
-elif self.speculative_config.use_dflash():
-    ...
-elif self.speculative_config.method == "suffix":
-    ...
-elif self.speculative_config.use_eagle():
-    ...
-elif self.speculative_config.method == "medusa":
-    ...
-elif self.speculative_config.method == "extract_hidden_states":
-    ...
+每个 `SpeculatorConfig` 用类属性 `speculator_class` 指向一个 `BaseSpeculator` 子类，`init_speculator()`（`vllm/v1/worker/gpu/spec_decode/__init__.py`）按这个限定名反射构造并校验类型：
+
+```text
+BaseSpeculator
+  ├─ DraftModelSpeculator（自带 draft 模型与 draft KV）
+  │    ├─ AutoRegressiveSpeculator → StandaloneARSpeculator / TargetDependentARSpeculator
+  │    │    └─ EagleSpeculator / MTPSpeculator / Gemma4Speculator
+  │    ├─ DFlashSpeculator → DSparkSpeculator / DFlash2Speculator / XPressSpeculator
+  │    │    └─ LiLiCorrSpeculator / DSpineSpeculator
+  │    └─ MultiModuleMTPSpeculator
+  ├─ NgramGPUSpeculator
+  ├─ SuffixSpeculator
+  └─ ExtractHiddenStatesSpeculator
 ```
 
-也就是说，`SpeculativeConfig` 是 spec decode 的控制面，`GPUModelRunner` 是把控制面落成运行时对象的地方。
+也就是说，`SpeculativeConfig` 是控制面，`SpeculatorConfig + init_speculator()` 是“把 method 落成运行时对象”的地方；`GPUModelRunner` 只持有 `self.speculator`，不再有 per-method 的 if/elif。
 
 ### 3.2 dynamic speculative decoding
 
@@ -257,17 +245,13 @@ elif self.speculative_config.method == "extract_hidden_states":
 num_speculative_tokens_per_batch_size
 ```
 
-位置：`code/vllm/vllm/config/speculative.py:172` 到 `code/vllm/vllm/config/speculative.py:178`
-
 它表示：
 
 ```text
 根据当前 batch size 动态选择本轮应 draft 的 token 数。
 ```
 
-Scheduler 初始化时会基于这个字段构造 `dynamic_sd_lookup`。
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:232` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:243`
+Scheduler 初始化时用 `build_dynamic_sd_schedule_lookup()`（`vllm/v1/spec_decode/dynamic/utils.py`）基于这个字段构造 `dynamic_sd_lookup`。
 
 ---
 
@@ -282,7 +266,7 @@ self.check_for_draft_tokens = (
 )
 ```
 
-位置：`code/vllm/vllm/v1/engine/core.py:159` 到 `code/vllm/vllm/v1/engine/core.py:162`
+位置：`vllm/v1/engine/core.py` 的 `EngineCore.__init__()`。
 
 这说明 EngineCore 并不直接生成 draft tokens，但它知道：
 
@@ -295,10 +279,10 @@ self.check_for_draft_tokens = (
 `EngineCore.step()` 主链路仍然是：
 
 ```python
-scheduler_output = self.scheduler.schedule(...)
+scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
 future = self.model_executor.execute_model(scheduler_output, non_block=True)
 grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
-model_output = future.result()
+model_output = self._wait_for_output(future)
 if model_output is None:
     model_output = self.model_executor.sample_tokens(grammar_output)
 engine_core_outputs = self.scheduler.update_from_output(
@@ -306,7 +290,7 @@ engine_core_outputs = self.scheduler.update_from_output(
 )
 ```
 
-位置：`code/vllm/vllm/v1/engine/core.py:499` 到 `code/vllm/vllm/v1/engine/core.py:514`
+位置：`vllm/v1/engine/core.py` 的 `EngineCore.step()`。
 
 spec decode 没有改变 EngineCore 的基本闭环：
 
@@ -332,7 +316,7 @@ if self.check_for_draft_tokens and not self.async_scheduling and model_executed:
         self.scheduler.update_draft_token_ids(draft_token_ids)
 ```
 
-位置：`code/vllm/vllm/v1/engine/core.py:519` 到 `code/vllm/vllm/v1/engine/core.py:526`
+位置：`vllm/v1/engine/core.py` 的 `EngineCore.post_step()`。
 
 这一步非常关键：
 
@@ -343,6 +327,8 @@ Scheduler 写入 request.spec_token_ids，
 下一轮 schedule() 才能把它们放进 scheduled_spec_decode_tokens。
 ```
 
+注意 Scheduler 拿到的 draft 列表主要用于计数（以及 structured output 的 grammar 校验）：draft token ids 本身始终保留在 worker 的 `RequestState.draft_tokens` 中。
+
 ---
 
 ## 5. Scheduler：spec decode 的调度账本
@@ -351,26 +337,24 @@ Scheduler 初始化时会读取 speculative 配置：
 
 ```python
 speculative_config = vllm_config.speculative_config
-self.num_spec_tokens = vllm_config.num_speculative_tokens
-self.num_lookahead_tokens = 0
+self.num_spec_tokens = vllm_config.num_scheduled_spec_tokens
+self.num_lookahead_tokens = vllm_config.num_lookahead_tokens
+self.can_skip_drafts = self.num_lookahead_tokens > 0
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:232` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:236`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.__init__()`。
 
-如果开启某些 spec 方法，会设置 lookahead KV 空间：
+这几个值都来自 `vllm/config/vllm.py` 里 `VllmConfig` 的 property：
 
-```python
-if speculative_config.use_eagle():
-    self.num_lookahead_tokens = self.num_spec_tokens
-if speculative_config.uses_draft_model():
-    self.num_lookahead_tokens = self.num_spec_tokens
-if speculative_config.use_dflash():
-    self.num_lookahead_tokens = self.num_spec_tokens + 1
-if speculative_config.use_dspark():
-    self.num_lookahead_tokens = self.num_spec_tokens
+```text
+num_speculative_tokens：配置的 K；
+num_spec_tokens_for_verification：target 侧为 draft 位置预留的行数（prefill_skip_draft_verification 时为 0）；
+num_scheduled_spec_tokens：min(num_spec_tokens_for_verification, speculator_config.num_scheduled_spec_tokens)；
+num_lookahead_tokens：speculator_config.num_lookahead_tokens，即 KV 需要多预留的槽位；
+num_prefill_lookahead_tokens：drafter 在 prefill 中会预读的 token 数。
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:244` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:258`
+也就是说，不同方法对 lookahead 的差异已经收敛到各自的 `SpeculatorConfig` 属性里（例如 `DFlashSpeculatorConfig` 会返回比 K 多 1 的 lookahead），Scheduler 不再手写 per-method 分支。
 
 ### 5.1 为什么需要 num_lookahead_tokens
 
@@ -393,9 +377,7 @@ new_blocks = self.kv_cache_manager.allocate_slots(
 )
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:570` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:576`
-
-所以：
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.schedule()`；被调用的 `allocate_slots()` 定义在 `vllm/v1/core/kv_cache_manager.py`。
 
 ```text
 Spec decode 不只是采样优化，也会影响 KV block allocation。
@@ -409,7 +391,7 @@ Scheduler 的注释给了一个重要心智模型：
 num_tokens_with_spec = len(prompt_token_ids) + len(output_token_ids) + len(spec_token_ids)
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:436` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:443`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.schedule()` 开头注释。
 
 这意味着 Scheduler 不单独维护“decode phase / prefill phase / spec phase”。
 
@@ -424,38 +406,39 @@ request.num_computed_tokens 要追上 request.num_tokens_with_spec。
 ```text
 prompt_token_ids：已经给定的输入；
 output_token_ids：已经确认生成的输出；
-spec_token_ids：drafter 猜的、等待 target model 验证的 token。
+spec_token_ids：speculator 猜的、等待 target model 验证的 token 槽位。
 ```
 
 ---
 
 ## 6. SchedulerOutput：spec tokens 的出站载体
 
-`SchedulerOutput` 定义在：`code/vllm/vllm/v1/core/sched/output.py:183`
+`SchedulerOutput` 定义在：`vllm/v1/core/sched/output.py`。
 
 和 spec decode 直接相关的字段有：
 
 ```python
 scheduled_spec_decode_tokens: dict[str, list[int]]
-num_invalid_spec_tokens: dict[str, int] | None = None
 num_spec_tokens_to_schedule: int = 0
+skip_drafts: bool = False
 ```
 
-位置：
+另外还有两个只在 async scheduling 下设置的辅助标志：
 
-```text
-scheduled_spec_decode_tokens：output.py:199 到 output.py:202
-num_invalid_spec_tokens：output.py:231 到 output.py:232
-num_spec_tokens_to_schedule：output.py:248 到 output.py:250
+```python
+has_structured_output_spec_decode: bool = False
+pending_structured_output_tokens: bool = False
 ```
 
 字段含义：
 
 | 字段 | 含义 |
 |---|---|
-| `scheduled_spec_decode_tokens` | 本轮要交给 target model 验证的 draft tokens |
-| `num_invalid_spec_tokens` | structured output 等场景下用于修正 acceptance rate 的无效 token 数 |
-| `num_spec_tokens_to_schedule` | dynamic speculative decoding 为下一轮 proposer 指定的 K |
+| `scheduled_spec_decode_tokens` | 本轮要交给 target model 验证的 draft tokens（worker 侧主要用它的长度） |
+| `num_spec_tokens_to_schedule` | 本轮执行后 proposer 为下一轮应该生成多少个 draft token |
+| `skip_drafts` | 本轮之后没有任何请求能用到新 draft，worker 可以按 K=0 跳过 proposal |
+| `has_structured_output_spec_decode` | async 下表示有 structured request 带 spec tokens，需要真实 draft ids 才能算 bitmask |
+| `pending_structured_output_tokens` | async 下表示还在等输出 token 才能算 bitmask |
 
 ### 6.1 Scheduler 如何填 scheduled_spec_decode_tokens
 
@@ -477,7 +460,7 @@ if request.spec_token_ids:
     request.spec_token_ids = []
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:630` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:646`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.schedule()` 中 RUNNING 请求调度分支。
 
 这说明：
 
@@ -497,7 +480,7 @@ scheduled_spec_decode_tokens 是本轮真正被调度出去验证的 draft token
 self.scheduler.update_draft_token_ids(draft_token_ids)
 ```
 
-Scheduler 侧入口：`code/vllm/vllm/v1/core/sched/scheduler.py:2005`
+Scheduler 侧入口：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.update_draft_token_ids()`。
 
 核心逻辑：
 
@@ -516,13 +499,12 @@ def update_draft_token_ids(self, draft_token_ids: DraftTokenIds) -> None:
                 request.spec_token_ids = []
             continue
 
-        if self.structured_output_manager.should_advance(request):
-            metadata = request.structured_output_request
-            spec_token_ids = metadata.grammar.validate_tokens(spec_token_ids)
-        request.spec_token_ids = spec_token_ids
+        request.spec_token_ids = self.structured_output_manager.trim_spec_tokens(
+            request, spec_token_ids
+        )
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2005` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2025`
+`trim_spec_tokens()` 在 unstructured 请求上保留原长度（用 `-1` 作 scheduler 侧的占位标记），在 structured 请求上裁掉 structured padding 和 grammar 不接受的尾部。
 
 这里有几个重点：
 
@@ -542,28 +524,41 @@ def update_draft_token_ids(self, draft_token_ids: DraftTokenIds) -> None:
 
 ---
 
-## 8. GPUModelRunner 初始化：创建 drafter 和 rejection sampler
+## 8. GPUModelRunner 初始化：创建 speculator 和 rejection sampler
 
 `GPUModelRunner.__init__()` 保存 speculative 配置：
 
 ```python
 self.speculative_config = vllm_config.speculative_config
+self.is_last_pp_rank = get_pp_group().is_last_rank
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:460` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:463`
+位置：`vllm/v1/worker/gpu/model_runner.py` 的 `GPUModelRunner.__init__()`。
 
-如果开启 spec decode，并且当前是 last PP rank，就创建 drafter：
+如果开启 spec decode，并且当前是 last PP rank，就用 `init_speculator()` 构造 speculator：
 
 ```python
-if self.speculative_config and get_pp_group().is_last_rank:
-    ...
-    self.drafter = ...
+self.speculator = None
+if self.speculative_config is not None:
+    if self.is_last_pp_rank:
+        self.speculator = init_speculator(
+            self.vllm_config, self.device, self.req_states
+        )
+```
+
+RejectionSampler 不在这里创建：它依赖 `self.sampler` 和 `model_state`，所以在 `load_model()` 里初始化：
+
+```python
+elif self.speculative_config is not None:
     self.rejection_sampler = RejectionSampler(
-        self.sampler, self.speculative_config, self.device
+        self.sampler,
+        self.speculative_config,
+        self.device,
+        watermark_key=speculative_target_watermark_key(...),
     )
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:575` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:650`
+位置：`vllm/v1/worker/gpu/model_runner.py` 的 `GPUModelRunner.__init__()` 与 `GPUModelRunner.load_model()`。
 
 ### 8.1 为什么只在 last PP rank 创建
 
@@ -575,223 +570,177 @@ spec decode 的核心动作包括：
 3. 基于最终采样结果提出下一轮 draft tokens。
 ```
 
-这些动作通常只发生在 pipeline parallel 的 last rank。
-
-因此代码里有条件：
+这些动作只发生在 pipeline parallel 的 last rank，因此代码里有条件：
 
 ```python
-if self.speculative_config and get_pp_group().is_last_rank:
+if self.is_last_pp_rank:
+    self.speculator = init_speculator(...)
 ```
 
-非 last PP rank 主要负责自己那段模型层的 forward，不负责最终 logits / sampling / draft proposal。
+非 last PP rank 只负责自己那段模型层的 forward，并在 `sample_tokens()` 里接收 last rank 广播的 sampled tokens / drafts。
 
-### 8.2 cached draft 状态
+### 8.2 draft 状态放在哪里
 
-ModelRunner 内部维护 draft token 缓存：
-
-```python
-self._draft_token_ids: list[list[int]] | torch.Tensor | None = None
-self._draft_probs: torch.Tensor | None = None
-self._draft_prob_req_ids: list[str] | None = None
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:870` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:872`
-
-这些状态的含义：
+ModelRunner 不再自建 draft 缓存字段，而是分成三处：
 
 ```text
-_draft_token_ids：proposer 生成、待回传给 Scheduler 的下一轮 draft tokens；
-_draft_probs：draft model 对这些 tokens 的概率，standard rejection sampling 需要；
-_draft_prob_req_ids：_draft_probs 的行对应哪些 request。
+RequestState.draft_tokens：GPU 上的 [max_num_reqs, num_speculative_steps] draft ids，每轮被 proposer 覆盖；
+SpeculatorConfig / DraftModelSpeculator.draft_logits：draft logits 缓存，仅 draft_sample_method="probabilistic" 时存在；
+DraftTokensHandler：需要把 draft ids 递给 Scheduler（structured output 的 grammar 校验）时做 D2H 拷贝。
 ```
 
-对于 ngram 这类没有概率分布的 proposer，`draft_probs` 可以是 `None`，rejection sampler 会走兼容逻辑。
+对于 greedy draft 或没有 draft 模型的 proposer，`draft_logits` 为 `None`，`RejectionSampler` 会走不需要 draft 概率的验证路径。
 
 ---
 
-## 9. _update_states：scheduled spec tokens 落到 worker 状态
+## 9. 状态同步：scheduled spec tokens 如何被计数
 
-SchedulerOutput 到达 ModelRunner 后，`execute_model()` 会先调用：
-
-```python
-deferred_state_corrections_fn = self._update_states(scheduler_output)
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4139`
-
-在 `_update_states()` 中会读取：
+SchedulerOutput 到达 ModelRunner 后，`execute_model()` 先做状态同步：
 
 ```python
-scheduled_spec_tokens = scheduler_output.scheduled_spec_decode_tokens
+self.draft_tokens_handler.begin_step(scheduler_output)
+self.finish_requests(scheduler_output)
+self.free_states(scheduler_output)
+self.add_requests(scheduler_output)
+self.update_requests(scheduler_output)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:1303` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:1305`
+位置：`vllm/v1/worker/gpu/model_runner.py` 的 `GPUModelRunner.execute_model()`。
 
-然后对 running / resumed / new request 调用：
+spec decode 在这里不做“把 draft ids 写进 InputBatch”的动作，只统计每个请求本轮有几个 draft：
 
 ```python
-self.input_batch.update_req_spec_token_ids(req_state, scheduled_spec_tokens)
+draft_tokens = scheduler_output.scheduled_spec_decode_tokens
+if draft_tokens:
+    num_drafts_iter = (len(draft_tokens.get(req_id, ())) for req_id in req_ids)
+    num_draft_tokens_np = np.fromiter(
+        num_drafts_iter, dtype=np.int32, count=num_reqs
+    )
 ```
+
+位置：`vllm/v1/worker/gpu/model_runner.py` 的 `GPUModelRunner.gather_batch_req_state()`。
 
 这一步的意义是：
 
 ```text
-把 Scheduler 侧的 draft token 列表写入 worker-local InputBatch，
-让后续 _prepare_inputs() 能把它们放进模型输入。
+把 Scheduler 侧的 draft 长度写入本轮 BatchReqState，
+供 prepare_inputs() 计算 logits 行数、query 长度和 attention metadata。
 ```
+
+draft token ids 本身已经在上一步由 `speculator.propose()` 写进 `RequestState.draft_tokens`，worker 不需要再接收。
 
 ---
 
-## 10. InputBatch.update_req_spec_token_ids()：spec token 的最终落点
+## 10. prepare_inputs：draft tokens 的最终落点
 
-入口：`code/vllm/vllm/v1/worker/gpu_input_batch.py:486`
+入口：`vllm/v1/worker/gpu/model_runner.py` 的 `GPUModelRunner.prepare_inputs()`。
 
-核心逻辑：
+核心步骤是先算 logits 行数，再把 draft ids 拼进 input_ids：
 
 ```python
-def update_req_spec_token_ids(
-    self, request: CachedRequestState, scheduled_spec_tokens: dict[str, list[int]]
-) -> None:
-    req_id = request.req_id
-    req_index = self.req_id_to_index[req_id]
-    cur_spec_token_ids = self.spec_token_ids[req_index]
-    cur_spec_token_ids.clear()
-    spec_token_ids = scheduled_spec_tokens.get(req_id, ())
-    num_spec_tokens = len(spec_token_ids)
-    request.prev_num_draft_len = num_spec_tokens
-    if not spec_token_ids:
-        return
-
-    start_index = self.num_tokens_no_spec[req_index]
-    end_token_index = start_index + num_spec_tokens
-    self.token_ids_cpu[req_index, start_index:end_token_index] = spec_token_ids
-    self.is_token_ids[req_index, start_index:end_token_index] = True
-    cur_spec_token_ids.extend(spec_token_ids)
+num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
+num_logits = num_draft_tokens_per_req + num_bonus_tokens
+total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
+cu_num_logits_np[0] = 0
+np.cumsum(num_logits, out=cu_num_logits_np[1:])
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_input_batch.py:486` 到 `code/vllm/vllm/v1/worker/gpu_input_batch.py:511`
+```python
+logits_indices = combine_sampled_and_draft_tokens(
+    self.input_buffers.input_ids,
+    idx_mapping,
+    self.req_states.last_sampled_tokens,
+    query_start_loc,
+    seq_lens,
+    self.req_states.prefill_len.gpu,
+    self.req_states.draft_tokens,
+    cu_num_logits,
+    total_num_logits,
+    self.model_state.num_new_sampled_tokens_per_step,
+)
+```
+
+`combine_sampled_and_draft_tokens()` 定义在 `vllm/v1/worker/gpu/input_batch.py`。
 
 字段含义：
 
 | 字段 | 含义 |
 |---|---|
-| `spec_token_ids[req_index]` | 当前 batch row 上等待验证的 spec tokens |
-| `prev_num_draft_len` | 上一轮 draft 长度，后续状态修正会用到 |
-| `num_tokens_no_spec` | 不含 spec tokens 的真实 token 边界 |
-| `token_ids_cpu` | worker 侧 CPU token 缓存，spec tokens 会追加在真实 token 后 |
-| `is_token_ids` | 标记哪些位置已有 token id |
+| `InputBatch.num_draft_tokens` | 本轮 batch 内 draft token 总数 |
+| `InputBatch.num_draft_tokens_per_req` | 每个请求本轮有几个 draft token |
+| `InputBatch.cu_num_logits` | 每个请求 logits 行的前缀和（draft 数 + bonus 数） |
+| `RequestState.draft_tokens` | worker 侧真实 draft token ids（`-1` 表示空槽） |
+| `logits_indices` | 从 hidden_states 中取哪些行做 logits |
 
 这说明：
 
 ```text
-Spec tokens 在 InputBatch 里不是单独 batch，
-而是追加到同一个 request row 的真实 token 后面，
-由后续 metadata 决定哪些位置参与 logits / rejection sampling。
+Spec tokens 在 worker 侧不是单独 batch，
+而是拼在同一个 request row 的真实 token 后面；
+每个请求占用 num_draft_tokens + 1 个 logits 行。
 ```
 
 ---
 
-## 11. _prepare_inputs：构造 spec decode metadata
+## 11. logits 布局：每个请求 num_draft_tokens + 1 行
 
-在 `execute_model()` 主流程中，ModelRunner 会调用：
+`SpecDecodeMetadata` 已经不存在。当前只用三组量描述本轮 spec decode 的 logits 布局：
 
-```python
-logits_indices, spec_decode_metadata = self._prepare_inputs(
-    scheduler_output,
-    num_scheduled_tokens_np,
-)
+```text
+InputBatch.num_draft_tokens_per_req：每个请求本轮验证几个 draft；
+InputBatch.cu_num_logits / cu_num_logits_np：每个请求占用的 logits 行前缀和；
+InputBatch.expanded_idx_mapping / expanded_local_pos：把 logits 行映射回请求和请求内位置。
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4181` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4184`
-
-内部会判断本轮是否使用 spec decode：
-
-```python
-use_spec_decode = len(scheduler_output.scheduled_spec_decode_tokens) > 0
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2202`、`code/vllm/vllm/v1/worker/gpu_model_runner.py:4294`
-
-当本轮有 scheduled spec tokens 时，会构造 `SpecDecodeMetadata`。
-
-`SpecDecodeMetadata` 定义在：`code/vllm/vllm/v1/spec_decode/metadata.py:9`
-
-字段包括：
-
-```python
-@dataclass
-class SpecDecodeMetadata:
-    draft_token_ids: torch.Tensor
-    num_draft_tokens: list[int]
-    cu_num_draft_tokens: torch.Tensor
-    cu_num_sampled_tokens: torch.Tensor
-    target_logits_indices: torch.Tensor
-    bonus_logits_indices: torch.Tensor
-    logits_indices: torch.Tensor
-```
-
-位置：`code/vllm/vllm/v1/spec_decode/metadata.py:9` 到 `code/vllm/vllm/v1/spec_decode/metadata.py:24`
-
-### 11.1 这些 indices 是什么
-
-spec decode 下，target model forward 后需要两类 logits：
+spec decode 下，target model forward 需要两类 logits：
 
 ```text
 1. target logits：用于验证每个 draft token；
 2. bonus logits：当 draft tokens 都被接受时，再采一个额外 token。
 ```
 
-因此 metadata 中有：
+代码上两类 logits 是同一个 tensor 的连续行：
 
-| 字段 | 含义 |
-|---|---|
-| `draft_token_ids` | flatten 后的 draft token ids |
-| `num_draft_tokens` | 每个 request 有多少 draft tokens |
-| `cu_num_draft_tokens` | draft token 前缀和，用于 flatten 索引 |
-| `cu_num_sampled_tokens` | 每个请求最多输出 `draft_len + 1` 的前缀和 |
-| `target_logits_indices` | 从 logits 中取用于验证 draft tokens 的位置 |
-| `bonus_logits_indices` | 从 logits 中取 bonus token logits 的位置 |
-| `logits_indices` | 本轮需要计算 logits 的所有 hidden state 位置 |
+```text
+每个请求的行数 = num_draft_tokens + num_new_sampled_tokens_per_step
+行内顺序 = [draft_0, draft_1, ..., draft_k, bonus]
+```
+
+`num_new_sampled_tokens_per_step` 由 `ModelState` 给出：普通自回归模型是 1；diffusion 模型是 0（只有 canvas token，没有 bonus）。
 
 一句话：
 
 ```text
-SpecDecodeMetadata 告诉 RejectionSampler：哪些 logits 用来验 draft token，哪些 logits 用来采 bonus token。
+RejectionSampler 读 cu_num_logits / expanded_idx_mapping / expanded_local_pos，
+就知道哪些行验证 draft、哪一行采 bonus，不再需要单独的 metadata 对象。
 ```
 
 ---
 
 ## 12. attention metadata：spec decode 如何影响 attention
 
-ModelRunner 构造 attention metadata 时会传入：
+ModelRunner 构造 attention metadata 的入口是 `prepare_attn()`：
 
 ```python
-attn_metadata, spec_decode_common_attn_metadata = (
-    self._build_attention_metadata(
-        ...
-        use_spec_decode=use_spec_decode,
-        num_scheduled_tokens=scheduler_output.num_scheduled_tokens,
-        ...
-    )
-)
+attn_metadata = self.prepare_attn(input_batch)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4308` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4321`
+位置：`vllm/v1/worker/gpu/model_runner.py` 的 `GPUModelRunner.prepare_attn()`；底层走 `vllm/v1/worker/gpu/attn_utils.py` 的 `build_attn_metadata()`。
 
-当 `use_spec_decode=True` 时，attention metadata 需要知道：
+当本轮带 draft tokens 时，attention metadata 需要知道：
 
 ```text
-每个请求本轮有多少 draft tokens；
-多少 tokens 已被接受；
-某些 drafter 是否需要 common attention metadata；
-某些 proposer 是否需要按 attention group 获取 metadata。
+每个请求本轮 query 有多长（num_draft_tokens + num_new_sampled_tokens_per_step）；
+seq_lens 的上界（num_computed_tokens + num_scheduled_tokens）；
+drafter 自己需要的 attention metadata。
 ```
 
-在 hybrid / Mamba / GDN 等路径里，还会传递：
+`DraftModelSpeculator` 在 `set_attn()` 里拿到 attention 层与 backend，之后 `propose()` 可以按 `can_reuse_target_attn_metadata` 复用 target forward 的 metadata，也可以自己重建：
 
 ```text
-num_accepted_tokens
-num_decode_draft_tokens_cpu
+DraftModelSpeculator.set_attn()
+DraftModelSpeculator._build_attn_metadata()
+DraftModelSpeculator._build_drafter_attn_metadata()
 ```
 
 这说明 spec decode 不只影响 sampler，也会影响模型 forward 所需的 metadata。
@@ -803,13 +752,12 @@ num_decode_draft_tokens_cpu
 `GPUModelRunner.execute_model()` 的 generation 路径仍然是：
 
 ```text
-_update_states()
-  → _prepare_inputs()
-  → _build_attention_metadata()
-  → _preprocess()
-  → _model_forward()
-  → compute_logits()
-  → save execute_model_state
+同步请求状态（add_requests / update_requests）
+  → gather_batch_req_state()
+  → prepare_inputs()
+  → prepare_attn()
+  → execute_model() 内的 model(**model_inputs)
+  → 保存 execute_model_state
   → return None
 ```
 
@@ -817,7 +765,7 @@ _update_states()
 
 ```text
 如果 SchedulerOutput 里有 scheduled_spec_decode_tokens，
-_prepare_inputs() 会把 draft tokens 纳入 input_ids / positions，
+prepare_inputs() 会把 RequestState.draft_tokens 拼进 input_ids / positions，
 并让 logits_indices 覆盖 target / bonus 所需位置。
 ```
 
@@ -825,30 +773,24 @@ forward 后会保存：
 
 ```python
 self.execute_model_state = ExecuteModelState(
-    scheduler_output,
-    logits,
-    spec_decode_metadata,
-    spec_decode_common_attn_metadata,
-    hidden_states,
-    sample_hidden_states,
-    aux_hidden_states,
-    ec_connector_output,
-    cudagraph_stats,
-    slot_mappings,
+    input_batch=input_batch,
+    attn_metadata=attn_metadata,
+    slot_mappings_by_layer=slot_mappings_by_layer,
+    hidden_states=hidden_states,
+    aux_hidden_states=aux_hidden_states,
+    dp_sync_state=dp_sync_state,
+    finished_req_ids=finished_req_ids,
+    ec_connector_output=ec_connector_output,
+    cudagraph_stats=cudagraph_stats,
+    num_spec_tokens_to_schedule=(
+        0 if skip_drafts else scheduler_output.num_spec_tokens_to_schedule
+    ),
 )
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4446` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4457`
+位置：`vllm/v1/worker/gpu/model_runner.py` 的 `GPUModelRunner.execute_model()`。
 
-然后返回 `None`：
-
-```python
-return None
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4465`
-
-这和普通 generation 一样，采样在 `sample_tokens()` 中完成。
+注意 `num_spec_tokens_to_schedule` 在 `skip_drafts=True` 时被改写成 0，这样下一步的 proposal 直接产出 K=0。保存后返回 `None`，采样在 `sample_tokens()` 中完成。
 
 ---
 
@@ -857,139 +799,156 @@ return None
 `GPUModelRunner.sample_tokens()` 会取出 `execute_model_state`：
 
 ```python
-(
-    scheduler_output,
-    logits,
-    spec_decode_metadata,
-    spec_decode_common_attn_metadata,
-    hidden_states,
-    sample_hidden_states,
-    aux_hidden_states,
-    ec_connector_output,
-    cudagraph_stats,
-    slot_mappings,
-) = self.execute_model_state
+input_batch = self.execute_model_state.input_batch
+attn_metadata = self.execute_model_state.attn_metadata
+slot_mappings_by_layer = self.execute_model_state.slot_mappings_by_layer
+hidden_states = self.execute_model_state.hidden_states
+aux_hidden_states = self.execute_model_state.aux_hidden_states
+dp_sync_state = self.execute_model_state.dp_sync_state
+finished_req_ids = self.execute_model_state.finished_req_ids
+ec_connector_output = self.execute_model_state.ec_connector_output
+cudagraph_stats = self.execute_model_state.cudagraph_stats
+num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
 self.execute_model_state = None
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4496` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4510`
+位置：`vllm/v1/worker/gpu/model_runner.py` 的 `GPUModelRunner.sample_tokens()`。
 
-如果有 grammar bitmask，会先应用：
+grammar bitmask 在 `sample()` 里应用：
 
 ```python
-if grammar_output is not None:
-    apply_grammar_bitmask(
-        scheduler_output, grammar_output, self.input_batch, logits
+if grammar_output is not None and logits.shape[0] > 0:
+    self.structured_outputs_worker.apply_grammar_bitmask(
+        logits,
+        input_batch,
+        grammar_output.structured_output_request_ids,
+        grammar_output.grammar_bitmask,
     )
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4512` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4516`
 
 然后采样：
 
 ```python
-sampler_output = self._sample(logits, spec_decode_metadata)
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4518` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4519`
-
-### 14.1 _sample 如何切到 RejectionSampler
-
-当 `spec_decode_metadata` 不为空时，`_sample()` 会走 rejection sampler：
-
-```python
-draft_probs = self._get_spec_decode_draft_probs(spec_decode_metadata)
-sampler_output = self.rejection_sampler(
-    spec_decode_metadata,
-    draft_probs,
-    logits,
-    sampling_metadata,
+sampler_output, num_sampled, num_rejected = self.sample(
+    hidden_states, input_batch, grammar_output
 )
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3633` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:3652`
+位置：`vllm/v1/worker/gpu/model_runner.py` 的 `GPUModelRunner.sample()`。
 
-如果没有 spec metadata，则走普通 sampler。
+### 14.1 sample() 如何切到 RejectionSampler
+
+`sample()` 按“本轮有没有 draft”分流：
+
+```python
+elif input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
+    sampler_output = self.sampler(logits, input_batch)
+else:
+    sampler_output = self.rejection_sampler(
+        logits,
+        input_batch,
+        self.speculator.draft_logits,
+    )
+```
+
+如果没有 draft token（或没有 rejection sampler），则走普通 sampler。
 
 所以：
 
 ```text
 RejectionSampler 不是单独从 EngineCore 调用，
-而是 ModelRunner._sample() 在 spec decode 场景下替代普通 Sampler 的路径。
+而是 ModelRunner.sample() 在 spec decode 场景下替代普通 Sampler 的路径。
 ```
 
 ---
 
 ## 15. RejectionSampler：接受 / 拒绝的核心
 
-`RejectionSampler` 定义在：`code/vllm/vllm/v1/sample/rejection_sampler.py:37`
+`RejectionSampler` 定义在：`vllm/v1/worker/gpu/spec_decode/rejection_sampler.py`。
 
-入口：
+入口是 `__call__`：
 
 ```python
-def forward(
+def __call__(
     self,
-    metadata: SpecDecodeMetadata,
-    draft_probs: torch.Tensor | None,
     logits: torch.Tensor,
-    sampling_metadata: SamplingMetadata,
+    input_batch: InputBatch,
+    draft_logits: DraftLogitsCache | None = None,
 ) -> SamplerOutput:
 ```
 
-位置：`code/vllm/vllm/v1/sample/rejection_sampler.py:88` 到 `code/vllm/vllm/v1/sample/rejection_sampler.py:96`
+位置：`vllm/v1/worker/gpu/spec_decode/rejection_sampler.py` 的 `RejectionSampler.__call__()`。
 
 它的核心步骤：
 
 ```text
-1. 根据 metadata.bonus_logits_indices 取 bonus logits；
-2. 用普通 sampler 采 bonus_token_ids；
-3. 根据 metadata.target_logits_indices 取 target logits；
-4. 应用 logits processors 和采样约束；
-5. 调 rejection_sample()；
-6. 可选计算 accepted tokens 的 logprobs；
-7. 返回 SamplerOutput。
+1. 用 gather_draft_sampled() 取出被验证的 draft tokens；
+2. 用 apply_sampling_params() 应用采样参数与约束；
+3. 调 rejection_sample() 接受 / 拒绝 draft tokens；
+4. 没有 draft 概率时退化为 greedy-draft 验证；
+5. 可选计算 logprobs；
+6. 返回 SamplerOutput。
 ```
 
 源码对应：
 
 ```python
-bonus_logits = logits[bonus_logits_indices]
-bonus_sampler_output = self.sampler(...)
-bonus_token_ids = bonus_sampler_output.sampled_token_ids
-raw_target_logits = logits[target_logits_indices]
-target_logits = self.apply_logits_processors(...)
-target_logits = apply_sampling_constraints(...)
-output_token_ids = rejection_sample(...)
-return SamplerOutput(...)
+draft_sampled, pos = gather_draft_sampled(...)
+processed_logits = self.sampler.apply_sampling_params(...)
+sampled, num_sampled = rejection_sample(
+    processed_logits, draft_logits, draft_sampled, cu_num_logits, pos, ...
+)
+num_sampled, num_rejected = get_num_sampled_and_rejected(...)
+return SamplerOutput(
+    sampled_token_ids=sampled,
+    logprobs_tensors=logprobs_tensors,
+    num_nans=num_nans,
+    num_sampled=num_sampled,
+    num_rejected=num_rejected,
+    sampling_mask_tensors=sampling_mask_tensors,
+)
 ```
 
-位置：`code/vllm/vllm/v1/sample/rejection_sampler.py:121` 到 `code/vllm/vllm/v1/sample/rejection_sampler.py:197`
+位置：`vllm/v1/worker/gpu/spec_decode/rejection_sampler.py` 的 `RejectionSampler.__call__()` / `_verify_in_chunks()`；`rejection_sample()` 在 `vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py`，`get_num_sampled_and_rejected()` 在 `vllm/v1/worker/gpu/input_batch.py`。
 
-### 15.1 draft_probs 可以为空吗
+### 15.1 draft_logits 可以为空吗
 
 可以。
 
-`draft_probs` 的注释说明：
+`DraftModelSpeculator` 只在 `draft_sample_method == "probabilistic"` 时为 draft logits 分配缓存：
 
-```text
-Can be None if probabilities are not provided, which is the case for ngram spec decode.
+```python
+self.use_draft_logits = (
+    self.speculative_config.draft_sample_method == "probabilistic"
+)
 ```
 
-位置：`code/vllm/vllm/v1/sample/rejection_sampler.py:101` 到 `code/vllm/vllm/v1/sample/rejection_sampler.py:105`
+greedy draft，以及 ngram / suffix 这类没有 draft 模型分布的 speculator，`draft_logits` 都是 `None`。
 
 这说明：
 
 ```text
-不同 drafter 提供的信息不一样，
+不同 speculator 提供的信息不一样，
 RejectionSampler 需要兼容有概率和无概率两类场景。
 ```
 
-### 15.2 输出为什么是二维 token 矩阵
+### 15.2 rejection_sample_method 的四种模式
 
-`rejection_sample()` 返回的 `output_token_ids` 形状类似：
+`SpeculativeConfig.rejection_sample_method` 的取值是 `Literal["standard", "synthetic", "block", "fly"]`，在 `RejectionSampler.__init__()` 里落成不同策略：
 
 ```text
-[batch_size, max_spec_len + 1]
+standard：标准 rejection sampling；
+synthetic：用 synthetic_acceptance_rates 折算成条件接受率；
+block：use_block_verification=True 的整块验证；
+fly：FLy 窗口（fly_window_size / fly_entropy_threshold / fly_entropy_top_k）控制延迟验证。
+```
+
+### 15.3 输出为什么是二维 token 矩阵
+
+`SamplerOutput.sampled_token_ids` 形状是：
+
+```text
+[num_reqs, max_num_generated_tokens]
 ```
 
 其中：
@@ -997,10 +956,10 @@ RejectionSampler 需要兼容有概率和无概率两类场景。
 ```text
 前面若干位置是接受的 draft tokens；
 如果全部接受，最后可能是 bonus token；
-被拒绝的位置用 PLACEHOLDER_TOKEN_ID 填充。
+被拒绝或未使用的位置用 PLACEHOLDER_TOKEN_ID 填充。
 ```
 
-后续 parse / Scheduler update 会把 placeholder 过滤掉，只保留真实生成 token。
+`AsyncOutput.get_output()` 会按每个请求的 `num_sampled` 截断，只把真实生成 token 交给 Scheduler。
 
 ---
 
@@ -1009,168 +968,137 @@ RejectionSampler 需要兼容有概率和无概率两类场景。
 采样后，ModelRunner 会更新 worker 侧状态：
 
 ```python
-self._update_states_after_model_execute(
-    sampler_output.sampled_token_ids, scheduler_output
+self.postprocess_sampled(
+    input_batch.idx_mapping,
+    sampler_output.sampled_token_ids,
+    num_sampled,
+    num_rejected,
+    input_batch.query_start_loc,
 )
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4521` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4523`
+位置：`vllm/v1/worker/gpu/model_runner.py` 的 `GPUModelRunner.postprocess_sampled()`；实际状态更新在 `vllm/v1/worker/gpu/input_batch.py` 的 `post_update()`。
 
 这一步负责：
 
 ```text
-把接受的 sampled tokens 写回 InputBatch / CachedRequestState；
-修正 spec decode 下被拒绝 token 对状态造成的影响；
-为下一轮 input preparation 准备 prev_sampled_token_ids 等状态。
+把接受的 sampled tokens 写回 RequestState；
+按 num_rejected 修正 num_computed_tokens；
+清掉已经被用掉的 draft_tokens 槽位；
+调用 model_state.postprocess_state() 更新模型侧状态。
 ```
 
-Scheduler 侧也会在 `update_from_output()` 中处理 spec decode 的接受 / 拒绝结果。
+同时，`_get_num_drafted_and_verified()` 会在 drafter 覆盖 draft 之前先记下两个计数：
 
-相关逻辑可见：`code/vllm/vllm/v1/core/sched/scheduler.py:1551` 起。
-
-它会根据：
-
-```text
-scheduled_spec_token_ids
-sampled_token_ids
-num_sampled_tokens_per_step
+```python
+num_drafted = (draft_tokens != -1).sum(dim=-1)
+num_in_forward = input_batch.cu_num_logits.diff() - num_bonus_tokens
+num_verified = torch.minimum(num_in_forward, num_drafted)
 ```
 
-计算：
+它们经 `AsyncOutput` 进入 `ModelRunnerOutput.num_drafted_tokens_per_req / num_verified_tokens_per_req`。
 
-```text
-num_draft_tokens
-num_accepted
-num_rejected
+Scheduler 侧在 `update_from_output()` 中处理接受 / 拒绝：
+
+```python
+if num_drafted_tokens_per_req is not None:
+    num_draft_tokens = num_drafted_tokens_per_req[req_index]
+    num_verified = num_verified_tokens_per_req[req_index]
+else:
+    num_draft_tokens = num_verified = len(scheduled_spec_token_ids)
+num_sampled = self.num_sampled_tokens_per_step
+num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+num_rejected = len(scheduled_spec_token_ids) - num_accepted
 ```
 
-从而修正：
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.update_from_output()`。
+
+它会据此：
 
 ```text
-request.num_computed_tokens
-request.output_token_ids
-KV cache / routing / encoder cache 等相关状态
+统计 num_draft_tokens / num_accepted / num_rejected（可选按请求记录 spec_decode_metrics）；
+修正 request.num_computed_tokens / num_output_placeholders；
+更新 request.output_token_ids。
 ```
 
 ---
 
-## 17. propose_draft_token_ids：生成下一轮 draft tokens
+## 17. speculator.propose()：生成下一轮 draft tokens
 
-在 `sample_tokens()` 中，采样和状态更新之后，会进入 draft proposal。
-
-代码里有局部函数：
+在 `sample_tokens()` 中，采样和状态更新之后，会进入 draft proposal：
 
 ```python
-def propose_draft_token_ids(sampled_token_ids):
-    assert spec_decode_common_attn_metadata is not None
-    with record_function_or_nullcontext("gpu_model_runner: draft"):
-        self._draft_token_ids = self.propose_draft_token_ids(
-            scheduler_output,
-            sampled_token_ids,
-            sampling_metadata,
-            hidden_states,
-            sample_hidden_states,
-            aux_hidden_states,
-            spec_decode_metadata,
-            spec_decode_common_attn_metadata,
-            slot_mappings,
-        )
+draft_tokens = self.speculator.propose(
+    input_batch,
+    attn_metadata,
+    slot_mappings_by_layer,
+    spec_hidden_states,
+    aux_hidden_states,
+    num_sampled,
+    num_rejected,
+    self.req_states.last_sampled_tokens,
+    self.req_states.next_prefill_tokens,
+    self.sampler.sampling_states.draft_temperature.gpu,
+    self.sampler.sampling_states.seeds.gpu,
+    num_speculative_tokens=num_spec_tokens,
+    dp_sync_state=dp_sync_state,
+    mm_inputs=mm_inputs,
+)
+...
+self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4541` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4555`
+位置：`vllm/v1/worker/gpu/model_runner.py` 的 `GPUModelRunner.sample_tokens()`；接口定义在 `vllm/v1/worker/gpu/spec_decode/speculator.py` 的 `BaseSpeculator.propose()`。
 
-真正入口：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4940`
-
-```python
-def propose_draft_token_ids(
-    self,
-    scheduler_output: "SchedulerOutput",
-    sampled_token_ids: torch.Tensor | list[list[int]],
-    sampling_metadata: SamplingMetadata,
-    ...
-):
-```
-
-它会读取：
-
-```python
-num_spec_tokens_to_schedule = scheduler_output.num_spec_tokens_to_schedule
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4952` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4955`
-
-这说明 dynamic speculative decoding 的 K 是：
+这里的 `num_spec_tokens` 就是 `execute_model_state.num_spec_tokens_to_schedule`，所以 dynamic speculative decoding 的 K 是：
 
 ```text
-Scheduler 决定，ModelRunner 的 proposer 执行。
+Scheduler 决定，ModelRunner 交给 speculator 执行。
 ```
 
-### 17.1 不同 proposer 的分支
+`skip_drafts=True` 时它被置 0，proposer 不再产出可验证的 draft；`num_spec_tokens < num_speculative_steps` 时，多出来的槽位被填 `-1`。
 
-`propose_draft_token_ids()` 内部会根据 `spec_config.method` 或 drafter 类型分支：
+### 17.1 不同 speculator 的提案方式
+
+`propose()` 由各 speculator 家族实现：
 
 ```text
-ngram：基于已有 token 序列查找候选；
-draft model：运行小模型生成 draft tokens；
-EAGLE / EAGLE3：基于 hidden states 预测后续 token；
-Medusa：使用 medusa heads；
-DFlash / DSpark / Gemma4 / Step3.5 MTP：使用对应模型结构或 proposer；
-suffix：基于 suffix tree / prompt tree；
-extract_hidden_states：抽取 hidden states。
+NgramGPUSpeculator：在 GPU token buffer 上查 ngram 候选；
+SuffixSpeculator：基于 suffix tree 匹配；
+StandaloneARSpeculator：跑独立的 draft 小模型；
+TargetDependentARSpeculator / EagleSpeculator / MTPSpeculator / Gemma4Speculator：消费 target hidden states；
+DFlashSpeculator / DSparkSpeculator / DFlash2Speculator 等：一次 forward 并行产出所有 draft；
+ExtractHiddenStatesSpeculator：只抽取 hidden states，不产生 draft token。
 ```
 
-如果 proposer 提供 draft probabilities，会被保存：
+`DraftModelSpeculator` 提供公共能力（`prepare_propose()`、`sample_draft()`、`compute_draft_logits()`、`get_draft_top_tokens()`），是否缓存 draft logits 由 `draft_sample_method` 决定。
 
-```python
-if hasattr(self.drafter, "take_last_draft_probs"):
-    draft_probs = self.drafter.take_last_draft_probs()
-    if draft_probs is not None:
-        self._draft_probs = draft_probs
-        self._draft_prob_req_ids = self.input_batch.req_ids.copy()
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5211` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:5215`
-
-这些概率会在下一轮 `_sample()` 中由 `_get_spec_decode_draft_probs()` 取出，传给 `RejectionSampler`。
+如果 speculator 提供 draft logits，会写进 `self.speculator.draft_logits`（`DraftLogitsCache`），下一轮由 `RejectionSampler` 读取；否则 rejection sampling 走 greedy-draft 验证。
 
 ---
 
 ## 18. take_draft_token_ids：从 worker 回传给 Scheduler
 
-ModelRunner 生成 draft tokens 后，会缓存到：
-
-```python
-self._draft_token_ids
-```
-
-EngineCore 不直接访问 ModelRunner，而是通过 Executor → Worker → ModelRunner。
-
-Worker 侧：
-
-```python
-def take_draft_token_ids(self):
-    return self.model_runner.take_draft_token_ids()
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:1092` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:1093`
-
-ModelRunner 侧：
+ModelRunner 把 draft ids 写进 `RequestState.draft_tokens`，需要交给 Scheduler 时走 `DraftTokensHandler`：
 
 ```python
 def take_draft_token_ids(self) -> DraftTokenIds | None:
-    if not self.num_spec_tokens or not self._draft_token_req_ids:
-        return None
-    draft_token_ids, req_ids = self._get_draft_token_ids_cpu()
-    return DraftTokenIds(req_ids, draft_token_ids)
+    return self.draft_tokens_handler.get_draft_tokens()
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4819` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4823`
+位置：`vllm/v1/worker/gpu/model_runner.py` 的 `GPUModelRunner.take_draft_token_ids()`；实现是 `vllm/v1/worker/gpu/spec_decode/utils.py` 的 `DraftTokensHandler`。
 
-这一步完成了：
+`DraftTokensHandler.set_draft_tokens()` 的行为取决于本轮是否有 structured output 请求：
 
 ```text
-GPU / worker-local draft token cache
-  → CPU list[list[int]]
+没有 structured output：只记录每个请求的 draft 宽度，取回时用 [-1] * width 占位；
+有 structured output：把 draft ids 异步 D2H 到 pinned buffer，供 grammar 校验使用。
+```
+
+EngineCore 不直接访问 ModelRunner，而是通过 Executor → Worker → ModelRunner，最终完成：
+
+```text
+worker-local draft cache
   → DraftTokenIds(req_ids, draft_token_ids)
   → Executor.take_draft_token_ids()
   → EngineCore.post_step()
@@ -1188,8 +1116,8 @@ GPU / worker-local draft token cache
 ```text
 Scheduler.request.spec_token_ids
   → SchedulerOutput.scheduled_spec_decode_tokens
-  → InputBatch.spec_token_ids
-  → SpecDecodeMetadata
+  → InputBatch.num_draft_tokens_per_req / cu_num_logits
+  → RequestState.draft_tokens 拼进 input_ids
   → target model logits
   → RejectionSampler
   → ModelRunnerOutput.sampled_token_ids
@@ -1207,12 +1135,12 @@ Scheduler.request.spec_token_ids
 这一闭环生成下一轮 draft tokens：
 
 ```text
-sampled_token_ids / hidden_states / metadata
-  → drafter.propose(...)
-  → GPUModelRunner._draft_token_ids
-  → take_draft_token_ids()
+sampled_token_ids / hidden_states / attn_metadata
+  → speculator.propose(...)
+  → RequestState.draft_tokens
+  → take_draft_token_ids()（需要时）
   → Scheduler.update_draft_token_ids()
-  → request.spec_token_ids
+  → request.spec_token_ids（占位/计数的 K）
 ```
 
 它回答的问题是：
@@ -1266,7 +1194,7 @@ Scheduler 调用 KVCacheManager 分配 slots 时会传入：
 num_lookahead_tokens=self.num_lookahead_tokens
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:570` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:576`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.schedule()`，`allocate_slots()` 定义在 `vllm/v1/core/kv_cache_manager.py`。
 
 这用于为可能验证的 draft tokens 预留 KV 空间。
 
@@ -1280,7 +1208,7 @@ num_lookahead_tokens=self.num_lookahead_tokens
 num_computed_tokens
 output_token_ids
 block table / KV cache 使用边界
-prev_num_draft_len
+RequestState.draft_tokens（下一轮被 proposer 覆盖）
 num_output_placeholders
 ```
 
@@ -1297,13 +1225,12 @@ structured output 会影响 spec decode 的两个阶段。
 在 `Scheduler.update_draft_token_ids()` 中：
 
 ```python
-if self.structured_output_manager.should_advance(request):
-    metadata = request.structured_output_request
-    spec_token_ids = metadata.grammar.validate_tokens(spec_token_ids)
-request.spec_token_ids = spec_token_ids
+request.spec_token_ids = self.structured_output_manager.trim_spec_tokens(
+    request, spec_token_ids
+)
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2021` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2025`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.update_draft_token_ids()`；裁剪逻辑在 `vllm/v1/structured_output/__init__.py` 的 `StructuredOutputManager.trim_spec_tokens()`。
 
 这表示：
 
@@ -1313,16 +1240,19 @@ request.spec_token_ids = spec_token_ids
 
 ### 22.2 采样前应用 grammar bitmask
 
-在 `GPUModelRunner.sample_tokens()` 中：
+在 `GPUModelRunner.sample()` 中：
 
 ```python
-if grammar_output is not None:
-    apply_grammar_bitmask(
-        scheduler_output, grammar_output, self.input_batch, logits
+if grammar_output is not None and logits.shape[0] > 0:
+    self.structured_outputs_worker.apply_grammar_bitmask(
+        logits,
+        input_batch,
+        grammar_output.structured_output_request_ids,
+        grammar_output.grammar_bitmask,
     )
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4512` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4516`
+位置：`vllm/v1/worker/gpu/model_runner.py` 的 `GPUModelRunner.sample()`。
 
 这表示：
 
@@ -1334,13 +1264,17 @@ if grammar_output is not None:
 
 ## 23. 和 Pipeline Parallel 的关系
 
-`GPUModelRunner` 只有在 last PP rank 创建 drafter 和 rejection sampler：
+`GPUModelRunner` 只在 last PP rank 创建 speculator：
 
 ```python
-if self.speculative_config and get_pp_group().is_last_rank:
+self.is_last_pp_rank = get_pp_group().is_last_rank
+self.speculator = None
+if self.speculative_config is not None:
+    if self.is_last_pp_rank:
+        self.speculator = init_speculator(...)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:575`
+位置：`vllm/v1/worker/gpu/model_runner.py` 的 `GPUModelRunner.__init__()`。
 
 原因是：
 
@@ -1354,7 +1288,8 @@ if self.speculative_config and get_pp_group().is_last_rank:
 
 ```text
 前面 rank：执行部分模型层，返回 IntermediateTensors；
-last rank：计算 logits，执行 sampler / rejection sampler / proposer。
+last rank：计算 logits，执行 sampler / rejection sampler / proposer；
+last rank：通过 pp_handler.broadcast() 把 sampled tokens 与 drafts 广播回前面的 rank。
 ```
 
 ---
@@ -1377,19 +1312,22 @@ EngineCore.post_step()
 # need to update draft token ids here.
 ```
 
-位置：`code/vllm/vllm/v1/engine/core.py:519` 到 `code/vllm/vllm/v1/engine/core.py:523`
+位置：`vllm/v1/engine/core.py` 的 `EngineCore.post_step()`。
 
-这表示 async scheduling 下 draft token 更新路径会更靠近 worker 侧，避免 EngineCore 在错误时机提前取 draft tokens。
+这表示 async scheduling 下 draft token 更新路径更靠近 worker 侧，避免 EngineCore 在错误时机提前取 draft tokens。
 
-ModelRunner 里也有 async spec token 的更新逻辑，例如：
+Scheduler 侧的对应机制在 `AsyncScheduler._update_after_schedule()` 中：本轮结束后直接给请求补上占位数量，draft ids 留给 worker 填：
 
 ```python
-if self.use_async_scheduling and self._draft_token_req_ids is not None:
-    draft_token_ids_cpu, _ = self._get_draft_token_ids_cpu()
-    self.input_batch.update_async_spec_token_ids(draft_token_ids_cpu)
+spec_token_placeholders = [-1] * scheduler_output.num_spec_tokens_to_schedule
+...
+request.num_output_placeholders += (
+    self.num_sampled_tokens_per_step + cur_num_spec_tokens
+)
+request.spec_token_ids = spec_token_placeholders
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3639` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:3643`
+位置：`vllm/v1/core/sched/async_scheduler.py` 的 `AsyncScheduler._update_after_schedule()`。
 
 ---
 
@@ -1428,21 +1366,21 @@ Worker：把这些调用委托给 ModelRunner。
 ### 25.4 ModelRunner 负责
 
 ```text
-创建 drafter；
-创建 RejectionSampler；
-把 scheduled spec tokens 写入 InputBatch；
-构造 SpecDecodeMetadata；
+用 init_speculator() 创建 speculator；
+在 load_model() 里创建 RejectionSampler；
+把 scheduled spec tokens 的长度变成 num_draft_tokens_per_req / cu_num_logits；
+用 RequestState.draft_tokens 拼出 target forward 的 input_ids 与 logits 行；
 执行 target model forward；
 调用 RejectionSampler；
-更新 worker 侧 batch 状态；
-调用 proposer 生成下一轮 draft tokens；
-缓存并回传 DraftTokenIds。
+更新 worker 侧 RequestState；
+调用 speculator.propose() 生成下一轮 draft tokens；
+按需通过 DraftTokensHandler 回传 DraftTokenIds。
 ```
 
 ### 25.5 RejectionSampler 负责
 
 ```text
-根据 target logits、draft token ids、draft probs 和 sampling metadata，
+根据 target logits、draft token ids、draft logits 和 sampling params，
 决定每个请求接受多少 draft tokens，
 以及是否采 bonus token。
 ```
@@ -1457,7 +1395,7 @@ Scheduler 负责“哪些 draft tokens 进入本轮”，ModelRunner 负责“�
 
 ## 26. 一个完整例子：draft model spec decode
 
-假设请求已经完成 prefill，上一轮 drafter 给请求生成了 4 个 draft tokens。
+假设请求已经完成 prefill，上一轮 speculator 给请求生成了 4 个 draft tokens。
 
 ### 第 N 轮结束后
 
@@ -1465,10 +1403,10 @@ ModelRunner：
 
 ```text
 1. sample_tokens() 得到真实 sampled_token_ids；
-2. propose_draft_token_ids() 调用 draft model；
+2. speculator.propose() 调用 draft model；
 3. 得到 [t1, t2, t3, t4]；
-4. 缓存在 self._draft_token_ids；
-5. take_draft_token_ids() 返回 DraftTokenIds(req_ids, draft_token_ids)。
+4. 写进 RequestState.draft_tokens；
+5. 需要时 take_draft_token_ids() 返回 DraftTokenIds（非 structured output 场景只有宽度）。
 ```
 
 EngineCore / Scheduler：
@@ -1476,7 +1414,7 @@ EngineCore / Scheduler：
 ```text
 1. EngineCore.post_step() 调 Executor.take_draft_token_ids()；
 2. Scheduler.update_draft_token_ids()；
-3. request.spec_token_ids = [t1, t2, t3, t4]。
+3. request.spec_token_ids 记下 4 个待验证槽位。
 ```
 
 ### 第 N+1 轮 schedule
@@ -1485,7 +1423,7 @@ Scheduler：
 
 ```text
 1. 发现 request.spec_token_ids 非空；
-2. 根据 token budget / max_model_len / KV slots 决定能调度几个；
+2. 根据 token budget / input budget / max_model_len / KV slots 决定能调度几个；
 3. 写入 SchedulerOutput.scheduled_spec_decode_tokens；
 4. 清空 request.spec_token_ids。
 ```
@@ -1495,13 +1433,13 @@ Scheduler：
 ModelRunner：
 
 ```text
-1. _update_states() 把 scheduled_spec_decode_tokens 写入 InputBatch；
-2. _prepare_inputs() 构造 SpecDecodeMetadata；
-3. _model_forward() 用 target model 计算 target / bonus logits；
-4. sample_tokens() 调 RejectionSampler；
+1. gather_batch_req_state() 统计出该请求有 4 个 draft；
+2. prepare_inputs() 用 RequestState.draft_tokens 拼 input_ids 并算出 logits 行；
+3. execute_model() 内的 model(**model_inputs) 用 target model 计算 target / bonus logits；
+4. sample() 调 RejectionSampler；
 5. 假设接受 t1、t2，拒绝 t3；
 6. ModelRunnerOutput.sampled_token_ids 返回 [t1, t2, new_token] 或对应采样结果；
-7. proposer 再生成下一批 draft tokens。
+7. speculator 再生成下一批 draft tokens。
 ```
 
 Scheduler update：
@@ -1525,13 +1463,13 @@ spec_token_ids 只是候选 token；
 只有被 target model + rejection sampler 接受后，才会成为 output_token_ids。
 ```
 
-### 27.2 scheduled_spec_decode_tokens 和 _draft_token_ids 是同一个东西吗？
+### 27.2 scheduled_spec_decode_tokens 和 RequestState.draft_tokens 是同一个东西吗？
 
 不是。
 
 ```text
-scheduled_spec_decode_tokens：本轮要验证的 draft tokens，来自 Scheduler；
-_draft_token_ids：本轮执行后 proposer 生成的下一轮 draft tokens，保存在 ModelRunner。
+scheduled_spec_decode_tokens：本轮要验证的 draft 槽位，来自 Scheduler；
+RequestState.draft_tokens：本轮执行后 speculator 生成的下一轮真实 draft ids，保存在 worker。
 ```
 
 ### 27.3 RejectionSampler 是否替代普通 Sampler？
@@ -1539,8 +1477,8 @@ _draft_token_ids：本轮执行后 proposer 生成的下一轮 draft tokens，�
 在 spec decode 验证阶段，是。
 
 ```text
-普通 decode：Sampler(logits)；
-spec decode：RejectionSampler(metadata, draft_probs, logits, sampling_metadata)。
+普通 decode：Sampler(logits, input_batch)；
+spec decode：RejectionSampler(logits, input_batch, draft_logits)。
 ```
 
 但 RejectionSampler 内部仍会调用普通 `Sampler` 来采 bonus token。
@@ -1573,11 +1511,11 @@ num_draft_tokens + 1
 它至少影响：
 
 ```text
-Config：SpeculativeConfig；
+Config：SpeculativeConfig / SpeculatorConfig；
 Scheduler：token 调度、KV lookahead、request.spec_token_ids；
-SchedulerOutput：scheduled_spec_decode_tokens；
-InputBatch：spec_token_ids；
-Attention metadata：spec decode 相关字段；
+SchedulerOutput：scheduled_spec_decode_tokens / num_spec_tokens_to_schedule / skip_drafts；
+InputBatch：num_draft_tokens / num_draft_tokens_per_req / cu_num_logits；
+Attention metadata：query 长度与 seq_lens 上界；
 Sampler：RejectionSampler；
 EngineCore：take_draft_token_ids 回传闭环。
 ```
@@ -1597,11 +1535,11 @@ Speculative Decoding 在 vLLM V1 里负责什么？
 ```text
 Speculative Decoding 是 vLLM V1 的跨层生成加速协议。
 
-它通过 SpeculativeConfig 选择 drafter 方法和每轮 draft token 数；
+它通过 SpeculativeConfig 选择 speculator 方法和每轮 draft token 数，再用 speculator_config.speculator_class 决定运行时对象；
 Scheduler 为 draft tokens 维护 request.spec_token_ids，调度时把它们放进 SchedulerOutput.scheduled_spec_decode_tokens，并为它们预留 KV lookahead slots；
-GPUModelRunner 把这些 draft tokens 写入 InputBatch，构造 SpecDecodeMetadata，让 target model 一次 forward 计算 target logits 和 bonus logits；
-RejectionSampler 根据 target logits、draft probs、采样参数和 grammar 约束决定接受多少 draft tokens；
-随后 ModelRunner 再调用 proposer 生成下一轮 draft tokens，通过 take_draft_token_ids() 回传给 Scheduler，形成下一轮循环。
+GPUModelRunner 用 scheduled_spec_decode_tokens 的长度算出每个请求的 draft 数，把 RequestState.draft_tokens 拼进 input_ids，让 target model 一次 forward 计算 target logits 和 bonus logits；
+RejectionSampler 根据 target logits、draft logits、采样参数和 grammar 约束决定接受多少 draft tokens；
+随后 speculator 再生成下一轮 draft tokens，通过 take_draft_token_ids() 回传给 Scheduler，形成下一轮循环。
 ```
 
 职责关系可以概括为：
@@ -1622,10 +1560,10 @@ EngineCore / Executor / Worker：串起跨层调用和结果回传。
 初始化阶段
 
 VllmConfig.speculative_config
-  → SpeculativeConfig
+  → SpeculativeConfig.speculator_config（SpeculatorConfig 子类）
   → Scheduler.num_spec_tokens / num_lookahead_tokens
-  → GPUModelRunner.drafter
-  → GPUModelRunner.rejection_sampler
+  → GPUModelRunner.speculator（init_speculator）
+  → GPUModelRunner.rejection_sampler（load_model）
 ```
 
 ```text
@@ -1636,25 +1574,25 @@ EngineCore.step()
       ├─ request.spec_token_ids
       ├─ allocate_slots(num_lookahead_tokens)
       ├─ scheduled_spec_decode_tokens
-      └─ num_spec_tokens_to_schedule
+      ├─ num_spec_tokens_to_schedule
+      └─ skip_drafts
   → Executor.execute_model()
   → Worker.execute_model()
   → GPUModelRunner.execute_model()
-      ├─ _update_states()
-      │    └─ InputBatch.update_req_spec_token_ids()
-      ├─ _prepare_inputs()
-      │    └─ SpecDecodeMetadata
-      ├─ _build_attention_metadata(use_spec_decode=True)
-      ├─ _model_forward()
-      ├─ compute_logits()
+      ├─ add_requests() / update_requests()
+      ├─ gather_batch_req_state()
+      ├─ prepare_inputs()
+      │    └─ combine_sampled_and_draft_tokens / cu_num_logits
+      ├─ prepare_attn()
+      ├─ execute_model() 内的 model(**model_inputs)
       └─ save execute_model_state
   → GPUModelRunner.sample_tokens()
-      ├─ apply_grammar_bitmask()
-      ├─ _sample()
-      │    └─ RejectionSampler.forward()
-      ├─ _update_states_after_model_execute()
-      ├─ propose_draft_token_ids()
-      └─ ModelRunnerOutput
+      ├─ sample()
+      │    ├─ apply_grammar_bitmask()
+      │    └─ RejectionSampler(...)
+      ├─ postprocess_sampled()
+      ├─ speculator.propose()
+      └─ AsyncOutput / ModelRunnerOutput
   → Scheduler.update_from_output()
   → EngineCore.post_step()
       └─ take_draft_token_ids()
@@ -1667,26 +1605,26 @@ EngineCore.step()
 ## 30. 最关键对象关系
 
 ```text
-SpeculativeConfig
+SpeculativeConfig / SpeculatorConfig
   spec decode 的配置入口，决定方法、draft model、K、rejection sampling 策略。
 
 Request.spec_token_ids
-  Scheduler 请求状态里暂存的下一轮 draft tokens。
+  Scheduler 请求状态里暂存的下一轮 draft 槽位。
 
 SchedulerOutput.scheduled_spec_decode_tokens
-  本轮真正被调度给 worker 验证的 draft tokens。
+  本轮真正被调度给 worker 验证的 draft tokens（worker 只取其长度）。
 
-InputBatch.spec_token_ids
-  worker 侧 batch row 上的 spec token 状态。
+RequestState.draft_tokens
+  worker 侧真实的 draft token ids，proposer 每轮覆盖。
 
-SpecDecodeMetadata
-  RejectionSampler 所需的 draft token ids、target logits indices、bonus logits indices。
+InputBatch.num_draft_tokens_per_req / cu_num_logits
+  worker 侧每个请求的 draft 数与 logits 行布局。
 
 RejectionSampler
-  用 target logits 和 draft probs 决定接受 / 拒绝。
+  用 target logits 和 draft logits 决定接受 / 拒绝。
 
 DraftTokenIds
-  ModelRunner 回传给 Scheduler 的下一轮 draft tokens。
+  ModelRunner 按需回传给 Scheduler 的 draft tokens（structured output 时是真实 ids）。
 
 ModelRunnerOutput.sampled_token_ids
   本轮最终被接受并输出给 Scheduler 的 token ids。
@@ -1699,7 +1637,7 @@ ModelRunnerOutput.sampled_token_ids
 如果只记一条主线，可以记：
 
 ```text
-Scheduler 保存 drafter 猜出来的 token，
+Scheduler 保存 speculator 猜出来的 token 槽位，
 ModelRunner 让 target model 一次性验证这些 token，
 RejectionSampler 决定接受几个，
 ModelRunner 再猜下一批 token，

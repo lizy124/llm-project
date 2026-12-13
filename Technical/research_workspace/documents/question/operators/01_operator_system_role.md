@@ -2,17 +2,23 @@
 
 源码位置：
 
-- `code/vllm/vllm/_custom_ops.py`
-- `code/vllm/vllm/model_executor/layers/`
-- `code/vllm/vllm/model_executor/layers/attention/attention.py`
-- `code/vllm/vllm/v1/attention/`
-- `code/vllm/vllm/v1/attention/backends/`
-- `code/vllm/vllm/v1/attention/ops/`
-- `code/vllm/vllm/model_executor/layers/quantization/`
-- `code/vllm/vllm/model_executor/layers/fused_moe/`
-- `code/vllm/vllm/platforms/`
-- `code/vllm/vllm/utils/torch_utils.py`
-- `code/vllm/csrc/`
+- `vllm/_custom_ops.py`
+- `vllm/_aiter_ops.py`
+- `vllm/_cpu_ops.py`
+- `vllm/_xpu_ops.py`
+- `vllm/kernels/`
+- `vllm/ir/`
+- `vllm/model_executor/kernels/`
+- `vllm/model_executor/layers/attention/attention.py`
+- `vllm/model_executor/layers/attention/mla_attention.py`
+- `vllm/v1/attention/`
+- `vllm/v1/attention/backends/`
+- `vllm/v1/attention/ops/`
+- `vllm/model_executor/layers/quantization/`
+- `vllm/model_executor/layers/fused_moe/`
+- `vllm/platforms/`
+- `vllm/utils/torch_utils.py`
+- `csrc/`
 
 这个问题关注：vLLM 语境里的 operator / kernel 到底指什么、处在系统哪一层、和 ModelRunner / model layer / backend 的边界是什么，以及为什么需要把它作为独立专题梳理。
 
@@ -51,7 +57,7 @@ operator / kernel 负责真正执行这段计算。
 `Layer` 是模型结构层面的抽象，例如：
 
 ```text
-- Attention layer
+- Attention layer / MLAAttention layer
 - Linear layer
 - RMSNorm / LayerNorm
 - RoPE
@@ -62,11 +68,12 @@ operator / kernel 负责真正执行这段计算。
 
 典型源码：
 
-- `code/vllm/vllm/model_executor/layers/attention/attention.py:178`
-- `code/vllm/vllm/model_executor/layers/activation.py`
-- `code/vllm/vllm/model_executor/layers/layernorm.py`
-- `code/vllm/vllm/model_executor/layers/rotary_embedding/base.py`
-- `code/vllm/vllm/model_executor/layers/fused_moe/fused_moe.py`
+- `vllm/model_executor/layers/attention/attention.py` 中的 `Attention`
+- `vllm/model_executor/layers/attention/mla_attention.py` 中的 `MLAAttention`
+- `vllm/model_executor/layers/activation.py`
+- `vllm/model_executor/layers/layernorm.py`
+- `vllm/model_executor/layers/rotary_embedding/base.py`
+- `vllm/model_executor/layers/fused_moe/layer.py`
 
 Layer 负责表达“模型要算什么”。例如 `Attention` 的类注释直接说明它会：
 
@@ -76,7 +83,7 @@ Layer 负责表达“模型要算什么”。例如 `Attention` 的类注释直�
 3. 返回 output tensor。
 ```
 
-源码位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:178`
+源码位置：`vllm/model_executor/layers/attention/attention.py` 中的 `Attention` 类。
 
 ### 2.2 Operator wrapper
 
@@ -84,23 +91,27 @@ Layer 负责表达“模型要算什么”。例如 `Attention` 的类注释直�
 
 典型源码：
 
-- `code/vllm/vllm/_custom_ops.py:114`
-- `code/vllm/vllm/_custom_ops.py:289`
-- `code/vllm/vllm/_custom_ops.py:317`
-- `code/vllm/vllm/_custom_ops.py:548`
-- `code/vllm/vllm/_custom_ops.py:813`
-- `code/vllm/vllm/_custom_ops.py:2579`
+- `vllm/_custom_ops.py`
+- `vllm/ir/ops/`（`rms_norm`、`fused_add_rms_norm`、`rotary_embedding`、`gelu_and_mul_sparse`）
+- `vllm/kernels/`（`vllm_c`、`aiter_ops`、`oink_ops` 提供 IR op provider 实现）
+- `vllm/v1/attention/ops/`
+- `vllm/model_executor/layers/*`
 
 例如：
 
 ```text
-_custom_ops.paged_attention_v1()
-  → torch.ops._C.paged_attention_v1(...)
-
-_custom_ops.rms_norm()
+vllm.ir.ops.rms_norm(...)
+  → 按优先级选择 provider 实现（vllm_c / aiter / oink / native）
   → torch.ops._C.rms_norm(...)
 
-_custom_ops.awq_gemm()
+vllm.ir.ops.rotary_embedding(...)
+  → provider 实现（vllm_c 等）
+  → torch.ops._C.rotary_embedding(...)
+
+_custom_ops.reshape_and_cache(...)
+  → torch.ops._C_cache_ops.reshape_and_cache(...)
+
+_custom_ops.awq_gemm(...)
   → torch.ops._C.awq_gemm(...)
   或 env 控制下走 Triton AWQ
 ```
@@ -112,7 +123,7 @@ _custom_ops.awq_gemm()
 - 输出 tensor 分配；
 - dtype / shape 分支；
 - 平台判断；
-- Triton / CUDA / torch fallback 选择；
+- provider / Triton / CUDA / torch fallback 选择；
 - fake impl / torch.compile shape 推断支持。
 ```
 
@@ -122,19 +133,21 @@ _custom_ops.awq_gemm()
 
 典型源码：
 
-- `code/vllm/vllm/v1/attention/backend.py:55`
-- `code/vllm/vllm/v1/attention/backends/registry.py:34`
-- `code/vllm/vllm/v1/attention/selector.py:54`
-- `code/vllm/vllm/platforms/cuda.py:351`
+- `vllm/v1/attention/backend.py` 中的 `AttentionBackend`、`AttentionImplBase`、`MLAAttentionImpl`
+- `vllm/v1/attention/backends/registry.py` 中的 `AttentionBackendEnum`、`register_backend`
+- `vllm/v1/attention/selector.py` 中的 `get_attn_backend`、`AttentionSelectorConfig`
+- `vllm/platforms/cuda.py` 中的 `CudaPlatform.get_attn_backend_cls`、`get_valid_backends`
 
 Attention backend 会声明：
 
 ```text
 - 支持哪些 dtype；
 - 支持哪些 KV cache dtype；
-- 支持哪些 head size / block size；
-- 是否支持 MLA / sparse / sink / mm_prefix / non-causal；
-- KV cache shape 和 stride order；
+- 支持哪些 kernel block size；
+- 是否支持 MLA / sparse / sink / mm_prefix / non-causal / sliding window / RSWA；
+- 是否支持 PCP / DCP；
+- 是否支持 per-head quant scales / batch invariance / KV connector；
+- 支持的 KV cache layout；
 - metadata builder；
 - impl class。
 ```
@@ -145,6 +158,14 @@ Attention backend 会声明：
 当前模型配置 + 当前硬件 + 当前 dtype / head_size / block_size 下，应该用哪个实现族？
 ```
 
+非 attention 算子也有自己的 backend 选择面：
+
+```text
+- KernelConfig.linear_backend / linear_backend_per_quant：线性层 GEMM backend；
+- KernelConfig.moe_backend：MoE expert 计算 backend；
+- IrOpPriorityConfig / current_platform.get_default_ir_op_priority()：IR op provider 优先级。
+```
+
 ### 2.4 Kernel
 
 `kernel` 是真正跑在硬件上的底层实现。
@@ -152,23 +173,27 @@ Attention backend 会声明：
 典型来源包括：
 
 ```text
-- C++ / CUDA extension：torch.ops._C / torch.ops._moe_C / torch.ops._rocm_C
+- C++ / CUDA extension：torch.ops._C / torch.ops._moe_C / torch.ops._rocm_C / torch.ops._C_cache_ops
 - Triton kernel：@triton.jit
 - FlashAttention / vllm_flash_attn
 - FlashInfer wrapper
 - CUTLASS / Marlin / Machete 等量化 GEMM
+- CuTe DSL（vllm/cute_utils）与 TileLang（vllm/tilelang_utils）
 - torch fallback
 - CPU oneDNN / ACL / torch 实现
 ```
 
 典型源码：
 
-- `code/vllm/csrc/torch_bindings.cpp:21`
-- `code/vllm/csrc/libtorch_stable/torch_bindings.cpp:10`
-- `code/vllm/csrc/libtorch_stable/attention/paged_attention_v1.cu:164`
-- `code/vllm/vllm/v1/attention/ops/triton_unified_attention.py:179`
-- `code/vllm/vllm/v1/attention/ops/triton_reshape_and_cache_flash.py:33`
-- `code/vllm/vllm/v1/attention/ops/triton_merge_attn_states.py:58`
+- `csrc/torch_bindings.cpp`（`_C`、`_C_cache_ops`、`_C_custom_ar`、`_C_cuda_utils` 的 `STABLE_TORCH_LIBRARY_FRAGMENT`）
+- `csrc/moe/torch_bindings.cpp`（`_moe_C`）
+- `csrc/rocm/torch_bindings.cpp`（`_rocm_C`）
+- `csrc/attention/merge_attn_states.cu`
+- `csrc/layernorm_kernels.cu`
+- `vllm/kernels/vllm_c.py` / `vllm/kernels/aiter_ops.py`（IR op provider 实现）
+- `vllm/v1/attention/ops/triton_unified_attention.py`
+- `vllm/v1/attention/ops/triton_reshape_and_cache_flash.py`
+- `vllm/v1/attention/ops/triton_merge_attn_states.py`
 
 ---
 
@@ -184,9 +209,10 @@ EngineCore.step()
   → SchedulerOutput
   → Executor.execute_model()
   → Worker.execute_model()
-  → ModelRunner.execute_model()
-  → _prepare_inputs()
-  → _build_attention_metadata()
+  → GPUModelRunner.execute_model()
+  → update_requests() / add_requests()
+  → prepare_inputs()
+  → prepare_attn()
   → model forward
   → model layer
   → operator wrapper / backend impl
@@ -213,12 +239,13 @@ vLLM 的算子层主要负责以下几类计算。
 
 源码入口：
 
-- `code/vllm/vllm/model_executor/layers/attention/attention.py:178`
-- `code/vllm/vllm/v1/attention/selector.py:54`
-- `code/vllm/vllm/v1/attention/backends/registry.py:34`
-- `code/vllm/vllm/v1/attention/backends/flash_attn.py:68`
-- `code/vllm/vllm/v1/attention/backends/triton_attn.py:248`
-- `code/vllm/vllm/v1/attention/backends/flashinfer.py:325`
+- `vllm/model_executor/layers/attention/attention.py` 中的 `Attention`
+- `vllm/model_executor/layers/attention/mla_attention.py` 中的 `MLAAttention`
+- `vllm/v1/attention/selector.py` 中的 `get_attn_backend`
+- `vllm/v1/attention/backends/registry.py` 中的 `AttentionBackendEnum`
+- `vllm/v1/attention/backends/flash_attn.py` 中的 `FlashAttentionBackend`
+- `vllm/v1/attention/backends/triton_attn.py` 中的 `TritonAttentionBackend`
+- `vllm/v1/attention/backends/flashinfer.py` 中的 `FlashInferBackend`
 
 它处理：
 
@@ -230,21 +257,18 @@ vLLM 的算子层主要负责以下几类计算。
 - block table；
 - slot mapping；
 - cascade attention；
-- sliding window / local attention；
+- sliding window / local attention / RSWA；
 - MLA / sparse MLA；
-- DCP / CP 相关 attention 结果合并。
+- DCP / PCP 相关 attention 结果合并。
 ```
 
 ### 4.2 KV cache 操作
 
 源码入口：
 
-- `code/vllm/vllm/_custom_ops.py:2579`
-- `code/vllm/vllm/_custom_ops.py:2601`
-- `code/vllm/vllm/_custom_ops.py:2690`
-- `code/vllm/vllm/_custom_ops.py:2729`
-- `code/vllm/vllm/v1/attention/ops/paged_attn.py:15`
-- `code/vllm/vllm/v1/attention/ops/triton_reshape_and_cache_flash.py:33`
+- `vllm/_custom_ops.py` 中的 `reshape_and_cache`、`reshape_and_cache_flash`、`concat_and_cache_mla`、`swap_blocks`、`gather_and_maybe_dequant_cache`
+- `vllm/v1/attention/ops/paged_attn.py` 中的 `PagedAttention`
+- `vllm/v1/attention/ops/triton_reshape_and_cache_flash.py` 中的 `triton_reshape_and_cache_flash`
 
 它处理：
 
@@ -252,7 +276,7 @@ vLLM 的算子层主要负责以下几类计算。
 - key / value 写入 paged cache；
 - slot_mapping 到物理 cache slot 的映射；
 - cache block swap / copy；
-- MLA KV cache concat；
+- MLA compressed KV concat；
 - FP8 / per-token-head / NVFP4 KV cache layout；
 - DCP / CP 下的 cache gather。
 ```
@@ -261,13 +285,9 @@ vLLM 的算子层主要负责以下几类计算。
 
 源码入口：
 
-- `code/vllm/vllm/_custom_ops.py:548`
-- `code/vllm/vllm/_custom_ops.py:615`
-- `code/vllm/vllm/_custom_ops.py:813`
-- `code/vllm/vllm/_custom_ops.py:1210`
-- `code/vllm/vllm/_custom_ops.py:1402`
-- `code/vllm/vllm/_custom_ops.py:1650`
-- `code/vllm/vllm/model_executor/layers/quantization/`
+- `vllm/_custom_ops.py` 中的 `awq_dequantize`、`awq_gemm`、`gptq_gemm`、`cutlass_scaled_mm`、`marlin_gemm`、`machete_mm`、`scaled_fp8_quant`、`scaled_fp4_quant`
+- `vllm/model_executor/kernels/linear/`（按量化方案组织的 `LinearKernel` 实现与选择器）
+- `vllm/model_executor/layers/quantization/`
 
 它处理：
 
@@ -285,13 +305,11 @@ vLLM 的算子层主要负责以下几类计算。
 
 源码入口：
 
-- `code/vllm/vllm/_custom_ops.py:904`
-- `code/vllm/vllm/_custom_ops.py:1026`
-- `code/vllm/vllm/_custom_ops.py:2228`
-- `code/vllm/vllm/_custom_ops.py:2232`
-- `code/vllm/vllm/_custom_ops.py:2302`
-- `code/vllm/vllm/model_executor/layers/fused_moe/fused_moe.py`
-- `code/vllm/vllm/model_executor/layers/fused_moe/config.py`
+- `vllm/_custom_ops.py` 中的 `get_cutlass_moe_mm_data`、`cutlass_moe_mm`、`moe_align_block_size`、`topk_softmax`、`grouped_topk`、`moe_sum`
+- `vllm/model_executor/layers/fused_moe/fused_moe.py` 中的 `fused_experts`
+- `vllm/model_executor/layers/fused_moe/layer.py`
+- `vllm/model_executor/layers/fused_moe/modular_kernel.py`
+- `vllm/model_executor/layers/fused_moe/config.py`
 
 它处理：
 
@@ -308,13 +326,13 @@ vLLM 的算子层主要负责以下几类计算。
 
 源码入口：
 
-- `code/vllm/vllm/_custom_ops.py:289`
-- `code/vllm/vllm/_custom_ops.py:317`
-- `code/vllm/vllm/_custom_ops.py:326`
-- `code/vllm/vllm/model_executor/layers/activation.py:97`
-- `code/vllm/vllm/model_executor/layers/activation.py:133`
-- `code/vllm/vllm/model_executor/layers/rotary_embedding/base.py:238`
-- `code/vllm/vllm/model_executor/layers/layernorm.py`
+- `vllm/ir/ops/layernorm.py`（`rms_norm`、`fused_add_rms_norm`）
+- `vllm/ir/ops/rotary_embedding.py`（`rotary_embedding`、`rotary_embedding_query_only`）
+- `vllm/ir/ops/activation.py`（`gelu_and_mul_sparse`）
+- `vllm/kernels/vllm_c.py`、`vllm/kernels/aiter_ops.py`、`vllm/kernels/oink_ops.py`（provider 实现）
+- `vllm/model_executor/layers/activation.py`
+- `vllm/model_executor/layers/rotary_embedding/base.py`
+- `vllm/model_executor/layers/layernorm.py`
 
 它处理：
 
@@ -331,11 +349,9 @@ vLLM 的算子层主要负责以下几类计算。
 
 源码入口：
 
-- `code/vllm/vllm/_custom_ops.py:366`
-- `code/vllm/vllm/_custom_ops.py:382`
-- `code/vllm/vllm/v1/sample/ops/topk_topp_sampler.py`
-- `code/vllm/vllm/v1/sample/sampler.py`
-- `code/vllm/vllm/v1/sample/rejection_sampler.py`
+- `vllm/_custom_ops.py` 中的 `apply_repetition_penalties`、`apply_repetition_penalties_cuda`、`apply_repetition_penalties_torch`
+- `vllm/v1/sample/ops/topk_topp_sampler.py`
+- `vllm/v1/sample/`
 
 它处理：
 
@@ -419,25 +435,57 @@ Parallelism：TP / PP / DP / EP 如何组织？
 
 ## 7. 算子调用的几种形态
 
-vLLM 里常见的算子调用形态有 5 类。
+vLLM 里常见的算子调用形态有 6 类。
 
-### 7.1 `_custom_ops.py` 里的 torch.ops wrapper
+### 7.1 IR op + provider 实现
+
+`vllm.ir` 提供一层平台无关的算子定义，具体实现由 provider 注册：
+
+```python
+from vllm import ir
+
+ir.ops.rms_norm(x, weight, epsilon)
+ir.ops.fused_add_rms_norm(x, residual, weight, epsilon)
+ir.ops.rotary_embedding(positions, query, key, head_size, cos_sin_cache, is_neox)
+```
+
+对应源码：
+
+- `vllm/ir/op.py`（`IrOp`、`register_op`、`register_impl`、`set_priority`）
+- `vllm/ir/ops/layernorm.py`
+- `vllm/ir/ops/rotary_embedding.py`
+- `vllm/ir/ops/activation.py`
+- `vllm/kernels/vllm_c.py`
+- `vllm/kernels/aiter_ops.py`
+- `vllm/kernels/oink_ops.py`
+
+provider 内部最终仍落到：
+
+```text
+torch.ops._C.*
+torch.ops.vllm_aiter.*
+torch.ops.oink.*
+```
+
+provider 优先级由 `vllm/config/kernel.py` 中的 `IrOpPriorityConfig` 控制，平台默认值由 `current_platform.get_default_ir_op_priority()` 给出。
+
+### 7.2 `_custom_ops.py` 里的 torch.ops wrapper
 
 典型形式：
 
 ```python
 from vllm import _custom_ops as ops
-ops.rms_norm(...)
 ops.reshape_and_cache(...)
+ops.concat_and_cache_mla(...)
 ops.cutlass_scaled_mm(...)
 ```
 
 对应源码：
 
-- `code/vllm/vllm/_custom_ops.py:114`
-- `code/vllm/vllm/_custom_ops.py:317`
-- `code/vllm/vllm/_custom_ops.py:813`
-- `code/vllm/vllm/_custom_ops.py:2579`
+- `vllm/_custom_ops.py` 中的 `reshape_and_cache`
+- `vllm/_custom_ops.py` 中的 `concat_and_cache_mla`
+- `vllm/_custom_ops.py` 中的 `cutlass_scaled_mm`
+- `vllm/_custom_ops.py` 中的 `paged_attention_rocm`
 
 这类 wrapper 大多最终调用：
 
@@ -448,29 +496,27 @@ torch.ops._moe_C.*
 torch.ops._C_cache_ops.*
 ```
 
-### 7.2 `torch.ops.vllm.*` Python custom op
+### 7.3 `torch.ops.vllm.*` Python custom op
 
 典型形式：
 
 ```python
 torch.ops.vllm.unified_attention_with_output(...)
 torch.ops.vllm.unified_kv_cache_update(...)
-torch.ops.vllm.maybe_calc_kv_scales(...)
+torch.ops.vllm.unified_mla_attention_with_output(...)
+torch.ops.vllm.fused_experts(...)
 ```
 
 对应源码：
 
-- `code/vllm/vllm/model_executor/layers/attention/attention.py:458`
-- `code/vllm/vllm/model_executor/layers/attention/attention.py:519`
-- `code/vllm/vllm/model_executor/layers/attention/attention.py:522`
-- `code/vllm/vllm/model_executor/layers/attention/attention.py:641`
-- `code/vllm/vllm/model_executor/layers/attention/attention.py:726`
-- `code/vllm/vllm/model_executor/layers/attention/attention.py:779`
+- `vllm/model_executor/layers/attention/attention.py` 中的 `unified_attention_with_output`
+- `vllm/model_executor/layers/attention/attention.py` 中的 `unified_kv_cache_update`
+- `vllm/model_executor/layers/attention/mla_attention.py` 中的 `unified_mla_attention_with_output`
+- `vllm/model_executor/layers/fused_moe/fused_moe.py` 中的 `fused_experts`
 
 注册工具：
 
-- `code/vllm/vllm/utils/torch_utils.py:927`
-- `code/vllm/vllm/utils/torch_utils.py:931`
+- `vllm/utils/torch_utils.py` 中的 `direct_register_custom_op`
 
 这类 op 不是 C++ extension，而是把 Python 函数注册为 torch custom op，用于：
 
@@ -481,18 +527,19 @@ torch.ops.vllm.maybe_calc_kv_scales(...)
 - 搭配 fake_impl 支持编译期 shape 推断。
 ```
 
-### 7.3 Triton Python kernel
+### 7.4 Triton Python kernel
 
 典型源码：
 
-- `code/vllm/vllm/v1/attention/ops/triton_unified_attention.py:179`
-- `code/vllm/vllm/v1/attention/ops/triton_reshape_and_cache_flash.py:33`
-- `code/vllm/vllm/v1/attention/ops/triton_merge_attn_states.py:58`
-- `code/vllm/vllm/v1/sample/ops/topk_topp_sampler.py`
+- `vllm/v1/attention/ops/triton_unified_attention.py` 中的 `kernel_unified_attention`
+- `vllm/v1/attention/ops/triton_reshape_and_cache_flash.py` 中的 `reshape_and_cache_kernel_flash`
+- `vllm/v1/attention/ops/triton_merge_attn_states.py`
+- `vllm/v1/sample/ops/topk_topp_triton.py`
+- `vllm/kernels/triton/activation.py`
 
 这类路径通常由 Python wrapper 直接 launch Triton kernel。
 
-### 7.4 第三方 kernel wrapper
+### 7.5 第三方 kernel wrapper
 
 典型来源：
 
@@ -506,20 +553,17 @@ torch.ops.vllm.maybe_calc_kv_scales(...)
 
 典型源码：
 
-- `code/vllm/vllm/v1/attention/backends/fa_utils.py:18`
-- `code/vllm/vllm/v1/attention/backends/fa_utils.py:20`
-- `code/vllm/vllm/v1/attention/backends/flashinfer.py:11`
-- `code/vllm/vllm/v1/attention/backends/rocm_aiter_fa.py`
-- `code/vllm/vllm/model_executor/layers/utils.py:255`
+- `vllm/v1/attention/backends/fa_utils.py`
+- `vllm/v1/attention/backends/flashinfer.py`
+- `vllm/v1/attention/backends/rocm_aiter_fa.py`
+- `vllm/model_executor/layers/utils.py`
 
-### 7.5 torch fallback
+### 7.6 torch fallback
 
 典型源码：
 
-- `code/vllm/vllm/_custom_ops.py:366`
-- `code/vllm/vllm/_custom_ops.py:393`
-- `code/vllm/vllm/_custom_ops.py:407`
-- `code/vllm/vllm/_custom_ops.py:412`
+- `vllm/_custom_ops.py` 中的 `apply_repetition_penalties_torch`
+- `vllm/_custom_ops.py` 中的 `apply_repetition_penalties`
 
 例如 repetition penalty：
 
@@ -559,16 +603,16 @@ ModelRunner 不直接关心每个 kernel 的实现细节，但它会准备 kerne
 Attention 层的 forward 注释明确说明：
 
 ```text
-Attention metadata 是由 ModelRunner.execute_model() 的 context manager 设置的，
+Attention metadata 是由 model runner 的 execute_model 流程通过 context manager 设置的，
 forward 时通过 get_forward_context().attn_metadata 读取。
 ```
 
-源码位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:448`
+源码位置：`vllm/model_executor/layers/attention/attention.py` 中的 `Attention.forward`。
 
 因此可以把责任边界记成：
 
 ```text
-ModelRunner：准备正确的张量和 metadata；
+ModelRunner：准备正确的张量和 metadata（`prepare_inputs` / `prepare_attn`）；
 Layer：表达要执行哪类计算；
 Operator / backend：选择并执行具体 kernel。
 ```
@@ -598,12 +642,12 @@ CUDA-like 和 CPU 平台上，vLLM 会把 attention 注册成一个大的 opaque
 其他平台则可能 direct call，让 torch.compile 自己处理。
 ```
 
-源码位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:390`
+源码位置：`vllm/model_executor/layers/attention/attention.py` 中 `Attention.__init__` 对 `current_platform.opaque_attention_op()` 的判断。
 
 相关注册入口：
 
-- `code/vllm/vllm/model_executor/layers/attention/attention.py:779`
-- `code/vllm/vllm/utils/torch_utils.py:931`
+- `vllm/model_executor/layers/attention/attention.py` 中的 `unified_attention_with_output`
+- `vllm/utils/torch_utils.py` 中的 `direct_register_custom_op`
 
 ---
 
@@ -617,20 +661,19 @@ CUDA-like 和 CPU 平台上，vLLM 会把 attention 注册成一个大的 opaque
 Attention.__init__()
   → get_attn_backend(...)
   → AttentionSelectorConfig
+  → _cached_get_attn_backend(...)
   → current_platform.get_attn_backend_cls(...)
-  → backend.validate_configuration(...)
-  → 选择最高优先级可用 backend
+  → get_valid_backends() 内逐个 backend 调 validate_configuration(...)
+  → 选择优先级最高可用 backend
   → impl_cls = backend.get_impl_cls()
 ```
 
 关键源码：
 
-- `code/vllm/vllm/model_executor/layers/attention/attention.py:303`
-- `code/vllm/vllm/v1/attention/selector.py:54`
-- `code/vllm/vllm/v1/attention/selector.py:90`
-- `code/vllm/vllm/v1/attention/selector.py:121`
-- `code/vllm/vllm/platforms/cuda.py:351`
-- `code/vllm/vllm/platforms/cuda.py:405`
+- `vllm/model_executor/layers/attention/attention.py` 中的 `Attention.__init__`
+- `vllm/v1/attention/selector.py` 中的 `AttentionSelectorConfig`、`get_attn_backend`、`_cached_get_attn_backend`
+- `vllm/v1/attention/backends/registry.py` 中的 `AttentionBackendEnum`
+- `vllm/platforms/cuda.py` 中的 `CudaPlatform.get_attn_backend_cls`、`get_valid_backends`、`_get_backend_priorities`
 
 selection 的影响因素包括：
 
@@ -642,8 +685,10 @@ selection 的影响因素包括：
 - MLA / sparse / sink / mm_prefix；
 - attention type；
 - non-causal；
+- sliding window / RSWA / hisparse；
 - batch invariance；
 - KV connector；
+- PCP / DCP；
 - compute capability；
 - 用户显式指定的 attention_backend；
 - platform backend priority。
@@ -657,7 +702,7 @@ selection 的影响因素包括：
 
 ```text
 1. 从 model layer 的 forward 看入口；
-2. 找到调用的是 _custom_ops、torch.ops.vllm、Triton wrapper 还是第三方 wrapper；
+2. 找到调用的是 vllm.ir.ops、_custom_ops、torch.ops.vllm、Triton wrapper 还是第三方 wrapper；
 3. 看 wrapper 有没有 dtype / shape / platform fallback；
 4. 看 backend selection 条件；
 5. 看 metadata / tensor layout；

@@ -2,18 +2,18 @@
 
 源码位置：
 
-- `vllm/vllm/config/model.py`
-- `vllm/vllm/config/vllm.py`
-- `vllm/vllm/config/quantization.py`
-- `vllm/vllm/config/cache.py`
-- `vllm/vllm/model_executor/model_loader/weight_utils.py`
-- `vllm/vllm/model_executor/model_loader/utils.py`
-- `vllm/vllm/model_executor/layers/quantization/`
-- `vllm/vllm/model_executor/layers/linear.py`
-- `vllm/vllm/model_executor/layers/fused_moe/`
-- `vllm/vllm/model_executor/layers/attention/attention.py`
-- `vllm/vllm/v1/attention/`
-- `vllm/vllm/v1/kv_cache_interface.py`
+- `vllm/config/model.py`
+- `vllm/config/vllm.py`
+- `vllm/config/quantization.py`
+- `vllm/config/cache.py`
+- `vllm/model_executor/model_loader/weight_utils.py`
+- `vllm/model_executor/model_loader/utils.py`
+- `vllm/model_executor/layers/quantization/`
+- `vllm/model_executor/layers/linear.py`
+- `vllm/model_executor/layers/fused_moe/`
+- `vllm/model_executor/layers/attention/attention.py`
+- `vllm/v1/attention/`
+- `vllm/v1/kv_cache_interface.py`
 
 本文只建立 vLLM 量化机制的全局地图：量化从哪里进入、经过哪些对象、最后落到哪些 layer / kernel。具体细节下沉到 `01` 到 `13` 的专题文档，避免在总览里重复展开。
 
@@ -30,7 +30,7 @@ vLLM 的量化不是一个单独开关，而是一套从“配置”贯穿到“
   → ModelConfig 识别量化方法
   → VllmConfig 构造 QuantizationConfig
   → 模型 layer 接收 quant_config
-  → layer 获取 quant_method
+  → layer 获取 quant_method（resolve_quant_method）
   → quant_method.create_weights()
   → checkpoint 权重加载
   → process_weights_after_loading()
@@ -62,7 +62,7 @@ layer.quant_method：
    --quantization / --quantization-config / HF quantization_config / load_format / kv_cache_dtype。
 
 2. 权重加载和参数映射
-   checkpoint 中 qweight / scales / qzeros / g_idx 如何映射到 vLLM 参数。
+   checkpoint 中 qweight / scales / qzeros 如何映射到 vLLM 参数。
 
 3. Linear / MoE 权重量化
    LinearBase、RoutedExperts 如何通过 quant_method 创建参数并调用 kernel。

@@ -2,20 +2,22 @@
 
 源码位置：
 
-- `D:\lzy\project\kv_pool\code\vllm\vllm\lora\model_manager.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\lora\lora_model.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\lora\utils.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\lora\layers\base_linear.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\lora\layers\column_parallel_linear.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\lora\layers\row_parallel_linear.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\lora\layers\replicated_linear.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\lora\layers\vocal_parallel_embedding.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\lora\worker_manager.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\core\sched\scheduler.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\executor\abstract.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\worker\gpu_input_batch.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\worker\lora_model_runner_mixin.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\worker\gpu_model_runner.py`
+- `vllm/lora/model_manager.py`
+- `vllm/lora/lora_model.py`
+- `vllm/lora/utils.py`
+- `vllm/lora/layers/base_linear.py`
+- `vllm/lora/layers/column_parallel_linear.py`
+- `vllm/lora/layers/row_parallel_linear.py`
+- `vllm/lora/layers/replicated_linear.py`
+- `vllm/lora/layers/vocab_parallel_embedding.py`
+- `vllm/lora/worker_manager.py`
+- `vllm/config/parallel.py`
+- `vllm/v1/core/sched/scheduler.py`
+- `vllm/v1/executor/abstract.py`
+- `vllm/v1/worker/gpu/input_batch.py`
+- `vllm/v1/worker/gpu/lora_utils.py`
+- `vllm/v1/worker/lora_model_runner_mixin.py`
+- `vllm/v1/worker/gpu/model_runner.py`
 
 本问题关注：在 TP / PP / DP / EP / 多模态 tower-connector LoRA 场景下，LoRA adapter 权重如何加载到正确 worker，如何按照 base layer 的并行切分方式切分或复制，以及当前 batch 的 active LoRA mapping 如何在各 rank 上保持一致。
 
@@ -75,7 +77,7 @@ LoRA 和并行机制交互可以分三层看：
    每个 worker 加载 adapter 后，只把自己负责的 LoRA A/B 分片写入本地 LoRA wrapper。
 
 3. 执行映射：
-   InputBatch 根据当前 batch 的 request_lora_mapping 生成 token_lora_mapping，
+   LoraState 根据当前 batch 的 request lora id 生成 prompt/token mapping，
    LoRA manager 把 mapping 下发给 Punica wrapper，forward 时按 token 选择 adapter。
 ```
 
@@ -83,15 +85,15 @@ LoRA 和并行机制交互可以分三层看：
 
 | 层次 | 关键对象 | 源码位置 |
 |---|---|---|
-| 控制面同步 | `Executor.add_lora()` / `collective_rpc()` | `abstract.py:292` 到 `abstract.py:308` |
-| 权重布局 | `BaseLayerWithLoRA.set_lora()` / `slice_lora_a()` / `slice_lora_b()` | `base_linear.py:157` 到 `base_linear.py:183` |
-| 执行映射 | `InputBatch.make_lora_inputs()` / `LoRAMapping` | `gpu_input_batch.py:976` 到 `gpu_input_batch.py:999` |
+| 控制面同步 | `Executor.add_lora()` / `collective_rpc()` | `vllm/v1/executor/abstract.py` |
+| 权重布局 | `BaseLayerWithLoRA.set_lora()` / `slice_lora_a()` / `slice_lora_b()` | `vllm/lora/layers/base_linear.py` |
+| 执行映射 | `LoraState.make_lora_inputs()` / `LoRAMapping` | `vllm/v1/worker/gpu/lora_utils.py` |
 
 ---
 
 ## 3. LoRA wrapper 如何匹配并行层
 
-LoRA wrapper 的选择入口是：`utils.py:106`
+LoRA wrapper 的选择入口是 `vllm/lora/utils.py` 的 `from_layer()`：
 
 ```python
 def from_layer(
@@ -99,22 +101,32 @@ def from_layer(
     max_loras: int,
     lora_config: LoRAConfig,
     packed_modules_list: list,
-    model_config: PretrainedConfig | None = None,
+    model_config: PreTrainedConfig | None = None,
 ) -> nn.Module:
     for lora_cls in _all_lora_classes:
-        if lora_cls.can_replace_layer(...):
+        if lora_cls.can_replace_layer(
+            source_layer=layer,
+            lora_config=lora_config,
+            packed_modules_list=packed_modules_list,
+            model_config=model_config,
+        ):
             instance_layer = lora_cls(layer)
             instance_layer.create_lora_weights(max_loras, lora_config, model_config)
             return instance_layer
     return layer
 ```
 
-位置：`utils.py:106` 到 `utils.py:124`
-
-候选 wrapper 顺序定义在：`utils.py:78` 到 `utils.py:95`
+候选 wrapper 顺序定义在 `vllm/lora/utils.py` 的 `_all_lora_classes`：
 
 ```python
 _all_lora_classes = (
+    DeepseekV4CompressorKVScoreWithLoRA,
+    DeepseekV4GroupedWoAWithLoRA,
+    Step5FusedQKVIndexerWithLoRA,
+    Step5SparseIndexerWWithLoRA,
+    Glm5NextIndexerWkWeightsWithLoRA,
+    MLAKVBProjWithLoRA,
+    MLAKVBProjWithShardedLoRA,
     VocabParallelEmbeddingWithLoRA,
     ColumnParallelLinearWithLoRA,
     MergedColumnParallelLinearWithLoRA,
@@ -140,13 +152,13 @@ _all_lora_classes = (
 Order matters：更具体的 wrapper 要先于通用 merged / column parallel wrapper 检查。
 ```
 
-原因是 QKV、MergedColumn、MoE、VocabParallelEmbedding 都有特殊分片或 packed layout，不能简单用普通 Linear wrapper。
+原因是 QKV、MergedColumn、MoE、VocabParallelEmbedding 都有特殊分片或 packed layout，不能简单用普通 Linear wrapper。分类头不走这个元组，由 `from_layer_classification()` 单独包装。
 
 ---
 
 ## 4. LoRAModelManager 如何创建并行 LoRA 模块
 
-`LoRAModelManager` 初始化时会调用：
+`LoRAModelManager.__init__` 初始化时会调用：
 
 ```python
 self._init_punica_wrapper(max_num_batched_tokens, vllm_config)
@@ -154,45 +166,58 @@ self._create_lora_modules()
 self.moe_ep_load_spec = self._build_moe_ep_load_spec()
 ```
 
-位置：`model_manager.py:129` 到 `model_manager.py:135`
+中间还会识别分类头；`moe_ep_load_spec` 在模块替换完成后才构造。
 
 ### 4.1 遍历模型模块并替换
 
-`_create_lora_modules()` 定义在：`model_manager.py:375`
-
-关键流程：
+`_create_lora_modules()` 的关键流程：
 
 ```python
-for module_name, module in self.model.named_modules(remove_duplicate=False):
+named_modules = list(self.model.named_modules(remove_duplicate=False))
+runners = [f"{n}." for n, m in named_modules if isinstance(m, MoERunner)]
+named_modules.sort(key=lambda item: item[0].startswith(tuple(runners)))
+
+for module_name, module in named_modules:
     if isinstance(module, PPMissingLayer):
         continue
+    if module_name.rsplit(".", 1)[-1] in self.disabled_embedding_modules:
+        continue
 
-    if not self._match_target_modules(module_name):
+    # 已包装 module 的 alias 直接复用，避免 alias 被 reset
+    ...
+    if isinstance(module, MoERunner):
+        if not module.moe_config.is_lora_enabled:
+            ...
+            continue
+    elif self.lora_config.target_modules is None:
+        if not is_supported_lora_module(module_name, module, self.supported_lora_modules):
+            ...
+            continue
+    elif not self._match_target_modules(module_name) and not is_classifier_head:
         continue
 
     punica_wrapper = self._get_punica_wrapper(module_name)
     if punica_wrapper is None:
         continue
 
+    parts = module_name.split(".")[-1]
     packed_moduled_lst = self.packed_modules_mapping.get(parts, [])
     if isinstance(module, MoERunner):
         packed_moduled_lst = ["w13"] if self._is_3d_moe_model else ["w1", "w3"]
 
-    new_module = replace_submodule(
-        self.model,
-        module_name,
-        from_layer(...),
-    )
+    new_module = from_layer(...)  # 或 from_layer_classification(...)
+    new_module = replace_submodule(self.model, module_name, new_module)
 ```
-
-位置：`model_manager.py:383` 到 `model_manager.py:451`
 
 几个并行相关点：
 
 ```text
 - PPMissingLayer 会被跳过，说明当前 PP rank 没有这层，不创建 LoRA wrapper；
+- MoERunner 未开启 moe LoRA 时跳过，避免把不可用的 MoE kernel 包进 LoRA；
 - from_layer() 根据当前 rank 上真实 base layer 类型选择 wrapper；
-- MoERunner 会根据 2D/3D MoE 权重格式选择 FusedMoEWithLoRA 或 FusedMoE3DWithLoRA；
+- MoERunner 根据 _is_3d_moe_model 选择 FusedMoEWithLoRA（["w1","w3"]）
+  或 FusedMoE3DWithLoRA（["w13"]）；
+- mixed / shared MoE 布局会强制走 2D 的 FusedMoEWithLoRA；
 - 每个 wrapper 会复用同一个对应 prefix 的 PunicaWrapper。
 ```
 
@@ -202,11 +227,9 @@ for module_name, module in self.model.named_modules(remove_duplicate=False):
 
 ```python
 self.register_module(module_name, new_module)
-self._register_packed_modules(module_name)
+self._register_packed_modules(module_name, module)
 new_module.set_mapping(punica_wrapper)
 ```
-
-位置：`model_manager.py:497` 到 `model_manager.py:501`
 
 `self.modules` 记录的是：
 
@@ -220,7 +243,7 @@ module_name -> BaseLayerWithLoRA
 
 ## 5. Tensor Parallel：ColumnParallelLinear
 
-`ColumnParallelLinearWithLoRA` 定义在：`column_parallel_linear.py:83`
+`ColumnParallelLinearWithLoRA` 定义在 `vllm/lora/layers/column_parallel_linear.py`。
 
 源码注释说：
 
@@ -228,8 +251,6 @@ module_name -> BaseLayerWithLoRA
 LoRA on top of ColumnParallelLinear layer.
 LoRA B is sliced for tensor parallelism.
 ```
-
-位置：`column_parallel_linear.py:83` 到 `column_parallel_linear.py:90`
 
 ### 5.1 普通 ColumnParallelLinear
 
@@ -247,8 +268,6 @@ def slice_lora_b(self, lora_b: torch.Tensor) -> torch.Tensor:
     return lora_b
 ```
 
-位置：`column_parallel_linear.py:102` 到 `column_parallel_linear.py:128`
-
 执行时：
 
 ```python
@@ -258,8 +277,6 @@ if self.base_layer.gather_output and self.tp_size > 1:
 else:
     output = output_parallel
 ```
-
-位置：`column_parallel_linear.py:142` 到 `column_parallel_linear.py:150`
 
 含义：
 
@@ -272,7 +289,7 @@ else:
 
 Merged column parallel 常见于 `gate_proj + up_proj -> gate_up_proj`。
 
-对于两个 slice 的 merged layer：
+当 `ColumnParallelLinearWithLoRA` 包住 `MergedColumnParallelLinear` 且只有一个 packed group 时：
 
 ```python
 if self.is_merged_col_linear:
@@ -290,13 +307,13 @@ if self.is_merged_col_linear:
     lora_b = torch.cat([left_weight, right_weight], dim=0)
 ```
 
-位置：`column_parallel_linear.py:105` 到 `column_parallel_linear.py:120`
-
 也就是说：
 
 ```text
 每个 TP rank 分别取 gate/up 两段中属于自己的输出 shard，再拼成本地 LoRA B。
 ```
+
+`MergedColumnParallelLinearWithLoRA` 则是 2 个 slice 的专用实现，`lora_a` / `lora_b` 都是列表，按 `output_ids` / `output_slices` 逐 slice 切分。
 
 ---
 
@@ -304,7 +321,7 @@ if self.is_merged_col_linear:
 
 QKV fused layer 有特殊处理，因为 Q、K、V 的 head 数和分片方式可能不同。
 
-`QKVParallelLinearWithLoRA` 定义在：`column_parallel_linear.py:365`
+`QKVParallelLinearWithLoRA` 定义在 `vllm/lora/layers/column_parallel_linear.py`。
 
 关键切片：
 
@@ -335,8 +352,6 @@ lora_b_v = lora_b[
 lora_b = torch.cat([lora_b_q, lora_b_k, lora_b_v], dim=0)
 ```
 
-位置：`column_parallel_linear.py:393` 到 `column_parallel_linear.py:414`
-
 含义：
 
 ```text
@@ -346,7 +361,7 @@ GQA/MQA 场景下多个 TP rank 可能复用同一个 kv_shard_id；
 最后把本 rank 的 q/k/v LoRA B 拼成 fused 本地权重。
 ```
 
-对于 checkpoint 中 Q/K/V 分成三个 LoRA 的情况，使用 `MergedQKVParallelLinearWithLoRA`：`column_parallel_linear.py:431`
+对于 checkpoint 中 Q/K/V 分成三个 LoRA 的情况，使用 `MergedQKVParallelLinearWithLoRA`。
 
 它设置：
 
@@ -363,13 +378,11 @@ self.output_ids = (
 )
 ```
 
-位置：`column_parallel_linear.py:454` 到 `column_parallel_linear.py:463`
-
 ---
 
 ## 7. Tensor Parallel：RowParallelLinear
 
-`RowParallelLinearWithLoRA` 定义在：`row_parallel_linear.py:22`
+`RowParallelLinearWithLoRA` 定义在 `vllm/lora/layers/row_parallel_linear.py`。
 
 RowParallelLinear 的 base layer 输入维度按 TP 切分，所以 LoRA A 按输入维度切分；LoRA B 不切。
 
@@ -385,27 +398,30 @@ def slice_lora_b(self, lora_b: torch.Tensor) -> torch.Tensor:
     return lora_b
 ```
 
-位置：`row_parallel_linear.py:32` 到 `row_parallel_linear.py:40`
-
 forward 路径：
 
 ```python
 if self.base_layer.input_is_parallel:
     input_parallel = input_
 else:
-    split_input = split_tensor_along_last_dim(
-        input_, num_partitions=self.tp_size
-    )
+    split_input = split_tensor_along_last_dim(input_, num_partitions=self.tp_size)
     input_parallel = split_input[self.tp_rank].contiguous()
 
+reduce_results = self.base_layer.reduce_results and self.tp_size > 1
+...
+bias_ = (
+    None
+    if (deferred_bias is not None or self.tp_rank > 0 or self.base_layer.skip_bias_add)
+    else self.base_layer.bias
+)
 output_parallel = self.apply(input_parallel, bias_)
-if self.base_layer.reduce_results and self.tp_size > 1:
+if reduce_results:
     output = tensor_model_parallel_all_reduce(output_parallel)
+    if deferred_bias is not None:
+        output = output + deferred_bias
 else:
     output = output_parallel
 ```
-
-位置：`row_parallel_linear.py:57` 到 `row_parallel_linear.py:76`
 
 含义：
 
@@ -421,7 +437,7 @@ LoRA delta 和 base output 一样先是 partial sum；
 
 `LoRAConfig.fully_sharded_loras=True` 时，vLLM 使用 S-LoRA 风格的 fully sharded wrapper。
 
-基础 shape 在 `BaseLinearLayerWithLoRA.create_lora_weights()` 中决定：`base_linear.py:99`
+基础 shape 在 `BaseLinearLayerWithLoRA.create_lora_weights()` 中决定。
 
 ColumnParallelLinear：
 
@@ -434,8 +450,6 @@ lora_a_out_size = (
 lora_b_out_size = self.output_size
 ```
 
-位置：`base_linear.py:110` 到 `base_linear.py:117`
-
 RowParallelLinear：
 
 ```python
@@ -447,13 +461,9 @@ lora_b_out_size = (
 )
 ```
 
-位置：`base_linear.py:118` 到 `base_linear.py:124`
-
 ### 8.1 ColumnParallel fully sharded
 
-`ColumnParallelLinearWithShardedLoRA` 定义在：`column_parallel_linear.py:497`
-
-它和普通 ColumnParallel 的区别是 LoRA A 也按 rank 维切分：
+`ColumnParallelLinearWithShardedLoRA` 和普通 ColumnParallel 的区别是 LoRA A 也按 rank 维切分：
 
 ```python
 def slice_lora_a(self, lora_a: torch.Tensor) -> torch.Tensor:
@@ -462,8 +472,6 @@ def slice_lora_a(self, lora_a: torch.Tensor) -> torch.Tensor:
     lora_a = lora_a[start_idx : start_idx + shard_size, :]
     return lora_a
 ```
-
-位置：`column_parallel_linear.py:504` 到 `column_parallel_linear.py:513`
 
 执行时 `_mcp_apply()` 会：
 
@@ -479,13 +487,9 @@ all_gather rank buffer
 buffers = tensor_model_parallel_all_gather(buffers)
 ```
 
-位置：`column_parallel_linear.py:57` 到 `column_parallel_linear.py:66`
-
 ### 8.2 RowParallel fully sharded
 
-`RowParallelLinearWithShardedLoRA` 定义在：`row_parallel_linear.py:101`
-
-它和普通 RowParallel 的区别是 LoRA B 也按输出维切分：
+`RowParallelLinearWithShardedLoRA` 和普通 RowParallel 的区别是 LoRA B 也按输出维切分：
 
 ```python
 def slice_lora_b(self, lora_b: torch.Tensor) -> torch.Tensor:
@@ -496,8 +500,6 @@ def slice_lora_b(self, lora_b: torch.Tensor) -> torch.Tensor:
     return lora_b
 ```
 
-位置：`row_parallel_linear.py:111` 到 `row_parallel_linear.py:116`
-
 执行时先对 shrink buffer 做 all_reduce：
 
 ```python
@@ -505,18 +507,17 @@ if self.tp_size > 1:
     buffer = tensor_model_parallel_all_reduce(buffer)
 ```
 
-位置：`row_parallel_linear.py:129` 到 `row_parallel_linear.py:136`
-
 然后只把 LoRA output 加到当前 rank 对应的 output slice：
 
 ```python
 shard_size = self.lora_b_stacked[0].shape[2]
 offset_start = self.tp_rank * shard_size
 ...
-self.punica_wrapper.add_expand(..., offset_start=offset_start, add_input=True)
+self.punica_wrapper.add_expand(
+    output, buffer, self.lora_b_stacked, self.output_slices,
+    offset_start=offset_start, add_input=True,
+)
 ```
-
-位置：`row_parallel_linear.py:137` 到 `row_parallel_linear.py:153`
 
 源码注释说明：
 
@@ -524,15 +525,13 @@ self.punica_wrapper.add_expand(..., offset_start=offset_start, add_input=True)
 最终 output 不是普通 row_parallel 的完整输出，后续还需要标准 all_reduce。
 ```
 
-位置：`row_parallel_linear.py:137` 到 `row_parallel_linear.py:142`
-
 ---
 
 ## 9. ReplicatedLinear 与 VocabParallelEmbedding
 
 ### 9.1 ReplicatedLinear
 
-`ReplicatedLinearWithLoRA` 定义在：`replicated_linear.py:16`
+`ReplicatedLinearWithLoRA` 定义在 `vllm/lora/layers/replicated_linear.py`。
 
 ReplicatedLinear 在每个 GPU 上都有完整权重，所以 LoRA A/B 都不切：
 
@@ -544,7 +543,7 @@ def slice_lora_b(...):
     return lora_b
 ```
 
-位置：`replicated_linear.py:67` 到 `replicated_linear.py:77`
+`apply()` 直接调用 `_apply_base_forward(x)`，先走 base layer 自己的 forward，再把 LoRA delta 加到这个输出上。
 
 注释说明：
 
@@ -553,11 +552,9 @@ ReplicatedLinear should always be replaced, regardless of fully_sharded_loras se
 because it is, by definition, copied per GPU.
 ```
 
-位置：`replicated_linear.py:55` 到 `replicated_linear.py:65`
-
 ### 9.2 VocabParallelEmbedding
 
-`VocabParallelEmbeddingWithLoRA` 定义在：`vocal_parallel_embedding.py:17`
+`VocabParallelEmbeddingWithLoRA` 定义在 `vllm/lora/layers/vocab_parallel_embedding.py`。
 
 它不是普通 A/B linear 形态，而是：
 
@@ -570,9 +567,11 @@ self.lora_b_stacked = torch.zeros(
     (max_loras, 1, self.base_layer.embedding_dim, lora_config.max_lora_rank),
     ...
 )
+self.lora_a_stacked_2d = self.lora_a_stacked.view(
+    self.lora_a_stacked.shape[0] * self.lora_a_stacked.shape[1],
+    self.lora_a_stacked.shape[2],
+)
 ```
-
-位置：`vocal_parallel_embedding.py:49` 到 `vocal_parallel_embedding.py:67`
 
 写入时会转置 LoRA A：
 
@@ -582,13 +581,13 @@ self.lora_a_stacked[index, : lora_a.shape[1], : lora_a.shape[0]].copy_(
 )
 ```
 
-位置：`vocal_parallel_embedding.py:86` 到 `vocal_parallel_embedding.py:94`
+如果 base embedding 带 `embed_scale`（例如 Transformers 的 `*ScaledWordEmbedding`），`set_lora()` 会把 `lora_b_stacked[index]` 乘上同一个 scale，与 PEFT 的语义保持一致。
 
 forward 时先查 LoRA A embedding，再通过 Punica 加 embedding delta：
 
 ```python
 full_lora_a_embeddings = F.embedding(
-    x + indices_1,
+    x + offsets,
     self.lora_a_stacked_2d,
 )
 full_output = self.base_layer.forward(x)
@@ -597,8 +596,6 @@ self.punica_wrapper.add_lora_embedding(
     full_output, full_lora_a_embeddings, self.lora_b_stacked, add_input=True
 )
 ```
-
-位置：`vocal_parallel_embedding.py:96` 到 `vocal_parallel_embedding.py:126`
 
 ---
 
@@ -612,8 +609,6 @@ for module_name, module in self.model.named_modules(remove_duplicate=False):
         continue
 ```
 
-位置：`model_manager.py:383` 到 `model_manager.py:387`
-
 含义：
 
 ```text
@@ -622,7 +617,7 @@ Pipeline parallel 下，每个 PP rank 的模型对象只包含自己负责执�
 LoRA manager 不会为这些 missing layer 创建 LoRA wrapper，也不会加载这些层的 LoRA 权重到本 rank 的 GPU slot。
 ```
 
-请求级 `LoRARequest` 仍然会随 `SchedulerOutput` 到达参与执行的 worker。每个 PP rank 在自己的 `InputBatch` 中维护同样的 request LoRA id 语义：
+请求级 `LoRARequest` 仍然会随 `SchedulerOutput` 到达参与执行的 worker。每个 PP rank 在自己的 `LoraState` / `InputBatch` 中维护同样的 request LoRA id 语义：
 
 ```text
 req_id -> lora_int_id
@@ -652,8 +647,6 @@ def pin_lora(self, lora_id: int) -> bool:
     return all(self.collective_rpc("pin_lora", args=(lora_id,)))
 ```
 
-位置：`abstract.py:292` 到 `abstract.py:302`
-
 `list_loras()` 会检查所有 worker 返回一致：
 
 ```python
@@ -662,8 +655,6 @@ for s in sets:
     assert s == sets[0], "All workers should have the same LORAs."
 return sets[0]
 ```
-
-位置：`abstract.py:304` 到 `abstract.py:308`
 
 这说明 LoRA 控制面假设：
 
@@ -696,8 +687,6 @@ self._use_ep = bool(
 )
 ```
 
-位置：`model_manager.py:128` 到 `model_manager.py:131`
-
 如果模块是 `MoERunner`，会根据 MoE LoRA 权重格式选择 packed modules：
 
 ```python
@@ -705,34 +694,26 @@ if isinstance(module, MoERunner):
     packed_moduled_lst = ["w13"] if self._is_3d_moe_model else ["w1", "w3"]
 ```
 
-位置：`model_manager.py:434` 到 `model_manager.py:440`
-
 ### 12.1 EP load spec
 
-`MoEEPLoadSpec` 定义在：`lora_model.py:25`
+`MoEEPLoadSpec` 定义在 `vllm/lora/lora_model.py`：
 
 ```python
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MoEEPLoadSpec:
     ep_rank: int
     local_num_experts: int
     global_num_experts: int
 ```
 
-位置：`lora_model.py:25` 到 `lora_model.py:35`
-
 注释说明：
 
 ```text
-Per-expert-parallel slicing metadata for one FusedMoE LoRA module.
+Per-expert-parallel slicing metadata for one FusedMoEFactory LoRA module.
 Threaded into the LoRA loader so per-expert weights from EP ranks other than this one can be skipped before they ever hit CPU memory.
 ```
 
-位置：`lora_model.py:26` 到 `lora_model.py:30`
-
-`LoRAModelManager._build_moe_ep_load_spec()` 在启用 EP 且模型是 MoE 时构造这个 spec。
-
-位置：`model_manager.py:1084` 到 `model_manager.py:1105`
+`LoRAModelManager._build_moe_ep_load_spec()` 在启用 EP 且模型是 MoE 时构造这个 spec；它只从非 3D 的 `FusedMoEWithLoRA` 读取 `ep_rank/local_num_experts/global_num_experts`。
 
 ### 12.2 加载时跳过远端 experts
 
@@ -741,8 +722,6 @@ Threaded into the LoRA loader so per-expert weights from EP ranks other than thi
 ```python
 moe_ep_spec: MoEEPLoadSpec | None = None
 ```
-
-位置：`lora_model.py:166` 到 `lora_model.py:181`
 
 对于 safetensors：
 
@@ -755,8 +734,6 @@ for module in f.keys():
     tensors[module] = f.get_tensor(module)
 ```
 
-位置：`lora_model.py:268` 到 `lora_model.py:276`
-
 对于 bin / pt：
 
 ```python
@@ -768,16 +745,23 @@ if moe_ep_spec is not None:
     }
 ```
 
-位置：`lora_model.py:283` 到 `lora_model.py:293`
-
 `_is_remote_expert_key()` 根据 expert index 判断是否属于当前 EP rank：
 
 ```python
+pos = raw_name.find(".experts.")
+if pos < 0:
+    return False
+idx_start = pos + len(_EXPERTS_SEPARATOR)
+idx_end = raw_name.find(".", idx_start)
+if idx_end < 0:
+    return False
+idx_str = raw_name[idx_start:idx_end]
+if not idx_str.isdigit():
+    return False
+expert_idx = int(idx_str)
 local_start = spec.ep_rank * spec.local_num_experts
 return not (local_start <= expert_idx < local_start + spec.local_num_experts)
 ```
-
-位置：`lora_model.py:41` 到 `lora_model.py:57`
 
 含义：
 
@@ -786,49 +770,68 @@ EP rank 只加载本地专家的 LoRA 权重；
 非本地 expert 的 LoRA tensor 在读取 checkpoint 时就跳过，避免不必要的 CPU/GPU 内存占用。
 ```
 
+### 12.3 EP 的额外限制
+
+`FusedMoEWithLoRA._ep_check()` 要求：
+
+```text
+expert_placement_strategy 必须是 "linear"；
+all2all_backend 必须是 "allgather_reducescatter"；
+不支持 sequence parallel。
+```
+
+`FusedMoEWithLoRA._verify_lora_config()` 还禁止：
+
+```text
+enable_expert_parallel=True 与 fully_sharded_loras=True 同时开启。
+```
+
+### 12.4 manager 阶段的本 rank 收敛
+
+除了读取时跳过远端 expert，`LoRAModelManager._create_merged_loras_inplace()` 还会：
+
+```text
+- 对 .experts 模块调用 _restrict_to_local_experts()，把候选列表收敛到本 rank；
+- 对 FusedMoEWithLoRA 调用 _slice_moe_lora_ep()，对 per-expert tensor 再做一次切片；
+- 对 FusedMoE3DWithLoRA 调用 _stack_moe_lora_weights()，在其中按 global/local expert 做 reshape 和 slice。
+```
+
 ---
 
 ## 13. active LoRA mapping 如何在并行 rank 上一致
 
-每个请求进入 Worker 后，`InputBatch.add_request()` 会记录：
+每个请求进入 Worker 后，`LoraState.add_request()` 会记录：
 
 ```python
-if request.lora_request:
-    lora_id = request.lora_request.lora_int_id
-    self.request_lora_mapping[req_index] = lora_id
-    self.lora_id_to_request_ids[lora_id].add(request.req_id)
-    self.lora_id_to_lora_request[lora_id] = request.lora_request
+if lora_request is not None:
+    self.lora_requests[req_id] = lora_request
+    self.lora_ids[req_index] = lora_request.lora_int_id
 else:
-    self.request_lora_mapping[req_index] = 0
+    self.lora_ids[req_index] = NO_LORA_ID
 ```
-
-位置：`gpu_input_batch.py:468` 到 `gpu_input_batch.py:479`
 
 执行前生成 token 级 mapping：
 
 ```python
-req_lora_mapping = self.request_lora_mapping[: self.num_reqs]
-prompt_lora_mapping = tuple(req_lora_mapping.repeat(num_sampled_tokens))
-token_lora_mapping = tuple(req_lora_mapping.repeat(num_scheduled_tokens))
-active_lora_requests = set(self.lora_id_to_lora_request.values())
+lora_ids = self.lora_ids[idx_mapping]
+prompt_lora_mapping = tuple(lora_ids.repeat(num_logits))
+token_lora_mapping = tuple(lora_ids.repeat(num_scheduled_tokens))
+active_lora_requests: set[LoRARequest] = self.get_activate_loras(req_ids)
 ```
 
-位置：`gpu_input_batch.py:991` 到 `gpu_input_batch.py:999`
-
-`LoRAModelRunnerMixin.set_active_loras()` 把这些映射交给 LoRA manager：
+`GPUModelRunner.prepare_inputs()` 把这些映射交给 LoRA manager：
 
 ```python
-prompt_lora_mapping, token_lora_mapping, lora_requests = (
-    input_batch.make_lora_inputs(num_scheduled_tokens, num_sampled_tokens)
+lora_inputs = self.lora_state.make_lora_inputs(
+    input_batch.req_ids,
+    input_batch.idx_mapping_np,
+    input_batch.num_scheduled_tokens,
+    np.diff(input_batch.cu_num_logits_np),
 )
-return self._set_active_loras(
-    prompt_lora_mapping, token_lora_mapping, lora_requests, mapping_type
-)
+self._set_active_loras(*lora_inputs)
 ```
 
-位置：`lora_model_runner_mixin.py:73` 到 `lora_model_runner_mixin.py:91`
-
-最后：
+`LoRAModelRunnerMixin._set_active_loras()`：
 
 ```python
 lora_mapping = LoRAMapping(
@@ -839,8 +842,6 @@ lora_mapping = LoRAMapping(
 )
 self.lora_manager.set_active_adapters(lora_requests, lora_mapping)
 ```
-
-位置：`lora_model_runner_mixin.py:48` 到 `lora_model_runner_mixin.py:68`
 
 并行一致性来自两个前提：
 
@@ -855,18 +856,18 @@ self.lora_manager.set_active_adapters(lora_requests, lora_mapping)
 
 Scheduler 不切权重，但会避免一个 batch 中活跃 LoRA 数超过配置上限。
 
-RUNNING 请求调度后记录本轮已用 LoRA：
+RUNNING 请求调度前先记录当前 running 集合中已使用的 LoRA：
 
 ```python
-scheduled_loras = set(
-    req.lora_request.lora_int_id
-    for req in scheduled_running_reqs
-    if req.lora_request and req.lora_request.lora_int_id > 0
-)
-assert len(scheduled_loras) <= self.lora_config.max_loras
+scheduled_loras: set[int] = set()
+if self.lora_config:
+    scheduled_loras = set(
+        req.lora_request.lora_int_id
+        for req in self.running
+        if req.lora_request and req.lora_request.lora_int_id > 0
+    )
+    assert len(scheduled_loras) <= self.lora_config.max_loras
 ```
-
-位置：`scheduler.py:614` 到 `scheduler.py:622`
 
 WAITING 请求进入本轮 batch 前检查：
 
@@ -880,12 +881,9 @@ if (
     )
 ):
     # Scheduling would exceed max_loras, skip.
-    request_queue.pop_request()
-    step_skipped_waiting.prepend_request(request)
+    skip_request(request_queue)
     continue
 ```
-
-位置：`scheduler.py:651` 到 `scheduler.py:664`
 
 请求成功加入 batch 后：
 
@@ -893,8 +891,6 @@ if (
 if self.lora_config and request.lora_request:
     scheduled_loras.add(request.lora_request.lora_int_id)
 ```
-
-位置：`scheduler.py:951` 到 `scheduler.py:952`
 
 这保证：
 
@@ -926,7 +922,7 @@ for prefix in self.mm_mapping.connector:
     self.punica_wrapper_mapping[prefix] = connector_punica_wrapper
 ```
 
-位置：`model_manager.py:177` 到 `model_manager.py:262`
+它只有在模型支持 tower/connector LoRA 且 `LoRAConfig.enable_tower_connector_lora=True` 时才创建 tower / connector wrapper；connector 的 token budget 拿不到时会禁用 connector LoRA 并给出 warning。
 
 `_set_adapter_mapping()` 会根据 `LoRAMappingType` 选择目标 wrapper：
 
@@ -941,11 +937,7 @@ else:
     target_prefix = self.mm_mapping.language_model[0]
 ```
 
-位置：`model_manager.py:344` 到 `model_manager.py:367`
-
-`GPUModelRunner._execute_mm_encoder()` 会为 encoder 输入单独设置 TOWER / CONNECTOR mapping。
-
-位置：`gpu_model_runner.py:2941` 到 `gpu_model_runner.py:3008`
+多模态 encoder 输入由 `MMEncoderModelRunner` 单独设置 TOWER / CONNECTOR mapping：`vllm/v1/worker/gpu/mm/lora.py` 的 `set_active_mm_loras()` 会按 scheduled encoder items 构造 TOWER mapping，再在 connector token count 齐全时构造 CONNECTOR mapping。
 
 这说明多模态 LoRA 的并行不仅发生在 language model 的 token batch，还发生在 encoder batch，且 encoder batch 的 shape / token count 由 multimodal item 决定。
 
@@ -970,7 +962,7 @@ LoRA 权重不是作为一个完整 adapter 广播后直接使用，而是通过
 | VocabParallelEmbedding | 使用 embedding 专用 LoRA wrapper 和 embedding delta 路径 |
 | PP | 当前 PP rank 只包装和加载自己持有的层，跳过 `PPMissingLayer` |
 | DP | LoRA 控制面通过 executor/worker 广播保持 adapter id 语义一致，请求只在所在 DP replica 激活本地 mapping |
-| EP / MoE | 当前 EP rank 只加载本地 expert 的 LoRA 权重，非本地 expert checkpoint key 可跳过 |
+| EP / MoE | 当前 EP rank 只加载本地 expert 的 LoRA 权重，非本地 expert checkpoint key 可跳过；要求 linear placement 与 allgather_reducescatter |
 
 最终，LoRA 并行正确性的关键是：
 

@@ -2,18 +2,22 @@
 
 源码位置：
 
-- `D:\lzy\project\kv_pool\code\vllm\vllm\platforms\`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\logger.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\attention\selector.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\attention\backend.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\layers\`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\layers\quantization\`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\layers\fused_moe\`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\profiler\wrapper.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\profiler\layerwise_profile.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\worker\gpu_model_runner.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\utils.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\triton_utils\jit_monitor.py`
+- `vllm/platforms/`
+- `vllm/logger.py`
+- `vllm/v1/attention/selector.py`
+- `vllm/v1/attention/backend.py`
+- `vllm/v1/attention/backends/utils.py`
+- `vllm/model_executor/layers/`
+- `vllm/model_executor/layers/quantization/`
+- `vllm/model_executor/layers/fused_moe/`
+- `vllm/profiler/wrapper.py`
+- `vllm/profiler/layerwise_profile.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/async_utils.py`
+- `vllm/v1/worker/gpu/attn_utils.py`
+- `vllm/v1/worker/gpu/cudagraph_utils.py`
+- `vllm/v1/worker/gpu/cudagraph_warmup.py`
+- `vllm/v1/utils.py`
 
 这个问题关注：当出现 fallback、kernel 不支持、shape mismatch、NaN、CUDA Graph capture 失败、性能异常时，如何判断问题属于哪个算子族、实际走了哪个 backend、该从哪些日志和 profiler 入口定位。
 
@@ -85,22 +89,21 @@ attention backend 选择入口：
 get_attn_backend(...)
 ```
 
-位置：`vllm/v1/attention/selector.py:54`
+定义在 `vllm/v1/attention/selector.py`。
 
 CUDA 平台会打印类似日志：
 
 ```text
 Using X attention backend out of potential backends: [...]
 Some attention backends are not valid ... Reasons: {...}
-Using Y KV cache layout for X backend.
+Using Y KV cache layout.
 ```
 
 相关位置：
 
 ```text
-vllm/platforms/cuda.py:395
-vllm/platforms/cuda.py:436
-vllm/v1/attention/selector.py:138
+vllm/platforms/cuda.py（get_attn_backend_cls / check_and_update_config）
+vllm/v1/attention/backends/utils.py（Using ... KV cache layout）
 ```
 
 如果用户显式指定 backend，验证失败会直接报错：
@@ -109,29 +112,24 @@ vllm/v1/attention/selector.py:138
 Selected backend X is not valid for this configuration. Reason: [...]
 ```
 
-位置：`vllm/platforms/cuda.py:360`
-
 ### 3.2 sampling backend
 
-sampling backend 在 `TopKTopPSampler` 初始化和 forward 中决定。
-
-位置：`vllm/v1/sample/ops/topk_topp_sampler.py:70`
+采样后端选择在 `vllm/v1/sample/ops/topk_topp_sampler.py`，由 `Sampler`（`vllm/v1/worker/gpu/sample/sampler.py`）在初始化与 forward 中调用。
 
 看日志：
 
 ```text
 Using FlashInfer for top-p & top-k sampling.
+FlashInfer top-p/top-k sampling disabled via VLLM_USE_FLASHINFER_SAMPLER=0.
 FlashInfer top-p/top-k sampling unavailable ... falling back.
-aiter sampler ... falling back.
-xpu kernel topk_topp_sampler ... falling back.
 ```
 
 还要注意运行时 fallback：
 
 ```text
-per-request generators → FlashInfer / XPU / aiter 可能 fallback；
+per-request generators → FlashInfer sampler 不支持；
 processed logits/logprobs mode → FlashInfer sampler 不可用；
-use_fp64_gumbel=True → fallback native；
+use_fp64_gumbel=True → 走非 FlashInfer 路径；
 k 和 p 都为空 → native。
 ```
 
@@ -143,7 +141,7 @@ k 和 p 都为空 → native。
 get_quantization_config(quantization)
 ```
 
-位置：`vllm/model_executor/layers/quantization/__init__.py:107`
+定义在 `vllm/model_executor/layers/quantization/__init__.py`。
 
 排查时确认：
 
@@ -172,7 +170,7 @@ quantized expert weight backend。
 ```text
 vllm/model_executor/layers/fused_moe/
 vllm/distributed/device_communicators/all2all.py
-vllm/distributed/parallel_state.py:1186
+vllm/distributed/parallel_state.py（GroupCoordinator.dispatch / combine）
 ```
 
 ---
@@ -195,15 +193,12 @@ slot_mapping shape
 block_table shape
 query_len / max_query_len
 prefill / decode metadata
-cascade attention metadata
 CP / DCP 是否要求 LSE
 ```
 
 backend 会通过 `validate_configuration()` 检查部分条件。
 
-定义入口：`vllm/v1/attention/backend.py:276`
-
-平台层调用：`vllm/platforms/cuda.py:337`
+定义入口：`vllm/v1/attention/backend.py` 的 `AttentionBackend.validate_configuration`；平台层调用在 `vllm/platforms/cuda.py`。
 
 ### 4.2 linear / quantization
 
@@ -227,10 +222,10 @@ TP linear 的 weight loader 会根据 shard 维度 narrow 权重：
 ```text
 ColumnParallelLinear：按 output_dim shard；
 RowParallelLinear：按 input_dim shard；
-MergedColumnParallelLinear：按 fused shard id 和 packed layout shard。
+MergedColumnParallelLinear / QKVParallelLinear：按 fused shard id 和 packed layout shard。
 ```
 
-位置：`vllm/model_executor/layers/linear.py`
+位置：`vllm/model_executor/layers/linear.py`。
 
 ### 4.3 vocab / logits
 
@@ -244,7 +239,7 @@ logits_indices 是否正确；
 padding vocab 是否被 mask。
 ```
 
-源码位置：`vllm/model_executor/layers/vocab_parallel_embedding.py`
+源码位置：`vllm/model_executor/layers/vocab_parallel_embedding.py`。
 
 ### 4.4 MoE
 
@@ -278,7 +273,7 @@ spec decode target_logits_indices / bonus_logits_indices 是否对齐
 
 ## 5. 日志入口怎么看
 
-vLLM 里很多 backend 选择和 fallback 使用：
+vLLM 里很多 backend 选择和 fallback 使用 `vllm/logger.py` 中的 `info_once` / `warning_once` / `debug_once`：
 
 ```python
 logger.info_once(...)
@@ -295,7 +290,6 @@ Using ... attention backend
 Using ... KV cache layout
 Some attention backends are not valid ... Reasons
 FlashInfer sampler unavailable ... falling back
-aiter sampler ... falling back
 --block-size precluded higher-priority backend(s)
 Profiler stopped successfully
 Max profiling iterations reached
@@ -314,40 +308,24 @@ vLLM profiler wrapper 在：`vllm/profiler/wrapper.py`
 ```text
 WorkerProfiler
 TorchProfilerWrapper
+ProtonProfilerWrapper
 CudaProfilerWrapper
 ```
 
 `TorchProfilerWrapper` 用的是：
 
 ```python
-torch.profiler.profile(
-    activities=[...],
-    schedule=...,
-    record_shapes=...,
-    profile_memory=...,
-    with_stack=...,
-    with_flops=...,
-    on_trace_ready=...,
-)
+self.profiler = torch.profiler.profile(**self._profiler_kwargs)
 ```
 
-位置：`vllm/profiler/wrapper.py:218`
+它会把 trace 写到 `profiler_config.torch_profiler_dir`（默认通过 `torch.profiler.tensorboard_trace_handler`）。
 
-它会把 trace 写到：
-
-```text
-profiler_config.torch_profiler_dir
-```
-
-位置：`vllm/profiler/wrapper.py:172`
-
-如果启用 dump CUDA time table，会输出按 `self_cuda_time_total` 排序的表：
+如果启用 dump CUDA time table，会输出按 `self_device_time_total` 排序的表：
 
 ```python
-self.profiler.key_averages().table(sort_by="self_cuda_time_total")
+averages = self.profiler.key_averages(group_by_input_shape=...)
+averages.table(sort_by="self_device_time_total")
 ```
-
-位置：`vllm/profiler/wrapper.py:269`
 
 ---
 
@@ -360,7 +338,7 @@ POST /start_profile
 POST /stop_profile
 ```
 
-位置：`vllm/entrypoints/serve/profile/api_router.py:21`
+位置：`vllm/entrypoints/serve/profile/api_router.py`。
 
 LLM / Engine 入口：
 
@@ -376,9 +354,9 @@ AsyncLLM.stop_profile()
 相关位置：
 
 ```text
-vllm/entrypoints/llm.py:787
-vllm/v1/engine/llm_engine.py:336
-vllm/v1/engine/async_llm.py:905
+vllm/entrypoints/llm.py
+vllm/v1/engine/llm_engine.py
+vllm/v1/engine/async_llm.py
 ```
 
 profiler 支持：
@@ -390,42 +368,24 @@ wait / warmup / active schedule；
 record_shapes / memory / stack / flops。
 ```
 
-位置：`vllm/profiler/wrapper.py:19`
+这些参数由 `WorkerProfiler` 在 `vllm/profiler/wrapper.py` 中处理。
 
 ---
 
 ## 8. record_function range 如何对齐源码阶段
 
-V1 里很多关键阶段用：
+V1 里执行阶段用 `record_function_or_nullcontext` 包住关键路径（定义在 `vllm/v1/utils.py`）。
 
-```python
-record_function_or_nullcontext("...")
-```
-
-位置：`vllm/v1/utils.py:733`
-
-GPUModelRunner 中常见 range：
-
-```text
-gpu_model_runner: preprocess
-gpu_model_runner: forward
-gpu_model_runner: postprocess
-gpu_model_runner: sample
-gpu_model_runner: draft
-gpu_model_runner: bookkeep
-gpu_model_runner: eplb
-gpu_model_runner: ModelRunnerOutput
-```
-
-位置：`vllm/v1/worker/gpu_model_runner.py:4082` 起
-
-Scheduler / Engine 也有 range：
+目前主要 range 在 Scheduler 和 LLMEngine：
 
 ```text
 schedule: allocate_slots
+schedule: make_cached_request_data
 schedule: update_after_schedule
 llm_engine step: get_output
 llm_engine step: process_outputs
+llm_engine step: abort_requests
+llm_engine step: record_stats
 ```
 
 相关位置：
@@ -434,6 +394,8 @@ llm_engine step: process_outputs
 vllm/v1/core/sched/scheduler.py
 vllm/v1/engine/llm_engine.py
 ```
+
+GPU worker 侧用 `StepTimingCollector`（`vllm/v1/worker/gpu/async_utils.py`）记录 per-step 时间（`record_batch` / `forward_start` / `forward_end` / `drafter_start` / `drafter_end`），`IterationTimer`（`vllm/v1/worker/iteration_timing.py`）记录 iteration 粒度的 GPU event。
 
 排查时可以先看耗时落在哪个 range：
 
@@ -454,11 +416,9 @@ schedule 慢：看 KV allocation、prefix cache、request 状态。
 `LayerwiseProfileResults` 会把 profiler event 转成：
 
 ```text
-model_stats_tree：按模型模块层级统计 CPU / CUDA time；
-summary_stats_tree：按 kernel / torch op 汇总 CUDA time。
+_model_stats_tree：按模型模块层级统计 CPU / CUDA time；
+_summary_stats_tree：按 kernel / torch op 汇总 CUDA time。
 ```
-
-位置：`vllm/profiler/layerwise_profile.py:82`
 
 可输出：
 
@@ -469,8 +429,6 @@ export_model_stats_table_csv(...)
 export_summary_stats_table_csv(...)
 convert_stats_to_dict()
 ```
-
-位置：`vllm/profiler/layerwise_profile.py:99`
 
 适合回答：
 
@@ -510,22 +468,20 @@ MoE 没走 fused kernel。
 
 ## 11. NaN / Inf 如何排查
 
-V1 GPUModelRunner 有专门统计 logits NaN 的路径：
+V1 在 `Sampler`（`vllm/v1/worker/gpu/sample/sampler.py`）中按 env 开关统计 logits NaN：
 
 ```python
-if envs.VLLM_COMPUTE_NANS_IN_LOGITS:
-    num_nans_in_logits = self._get_nans_in_logits(logits)
+self.compute_nans = envs.VLLM_COMPUTE_NANS_IN_LOGITS  # False by default.
+num_nans = get_num_nans(logits) if self.compute_nans else None
 ```
 
-位置：`vllm/v1/worker/gpu_model_runner.py:3617`
-
-结果会进入 `ModelRunnerOutput`：
+`get_num_nans` 在 `vllm/v1/worker/gpu/metrics/logits.py`。结果进入 `ModelRunnerOutput`：
 
 ```text
 num_nans_in_logits: dict[str, int] | None
 ```
 
-相关位置：`vllm/v1/outputs.py`
+`vllm/v1/outputs.py` 中的 `ModelRunnerOutput` 携带该字段；async 输出路径在 `vllm/v1/worker/gpu/async_utils.py` 中通过 `raise_if_nan_logits` 处理。
 
 排查 NaN 时按顺序看：
 
@@ -567,15 +523,15 @@ quantized packed dim 是否按 packed_factor 调整
 merged shard id 是否正确
 ```
 
-对应源码：`vllm/model_executor/layers/linear.py`
+对应源码：`vllm/model_executor/layers/linear.py`。
 
 ### 12.2 attention
 
 检查：
 
 ```text
-num_tokens / num_tokens_padded
-num_reqs / num_reqs_padded
+num_tokens / num_tokens_after_padding
+num_reqs / num_reqs_after_padding
 max_query_len
 slot_mapping
 block table
@@ -583,9 +539,7 @@ KV cache shape
 backend required layout
 ```
 
-`GPUModelRunner` 会在 full cudagraph 下用 padded shape 构造 slot mapping / attention metadata。
-
-位置：`vllm/v1/worker/gpu_model_runner.py:4244`
+`GPUModelRunner.prepare_attn`（`vllm/v1/worker/gpu/model_runner.py`）会在 FULL cudagraph 下用 padded 尺寸构造 block table / slot mapping；`build_attn_metadata`（`vllm/v1/worker/gpu/attn_utils.py`）按 padded `num_reqs` / `num_tokens` 构造 attention metadata。
 
 ### 12.3 PP
 
@@ -595,10 +549,11 @@ backend required layout
 IntermediateTensors keys；
 上一 stage 输出和下一 stage 预期是否一致；
 send_tensor_dict / recv_tensor_dict metadata；
+PPHandler 的 persistent buffer 与 received tensor 行数是否一致；
 TP all_gather optimization 是否误用于非 replicated tensor。
 ```
 
-位置：`vllm/distributed/parallel_state.py:1021`
+位置：`vllm/distributed/parallel_state.py`（`GroupCoordinator.send_tensor_dict` / `recv_tensor_dict` / `isend_tensor_dict` / `irecv_tensor_dict`）。
 
 ### 12.4 MoE
 
@@ -617,38 +572,41 @@ dispatch 后 token 数是否与 combine 匹配。
 
 CUDA Graph 问题先看 runtime mode。
 
-如果启用 cudagraph metrics，会生成：
+如果启用 cudagraph metrics，`execute_model` 会生成：
 
 ```python
-CUDAGraphStat(
-    num_unpadded_tokens=num_tokens,
-    num_padded_tokens=batch_descriptor.num_tokens,
-    num_paddings=batch_descriptor.num_tokens - num_tokens,
-    runtime_mode=str(cudagraph_mode),
-)
+cudagraph_stats = make_cudagraph_stats(batch_desc, num_toks)
 ```
 
-位置：`vllm/v1/worker/gpu_model_runner.py:3907`
+`make_cudagraph_stats`（`vllm/v1/worker/gpu/cudagraph_utils.py`）返回 `CUDAGraphStat`：
+
+```text
+num_unpadded_tokens
+num_padded_tokens
+num_paddings
+runtime_mode
+```
 
 排查顺序：
 
 ```text
 1. cudagraph_mode 是否实际为 FULL / PIECEWISE，还是 NONE；
-2. num_tokens 是否超过 max_cudagraph_capture_size；
+2. num_tokens 是否超过 captured descriptor；
 3. batch descriptor 是否命中 capture key；
 4. DP rank 是否把 mode 同步降级为 NONE；
-5. 是否因 cascade attention / encoder input / calculate_kv_scales 禁用；
-6. LoRA active count 是否没有匹配 captured graph；
+5. 是否因 encoder input / profile run 强制 eager；
+6. LoRA active count 是否没有匹配 captured case；
 7. attention backend 是否支持当前 cudagraph mode；
-8. compile_sizes 是否会被 cudagraph padding 改变。
+8. 配置是否因 all2all backend / 空 splitting_ops 把 mode 置为 NONE。
 ```
 
 相关源码：
 
 ```text
-vllm/v1/cudagraph_dispatcher.py
-vllm/v1/worker/gpu_model_runner.py:3810
-vllm/v1/worker/gpu_model_runner.py:6584
+vllm/v1/worker/gpu/cudagraph_utils.py
+vllm/v1/worker/gpu/model_runner.py
+vllm/v1/worker/gpu/cudagraph_warmup.py
+vllm/config/compilation.py
 ```
 
 ---
@@ -663,20 +621,18 @@ batch size 变化时反复 recompile；
 Dynamo graph break；
 某个 custom op 不可 trace；
 NVTX hook / Python side control flow 破坏 fullgraph；
-compile size 与 runtime padding 不匹配。
+compile range 与 runtime padding 不匹配。
 ```
 
-V1 中 STOCK_TORCH_COMPILE 会直接：
+V1 中 STOCK_TORCH_COMPILE 会调用 `compile_model_with_stock_torch`：
 
 ```python
-self.model.compile(fullgraph=True, backend=backend)
+model.compile(fullgraph=True, backend=backend)
 ```
 
-位置：`vllm/v1/worker/gpu_model_runner.py:5273`
+定义在 `vllm/compilation/wrapper.py`。
 
-而 layerwise NVTX hooks 在 STOCK_TORCH_COMPILE 下会跳过，因为 hook function 会被 Dynamo trace：
-
-位置：`vllm/v1/worker/gpu_model_runner.py:3941`
+而 layerwise NVTX tracing 由 `TorchCompileWithNoGuardsWrapper._call_with_optional_nvtx_range` 控制，只在 `enable_layerwise_nvtx_tracing` 开启时生效；STOCK_TORCH_COMPILE 不经过这个 wrapper。
 
 排查方法：
 
@@ -685,7 +641,7 @@ self.model.compile(fullgraph=True, backend=backend)
 固定 batch size 复现；
 关闭复杂功能如 LoRA / spec decode / grammar；
 查看 graph break 日志；
-检查 compile_sizes 与 capture_sizes。
+检查 compile range 与 capture size。
 ```
 
 ---
@@ -707,8 +663,8 @@ DP padding 让 token 数被放大。
 
 ```text
 TP：看 tensor_model_parallel_all_reduce / all_gather；
-PP：看 send_tensor_dict / recv_tensor_dict；
-DP：看 coordinate_batch_across_dp；
+PP：看 GroupCoordinator.send_tensor_dict / recv_tensor_dict 及 pp_transport；
+DP：看 coordinate_batch_across_dp / dispatch_cg_and_sync_dp；
 EP：看 GroupCoordinator.dispatch / combine 和 all2all communicator；
 CP：看 attention backend 是否需要 LSE merge。
 ```
@@ -720,6 +676,7 @@ vllm/distributed/communication_op.py
 vllm/distributed/parallel_state.py
 vllm/distributed/device_communicators/all2all.py
 vllm/v1/worker/dp_utils.py
+vllm/v1/worker/gpu/dp_utils.py
 vllm/v1/worker/cp_utils.py
 ```
 
@@ -837,7 +794,7 @@ attention metadata
 slot mapping
 block table
 scheduler_output.total_num_scheduled_tokens
-num_tokens_padded
+num_tokens_after_padding
 input_batch 状态
 ```
 
@@ -877,7 +834,7 @@ checkpoint quant metadata
 6. 判断是否 fallback 到 torch / native；
 7. 关闭复杂功能构造最小复现；
 8. 如果是多卡，确认所有 rank 的 shape、runtime mode、collective 顺序一致；
-9. 如果是 CUDA Graph，确认 capture key 和 runtime batch descriptor；
+9. 如果是 CUDA Graph，确认 capture descriptor 和 runtime batch descriptor；
 10. 如果是 quantization，确认 weight shard、scale、zero point 与 packed layout。
 ```
 

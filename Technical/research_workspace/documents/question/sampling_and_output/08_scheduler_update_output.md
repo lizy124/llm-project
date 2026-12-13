@@ -2,15 +2,17 @@
 
 源码位置：
 
-- `vllm/vllm/v1/core/sched/scheduler.py`
-- `vllm/vllm/v1/core/sched/output.py`
-- `vllm/vllm/v1/core/sched/utils.py`
-- `vllm/vllm/v1/outputs.py`
-- `vllm/vllm/v1/engine/core.py`
-- `vllm/vllm/v1/engine/__init__.py`
-- `vllm/vllm/v1/request.py`
+- `vllm/v1/core/sched/scheduler.py`
+- `vllm/v1/core/sched/output.py`
+- `vllm/v1/core/sched/utils.py`
+- `vllm/v1/outputs.py`
+- `vllm/v1/engine/core.py`
+- `vllm/v1/engine/__init__.py`
+- `vllm/v1/engine/logprobs.py`
+- `vllm/v1/request.py`
+- `vllm/v1/structured_output/__init__.py`
 
-本问题关注：`Scheduler.update_from_output()` 如何把 `ModelRunnerOutput` 中的 sampled token、logprobs、pooling output、KV connector output、routed experts、cudagraph stats 等执行层结果，连同 request finish 时产生的 KV / EC transfer params，消化回 Scheduler 的 request 状态机，并构造 `EngineCoreOutputs` 返回给 Engine / OutputProcessor。
+本问题关注：`Scheduler.update_from_output()` 如何把 `ModelRunnerOutput` 中的 sampled token、logprobs、pooling output、KV connector output、aux output、cudagraph stats 等执行层结果，连同 request finish 时产生的 KV / EC transfer params，消化回 Scheduler 的 request 状态机，并构造 `EngineCoreOutputs` 返回给 Engine / OutputProcessor。
 
 ---
 
@@ -22,15 +24,15 @@
 
 ```text
 ModelRunnerOutput
-  → 处理 KV load failure / invalid blocks
-  → 保存 routed experts step 数据
-  → 按 request 回填 sampled tokens
+  → 处理 failed_recving / invalid blocks
+  → 扣减 in-flight token、跳过 stale output
   → 修正 spec decode accepted / rejected token
-  → 检查 stop condition
+  → 释放已消费的 encoder inputs
+  → append sampled tokens / 检查 stop / pooling / encoder-only
   → 推进 structured output grammar
-  → 释放 KV blocks / encoder cache / connector 状态，并带回 KV / EC transfer params
+  → 取 aux output / sampling mask / prompt logprobs / NaN
   → 构造 EngineCoreOutput
-  → 聚合为 EngineCoreOutputs
+  → 聚合为 EngineCoreOutputs，并打包 packed_logprobs
 ```
 
 所以可以记成：
@@ -44,17 +46,28 @@ update_from_output() 是 Scheduler 把回执写回请求状态机的结算点。
 
 ## 2. 它在整条 EngineCore 链路中的位置
 
-入口在 `EngineCore.step()`：
+`EngineCore.step()` 的主流程是：
 
 ```text
 Scheduler.schedule()
-  → model_executor.execute_model(scheduler_output)
+  → model_executor.execute_model(scheduler_output, non_block=True)
   → scheduler.get_grammar_bitmask(scheduler_output)
-  → model_executor.sample_tokens(grammar_output)  // 如果 execute_model 返回 None
+  → 等待 model_output
+  → 如果 model_output 为 None：
+      model_executor.sample_tokens(grammar_output)
+  → 处理 abort queue
   → scheduler.update_from_output(scheduler_output, model_output)
+  → attach iteration details / weight version
 ```
 
-位置：`vllm/v1/engine/core.py:488` 到 `vllm/v1/engine/core.py:517`
+如果开启 batch queue / async scheduling，`step_with_batch_queue()` 也会在拿到 worker future 后调用同一个入口：
+
+```text
+future, scheduler_output, exec_model_fut = batch_queue.pop()
+  → 等待 model_output
+  → _process_aborts_queue()
+  → scheduler.update_from_output(scheduler_output, model_output)
+```
 
 关键点：
 
@@ -63,15 +76,6 @@ SchedulerOutput：Scheduler → Worker，告诉 Worker 本轮跑什么；
 ModelRunnerOutput：Worker → Scheduler，告诉 Scheduler 本轮实际产出了什么；
 EngineCoreOutputs：Scheduler → Engine / frontend，告诉上层本轮可以发送什么。
 ```
-
-如果开启 batch queue / async scheduling，`step_with_batch_queue()` 也会在拿到 worker future 后调用同一个入口：
-
-```text
-future.result()
-  → scheduler.update_from_output(scheduler_output, model_output)
-```
-
-位置：`vllm/v1/engine/core.py:528` 到 `vllm/v1/engine/core.py:641`
 
 ---
 
@@ -87,11 +91,9 @@ def update_from_output(
 ) -> dict[int, EngineCoreOutputs]:
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1551`
-
 ### 3.1 输入一：SchedulerOutput
 
-`SchedulerOutput` 是本轮调度计划，定义在：`vllm/v1/core/sched/output.py:182`
+`SchedulerOutput` 是本轮调度计划，定义在 `vllm/v1/core/sched/output.py`。
 
 关键字段：
 
@@ -102,43 +104,61 @@ num_scheduled_tokens
 total_num_scheduled_tokens
 scheduled_spec_decode_tokens
 scheduled_encoder_inputs
-num_common_prefix_blocks
 finished_req_ids
 free_encoder_mm_hashes
+encoder_input_updates
+iteration_details
+preempted_req_ids
+has_structured_output_requests
+has_structured_output_spec_decode
+pending_structured_output_tokens
 kv_connector_metadata
+has_sync_kv_loads
+has_pending_kv_transfers
+kv_checksum_scheduled
+aux_output_connector_metadata
 ec_connector_metadata
 new_block_ids_to_zero
 kv_cache_block_copies
-num_invalid_spec_tokens
+mamba_prefill_checkpoints
+num_spec_tokens_to_schedule
+skip_drafts
+encoder_cache_events
+encoder_cache_epoch
 ```
 
 在 `update_from_output()` 中最重要的是：
 
 ```text
 num_scheduled_tokens：本轮每个 request 实际 schedule 了多少 token；
-scheduled_spec_decode_tokens：本轮给每个 request 带了哪些 draft / spec token；
 total_num_scheduled_tokens：是否有真实 GPU 写入，影响 deferred free；
-num_invalid_spec_tokens：动态 spec decode + grammar 下无效 draft token 的统计修正。
+scheduled_spec_decode_tokens：本轮给每个 request 带了哪些 draft / spec token；
+skip_drafts / num_spec_tokens_to_schedule：本轮实际可用的 draft 计划。
 ```
 
 ### 3.2 输入二：ModelRunnerOutput
 
-`ModelRunnerOutput` 定义在：`vllm/v1/outputs.py:234`
+`ModelRunnerOutput` 定义在 `vllm/v1/outputs.py`。
 
 核心字段：
 
 ```text
 req_ids
-req_id_to_index
 sampled_token_ids
 logprobs
 prompt_logprobs_dict
+prompt_token_id_logprobs_dict
 pooler_output
 kv_connector_output
 ec_connector_output
 num_nans_in_logits
 cudagraph_stats
-routed_experts
+num_drafted_tokens_per_req
+num_verified_tokens_per_req
+aux_output_connector_output
+aux_dropped_objects
+sampling_masks
+iteration_records
 ```
 
 其中 `update_from_output()` 会直接取用：
@@ -147,24 +167,28 @@ routed_experts
 sampled_token_ids = model_runner_output.sampled_token_ids
 logprobs = model_runner_output.logprobs
 prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
+prompt_token_id_logprobs_dict = model_runner_output.prompt_token_id_logprobs_dict
+num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+num_drafted_tokens_per_req = model_runner_output.num_drafted_tokens_per_req
+num_verified_tokens_per_req = model_runner_output.num_verified_tokens_per_req
 pooler_outputs = model_runner_output.pooler_output
 num_nans_in_logits = model_runner_output.num_nans_in_logits
 kv_connector_output = model_runner_output.kv_connector_output
+ec_connector_output = model_runner_output.ec_connector_output
 cudagraph_stats = model_runner_output.cudagraph_stats
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1556` 到 `vllm/v1/core/sched/scheduler.py:1563`
+注意：`ModelRunnerOutput` 没有 `req_id_to_index` 字段，Scheduler 会用 `model_runner_output.req_ids` 现建映射。
 
 ### 3.3 输出：EngineCoreOutputs
 
-`EngineCoreOutput` 定义在：`vllm/v1/engine/__init__.py:175`
+`EngineCoreOutput` 定义在 `vllm/v1/engine/__init__.py`。
 
 它是单个 request 的本轮输出：
 
 ```text
 request_id
 new_token_ids
-new_logprobs
 new_prompt_logprobs_tensors
 pooling_output
 finish_reason
@@ -172,21 +196,33 @@ stop_reason
 events
 kv_transfer_params
 ec_transfer_params
+trace_headers
 prefill_stats
 routed_experts
 num_nans_in_logits
+mm_cache_miss_hashes
+new_sampling_mask
+spec_decode_metrics
+prompt_token_id_logprobs
+error
+watermarking
+aux_objects
 ```
 
-`EngineCoreOutputs` 定义在：`vllm/v1/engine/__init__.py:220`
+`EngineCoreOutputs` 定义在 `vllm/v1/engine/__init__.py`。
 
 它按 client 聚合：
 
 ```text
+engine_index
 outputs: list[EngineCoreOutput]
 scheduler_stats
-finished_requests
+timestamp
 utility_output
+finished_requests
 wave_complete / start_wave
+weight_version
+packed_logprobs
 ```
 
 `update_from_output()` 最终返回：
@@ -195,30 +231,36 @@ wave_complete / start_wave
 dict[client_index, EngineCoreOutputs]
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1875` 到 `vllm/v1/core/sched/scheduler.py:1908`
-
 ---
 
 ## 4. update_from_output 的主流程
 
-可以把源码流程压缩成下面 12 步：
+可以把源码流程压缩成下面这些步骤：
 
 ```text
-1. 拆出 ModelRunnerOutput 字段；
-2. 如果开启 deferred block free，推进 processed_step_seq 并 drain 可释放 blocks；
-3. 收集 perf stats；
-4. 如果 KV connector 报 invalid blocks，先处理 KV load failure；
-5. 如果有 routed experts，先保存 step-level routing 数据；
-6. 遍历 scheduler_output.num_scheduled_tokens；
-7. 根据 req_id 找到 Request 和对应 model output index；
-8. 修正 speculative decoding 的 accepted / rejected tokens；
-9. 释放已消费的 encoder inputs；
-10. append sampled tokens、检查 stop、推进 grammar；
-11. 如停止则 handle stopped request，并释放资源；
-12. 构造 EngineCoreOutput，最后聚合 finished_requests / stats。
+1. 如果本 step 有 token 或本身是 idle step，清掉 _idle_step；
+2. 拆出 ModelRunnerOutput 字段；
+3. 处理 aux_output_connector.objects_dropped() / prefill_hold；
+4. 如果开启 deferred block free，推进 processed_step_seq 并 drain 可释放 blocks / deferred loads；
+5. 收集 perf stats；
+6. 先输出已丢弃的 streaming updates；
+7. 校验 KV checksums，处理 failed_recving / invalid_block_ids / mrope_position_deltas；
+8. 遍历 scheduler_output.num_scheduled_tokens；
+9. 扣减 request.num_in_flight_tokens，处理 stale output；
+10. 跳过 failed KV load / 已结束请求；
+11. 用 req_ids 映射到 model output index，取出 generated_token_ids；
+12. 修正 speculative decoding 的 accepted / rejected tokens；
+13. 释放已消费的 encoder inputs；
+14. append sampled tokens、检查 stop、pooling / encoder-only 结束、推进 grammar；
+15. 取 aux output / sampling mask / prompt logprobs / NaN；
+16. 构造 EngineCoreOutput；
+17. 批量移除 stopped requests，把 resumable / streaming 请求重新入队；
+18. 处理 grammar / encoder cache / KV load 等错误请求；
+19. 更新 KV / EC connector 状态，收集 stats、KV / EC events；
+20. 按 client 聚合 EngineCoreOutputs，打包 packed_logprobs，附加 finished_requests 和 scheduler_stats。
 ```
 
-对应核心范围：`vllm/v1/core/sched/scheduler.py:1551` 到 `vllm/v1/core/sched/scheduler.py:1908`
+对应核心实现：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.update_from_output()`。
 
 ---
 
@@ -230,9 +272,8 @@ dict[client_index, EngineCoreOutputs]
 
 ```python
 request.num_computed_tokens += num_scheduled_token
+request.num_in_flight_tokens += num_scheduled_token
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:1215` 到 `vllm/v1/core/sched/scheduler.py:1235`
 
 这样做有三个原因：
 
@@ -245,7 +286,8 @@ request.num_computed_tokens += num_scheduled_token
 所以 `update_from_output()` 里的 token 进度更新重点不是“增加 computed tokens”，而是：
 
 ```text
-- 根据 rejected spec tokens 回退 num_computed_tokens；
+- 扣减本轮 in-flight token；
+- 根据 rejected spec tokens 回退 num_computed_tokens / num_output_placeholders；
 - append 真正接受的 sampled tokens 到 output_token_ids；
 - 根据 stop condition 决定 request 是否结束。
 ```
@@ -260,27 +302,27 @@ request.num_computed_tokens += num_scheduled_token
 if self.defer_block_free and scheduler_output.total_num_scheduled_tokens > 0:
     self.processed_step_seq += 1
     self._drain_deferred_frees()
+    self._drain_deferred_loads()
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:1565` 到 `vllm/v1/core/sched/scheduler.py:1569`
 
 含义：
 
 ```text
 只要本轮确实有 GPU step 完成，说明这个 step 以及之前 enqueue 的 GPU 写入都已经完成；
-此时可以把之前因 async scheduling / in-flight GPU write 而延迟释放的 KV blocks 真正还给 block pool。
+此时可以把之前因 async scheduling / in-flight GPU write 而延迟释放的 KV blocks 真正还给 block pool，
+也可以启动被 fence 住的 deferred async loads。
 ```
 
 释放函数：
 
 ```text
 _free_request_blocks()
-  → 如果还有 in-flight step，先 pop blocks 并放入 deferred_frees；
+  → 如果 request.last_sched_seq 还大于 processed_step_seq，先 pop blocks 并放入 deferred_frees；
 _drain_deferred_frees()
-  → 等 fence step 完成后再 free blocks。
+  → 等 fence step 完成后按逆序 free blocks。
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:2197` 到 `vllm/v1/core/sched/scheduler.py:2236`
+注意：`defer_block_free` 只在配置了 KV connector、且存在多个 in-flight batch（async scheduling 或 PP）并且是 KV consumer 或 connector 支持 unordered loads 时才会打开。
 
 如果开启 perf metrics，也会在这里收集本 step 的 GPU perf stats：
 
@@ -288,40 +330,63 @@ _drain_deferred_frees()
 perf_metrics.get_step_perf_stats_per_gpu(scheduler_output)
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1571` 到 `vllm/v1/core/sched/scheduler.py:1573`
-
 ---
 
 ## 7. 第二段：处理 KV load failure / invalid blocks
 
-如果 Worker 侧 connector 返回了 invalid blocks：
+`update_from_output()` 在进入主循环前处理三类 KV 问题：
+
+```text
+kv_connector_output.failed_recving
+kv_connector_output.invalid_block_ids
+kv_connector_output.mrope_position_deltas
+```
+
+### 7.1 failed_recving
+
+```python
+if kv_connector_output and kv_connector_output.failed_recving:
+    failed_kv_load_req_ids.update(
+        self._handle_failed_recving(kv_connector_output.failed_recving)
+    )
+```
+
+`_handle_failed_recving()` 只处理仍在 `WAITING_FOR_REMOTE_KVS` 的请求：
+
+```text
+- recompute 策略下：把 request.num_computed_tokens 清零，加入 failed_recving_kv_req_ids，返回空集合；
+- fail 策略下：返回受影响 req ids，后续标记为 FINISHED_ERROR。
+```
+
+`failed_recving` 使用 request identity，适用于 block id 在多个 cache group 之间可能重叠的布局。
+
+### 7.2 invalid_block_ids
 
 ```python
 if kv_connector_output and kv_connector_output.invalid_block_ids:
-    failed_kv_load_req_ids = self._handle_invalid_blocks(...)
+    failed_kv_load_req_ids.update(
+        self._handle_invalid_blocks(
+            kv_connector_output.invalid_block_ids,
+            num_scheduled_tokens,
+        )
+    )
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1578` 到 `vllm/v1/core/sched/scheduler.py:1586`
-
-`KVConnectorOutput.invalid_block_ids` 定义在：`vllm/v1/outputs.py:203`
-
-它表示：
+`KVConnectorOutput.invalid_block_ids` 表示：
 
 ```text
 某些外部计算或远端加载的 KV blocks 加载失败；
 依赖这些 blocks 的 request 不能直接消费本轮 output，必须回退 / 重算 / 失败。
 ```
 
-### 7.1 _handle_invalid_blocks 做什么
-
-入口：`vllm/v1/core/sched/scheduler.py:2691`
-
-它会分别扫描：
+`_handle_invalid_blocks()` 会分别扫描：
 
 ```text
-- async load requests：还在 WAITING_FOR_REMOTE_KVS 的请求；
-- sync running requests：已经在 running 中、可能使用了 invalid block 的请求。
+- async load requests：还在 WAITING_FOR_REMOTE_KVS 的请求（evict_blocks=False）；
+- sync running requests：已经在 running 中、可能使用了 invalid block 的请求（evict_blocks=True）。
 ```
+
+如果模型有多个 KV cache group，block id 不再全局唯一，`_handle_invalid_blocks()` 会直接抛错，要求 connector 改用 `failed_recving` 上报。
 
 核心动作在 `_update_requests_with_invalid_blocks()`：
 
@@ -329,13 +394,11 @@ if kv_connector_output and kv_connector_output.invalid_block_ids:
 1. 找到 request block table 中命中 invalid_block_ids 的第一个 block；
 2. 把 request.num_computed_tokens 截断到该 block 之前；
 3. 统计需要重算的 token 数；
-4. 如果失败策略不是 recompute，则收集需要 evict 的 blocks；
+4. 如果不是 recompute 策略，则收集需要 evict 的 blocks（invalid block 及其下游 block）；
 5. 返回受影响 request ids。
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:2588` 到 `vllm/v1/core/sched/scheduler.py:2689`
-
-### 7.2 为什么主循环要跳过这些请求
+### 7.3 主循环跳过失败请求
 
 主循环开始时有：
 
@@ -343,8 +406,6 @@ if kv_connector_output and kv_connector_output.invalid_block_ids:
 if failed_kv_load_req_ids and req_id in failed_kv_load_req_ids:
     continue
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:1614` 到 `vllm/v1/core/sched/scheduler.py:1621`
 
 因为这些请求的 KV 状态已经被判定不可信：
 
@@ -354,57 +415,52 @@ if failed_kv_load_req_ids and req_id in failed_kv_load_req_ids:
 需要等待后续 recompute，或者直接失败。
 ```
 
-如果配置不是 recompute policy，后面会把这些请求标记为 `FINISHED_ERROR` 并输出错误 finish reason。
+如果配置不是 recompute policy，循环结束后它们会进入 `error_req_ids`，被 `finish_requests(..., RequestStatus.FINISHED_ERROR)` 标记为错误请求。
 
-位置：`vllm/v1/core/sched/scheduler.py:1823` 到 `vllm/v1/core/sched/scheduler.py:1835`
+### 7.4 mrope_position_deltas
+
+如果 worker 上报了 M-RoPE 位置偏移，Scheduler 会在主循环之前写回 request：
+
+```text
+request.mrope_position_delta = delta
+```
+
+这样本 step 即使结束并释放该请求，也能把偏移带进 `kv_transfer_params`。
 
 ---
 
-## 8. 第三段：保存 routed experts 数据
+## 8. 第三段：aux output / routed experts
 
-如果 Worker 返回了 routed experts：
+`ModelRunnerOutput` 不再直接携带 `routed_experts`。Scheduler 通过 aux output connector 取：
 
 ```python
-if model_runner_output.routed_experts is not None:
-    re = model_runner_output.routed_experts
-    self.routed_experts_mgr.store_batch(re.routing_data, re.slot_mapping)
+routed_experts = None
+if self.aux_output_connector is not None and should_emit_output:
+    routed_experts = self.aux_output_connector.take_output(
+        request, model_runner_output.aux_output_connector_output
+    )
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1588` 到 `vllm/v1/core/sched/scheduler.py:1607`
-
-`RoutedExpertsLists` 定义在：`vllm/v1/outputs.py:164`
-
-它是 step-level 数据：
+同时：
 
 ```text
-routing_data: (num_scheduled_tokens, num_layers, num_experts_per_tok)
-slot_mapping: (num_scheduled_tokens,)
+update_from_output() 开头：
+  aux_output_connector.objects_dropped(model_runner_output.aux_dropped_objects)
+
+failed KV load 请求：
+  aux_output_connector.loads_failed(failed_kv_load_req_ids)
 ```
 
-注意它不是按 request 分组的，而是按本轮所有 scheduled tokens 展平。
+`take_output()` 返回本请求对应的 aux 输出，对 routed experts 场景来说就是 `EngineCoreOutput.routed_experts`。
 
-Scheduler 会再构造 `routing_offsets`：
-
-```text
-req_id -> 这个 request 在本轮 routed_experts 展平数组中的起始 offset
-```
-
-位置：`vllm/v1/core/sched/scheduler.py:1602` 到 `vllm/v1/core/sched/scheduler.py:1607`
-
-为什么要先保存？
+为什么必须在 per-request 输出构造时取：
 
 ```text
 有些 request 可能就在本轮生成的 token 上停止；
-如果不先把 routed experts 写入 scheduler-side slot buffer，后面释放 KV blocks 后就无法再读出该请求的 prompt / decode routing 信息。
+一旦 _free_request() 释放了请求状态，再想回读该请求的 aux / routing 信息就晚了。
 ```
 
-源码注释也强调：
-
-```text
-MUST precede the per-request routing reads below.
-```
-
-位置：`vllm/v1/core/sched/scheduler.py:1588` 到 `vllm/v1/core/sched/scheduler.py:1592`
+OutputProcessor 收到 `EngineCoreOutput.routed_experts` 后会追加到 `req_state.routed_experts_chunks`。
 
 ---
 
@@ -416,19 +472,32 @@ MUST precede the per-request routing reads below.
 for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1614`
+这里遍历的是 `scheduler_output.num_scheduled_tokens`，也就是 Scheduler 本轮确实安排执行的请求；循环内先断言 `num_tokens_scheduled > 0`。
 
-这里遍历的是 `scheduler_output.num_scheduled_tokens`，也就是 Scheduler 本轮确实安排执行的请求。
+### 9.1 扣减 in-flight token
 
-### 9.1 已结束或被 abort 的请求会跳过
+如果请求还在 `self.requests` 中：
+
+```python
+request.num_in_flight_tokens -= num_tokens_scheduled
+```
+
+如果 `request.num_stale_output_tokens > 0`，说明这是被抢占后回流的旧输出：
+
+```text
+output_is_stale = True
+request.num_stale_output_tokens -= num_tokens_scheduled
+```
+
+如果 `request.drop_stale_output` 为真，这类 stale output 会被整段丢弃。
+
+### 9.2 已结束或被 abort 的请求会跳过
 
 ```python
 request = self.requests.get(req_id)
 if request is None or request.is_finished():
     continue
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:1614` 到 `vllm/v1/core/sched/scheduler.py:1630`
 
 这可能发生在：
 
@@ -439,25 +508,30 @@ if request is None or request.is_finished():
 - KV connector delay_free_blocks 下 request 已经 finished 但还没彻底删除。
 ```
 
-### 9.2 通过 req_id_to_index 找到本 request 的输出
+### 9.3 用 req_ids 找到本 request 的输出
 
 ```python
-req_index = model_runner_output.req_id_to_index[req_id]
-generated_token_ids = sampled_token_ids[req_index] if sampled_token_ids else []
+req_indices = {
+    req_id: i for i, req_id in enumerate(model_runner_output.req_ids)
+}
+...
+req_index = req_indices[req_id]
+generated_token_ids = (
+    sampled_token_ids[req_index] if sampled_token_ids else []
+)
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1632` 到 `vllm/v1/core/sched/scheduler.py:1635`
+这里不能假设 Scheduler 的 request 顺序和 Worker batch 顺序一致，所以必须使用 `model_runner_output.req_ids` 建立映射。
 
-这里不能假设 Scheduler 的 request 顺序和 Worker batch 顺序一致，所以必须使用 `req_id_to_index`。
+### 9.4 output placeholder 计数
 
-这也是 `ModelRunnerOutput` 同时携带：
+如果本轮不是 stale、request 还有 `num_output_placeholder_steps`，并且确实产生了 token 或 spec token，就扣减：
 
 ```text
-req_ids
-req_id_to_index
+request.num_output_placeholder_steps -= 1
 ```
 
-的原因。
+这用于 async scheduling 下占位 token 的结算。
 
 ---
 
@@ -469,18 +543,19 @@ req_id_to_index
 scheduled_spec_token_ids = scheduler_output.scheduled_spec_decode_tokens.get(req_id)
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1637` 到 `vllm/v1/core/sched/scheduler.py:1639`
-
-并且 Worker 返回了 sampled tokens，且不是 async scheduling 下仍待丢弃的 stale frame，就计算：
+并且 Worker 返回了 sampled tokens，或本 step 本来就不采样（`num_sampled_tokens_per_step == 0`），就计算：
 
 ```python
-num_draft_tokens = len(scheduled_spec_token_ids)
+if num_drafted_tokens_per_req is not None:
+    num_draft_tokens = num_drafted_tokens_per_req[req_index]
+    num_verified = num_verified_tokens_per_req[req_index]
+else:
+    num_draft_tokens = num_verified = len(scheduled_spec_token_ids)
+
 num_sampled = self.num_sampled_tokens_per_step
 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
-num_rejected = num_draft_tokens - num_accepted
+num_rejected = len(scheduled_spec_token_ids) - num_accepted
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:1640` 到 `vllm/v1/core/sched/scheduler.py:1650`
 
 理解方式：
 
@@ -493,14 +568,12 @@ generated_token_ids 里包含：
   rejected draft tokens = 原本 scheduled draft 数 - accepted draft 数
 ```
 
-如果有 rejected token，就回退：
+如果有 rejected token，并且不是 stale output，就回退：
 
 ```text
 request.num_computed_tokens -= num_rejected
-request.num_output_placeholders -= num_rejected   // async scheduling 下
+request.num_output_placeholders -= num_rejected
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:1651` 到 `vllm/v1/core/sched/scheduler.py:1661`
 
 ### 10.1 为什么要回退 num_computed_tokens
 
@@ -516,17 +589,28 @@ scheduled draft token 不代表最终 accepted；
 
 ### 10.2 spec decoding stats
 
-如果开启 stats，还会记录：
+如果开启 stats，会记录：
 
 ```text
 num_draft_tokens
 num_accepted_tokens
-num_invalid_spec_tokens
+num_verified_tokens
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1662` 到 `vllm/v1/core/sched/scheduler.py:1668`
+统计构造入口是 `make_spec_decoding_stats()`。
 
-统计构造入口：`vllm/v1/core/sched/scheduler.py:2393` 到 `vllm/v1/core/sched/scheduler.py:2410`
+如果 request 自己开了 `spec_decode_metrics`，还会调用：
+
+```text
+request.spec_decode_metrics.observe(
+    num_draft_tokens=...,
+    num_accepted=...,
+    detailed=...,
+    num_verified_tokens=...,
+)
+```
+
+最终只在请求结束的那个输出上带 `EngineCoreOutput.spec_decode_metrics`。
 
 ---
 
@@ -539,16 +623,12 @@ if request.has_encoder_inputs:
     self._free_encoder_inputs(request)
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1670` 到 `vllm/v1/core/sched/scheduler.py:1672`
-
 `_free_encoder_inputs()` 会判断哪些 encoder input 已经不再需要：
 
 ```text
-- encoder-decoder：生成出第一个 token 后，cross attention KV 已经缓存，可以释放；
-- 普通多模态占位：当 num_computed_tokens 扣除 output placeholders 后已经越过该 multimodal span，并预留 EAGLE drafter look-ahead 时，就可以释放。
+- encoder-decoder：num_computed_tokens > 0 后，cross attention KV 已经缓存，可以释放；
+- 普通多模态占位：当 mm_position.offset + length <= num_computed_tokens - num_output_placeholders 时，可以释放。
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:1972` 到 `vllm/v1/core/sched/scheduler.py:2003`
 
 这一步释放的是 Scheduler 侧 encoder cache manager 管理的输入缓存，不是 Worker 侧 tensor 本身。
 
@@ -561,14 +641,18 @@ if request.has_encoder_inputs:
 ```python
 if new_token_ids:
     new_token_ids, stopped = self._update_request_with_output(
-        request, new_token_ids
+        request, new_token_ids, is_stale=output_is_stale
     )
 elif request.pooling_params and pooler_output is not None:
     request.status = RequestStatus.FINISHED_STOPPED
     stopped = True
+elif (
+    self.is_mm_encoder_only
+    and request.num_computed_tokens >= request.num_prompt_tokens
+):
+    request.status = RequestStatus.FINISHED_STOPPED
+    stopped = True
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:1683` 到 `vllm/v1/core/sched/scheduler.py:1691`
 
 ### 12.1 generation 请求
 
@@ -579,22 +663,22 @@ for num_new, output_token_id in enumerate(new_token_ids, 1):
     request.append_output_token_ids(output_token_id)
     stopped = check_stop(request, self.max_model_len)
     if stopped:
+        if not is_stale:
+            request.num_computed_tokens -= len(new_token_ids) - num_new
         del new_token_ids[num_new:]
         break
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1954` 到 `vllm/v1/core/sched/scheduler.py:1970`
-
-它做两件事：
+它做几件事：
 
 ```text
 1. 把 token 追加到 request._output_token_ids 和 request._all_token_ids；
-2. 每追加一个 token 就立刻检查 stop condition。
+2. 每追加一个 token 就立刻检查 stop condition；
+3. stop 时 trim 未对外输出的 token，并修正 num_computed_tokens；
+4. 非 stale 时扣减 num_output_placeholders。
 ```
 
-`Request.append_output_token_ids()` 定义在：`vllm/v1/request.py:239`
-
-它会同时维护：
+`Request.append_output_token_ids()` 定义在 `vllm/v1/request.py`，它会同时维护：
 
 ```text
 _output_token_ids：生成 token；
@@ -613,41 +697,49 @@ request.status = FINISHED_STOPPED
 stopped = True
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1688` 到 `vllm/v1/core/sched/scheduler.py:1691`
-
 所以 pooling 模型的结束条件更简单：
 
 ```text
 pooling output 出来即结束。
 ```
 
+### 12.3 encoder-only 请求
+
+如果是 MM encoder-only 实例，并且 prompt 已经全部算完：
+
+```text
+request.status = FINISHED_STOPPED
+stopped = True
+```
+
+因为 encoder 实例只编码、不采样；prompt 被完整消费就代表所有 encoder input 都已编码。
+
 ---
 
 ## 13. stop condition 具体检查什么
 
-`check_stop()` 定义在：`vllm/v1/core/sched/utils.py:94`
+`check_stop()` 定义在：`vllm/v1/core/sched/utils.py`。
 
 检查顺序是：
 
 ```text
-1. 如果 output token 数还没到 min_tokens，不允许停止；
-2. 如果最后一个 token 是 eos_token_id，FINISHED_STOPPED；
-3. 如果最后一个 token 在 stop_token_ids 中，FINISHED_STOPPED，并设置 stop_reason；
-4. 如果总 token 数达到 max_model_len，或 output token 数达到 max_tokens，FINISHED_LENGTH_CAPPED；
+1. 如果最后一个 token 是 eos_token_id，FINISHED_STOPPED；
+2. 如果最后一个 token 在 stop_token_ids 中，FINISHED_STOPPED，并设置 stop_reason；
+3. 如果总 token 数达到 max_model_len，或 output token 数达到 max_tokens，FINISHED_LENGTH_CAPPED；
+4. 如果 output token 数还没到 min_tokens，不允许停止；
 5. 如果 repetition_detection 命中，FINISHED_REPETITION，并设置 stop_reason = "repetition_detected"；
 6. 否则继续生成。
 ```
 
-对应源码：`vllm/v1/core/sched/utils.py:94` 到 `vllm/v1/core/sched/utils.py:130`
-
 注意：
 
 ```text
+check_stop() 只处理 generation 请求，函数开头断言 request.pooling_params 为空；
 stop string 的最终处理通常不在 Scheduler 这里做文本级匹配；
 Scheduler 这里主要看 token 级 EOS / stop_token_ids / length / repetition。
 ```
 
-`RequestStatus` 到外部 `finish_reason` 的映射在：`vllm/v1/request.py:364` 到 `vllm/v1/request.py:379`
+`RequestStatus` 到外部 `finish_reason` 的映射在：`vllm/v1/request.py` 的 `_FINISHED_REASON_MAP`。
 
 映射关系：
 
@@ -665,42 +757,33 @@ Scheduler 这里主要看 token 级 EOS / stop_token_ids / length / repetition�
 
 ## 14. 第八段：structured output / grammar 状态推进
 
-如果本轮产生了 new tokens，并且这个 request 需要推进 structured output grammar：
+如果本轮产生了 new tokens，Scheduler 会推进 structured output：
 
 ```python
-if new_token_ids and self.structured_output_manager.should_advance(request):
-    struct_output_request = request.structured_output_request
-    ...
-    advance_token_ids = self.structured_output_manager.trim_reasoning_for_advance(
-        request, new_token_ids
-    )
-    if advance_token_ids and not grammar.accept_tokens(req_id, advance_token_ids):
-        request.status = RequestStatus.FINISHED_ERROR
-        request.resumable = False
-        stopped = True
+if new_token_ids and not self.structured_output_manager.accept_tokens(
+    request, new_token_ids
+):
+    request.status = RequestStatus.FINISHED_ERROR
+    request.resumable = False
+    stopped = True
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:1693` 到 `vllm/v1/core/sched/scheduler.py:1717`
 
 这一步和采样前的 grammar bitmask 是一前一后：
 
 ```text
 采样前：
   Scheduler.get_grammar_bitmask()
-    → 生成 bitmask
-    → Worker apply_grammar_bitmask()
+    → structured_output_manager.grammar_bitmask()
+    → Worker 应用 bitmask
     → Sampler.sample()
 
 采样后：
   Scheduler.update_from_output()
-    → trim_reasoning_for_advance()
-    → grammar.accept_tokens()
+    → structured_output_manager.accept_tokens(request, new_token_ids)
     → 推进 grammar 状态机
 ```
 
-`get_grammar_bitmask()` 在：`vllm/v1/core/sched/scheduler.py:1527` 到 `vllm/v1/core/sched/scheduler.py:1549`
-
-它只给：
+`get_grammar_bitmask()` 只给：
 
 ```text
 use_structured_output 且不是 prefill chunk 的 request
@@ -708,7 +791,7 @@ use_structured_output 且不是 prefill chunk 的 request
 
 生成 bitmask。
 
-如果 trim 后仍有 grammar 内容且 `accept_tokens()` 返回 false，说明出现了理论上不该出现的 grammar mismatch：
+如果 `accept_tokens()` 返回 false，说明出现了理论上不该出现的 grammar mismatch：
 
 ```text
 Scheduler 会把 request 标记为 FINISHED_ERROR，且 resumable = False。
@@ -716,30 +799,45 @@ Scheduler 会把 request 标记为 FINISHED_ERROR，且 resumable = False。
 
 ---
 
-## 15. 第九段：routed experts 按 request 回填
+## 15. 第九段：aux output / sampling mask / prompt logprobs / NaN
 
-如果开启 `enable_return_routed_experts` 且本 request 本轮确实有 new tokens，Scheduler 会为本 request 构造输出用的 routed experts：
+### 15.1 aux output
 
-```text
-prefill 首次完成：
-  从 scheduler-side slot buffer 读取 prompt 范围 routed experts；
+见第 8 节：Scheduler 调用 `aux_output_connector.take_output()`，把本请求的 aux 结果放进 `EngineCoreOutput`。
 
-decode / re-prefill：
-  从本轮 routing_data 中取末尾 len(new_token_ids) 行；
+### 15.2 sampling mask
 
-spec decode：
-  accepted tokens 位于 scheduled range 开头，取 req_offset 到 req_offset + len(new_token_ids)。
+如果开启 `return_sampling_mask`：
+
+```python
+sampling_masks = model_runner_output.sampling_masks
+if new_token_ids and sampling_masks is not None:
+    new_sampling_mask = sampling_masks.slice_request(
+        req_index, len(new_token_ids)
+    )
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1719` 到 `vllm/v1/core/sched/scheduler.py:1757`
+`SamplingMaskLists.slice_request()` 会按 request offset 和生成 token 数切出该请求的 mask。
 
-为什么分情况？
+### 15.3 prompt logprobs
 
-```text
-prefill 的 routing 数据对应 prompt tokens，可能需要按 KV slot 回读；
-decode 的 routing 数据对应本轮最后生成 token；
-spec decode 中 accepted tokens 在 scheduled range 前部，rejected tokens 在后部，不能简单取末尾。
+```python
+prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
+prompt_token_id_logprobs = prompt_token_id_logprobs_dict.get(req_id)
 ```
+
+前者是 `LogprobsTensors | None`，后者是 `torch.Tensor | None`。
+
+### 15.4 num_nans_in_logits
+
+如果 Worker 发现 logits 里有 NaN：
+
+```python
+if num_nans_in_logits is not None and req_id in num_nans_in_logits:
+    request.num_nans_in_logits = num_nans_in_logits[req_id]
+```
+
+随后会写入 `EngineCoreOutput.num_nans_in_logits`。
 
 ---
 
@@ -751,25 +849,21 @@ spec decode 中 accepted tokens 在 scheduled range 前部，rejected tokens 在
 finish_reason = request.get_finished_reason()
 finished = self._handle_stopped_request(request)
 if finished:
-    kv_transfer_params = self._free_request(request)
+    kv_transfer_params, ec_transfer_params = self._free_request(request)
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:1759` 到 `vllm/v1/core/sched/scheduler.py:1771`
 
 ### 16.1 为什么先保存 finish_reason
 
 源码注释说明：
 
 ```text
-_handle_stopped_request() 可能把 resumable / streaming request 的状态重置为 WAITING_FOR_STREAMING_REQ；
+_handle_stopped_request() 可能把 resumable / streaming request 的状态重置为 WAITING；
 所以必须在调用它之前捕获 finish_reason。
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1760` 到 `vllm/v1/core/sched/scheduler.py:1763`
-
 ### 16.2 _handle_stopped_request 做什么
 
-入口：`vllm/v1/core/sched/scheduler.py:1936`
+入口：`Scheduler._handle_stopped_request()`。
 
 逻辑：
 
@@ -777,18 +871,19 @@ _handle_stopped_request() 可能把 resumable / streaming request 的状态重�
 如果 request 不可 resumable：
   返回 True，表示彻底 finished；
 
-如果 request 有 streaming_queue：
-  取下一段 StreamingUpdate；
-  如果取到 None，表示 streaming session 结束，返回 True；
-  否则更新 session，把请求重新入队；
-
-如果 request 可 resumable 但暂无下一段输入：
-  status = WAITING_FOR_STREAMING_REQ；
-  num_waiting_for_streaming_input += 1；
-  重新加入 skipped_waiting / waiting。
+如果 request 可 resumable：
+  把 num_computed_tokens 回退到 num_computed_tokens - num_output_placeholders；
+  清空 spec_token_ids；
+  设置 drop_stale_output = True，num_stale_output_tokens = num_in_flight_tokens；
+  清零 num_output_placeholders / num_output_placeholder_steps；
+  取下一段 StreamingUpdate：
+    如果取到 None，表示 streaming session 结束，返回 True；
+    否则更新 session，返回 False，表示重新入队；
+  如果暂时没有下一段输入：
+    status = WAITING_FOR_STREAMING_REQ；
+    num_waiting_for_streaming_input += 1；
+    返回 False。
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:1936` 到 `vllm/v1/core/sched/scheduler.py:1952`
 
 所以：
 
@@ -799,25 +894,23 @@ stopped 不一定代表请求对象立即删除；
 
 ### 16.3 _free_request 释放什么
 
-入口：`vllm/v1/core/sched/scheduler.py:2156`
+入口：`Scheduler._free_request()`。
 
 它会：
 
 ```text
-1. 从 _inflight_prefills 删除；
-2. 调用 _connector_finished()，通知 KV connector request finished；
-3. 释放 encoder cache manager 中该 request 相关状态；
-4. 把 request_id 加入 finished_req_ids；
-5. 如果 include_finished_set，记录到 finished_req_ids_dict[client_index]；
-6. 如果不需要 delay_free_blocks，则释放 KV blocks 并从 self.requests 删除；
-7. 返回 kv_transfer_params 和 ec_transfer_params，随 EngineCoreOutput 带给上层。
+1. 通知 aux_output_connector.request_finished(request)；
+2. 从 _inflight_prefills 删除，unreserve parked 状态；
+3. 调用 _connector_finished()，通知 KV connector request finished；
+4. 如果配置了 EC connector，调用 ec_connector.request_finished(request)；
+5. 释放 encoder cache manager 中该 request 相关状态；
+6. 把 request_id 加入 finished_req_ids；
+7. 如果 include_finished_set，记录到 finished_req_ids_dict[client_index]；
+8. 如果不需要 delay_free_blocks，则释放 KV blocks 并从 self.requests 删除；
+9. 返回 kv_transfer_params 和 ec_transfer_params，随 EngineCoreOutput 带给上层。
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:2156` 到 `vllm/v1/core/sched/scheduler.py:2183`
-
-`_free_blocks()` 会真正释放 request blocks，并删除 `self.requests[request_id]`：
-
-位置：`vllm/v1/core/sched/scheduler.py:2185` 到 `vllm/v1/core/sched/scheduler.py:2188`
+`_free_blocks()` 会真正释放 request blocks，并删除 `self.requests[request_id]`。
 
 ### 16.4 connector 为什么会影响释放
 
@@ -825,19 +918,16 @@ stopped 不一定代表请求对象立即删除；
 
 ```text
 connector.request_finished(...)
-connector.request_finished_all_groups(...)
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:2434` 到 `vllm/v1/core/sched/scheduler.py:2469`
 
 它可能返回：
 
 ```text
 - 是否 delay free blocks；
 - kv_transfer_params，随输出返回给上层。
+```
 
 EC connector 也会在 `_free_request()` 中通过 `ec_connector.request_finished(request)` 返回 `ec_transfer_params`，并可参与 delay free 决策。
-```
 
 这就是为什么 request finished 后不一定立刻释放 blocks：
 
@@ -847,41 +937,61 @@ EC connector 也会在 `_free_request()` 中通过 `ec_connector.request_finishe
 
 ---
 
-## 17. 第十一段：提取 logprobs / prompt logprobs / NaN 诊断
+## 17. 第十一段：logprobs / prompt logprobs / sampling mask
 
 ### 17.1 generation logprobs
 
 如果请求了 generation logprobs：
 
 ```python
-if request.sampling_params is not None
-   and request.sampling_params.num_logprobs is not None
-   and logprobs:
-    new_logprobs = logprobs.slice_request(req_index, len(new_token_ids))
+if (
+    request.sampling_params is not None
+    and request.sampling_params.num_logprobs is not None
+    and logprobs
+):
+    num_logprob_positions = len(new_token_ids)
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1773` 到 `vllm/v1/core/sched/scheduler.py:1779`
+Scheduler 不在每个请求上直接切 logprobs，而是记录：
+
+```python
+logprob_rows[request.client_index].append(
+    (len(client_outputs), req_index, num_logprob_positions)
+)
+```
+
+循环结束后，一次性为每个 client 打包：
+
+```python
+client_eco.packed_logprobs = logprobs.gather_requests(
+    rows, len(client_eco.outputs)
+)
+```
 
 注意 `len(new_token_ids)` 很重要：
 
 ```text
 如果 stop condition 在本轮中途触发，new_token_ids 会被 trim；
-logprobs 也必须只切出真正对外输出的 token 对应部分。
+logprobs 也必须只打包真正对外输出的 token 对应部分。
 ```
 
-`LogprobsLists.slice_request()` 定义在：`vllm/v1/outputs.py:40`
+OutputProcessor 侧再调用：
 
-它支持 speculative decoding 下每个 request 生成 token 数不同的情况。
+```text
+LogprobsProcessor.update_from_output(output, packed_logprobs, output_idx)
+  → packed_logprobs.slice_request(output_idx)
+```
+
+`LogprobsLists.slice_request()` 支持 speculative decoding 下每个 request 生成 token 数不同的情况。
 
 ### 17.2 prompt logprobs
 
 ```python
 prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
+prompt_token_id_logprobs = prompt_token_id_logprobs_dict.get(req_id)
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1784` 到 `vllm/v1/core/sched/scheduler.py:1785`
-
-`prompt_logprobs_dict` 来自 `ModelRunnerOutput`，定义在：`vllm/v1/outputs.py:251`
+`prompt_logprobs_dict` 来自 `ModelRunnerOutput`，定义在 `vllm/v1/outputs.py`。
 
 它是：
 
@@ -889,19 +999,19 @@ prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
 req_id -> LogprobsTensors | None
 ```
 
-### 17.3 num_nans_in_logits
+`prompt_token_id_logprobs_dict` 是：
 
-如果 Worker 发现 logits 里有 NaN：
-
-```python
-request.num_nans_in_logits = num_nans_in_logits[req_id]
+```text
+req_id -> torch.Tensor
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1781` 到 `vllm/v1/core/sched/scheduler.py:1782`
+### 17.3 num_nans_in_logits
 
-随后会写入 `EngineCoreOutput.num_nans_in_logits`：
+见 15.4。
 
-位置：`vllm/v1/core/sched/scheduler.py:1808` 到 `vllm/v1/core/sched/scheduler.py:1809`
+### 17.4 sampling mask
+
+见 15.2；最终写入 `EngineCoreOutput.new_sampling_mask`，OutputProcessor 再追加到 `req_state.sampling_mask_chunks`。
 
 ---
 
@@ -910,33 +1020,24 @@ request.num_nans_in_logits = num_nans_in_logits[req_id]
 条件是：
 
 ```python
-if (
-    new_token_ids
-    or pooler_output is not None
-    or kv_transfer_params
-    or ec_transfer_params
-    or stopped
-):
-    outputs[request.client_index].append(EngineCoreOutput(...))
-else:
-    assert not prompt_logprobs_tensors
+should_emit_output = bool(
+    new_token_ids or pooler_output is not None or stopped
+)
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:1784` 到 `vllm/v1/core/sched/scheduler.py:1814`
 
 也就是说，只有下面几类情况会向上层返回输出：
 
 ```text
 - 本轮有新生成 token；
 - pooling 模型返回了 pooling output；
-- request finished 时产生了 kv_transfer_params / ec_transfer_params；
 - request stopped，即使没有 new token，也需要告诉上层 finish；
+- encoder-only 请求 prompt 消费完成，也会 stopped。
 ```
 
 反过来：
 
 ```text
-纯 partial prefill、没有可见 token、没有 pooling output、没有 transfer params、没有 stop 的步骤，不会生成 EngineCoreOutput。
+纯 partial prefill、没有可见 token、没有 pooling output、没有 stop 的步骤，不会生成 EngineCoreOutput。
 ```
 
 源码里也有不变量：
@@ -945,13 +1046,18 @@ else:
 EngineCore returns no partial prefill outputs.
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1812` 到 `vllm/v1/core/sched/scheduler.py:1814`
+不满足输出条件时，会断言：
+
+```text
+assert not prompt_logprobs_tensors
+assert prompt_token_id_logprobs is None
+```
 
 ---
 
 ## 19. EngineCoreOutput 里具体填什么
 
-构造位置：`vllm/v1/core/sched/scheduler.py:1794` 到 `vllm/v1/core/sched/scheduler.py:1810`
+构造位置：`Scheduler.update_from_output()` 中的 `EngineCoreOutput(...)`。
 
 字段含义：
 
@@ -960,17 +1066,21 @@ EngineCore returns no partial prefill outputs.
 | `request_id` | 当前 req_id |
 | `new_token_ids` | append 且 stop trim 后的新 token |
 | `finish_reason` | `request.get_finished_reason()` |
-| `new_logprobs` | 从 `ModelRunnerOutput.logprobs` 切片 |
 | `new_prompt_logprobs_tensors` | `prompt_logprobs_dict[req_id]` |
+| `prompt_token_id_logprobs` | `prompt_token_id_logprobs_dict[req_id]` |
 | `pooling_output` | `pooler_outputs[req_index]` |
 | `stop_reason` | `request.stop_reason` |
 | `events` | `request.take_events()` |
-| `prefill_stats` | `request.take_prefill_stats()` |
+| `prefill_stats` | `request.take_prefill_stats()`，并 finalize cached token 数 |
 | `kv_transfer_params` | `_free_request()` / KV connector 返回 |
 | `ec_transfer_params` | `_free_request()` / EC connector 返回 |
 | `trace_headers` | request trace headers |
-| `routed_experts` | 本 request 对应 routing 数据 |
+| `routed_experts` | aux output connector 返回 |
 | `num_nans_in_logits` | request 级 NaN 统计 |
+| `new_sampling_mask` | `sampling_masks.slice_request(...)` |
+| `spec_decode_metrics` | 仅在请求结束的输出上带 |
+| `watermarking` | 根据 request sampling params 和 watermark 配置计算 |
+| `aux_objects` | request.aux_objects |
 
 这一步完成后，Scheduler 已经把 Worker 的 output 变成了 EngineCore 可以交给上层的内部输出。
 
@@ -978,14 +1088,15 @@ EngineCore returns no partial prefill outputs.
 
 ## 20. 第十三段：从 running / waiting 队列移除 stopped requests
 
+### 20.1 批量移除
+
 主循环里只是记录：
 
 ```text
 stopped_running_reqs
 stopped_preempted_reqs
+continuing_reqs
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:1612` 到 `vllm/v1/core/sched/scheduler.py:1613`
 
 真正批量移除在循环后：
 
@@ -994,9 +1105,12 @@ if stopped_running_reqs:
     self.running = remove_all(self.running, stopped_running_reqs)
 if stopped_preempted_reqs:
     self.waiting.remove_requests(stopped_preempted_reqs)
+    self.kv_holding_waiting.remove_requests(stopped_preempted_reqs)
+    self.async_kv_waiting.remove_requests(stopped_preempted_reqs)
+    self.deferred_waiting.difference_update(stopped_preempted_reqs)
+for request in continuing_reqs:
+    self._enqueue_waiting_request(request)
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:1816` 到 `vllm/v1/core/sched/scheduler.py:1821`
 
 为什么不在主循环里直接移除？
 
@@ -1005,6 +1119,38 @@ running / waiting 是 Scheduler 的核心队列；
 主循环可能遍历大量请求，边遍历边修改队列容易增加复杂度；
 先收集 set，循环后批量移除更清晰，也更高效。
 ```
+
+`continuing_reqs` 是 resumable / streaming 请求中当前 turn 结束、但仍可继续的请求；它们会在循环后重新入队。
+
+### 20.2 错误请求处理
+
+循环结束后，Scheduler 会把几类无法继续的请求统一标记为 `FINISHED_ERROR`：
+
+```text
+grammar_compile_error_reqs
+encoder_cache_mismatch_reqs
+failed_kv_load_req_ids（当策略不是 recompute）
+ec_connector.take_unavailable_requests()
+```
+
+处理方式是：
+
+```python
+error_reqs = self.finish_requests(error_req_ids, RequestStatus.FINISHED_ERROR)
+for request in error_reqs:
+    outputs[request.client_index].append(
+        EngineCoreOutput(
+            request_id=request.request_id,
+            new_token_ids=[],
+            finish_reason=request.get_finished_reason(),
+            events=request.take_events(),
+            trace_headers=request.trace_headers,
+            error=request_errors.get(request.request_id),
+        )
+    )
+```
+
+所以错误请求即使没有 token 输出，也会给前端一个明确的 `finish_reason=error`。
 
 ---
 
@@ -1016,10 +1162,6 @@ running / waiting 是 Scheduler 的核心队列；
 if kv_connector_output:
     self._update_from_kv_xfer_finished(kv_connector_output)
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:1837` 到 `vllm/v1/core/sched/scheduler.py:1839`
-
-入口：`vllm/v1/core/sched/scheduler.py:2559`
 
 它处理 Worker 侧 connector 的两个信号：
 
@@ -1033,13 +1175,12 @@ finished_sending：本 request 的 KV 发送完成。
 ```text
 如果 request 还在 WAITING_FOR_REMOTE_KVS：
   把 req_id 加入 finished_recving_kv_req_ids；
-  后续 _try_promote_blocked_waiting_request() 会把它重新变成 WAITING / PREEMPTED；
+  设置 KV fetch stage；
+  后续调度时 _handle_blocked_waiting_request() 会调用 _update_waiting_for_remote_kv() 把 request 提升为 WAITING / PREEMPTED；
 
 如果 request 已经 finished：
-  说明之前为了 connector 延迟释放，现在可以真正 free blocks。
+  说明之前为了 connector 延迟释放，现在可以真正 _free_blocks()。
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:2574` 到 `vllm/v1/core/sched/scheduler.py:2582`
 
 ### 21.2 finished_sending
 
@@ -1048,20 +1189,17 @@ finished_sending 表示 connector 侧已经完成发送；
 Scheduler 可以释放 request blocks 并删除 request。
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:2583` 到 `vllm/v1/core/sched/scheduler.py:2586`
-
 ### 21.3 blocked waiting request 如何恢复
 
-恢复逻辑在 `_try_promote_blocked_waiting_request()`：
+恢复逻辑在 `_handle_blocked_waiting_request()` + `_update_waiting_for_remote_kv()`：
 
 ```text
 WAITING_FOR_REMOTE_KVS
   → 等 req_id 出现在 finished_recving_kv_req_ids
   → _update_waiting_for_remote_kv()
+  → 缓存已接收的 blocks（或处理 failed recving）
   → WAITING 或 PREEMPTED
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:2526` 到 `vllm/v1/core/sched/scheduler.py:2541`
 
 ---
 
@@ -1075,11 +1213,18 @@ Worker 侧的 connector stats 来自：
 kv_connector_output.kv_connector_stats
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1841` 到 `vllm/v1/core/sched/scheduler.py:1844`
-
 如果 Scheduler 自己也有 connector，会再合并 scheduler-side stats：
 
-位置：`vllm/v1/core/sched/scheduler.py:1845` 到 `vllm/v1/core/sched/scheduler.py:1856`
+```text
+connector.get_kv_connector_stats()
+```
+
+EC connector stats 同理：
+
+```text
+ec_connector_output.ec_connector_stats
+ec_connector.get_ec_connector_stats()
+```
 
 ### 22.2 KV cache events
 
@@ -1090,19 +1235,28 @@ kv_cache_manager.take_events()
 connector.take_events()
 ```
 
-然后发布为 `KVEventBatch`：
+然后发布为 `KVEventBatch`。
 
-位置：`vllm/v1/core/sched/scheduler.py:1858` 到 `vllm/v1/core/sched/scheduler.py:1873`
+EC 侧还会通过 `_publish_ec_events()` 发布：
+
+```text
+encoder_cache_events
+ec_connector.take_events()
+```
 
 ### 22.3 scheduler stats
 
 最后调用：
 
 ```python
-self.make_stats(spec_decoding_stats, kv_connector_stats, cudagraph_stats, perf_stats)
+self.make_stats(
+    spec_decoding_stats,
+    kv_connector_stats,
+    cudagraph_stats,
+    perf_stats,
+    ec_connector_stats=ec_connector_stats,
+)
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:1896` 到 `vllm/v1/core/sched/scheduler.py:1906`
 
 `make_stats()` 会聚合：
 
@@ -1110,17 +1264,19 @@ self.make_stats(spec_decoding_stats, kv_connector_stats, cudagraph_stats, perf_s
 num_running_reqs
 num_waiting_reqs
 num_skipped_waiting_reqs
+num_preempted_reqs
+num_kv_fetch_reqs_by_stage
 kv_cache_usage
 prefix_cache_stats
 connector_prefix_cache_stats
 kv_cache_eviction_events
 spec_decoding_stats
 kv_connector_stats
+ec_connector_stats
 cudagraph_stats
 perf_stats
+queued_workload
 ```
-
-位置：`vllm/v1/core/sched/scheduler.py:2355` 到 `vllm/v1/core/sched/scheduler.py:2391`
 
 如果本 step 没有任何 request output，但有 stats，Scheduler 也会创建一个 `EngineCoreOutputs()` 放到 client 0：
 
@@ -1128,7 +1284,11 @@ perf_stats
 必须返回 stats even if there are no request outputs this step。
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1901` 到 `vllm/v1/core/sched/scheduler.py:1906`
+此外：
+
+```text
+stats.iteration_records = model_runner_output.iteration_records
+```
 
 ---
 
@@ -1140,20 +1300,18 @@ perf_stats
 finished_req_ids_dict: dict[int, set[str]]
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:98` 到 `vllm/v1/core/sched/scheduler.py:103`
-
 当 `_free_request()` 执行时，会记录：
 
 ```text
-finished_req_ids.add(request_id)
-finished_req_ids_dict[client_index].add(request_id)
+self.finished_req_ids.add(request_id)
+self.finished_req_ids_dict[client_index].add(request_id)
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:2174` 到 `vllm/v1/core/sched/scheduler.py:2177`
+`update_from_output()` 最后会把这些 ids 放进对应 client 的 `EngineCoreOutputs.finished_requests`，然后清空：
 
-`update_from_output()` 最后会把这些 ids 放进对应 client 的 `EngineCoreOutputs.finished_requests`：
-
-位置：`vllm/v1/core/sched/scheduler.py:1882` 到 `vllm/v1/core/sched/scheduler.py:1894`
+```text
+eco.finished_requests = finished_set
+```
 
 用途：
 
@@ -1177,6 +1335,7 @@ Worker / ModelRunner
   → sampled_token_ids = [[token]]
 
 update_from_output()
+  → request.num_in_flight_tokens -= 1
   → request.append_output_token_ids(token)
   → check_stop()
   → 如果未停止：保留 RUNNING，等待下一轮 schedule
@@ -1192,10 +1351,11 @@ schedule()
 
 Worker / ModelRunner
   → 返回 accepted draft tokens + sampled token
+  → 上报 num_drafted_tokens_per_req / num_verified_tokens_per_req
 
 update_from_output()
   → num_accepted = len(generated_token_ids) - num_sampled
-  → num_rejected = num_draft_tokens - num_accepted
+  → num_rejected = len(scheduled_spec_token_ids) - num_accepted
   → num_computed_tokens -= num_rejected
   → 只 append accepted + sampled token
 ```
@@ -1239,12 +1399,15 @@ update_from_output()
 
 ```text
 - sampled_token_ids；
-- logprobs / prompt_logprobs；
+- logprobs / prompt logprobs / prompt token id logprobs；
 - pooler_output；
-- kv_connector_output；
-- routed_experts；
+- kv_connector_output / ec_connector_output；
+- aux output；
 - num_nans_in_logits；
-- cudagraph_stats。
+- cudagraph_stats；
+- draft / verified token 计数；
+- sampling_masks；
+- iteration_records。
 ```
 
 但 Worker 不负责：
@@ -1254,7 +1417,8 @@ update_from_output()
 - stop reason / finish reason；
 - Scheduler running / waiting 队列更新；
 - KV block 生命周期最终释放；
-- EngineCoreOutput 构造。
+- EngineCoreOutput 构造；
+- sample logprobs 的 client 级打包。
 ```
 
 ### 25.2 Scheduler 负责什么
@@ -1264,10 +1428,10 @@ Scheduler 在 `update_from_output()` 中负责：
 ```text
 - 维护 Request.status；
 - 维护 request output_token_ids / all_token_ids；
-- 修正 num_computed_tokens；
-- 维护 running / waiting / skipped_waiting 队列；
+- 修正 num_computed_tokens / num_output_placeholders / num_in_flight_tokens；
+- 维护 waiting / kv_holding_waiting / async_kv_waiting 队列与 deferred_waiting 集合；
 - 和 KV cache manager / connector 对账；
-- 决定对上层输出什么。
+- 决定对上层输出什么，并打包 packed_logprobs。
 ```
 
 所以边界可以记成：
@@ -1293,7 +1457,7 @@ scheduler_output.num_scheduled_tokens
 
 也就是本轮被 schedule 的请求。
 
-没有被本轮调度的 waiting / skipped_waiting 请求不会在主循环里处理，但 KV connector finished / finished_requests / stats 等全局事件仍可能在循环后处理。
+没有被本轮调度的 waiting / deferred 请求不会在主循环里处理，但 KV connector finished / finished_requests / stats 等全局事件仍可能在循环后处理。
 
 ### 26.2 为什么 generated_token_ids 可能为空？
 
@@ -1329,8 +1493,6 @@ jump decoding / 特殊 runner：也可能不固定。
 del new_token_ids[num_new:]
 ```
 
-位置：`vllm/v1/core/sched/scheduler.py:1967` 到 `vllm/v1/core/sched/scheduler.py:1969`
-
 ### 26.5 stopped 是否一定会删除 request？
 
 不一定。
@@ -1350,10 +1512,10 @@ Scheduler 会把它更新成 WAITING_FOR_STREAMING_REQ 或加载下一段 Stream
 只有当本轮真的有可见输出条件时才会构造 `EngineCoreOutput`：
 
 ```text
-new_token_ids / pooler_output / kv_transfer_params / ec_transfer_params / stopped
+new_token_ids / pooler_output / stopped
 ```
 
-否则 Scheduler 断言没有 prompt_logprobs：
+否则 Scheduler 断言：
 
 ```text
 EngineCore returns no partial prefill outputs.
@@ -1367,6 +1529,18 @@ EngineCore returns no partial prefill outputs.
 
 当 `finished_sending` 到达时，Scheduler 才调用 `_free_blocks()` 真正释放并删除 request。
 
+### 26.8 logprobs 为什么不放在 EngineCoreOutput 上？
+
+因为 sample logprobs 的分布是“每个输出位置若干行”，Scheduler 已经知道所有输出顺序和行范围，可以一次性 `gather_requests()` 成 `EngineCoreOutputs.packed_logprobs`。
+
+这样：
+
+```text
+- 不需要逐请求切片；
+- 不需要把 LogprobsLists 复制到每个 EngineCoreOutput；
+- OutputProcessor 用 output_idx 就能切出对应行。
+```
+
 ---
 
 ## 27. 一个完整 decode step 时间线
@@ -1376,25 +1550,28 @@ EngineCore returns no partial prefill outputs.
 2. Scheduler.schedule()
 3. _update_after_schedule()
    - num_computed_tokens += scheduled tokens
+   - num_in_flight_tokens += scheduled tokens
    - 标记 is_prefill_chunk
-   - 记录 routed experts block snapshot
+   - 必要时更新 structured output 标记
 4. Executor / Worker / ModelRunner execute_model()
 5. sample_tokens()
-   - sampler 产出 sampled_token_ids / logprobs
-   - 产出 ModelRunnerOutput
-6. EngineCore 处理 abort queue
-7. Scheduler.update_from_output()
-   - invalid KV blocks
-   - routed experts store
+   - sampler 产出 sampled_token_ids / logprobs / counts
+   - 产出 ModelRunnerOutput（异步路径为 AsyncOutput）
+6. Executor get_output()
+7. EngineCore 处理 abort queue
+8. Scheduler.update_from_output()
+   - failed recving / invalid KV blocks
+   - deferred free / perf stats
+   - in-flight / stale output 结算
    - spec decode rejection rollback
    - append output token
-   - check_stop
+   - check_stop / pooling / encoder-only
    - grammar.accept_tokens
-   - logprobs / prompt_logprobs 切片
+   - aux output / sampling mask / prompt logprobs / NaN
    - free request / connector update
-   - stats / events
-8. 返回 EngineCoreOutputs
-9. OutputProcessor / frontend 继续处理文本 detokenization 和用户可见输出
+   - packed_logprobs / stats / events
+9. 返回 EngineCoreOutputs
+10. OutputProcessor / frontend 继续处理文本 detokenization 和用户可见输出
 ```
 
 ---
@@ -1405,13 +1582,14 @@ EngineCore returns no partial prefill outputs.
 
 ```text
 ModelRunnerOutput
-  → 对齐 req_id / req_index
+  → 对齐 req_ids / req_index
+  → 扣减 in-flight、跳过 stale
   → 修正 spec decode
   → append token
-  → stop / grammar / pooling 判断
-  → logprobs / routed experts / stats 回填
+  → stop / grammar / pooling / encoder-only 判断
+  → sampling mask / prompt logprobs / NaN / aux output 回填
   → KV / encoder / connector 资源释放
-  → EngineCoreOutputs
+  → EngineCoreOutputs + packed_logprobs
 ```
 
 如果只记住一句话：

@@ -2,14 +2,16 @@
 
 源码位置：
 
-- `code/vllm/vllm/v1/worker/gpu_input_batch.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/v1/worker/lora_model_runner_mixin.py`
-- `code/vllm/vllm/lora/worker_manager.py`
-- `code/vllm/vllm/lora/model_manager.py`
-- `code/vllm/vllm/lora/layers/`
-- `code/vllm/vllm/lora/punica_wrapper/`
-- `code/vllm/vllm/lora/ops/triton_ops/`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/input_batch.py`
+- `vllm/v1/worker/gpu/lora_utils.py`
+- `vllm/v1/worker/gpu/mm/lora.py`
+- `vllm/v1/worker/lora_model_runner_mixin.py`
+- `vllm/lora/worker_manager.py`
+- `vllm/lora/model_manager.py`
+- `vllm/lora/layers/`
+- `vllm/lora/punica_wrapper/`
+- `vllm/lora/ops/triton_ops/`
 
 本问题关注：同一个 batch 中不同请求使用不同 LoRA adapter 时，vLLM 如何避免拆成多个模型 forward，而是在一次 base model forward 中按 token / request 映射叠加不同 LoRA delta。
 
@@ -43,9 +45,9 @@ LoRA layer 在同一次 forward 中用 Punica metadata 为每个 token 选择对
 要回答的问题分成 8 组：
 
 ```text
-1. request 级 LoRARequest 如何进入 InputBatch？
-2. InputBatch 如何保存每个 request 的 LoRA id？
-3. 每轮 _prepare_inputs() 如何生成 token_lora_mapping / prompt_lora_mapping？
+1. request 级 LoRARequest 如何进入 worker 状态？
+2. LoraState 如何保存每个 request 的 LoRA id？
+3. execute_model() 如何生成 token_lora_mapping / prompt_lora_mapping？
 4. LoRA manager 如何保证 adapter 已加载并映射到 GPU slot？
 5. PunicaWrapper 如何把 LoRA id 转成 kernel 可用的 slot index？
 6. Linear / embedding / logits LoRA layer 如何按 mapping 叠加 delta？
@@ -73,7 +75,7 @@ batch mixed LoRA 的核心是：
 同一个 forward 中，
 base model 仍然按整个 batch 统一计算，
 LoRA layer 再根据 token_lora_mapping / prompt_lora_mapping，
-为每个 token 或 sampled position 选择对应 LoRA slot，
+为每个 token 或每个 logits 行选择对应 LoRA slot，
 计算低秩 delta 并加回 base output。
 ```
 
@@ -81,21 +83,19 @@ LoRA layer 再根据 token_lora_mapping / prompt_lora_mapping，
 
 ```text
 Request.lora_request
-  → CachedRequestState.lora_request
-  → InputBatch.add_request()
-      → request_lora_mapping[req_index] = lora_int_id 或 0
-      → lora_id_to_lora_request[lora_id] = LoRARequest
-  → GPUModelRunner._prepare_inputs()
-      → num_scheduled_tokens / num_sampled_tokens
-      → set_active_loras(...)
-  → InputBatch.make_lora_inputs()
-      → token_lora_mapping = request_lora_mapping.repeat(num_scheduled_tokens)
-      → prompt_lora_mapping = request_lora_mapping.repeat(num_sampled_tokens)
+  → LoraState.add_request(req_id, req_index, lora_request)
+      → lora_ids[req_index] = lora_int_id 或 0
+      → lora_requests[req_id] = LoRARequest
+  → GPUModelRunner.execute_model()
+      → InputBatch（num_scheduled_tokens / cu_num_logits_np / idx_mapping_np / req_ids）
+      → LoraState.make_lora_inputs()
+      → token_lora_mapping = lora_ids.repeat(num_scheduled_tokens)
+      → prompt_lora_mapping = lora_ids.repeat(num_logits)
       → active_lora_requests
   → LoRAModelRunnerMixin._set_active_loras()
       → LoRAMapping(...)
       → lora_manager.set_active_adapters(...)
-  → WorkerLoRAManager._apply_adapters()
+  → LRUCacheWorkerLoRAManager._apply_adapters()
       → load / activate LoRA if needed
   → LoRAModelManager.set_adapter_mapping()
       → PunicaWrapper.update_metadata(...)
@@ -105,13 +105,12 @@ Request.lora_request
 
 对应源码入口：
 
-- `code/vllm/vllm/v1/worker/gpu_input_batch.py:468`
-- `code/vllm/vllm/v1/worker/gpu_input_batch.py:976`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:2193`
-- `code/vllm/vllm/v1/worker/lora_model_runner_mixin.py:73`
-- `code/vllm/vllm/lora/worker_manager.py:183`
-- `code/vllm/vllm/lora/model_manager.py:1139`
-- `code/vllm/vllm/lora/punica_wrapper/punica_gpu.py:75`
+- `vllm/v1/worker/gpu/lora_utils.py` 中的 `LoraState.add_request` / `LoraState.make_lora_inputs`
+- `vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.execute_model`
+- `vllm/v1/worker/lora_model_runner_mixin.py` 中的 `_set_active_loras`
+- `vllm/lora/worker_manager.py` 中的 `WorkerLoRAManager.set_active_adapters`
+- `vllm/lora/model_manager.py` 中的 `LoRAModelManager.set_adapter_mapping`
+- `vllm/lora/punica_wrapper/punica_gpu.py` 中的 `PunicaWrapperGPU.update_metadata`
 
 ---
 
@@ -163,105 +162,94 @@ kernel 级转换：
 
 无 LoRA 请求不是被拆出去单独 forward，而是在 mapping 中用 `0` 表示。
 
-在 `InputBatch.add_request()` 中：
+在 `LoraState.add_request()` 中：
 
 ```text
-if request.lora_request:
-    request_lora_mapping[req_index] = lora_id
+if lora_request is not None:
+    lora_requests[req_id] = lora_request
+    lora_ids[req_index] = lora_request.lora_int_id
 else:
-    request_lora_mapping[req_index] = 0
+    lora_ids[req_index] = NO_LORA_ID
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_input_batch.py:468`
+源码位置：`vllm/v1/worker/gpu/lora_utils.py` 中的 `LoraState.add_request`
 
-后续 `convert_mapping()` 会把 `0` 转成 kernel 侧的 `-1`，表示该 token 不应用 LoRA delta。
+后续 `convert_mapping()` 会把 `0` 转成 kernel 侧的 `-1`（token 映射）或 `0`（embedding 偏移），表示该 token 不应用 LoRA delta。
 
-源码位置：`code/vllm/vllm/lora/punica_wrapper/utils.py:95`
+源码位置：`vllm/lora/punica_wrapper/utils.py` 中的 `convert_mapping`
 
 ---
 
-## 3. 第一层：InputBatch 保存 request 级 LoRA 状态
+## 3. 第一层：LoraState 保存 request 级 LoRA 状态
 
-### 3.1 `CachedRequestState` 保存原始 LoRARequest
+### 3.1 worker 侧 request state 不再直接在 InputBatch 里
 
-worker 侧每个请求会变成 `CachedRequestState`。
-
-源码位置：`code/vllm/vllm/v1/worker/gpu_input_batch.py:33`
-
-其中 LoRA 字段是：
+请求的 persistent slot 由 `RequestState` 管理，LoRA 相关状态由 `LoraState` 管理：
 
 ```text
-lora_request: LoRARequest | None = None
+RequestState.req_id_to_index[req_id] -> req_index
+LoraState.lora_ids[req_index]        -> lora_int_id
+LoraState.lora_requests[req_id]      -> LoRARequest
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_input_batch.py:50`
+源码位置：`vllm/v1/worker/gpu/states.py` 中的 `RequestState`，以及 `vllm/v1/worker/gpu/lora_utils.py` 中的 `LoraState`
+
+`InputBatch` 只描述“本轮 batch 长什么样”（`req_ids`、`idx_mapping_np`、`num_scheduled_tokens`、`cu_num_logits_np` 等），不保存任何 LoRA 字段。
 
 它表示这个 request 想使用哪个 adapter，但它还不是 token 级 mapping。
 
-### 3.2 `InputBatch` 维护三个 LoRA 状态表
+### 3.2 `LoraState` 维护两个 LoRA 状态表
 
-`InputBatch.__init__()` 初始化 LoRA 相关结构：
+`LoraState.__init__()` 初始化 LoRA 相关结构：
 
 ```text
-request_lora_mapping: np.ndarray[max_num_reqs]
-  req_index -> lora_int_id，0 表示 no-LoRA
+lora_ids: np.ndarray[max_num_reqs]，dtype=int32
+  req_index -> lora_int_id，0（NO_LORA_ID）表示 no-LoRA
 
-lora_id_to_request_ids: dict[int, set[str]]
-  lora_int_id -> 当前 batch 中使用它的 request ids
-
-lora_id_to_lora_request: dict[int, LoRARequest]
-  lora_int_id -> LoRARequest，用于后续加载 / 激活 adapter
+lora_requests: dict[str, LoRARequest]
+  req_id -> LoRARequest，用于取 active adapter 集合
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_input_batch.py:244`
+源码位置：`vllm/v1/worker/gpu/lora_utils.py` 中的 `LoraState.__init__`
 
 ### 3.3 `add_request()` 写入 request 级 LoRA 映射
 
-当新 request 加入 persistent batch 时，`InputBatch.add_request()` 会根据 `request.lora_request` 更新这三个结构。
+当新 request 加入 persistent batch 时，`GPUModelRunner.add_requests()` 在拿到 `req_index` 之后调用：
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_input_batch.py:335`
-
-逻辑是：
+源码位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.add_requests`
 
 ```text
-if request.lora_request:
-    lora_id = request.lora_request.lora_int_id
-    request_lora_mapping[req_index] = lora_id
-    lora_id_to_request_ids[lora_id].add(req_id)
-    lora_id_to_lora_request[lora_id] = request.lora_request
-else:
-    request_lora_mapping[req_index] = 0
+req_index = self.req_states.req_id_to_index[req_id]
+...
+self.lora_state.add_request(req_id, req_index, new_req_data.lora_request)
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_input_batch.py:468`
+`LoraState.add_request()` 的逻辑见第 2.2 节。
 
 这一步只建立“request -> LoRA id”的关系。
 
-### 3.4 `remove_request()` 清理 request 级 LoRA 状态
+### 3.4 `_remove_request()` 清理 request 级 LoRA 状态
 
-当 request 从 persistent batch 移除时，`remove_request()` 会同步清理 LoRA 状态。
+当 request 从 worker 状态移除时，`GPUModelRunner._remove_request()` 会同步清理：
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_input_batch.py:510`
-
-逻辑是：
+源码位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner._remove_request`
 
 ```text
-lora_id = request_lora_mapping[req_index]
-if lora_id != 0:
-    lora_id_to_request_ids[lora_id].discard(req_id)
-    if no request uses this lora_id:
-        delete lora_id_to_request_ids[lora_id]
-        delete lora_id_to_lora_request[lora_id]
-    request_lora_mapping[req_index] = 0
+self.lora_state.remove_request(req_id)
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_input_batch.py:530`
+`LoraState.remove_request()` 的逻辑是：
+
+```text
+self.lora_requests.pop(req_id, None)
+```
 
 注意：
 
 ```text
 这里清理的是当前 batch 的 request 引用关系，
-不是一定把 LoRA adapter 从 worker cache 中卸载。
+不是一定把 LoRA adapter 从 worker cache 中卸载；
+lora_ids 对应槽位会在被新请求复用时重写。
 ```
 
 adapter cache 的加载 / 淘汰由 worker LoRA manager 管。
@@ -270,19 +258,21 @@ adapter cache 的加载 / 淘汰由 worker LoRA manager 管。
 
 ## 4. 第二层：每轮执行前生成 token 级 mapping
 
-### 4.1 `_prepare_inputs()` 末尾调用 `set_active_loras()`
+### 4.1 `execute_model()` 准备完输入后调用 `_set_active_loras()`
 
-`GPUModelRunner._prepare_inputs()` 完成本轮 token 布局、logits indices、spec decode metadata 之后，如果启用了 LoRA，会调用：
+`GPUModelRunner.execute_model()` 完成本轮 token 布局、logits 索引、spec decode metadata 之后，如果启用了 LoRA，会调用：
 
 ```text
-self.set_active_loras(
-    self.input_batch,
-    num_scheduled_tokens,
-    num_sampled_tokens,
+lora_inputs = self.lora_state.make_lora_inputs(
+    input_batch.req_ids,
+    input_batch.idx_mapping_np,
+    input_batch.num_scheduled_tokens,
+    np.diff(input_batch.cu_num_logits_np),
 )
+self._set_active_loras(*lora_inputs)
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2193`
+源码位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.execute_model`
 
 这里的两个数组含义不同：
 
@@ -291,24 +281,24 @@ num_scheduled_tokens:
   每个 request 本轮送进 model forward 的 token 数。
   用于构造 token_lora_mapping。
 
-num_sampled_tokens:
-  每个 request 本轮需要采样 / 计算 logits 的 token 数。
-  普通 decode 通常是 1；spec decode 时可能是 draft_len + 1。
+num_logits（np.diff(cu_num_logits_np)）:
+  每个 request 本轮需要输出 logits 的行数。
+  普通 decode 通常是 1；spec decode 时是 draft 数 + bonus token 数。
   用于构造 prompt_lora_mapping。
 ```
 
 ### 4.2 `make_lora_inputs()` 执行 request -> token 展开
 
-核心函数是 `InputBatch.make_lora_inputs()`。
+核心函数是 `LoraState.make_lora_inputs()`。
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_input_batch.py:976`
+源码位置：`vllm/v1/worker/gpu/lora_utils.py`
 
 它返回三样东西：
 
 ```text
 prompt_lora_mapping: tuple[int, ...]
-  长度 = sum(num_sampled_tokens)
-  第 i 个 sampled/logits 位置使用哪个 LoRA id。
+  长度 = sum(num_logits)
+  第 i 个 logits 位置使用哪个 LoRA id。
 
 token_lora_mapping: tuple[int, ...]
   长度 = sum(num_scheduled_tokens)
@@ -318,20 +308,16 @@ active_lora_requests: set[LoRARequest]
   当前 batch 中涉及的 LoRARequest 集合。
 ```
 
-源码注释位置：`code/vllm/vllm/v1/worker/gpu_input_batch.py:979`
-
 实际实现非常关键：
 
 ```text
-req_lora_mapping = request_lora_mapping[:num_reqs]
-prompt_lora_mapping = req_lora_mapping.repeat(num_sampled_tokens)
-token_lora_mapping = req_lora_mapping.repeat(num_scheduled_tokens)
-active_lora_requests = set(lora_id_to_lora_request.values())
+lora_ids = self.lora_ids[idx_mapping]
+prompt_lora_mapping = tuple(lora_ids.repeat(num_logits))
+token_lora_mapping = tuple(lora_ids.repeat(num_scheduled_tokens))
+active_lora_requests = self.get_activate_loras(req_ids)
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_input_batch.py:991`
-
-也就是说，mapping 的顺序完全依赖当前 batch 的 request 顺序和本轮 token 展开顺序。
+也就是说，mapping 的顺序完全依赖当前 batch 的 request 顺序（`idx_mapping`）和本轮 token 展开顺序。
 
 ### 4.3 一个具体例子
 
@@ -347,13 +333,13 @@ LoRA id:    0        10       10       20       0
 
 ```text
 num_scheduled_tokens = [1, 8, 1, 4, 1]
-num_sampled_tokens   = [1, 1, 1, 1, 1]
+num_logits           = [1, 1, 1, 1, 1]
 ```
 
 那么：
 
 ```text
-request_lora_mapping[:5]
+lora_ids[idx_mapping]
   = [0, 10, 10, 20, 0]
 
 token_lora_mapping
@@ -380,38 +366,35 @@ prompt_lora_mapping
 
 ### 4.4 spec decode 下 `prompt_lora_mapping` 会变长
 
-如果 spec decode 中某个 request 本轮要验证多个 draft token，并采样 bonus token，`num_sampled_tokens` 可能大于 1。
+如果 spec decode 中某个 request 本轮要验证多个 draft token，并采样 bonus token，`num_logits` 可能大于 1。
 
-`GPUModelRunner._prepare_inputs()` 中：
+`GPUModelRunner.prepare_inputs()` 中：
 
 ```text
-num_sampled_tokens = num_draft_tokens + 1
+num_logits = num_draft_tokens_per_req + num_bonus_tokens
+cu_num_logits_np = cumsum(num_logits)
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2186`
+源码位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.prepare_inputs`
 
-此时 `prompt_lora_mapping` 会按 `num_sampled_tokens` 展开：
+此时 `prompt_lora_mapping` 会按 `num_logits` 展开：
 
 ```text
-req1: LoRA A, num_sampled_tokens=4
+req1: LoRA A, num_logits=4
   → prompt_lora_mapping 里连续 4 个 LoRA A
 ```
 
-它用于 logits processor / sampler 相关 LoRA 层，保证多个 sampled/logits position 仍然使用该 request 的 adapter。
+它用于 logits processor / sampler 相关 LoRA 层，保证多个 logits 位置仍然使用该 request 的 adapter。
 
 ---
 
 ## 5. 第三层：LoRAMapping 和 active adapter 设置
 
-### 5.1 `LoRAModelRunnerMixin.set_active_loras()` 包装 mapping
+### 5.1 `LoRAModelRunnerMixin._set_active_loras()` 包装 mapping
 
 `GPUModelRunner` 通过 `LoRAModelRunnerMixin` 获得 LoRA 能力。
 
-`set_active_loras()` 调用 `input_batch.make_lora_inputs()`，然后进入 `_set_active_loras()`。
-
-源码位置：`code/vllm/vllm/v1/worker/lora_model_runner_mixin.py:73`
-
-`_set_active_loras()` 构造：
+`_set_active_loras()` 接收 `{prompt, token, active_set}` 三个参数，构造：
 
 ```text
 LoRAMapping(
@@ -422,7 +405,7 @@ LoRAMapping(
 )
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/lora_model_runner_mixin.py:48`
+源码位置：`vllm/v1/worker/lora_model_runner_mixin.py` 中的 `_set_active_loras`
 
 `LoRAMapping` 定义很简单：
 
@@ -433,13 +416,11 @@ is_prefill: bool = False
 type: LANGUAGE / TOWER / CONNECTOR
 ```
 
-源码位置：`code/vllm/vllm/lora/layers/utils.py:27`
+源码位置：`vllm/lora/layers/utils.py`
 
 ### 5.2 `is_prefill=True` 的含义
 
 `_set_active_loras()` 总是把 `is_prefill` 设置成 `True`。
-
-源码位置：`code/vllm/vllm/v1/worker/lora_model_runner_mixin.py:57`
 
 源码注释说明：
 
@@ -452,15 +433,15 @@ type: LANGUAGE / TOWER / CONNECTOR
 
 ### 5.3 active_lora_requests 用于保证 adapter 已加载
 
-`LoRAModelRunnerMixin._set_active_loras()` 最终调用：
+`_set_active_loras()` 最终调用：
 
 ```text
 self.lora_manager.set_active_adapters(lora_requests, lora_mapping)
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/lora_model_runner_mixin.py:67`
+源码位置：`vllm/v1/worker/lora_model_runner_mixin.py` 中的 `_set_active_loras`
 
-其中 `lora_requests` 来自当前 `InputBatch.lora_id_to_lora_request.values()`。
+其中 `lora_requests` 来自 `LoraState.get_activate_loras(input_batch.req_ids)`。
 
 它表示：
 
@@ -485,7 +466,7 @@ worker manager 需要确保这些 adapter 已经加载并激活到 GPU slot。
    把本轮 token mapping 写入底层 LoRA model manager / PunicaWrapper。
 ```
 
-源码位置：`code/vllm/vllm/lora/worker_manager.py:183`
+源码位置：`vllm/lora/worker_manager.py` 中的 `WorkerLoRAManager.set_active_adapters`
 
 ### 6.2 V1 的 LRU LoRA manager 检查 GPU slot 数量
 
@@ -498,10 +479,10 @@ loras_map = {lora_int_id: LoRARequest}
 然后检查：
 
 ```text
-len(loras_map) <= self._adapter_manager.lora_slots
+len(loras_map) > self._adapter_manager.lora_slots
 ```
 
-源码位置：`code/vllm/vllm/lora/worker_manager.py:258`
+源码位置：`vllm/lora/worker_manager.py` 中的 `LRUCacheWorkerLoRAManager._apply_adapters`
 
 如果同一个 batch 中 distinct LoRA 数量超过 `max_loras`，会报错：
 
@@ -509,7 +490,7 @@ len(loras_map) <= self._adapter_manager.lora_slots
 Number of requested LoRAs (...) is greater than the number of GPU LoRA slots (...).
 ```
 
-源码位置：`code/vllm/vllm/lora/worker_manager.py:264`
+源码位置：`vllm/lora/worker_manager.py` 中的 `LRUCacheWorkerLoRAManager._apply_adapters`
 
 这就是 mixed LoRA 的第一个硬限制：
 
@@ -519,24 +500,24 @@ Number of requested LoRAs (...) is greater than the number of GPU LoRA slots (..
 
 ### 6.3 adapter cache 和 active mapping 是两件事
 
-`LRUCacheWorkerLoRAManager.add_adapter()` 负责加载 adapter 到 worker cache，并在需要时触发 LRU 淘汰。
+`LRUCacheWorkerLoRAManager.add_adapter()` 负责加载 adapter 到 worker cache，并在需要时由 LRU 淘汰。
 
-源码位置：`code/vllm/vllm/lora/worker_manager.py:273`
+源码位置：`vllm/lora/worker_manager.py` 中的 `LRUCacheWorkerLoRAManager.add_adapter`
 
 `LoRAModelManager.activate_adapter()` 负责把 adapter 权重放进某个 GPU slot。
 
-源码位置：`code/vllm/vllm/lora/model_manager.py:285`
+源码位置：`vllm/lora/model_manager.py` 中的 `LoRAModelManager.activate_adapter`
 
 它会：
 
 ```text
 1. 找到第一个空的 lora_index_to_id slot；
-2. lora_index_to_id[slot] = lora_model.id；
-3. 遍历所有 LoRA-wrapped module；
-4. module.set_lora(slot, lora_a, lora_b)。
+2. 遍历所有 LoRA-wrapped module；
+3. module.set_lora(slot, lora_a, lora_b) 或 reset_lora(slot)；
+4. lora_index_to_id[slot] = lora_model.id。
 ```
 
-源码位置：`code/vllm/vllm/lora/model_manager.py:292`
+当 active adapter 数量已满时，`LRUCacheLoRAModelManager.activate_adapter()` 先调用 `remove_oldest()` 腾出 slot。
 
 关键边界：
 
@@ -560,7 +541,7 @@ LoRAMapping：
 lora_index_to_id: list[int | None] = [None] * lora_slots
 ```
 
-源码位置：`code/vllm/vllm/lora/model_manager.py:103`
+源码位置：`vllm/lora/model_manager.py` 中的 `LoRAModelManager.__init__`
 
 它的方向是：
 
@@ -580,7 +561,7 @@ lora_index_to_id = [10, 20, None, None]
 
 ### 7.2 LoRAMapping 里保存的是 LoRA id，不是 slot index
 
-`InputBatch.make_lora_inputs()` 生成的是：
+`LoraState.make_lora_inputs()` 生成的是：
 
 ```text
 0 / 10 / 20 / ...
@@ -596,33 +577,37 @@ kernel 不能直接用这个 id 索引权重张量，因为权重张量按 GPU s
 
 `PunicaWrapperBase._update_base_metadata()` 调用 `convert_mapping()`。
 
-源码位置：`code/vllm/vllm/lora/punica_wrapper/punica_base.py:168`
+源码位置：`vllm/lora/punica_wrapper/punica_base.py` 中的 `PunicaWrapperBase._update_base_metadata`
 
-`convert_mapping()` 的核心逻辑是：
-
-```text
-for x in mapping.index_mapping:
-    if x > 0:
-        lora_idx = lora_index_to_id.index(x)
-    else:
-        lora_idx = -1
-```
-
-源码位置：`code/vllm/vllm/lora/punica_wrapper/utils.py:99`
-
-对 `prompt_mapping` 也是同样语义：
+`convert_mapping()` 先建一次反向查表，避免对每个 token 做线性扫描：
 
 ```text
-lora_index_to_id.index(x) if x > 0 else -1
+lora_id_to_index = {
+    lora_id: index
+    for index, lora_id in enumerate(lora_index_to_id)
+    if lora_id is not None
+}
 ```
 
-源码位置：`code/vllm/vllm/lora/punica_wrapper/utils.py:95`
+然后分别处理 prompt 和 token：
+
+```text
+prompt_mapping:
+  lora_id_to_index[x] if x > 0 else -1
+
+index_mapping（token）:
+  lora_idx = lora_id_to_index[x] if x > 0 else -1
+  embedding_indices[i] = lora_idx if x > 0 else 0
+  lora_indices[i] = lora_idx
+```
+
+源码位置：`vllm/lora/punica_wrapper/utils.py` 中的 `convert_mapping`
 
 因此：
 
 ```text
 LoRA id 0：
-  no-LoRA，kernel index = -1
+  token 映射 -1（no-LoRA），embedding 偏移 0
 
 LoRA id 10：
   如果 lora_index_to_id = [10, 20, None, None]
@@ -640,7 +625,7 @@ LoRA id 20：
 An index of -1 means no lora should be applied.
 ```
 
-源码位置：`code/vllm/vllm/lora/punica_wrapper/punica_base.py:249`
+源码位置：`vllm/lora/punica_wrapper/punica_base.py` 中的 `PunicaWrapperBase.token_lora_indices`
 
 所以 no-LoRA 请求仍然保留在 batch 中，只是在 LoRA kernel 中跳过 delta。
 
@@ -657,7 +642,7 @@ token_mapping_meta
 prompt_mapping_meta
 ```
 
-源码位置：`code/vllm/vllm/lora/punica_wrapper/punica_gpu.py:57`
+源码位置：`vllm/lora/punica_wrapper/punica_gpu.py` 中的 `PunicaWrapperGPU.__init__`
 
 两者分别对应：
 
@@ -666,21 +651,21 @@ token_mapping_meta：
   用于普通 LoRA linear / embedding 计算，长度跟 input token 数相关。
 
 prompt_mapping_meta：
-  用于 logits processor / sampled positions，长度跟 sampled/logits position 数相关。
+  用于 logits processor / sampled positions，长度跟 logits 行数相关。
 ```
 
 ### 8.2 `update_metadata()` 将 mapping 写入 GPU tensor
 
-`PunicaWrapperGPU.update_metadata()` 做三件事：
+`PunicaWrapperGPU.update_metadata()` 做四件事：
 
 ```text
 1. self.is_prefill = mapping.is_prefill
-2. _update_base_metadata(mapping, lora_index_to_id, max_loras, vocab_size)
+2. _update_base_metadata(mapping, lora_index_to_id, max_loras)
 3. token_mapping_meta.prepare_tensors(self.token_lora_indices)
 4. prompt_mapping_meta.prepare_tensors(self.sampler_indices)
 ```
 
-源码位置：`code/vllm/vllm/lora/punica_wrapper/punica_gpu.py:75`
+源码位置：`vllm/lora/punica_wrapper/punica_gpu.py` 中的 `PunicaWrapperGPU.update_metadata`
 
 `_update_base_metadata()` 会把 CPU 侧 mapping 转成 GPU tensor：
 
@@ -691,23 +676,25 @@ _sampler_indices_padded
 _embeddings_indices
 ```
 
-源码位置：`code/vllm/vllm/lora/punica_wrapper/punica_base.py:168`
+源码位置：`vllm/lora/punica_wrapper/punica_base.py` 中的 `PunicaWrapperBase._update_base_metadata`
 
 这些 tensor 是后续 Triton / custom op kernel 的索引依据。
 
 ### 8.3 `set_adapter_mapping()` 有 mapping 缓存
 
-`LoRAModelManager.set_adapter_mapping()` 会比较 `_last_mapping`：
+`LoRAModelManager.set_adapter_mapping()` 会比较 `_last_mapping` 和 slot 布局：
 
 ```text
-if self._last_mapping != mapping:
+slot_layout = tuple(self.lora_index_to_id)
+if self._last_mapping != mapping or self._last_slot_layout != slot_layout:
     self._set_adapter_mapping(mapping)
     self._last_mapping = mapping
+    self._last_slot_layout = slot_layout
 ```
 
-源码位置：`code/vllm/vllm/lora/model_manager.py:1139`
+源码位置：`vllm/lora/model_manager.py` 中的 `LoRAModelManager.set_adapter_mapping`
 
-这避免在 mapping 未变化时重复准备 Punica metadata。
+这避免在 mapping 未变化时重复准备 Punica metadata，也能在 `add_lora()` 触发 LRU 重排 slot 后强制刷新。
 
 不过在实际在线服务中，batch request 组合和 token 数经常变化，所以 mixed LoRA mapping 仍然是一个每步可能变化的运行时状态。
 
@@ -737,11 +724,11 @@ batch mixed LoRA 的区别是：
 Linear LoRA wrapper 的同步路径是：
 
 ```text
-output = self.base_layer.quant_method.apply(self.base_layer, x, bias)
+output = self._apply_sync(x, bias)
 return self._apply_lora_to_output(x, output)
 ```
 
-源码位置：`code/vllm/vllm/lora/layers/base_linear.py:195`
+源码位置：`vllm/lora/layers/base_linear.py` 中的 `BaseLinearLayerWithLoRA._apply_sync` / `_apply_lora_to_output`
 
 `_apply_lora_to_output()` 调用：
 
@@ -756,7 +743,7 @@ self.punica_wrapper.add_lora_linear(
 )
 ```
 
-源码位置：`code/vllm/vllm/lora/layers/base_linear.py:206`
+源码位置：`vllm/lora/layers/base_linear.py` 中的 `BaseLinearLayerWithLoRA._apply_lora_to_output`
 
 这里的 `output` 是整个 batch 的 base output，LoRA delta 会按 mapping 加回去。
 
@@ -769,7 +756,7 @@ buffer = x @ A_lora       # shrink 到 rank 维度
 output += buffer @ B_lora # expand 回 output hidden 维度
 ```
 
-源码位置：`code/vllm/vllm/lora/punica_wrapper/punica_gpu.py:203`
+源码位置：`vllm/lora/punica_wrapper/punica_gpu.py` 中的 `PunicaWrapperGPU.add_lora_linear`
 
 内部调用：
 
@@ -778,42 +765,41 @@ add_shrink(...)
 add_expand(...)
 ```
 
-源码位置：`code/vllm/vllm/lora/punica_wrapper/punica_gpu.py:250`
-
 `add_shrink()` 和 `add_expand()` 都通过 `token_mapping_meta.meta_args(...)` 把 token 到 LoRA slot 的映射传给 kernel。
 
 源码位置：
 
-- `code/vllm/vllm/lora/punica_wrapper/punica_gpu.py:112`
-- `code/vllm/vllm/lora/punica_wrapper/punica_gpu.py:158`
+- `vllm/lora/punica_wrapper/punica_gpu.py` 中的 `PunicaWrapperGPU.add_shrink`
+- `vllm/lora/punica_wrapper/punica_gpu.py` 中的 `PunicaWrapperGPU.add_expand`
 
 ### 9.4 no-LoRA token 不加 delta
 
 dual-stream 路径里有一段注释能说明 no-LoRA 的语义：
 
 ```text
-_lora_expand_kernel exits early when lora_id == -1 (no active LoRA)
+_lora_expand_kernel exits early (without writing) when lora_id == -1 (no active LoRA)
 ```
 
-源码位置：`code/vllm/vllm/lora/layers/base_linear.py:247`
+源码位置：`vllm/lora/layers/base_linear.py` 中的 `BaseLinearLayerWithLoRA._apply_async_impl`
 
-所以 no-LoRA token 的输出就是 base output，不会再叠加 delta。
+所以 no-LoRA token 的输出就是 base output，不会再叠加 delta。dual-stream 里 LoRA 输出 buffer 必须初始化为 zeros，正是因为这个 kernel 对 `-1` 直接返回。
 
 ### 9.5 Embedding LoRA 也使用同一套 mapping
 
 `VocabParallelEmbeddingWithLoRA.forward()` 会取：
 
 ```text
-indices_1 = self.punica_wrapper._embeddings_indices[1][:num_tokens]
+embeddings_indices = self.punica_wrapper._embeddings_indices[:num_tokens]
 ```
 
 然后用它偏移 embedding lookup：
 
 ```text
-full_lora_a_embeddings = F.embedding(x + indices_1, self.lora_a_stacked_2d)
+offsets = embeddings_indices.view_as(x) * self.base_layer.org_vocab_size
+full_lora_a_embeddings = F.embedding(x + offsets, self.lora_a_stacked_2d)
 ```
 
-源码位置：`code/vllm/vllm/lora/layers/vocal_parallel_embedding.py:96`
+源码位置：`vllm/lora/layers/vocab_parallel_embedding.py` 中的 `VocabParallelEmbeddingWithLoRA.forward`
 
 之后再调用：
 
@@ -821,7 +807,7 @@ full_lora_a_embeddings = F.embedding(x + indices_1, self.lora_a_stacked_2d)
 punica_wrapper.add_lora_embedding(...)
 ```
 
-源码位置：`code/vllm/vllm/lora/layers/vocal_parallel_embedding.py:119`
+源码位置：`vllm/lora/layers/vocab_parallel_embedding.py` 中的 `VocabParallelEmbeddingWithLoRA.forward`
 
 这说明 embedding LoRA 也不是按 request 拆 batch，而是通过映射后的 indices 在一个 batch 内选择不同 adapter。
 
@@ -834,9 +820,9 @@ lora_shrink(..., *self.prompt_mapping_meta.meta_args(...))
 lora_expand(..., *self.prompt_mapping_meta.meta_args(...))
 ```
 
-源码位置：`code/vllm/vllm/lora/punica_wrapper/punica_gpu.py:266`
+源码位置：`vllm/lora/punica_wrapper/punica_gpu.py` 中的 `PunicaWrapperGPU.add_lora_logits`
 
-这就是为什么 `prompt_lora_mapping` 要按 `num_sampled_tokens` 展开：logits / sampler 侧处理的不是所有输入 token，而是需要输出 logits 的 sampled positions。
+这就是为什么 `prompt_lora_mapping` 要按 `num_logits` 展开：logits / sampler 侧处理的不是所有输入 token，而是需要输出 logits 的位置。
 
 ---
 
@@ -848,14 +834,14 @@ lora_expand(..., *self.prompt_mapping_meta.meta_args(...))
 
 ```text
 num_scheduled_tokens = [1, 1, 1, ...]
-num_sampled_tokens   = [1, 1, 1, ...]
+num_logits           = [1, 1, 1, ...]
 ```
 
 此时：
 
 ```text
-token_lora_mapping 约等于 request_lora_mapping
-prompt_lora_mapping 也约等于 request_lora_mapping
+token_lora_mapping 约等于每个 request 一个 id
+prompt_lora_mapping 也约等于每个 request 一个 id
 ```
 
 ### 10.2 chunked prefill
@@ -873,7 +859,7 @@ LoRA A request, 128 scheduled tokens
   → token_lora_mapping 里连续 128 个 A
 ```
 
-但 `num_sampled_tokens` 可能仍然是 1，因为这一轮只需要一个 logits position。
+但 `num_logits` 可能仍然是 1，因为这一轮只需要一个 logits position。
 
 ### 10.3 prefill 和 decode 可以混在同一个 batch
 
@@ -891,9 +877,9 @@ LoRA mapping 仍然只按本轮 token 展开，不要求 batch 是纯 prefill �
 
 ### 10.4 spec decode
 
-spec decode 中，`num_scheduled_tokens` 包含 target model 要验证的 draft tokens，`num_sampled_tokens` 是 `num_draft_tokens + 1`。
+spec decode 中，`num_scheduled_tokens` 包含 target model 要验证的 draft tokens，`num_logits` 是 draft 数加 bonus token 数。
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2164`
+源码位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.prepare_inputs`
 
 因此：
 
@@ -919,9 +905,10 @@ prompt_lora_mapping：
 maybe_setup_dummy_loras()
 maybe_select_dummy_loras()
 maybe_dummy_run_with_lora()
+maybe_remove_all_loras()
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/lora_model_runner_mixin.py:93`
+源码位置：`vllm/v1/worker/lora_model_runner_mixin.py`
 
 这些函数用于 warmup / CUDA graph capture 时构造模拟 mapping。
 
@@ -935,7 +922,7 @@ token_lora_mapping
 dummy LoRARequest set
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/lora_model_runner_mixin.py:132`
+源码位置：`vllm/v1/worker/lora_model_runner_mixin.py` 中的 `maybe_select_dummy_loras`
 
 它还支持一种特殊情况：
 
@@ -944,7 +931,7 @@ num_active_loras > max_loras
   → 表示 max_loras 个 LoRA + no-LoRA tokens
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/lora_model_runner_mixin.py:165`
+源码位置：`vllm/v1/worker/lora_model_runner_mixin.py` 中的 `maybe_select_dummy_loras`
 
 这说明 CUDA graph / kernel specialization 需要区分 active LoRA 数量，以及是否混有 no-LoRA token。
 
@@ -953,11 +940,13 @@ num_active_loras > max_loras
 `PunicaWrapperGPU` 初始化时调用：
 
 ```text
-get_captured_lora_counts(max_loras, specialize_active_lora)
-LoRAKernelMeta.make(..., captured_lora_counts=...)
+captured_lora_counts = get_captured_lora_counts(
+    self.max_loras, self.lora_config.specialize_active_lora
+)
+LoRAKernelMeta.make(..., captured_lora_counts=captured_lora_counts)
 ```
 
-源码位置：`code/vllm/vllm/lora/punica_wrapper/punica_gpu.py:52`
+源码位置：`vllm/lora/punica_wrapper/punica_gpu.py` 中的 `PunicaWrapperGPU.__init__`
 
 这和性能有关：
 
@@ -965,6 +954,16 @@ LoRAKernelMeta.make(..., captured_lora_counts=...)
 active LoRA 数量越动态，kernel metadata / graph capture 的组合越多；
 如果 specialize_active_lora 开启，会按 active LoRA 数量做更多 specialization。
 ```
+
+### 11.4 `num_active_loras` 进入 batch descriptor
+
+`GPUModelRunner.execute_model()` 用 `get_num_active_loras_for_dispatch()` 计算本轮 active LoRA 数（no-LoRA 请求与 adapter 共存时再加 1），交给 `dispatch_cg_and_sync_dp()`，最终写入 `BatchDescriptor.num_active_loras`。
+
+源码位置：
+
+- `vllm/v1/worker/gpu/lora_utils.py` 中的 `get_num_active_loras_for_dispatch`
+- `vllm/v1/worker/gpu/dp_utils.py` 中的 `dispatch_cg_and_sync_dp`
+- `vllm/forward_context.py` 中的 `BatchDescriptor`
 
 ---
 
@@ -1020,7 +1019,7 @@ mixed LoRA 的额外开销包括：
 len(distinct_loras_in_batch) <= lora_slots
 ```
 
-源码位置：`code/vllm/vllm/lora/worker_manager.py:264`
+源码位置：`vllm/lora/worker_manager.py` 中的 `LRUCacheWorkerLoRAManager._apply_adapters`
 
 ### 12.4 LoRA rank 越大，delta 计算越重
 
@@ -1035,7 +1034,7 @@ rank @ B: rank -> output_size
 
 相关权重 buffer 在 `BaseLinearLayerWithLoRA.create_lora_weights()` 中按 `max_lora_rank` 分配。
 
-源码位置：`code/vllm/vllm/lora/layers/base_linear.py:99`
+源码位置：`vllm/lora/layers/base_linear.py` 中的 `BaseLinearLayerWithLoRA.create_lora_weights`
 
 ### 12.5 no-LoRA token 仍参与 base forward
 
@@ -1062,11 +1061,11 @@ LoRAMappingType.TOWER
 LoRAMappingType.CONNECTOR
 ```
 
-定义位置：`code/vllm/vllm/lora/layers/utils.py:27`
+定义位置：`vllm/lora/layers/utils.py`
 
-`GPUModelRunner._execute_mm_encoder()` 在处理多模态 encoder batch 时，会为 tower / connector 单独构造 mapping。
+`GPUModelRunner.execute_model()` 在处理多模态 encoder batch 时，会调用 `set_active_mm_loras()` 为 tower / connector 单独构造 mapping。
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2941`
+源码位置：`vllm/v1/worker/gpu/mm/lora.py` 中的 `set_active_mm_loras`
 
 原因是：
 
@@ -1093,7 +1092,7 @@ When token_lora_mapping is provided, it overrides the global mapping read from s
 This is how EP+LoRA injects the per-rank-local token→LoRA map after all-to-all dispatch.
 ```
 
-源码位置：`code/vllm/vllm/lora/punica_wrapper/punica_gpu.py:327`
+源码位置：`vllm/lora/punica_wrapper/punica_gpu.py` 中的 `PunicaWrapperGPU.moe_lora_align_block_size`
 
 这说明在 EP 场景下：
 
@@ -1124,9 +1123,9 @@ This is how EP+LoRA injects the per-rank-local token→LoRA map after all-to-all
 token_lora_mapping[token_index]
 ```
 
-### 15.2 `request_lora_mapping` 不是 kernel 可直接使用的 mapping
+### 15.2 `lora_ids` 不是 kernel 可直接使用的 mapping
 
-`request_lora_mapping` 是 request 级：
+`lora_ids` 是 request 级：
 
 ```text
 req_index -> lora_int_id
@@ -1166,7 +1165,7 @@ kernel mapping:  [-1, 0, 1]
 如果 req1 和 req2 都使用 LoRA A：
 
 ```text
-request_lora_mapping = [..., 10, 10, ...]
+lora_ids = [..., 10, 10, ...]
 ```
 
 它们最终都会映射到同一个 slot，比如 slot 0。
@@ -1193,22 +1192,21 @@ adapter 权重常驻在 LoRA slot tensor 中，mapping 决定本轮哪些 token 
 请求进入：
   LoRARequest
     → Request.lora_request
-    → CachedRequestState.lora_request
+    → LoraState.add_request()
 
 batch 状态：
-  InputBatch.add_request()
-    → request_lora_mapping[req_index]
-    → lora_id_to_request_ids
-    → lora_id_to_lora_request
+  LoraState.add_request()
+    → lora_ids[req_index]
+    → lora_requests[req_id]
 
 每轮执行：
-  GPUModelRunner._prepare_inputs()
-    → num_scheduled_tokens
-    → num_sampled_tokens
-    → set_active_loras()
+  GPUModelRunner.execute_model()
+    → InputBatch（num_scheduled_tokens / cu_num_logits_np / idx_mapping_np / req_ids）
+    → LoraState.make_lora_inputs()
+    → LoRAModelRunnerMixin._set_active_loras()
 
 mapping 展开：
-  InputBatch.make_lora_inputs()
+  LoraState.make_lora_inputs()
     → token_lora_mapping
     → prompt_lora_mapping
     → active_lora_requests
@@ -1242,26 +1240,28 @@ layer forward：
 ### 17.1 request 级 LoRA 状态
 
 ```text
-vllm/v1/worker/gpu_input_batch.py
-  → CachedRequestState
-  → InputBatch.__init__()
-  → InputBatch.add_request()
-  → InputBatch.remove_request()
+vllm/v1/worker/gpu/lora_utils.py
+  → LoraState.__init__()
+  → LoraState.add_request()
+  → LoraState.remove_request()
+
+vllm/v1/worker/gpu/model_runner.py
+  → GPUModelRunner.add_requests()
+  → GPUModelRunner._remove_request()
 ```
 
 ### 17.2 token 级 mapping
 
 ```text
-vllm/v1/worker/gpu_model_runner.py
-  → _prepare_inputs()
-  → set_active_loras(...)
+vllm/v1/worker/gpu/model_runner.py
+  → GPUModelRunner.execute_model()
+  → GPUModelRunner.prepare_inputs()
 
 vllm/v1/worker/lora_model_runner_mixin.py
-  → set_active_loras()
   → _set_active_loras()
 
-vllm/v1/worker/gpu_input_batch.py
-  → make_lora_inputs()
+vllm/v1/worker/gpu/lora_utils.py
+  → LoraState.make_lora_inputs()
 ```
 
 ### 17.3 adapter 加载和 slot 映射
@@ -1295,7 +1295,7 @@ vllm/lora/punica_wrapper/punica_gpu.py
 vllm/lora/layers/base_linear.py
   → _apply_lora_to_output()
 
-vllm/lora/layers/vocal_parallel_embedding.py
+vllm/lora/layers/vocab_parallel_embedding.py
   → forward()
 ```
 

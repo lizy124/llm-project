@@ -2,16 +2,16 @@
 
 源码位置：
 
-- `code/vllm/vllm/lora/request.py`
-- `code/vllm/vllm/lora/worker_manager.py`
-- `code/vllm/vllm/lora/peft_helper.py`
-- `code/vllm/vllm/lora/lora_model.py`
-- `code/vllm/vllm/lora/lora_weights.py`
-- `code/vllm/vllm/lora/model_manager.py`
-- `code/vllm/vllm/lora/utils.py`
-- `code/vllm/vllm/lora/layers/`
-- `code/vllm/vllm/model_executor/models/utils.py`
-- `code/vllm/vllm/model_executor/utils.py`
+- `vllm/lora/request.py`
+- `vllm/lora/worker_manager.py`
+- `vllm/lora/peft_helper.py`
+- `vllm/lora/lora_model.py`
+- `vllm/lora/lora_weights.py`
+- `vllm/lora/model_manager.py`
+- `vllm/lora/utils.py`
+- `vllm/lora/layers/`
+- `vllm/model_executor/models/utils.py`
+- `vllm/model_executor/utils.py`
 
 本问题关注：外部 LoRA checkpoint 中的权重，如何经过 PEFT config 校验、权重文件读取、名字解析、target module 校验、packed/fused module 合并、TP/EP 切分，最终放入 vLLM 内部 LoRA layer 的 slot。
 
@@ -31,12 +31,13 @@ LoRARequest(lora_name, lora_int_id, lora_path)
   → PEFTHelper.from_local_dir(adapter_config.json)
   → peft_helper.validate_legal(LoRAConfig)
   → LoRAModel.from_local_checkpoint()
-      → 读取 adapter_model.safetensors / bin / pt / tensorizer
-      → check_unexpected_modules()
+      → 读取 adapter_model.safetensors / bin / pt
+      → _validate_lora_modules()
       → parse_fine_tuned_lora_name()
       → LoRALayerWeights.from_config()
       → 填充 lora_a / lora_b tensor
   → LoRAModelManager.add_adapter()
+      → _validate_moe_lora_format()
       → _create_merged_loras_inplace()
       → pack fused / MoE LoRA 权重
       → optimize() 合并 scaling
@@ -59,7 +60,7 @@ LoRAModelManager 负责把对齐后的权重放进 LoRA layer slot。
 
 ## 2. 输入对象：LoRARequest 只提供 adapter 身份和路径
 
-`LoRARequest` 定义在：`request.py:8`
+`LoRARequest` 定义在 `vllm/lora/request.py`，是一个 `msgspec.Struct`（`omit_defaults=True`、`array_like=True`）。
 
 字段：
 
@@ -68,12 +69,9 @@ lora_name: str
 lora_int_id: int
 lora_path: str = ""
 base_model_name: str | None = None
-tensorizer_config_dict: dict | None = None
 load_inplace: bool = False
 is_3d_lora_weight: bool = False
 ```
-
-位置：`request.py:25` 到 `request.py:37`
 
 它在加载链路里的作用是：
 
@@ -87,14 +85,17 @@ lora_int_id：
 lora_path：
   adapter checkpoint 的路径或 HF / ModelScope repo id。
 
-tensorizer_config_dict：
-  如果 adapter 用 tensorizer 格式存储，从这里拿 tensorizer 读取配置。
+base_model_name：
+  adapter 声明所属 base model 名称，供 resolver / serving 层识别和校验，
+  权重加载器本身不用它读取 tensor。
 
 load_inplace：
   强制重新加载同 id adapter，用新权重替换旧权重。
 
 is_3d_lora_weight：
-  MoE LoRA checkpoint 是否是 3D fused 格式，供 mixed MoE LoRA 路径判断。
+  MoE LoRA checkpoint 是否是 3D fused 格式（每层一个 fused
+  gate_up_proj / down_proj tensor），供 mixed MoE LoRA 路径判断。
+  只在 enable_mixed_moe_lora_format=True 时被消费。
 ```
 
 `LoRARequest.__post_init__()` 要求：
@@ -104,8 +105,6 @@ lora_int_id > 0；
 lora_path 不能为空。
 ```
 
-位置：`request.py:39` 到 `request.py:45`
-
 这里要注意：
 
 ```text
@@ -113,13 +112,23 @@ lora_path 不能为空。
 所以真实 adapter 的 lora_int_id 必须从 1 开始。
 ```
 
+`LoRARequest` 还提供 `adapter_id`、`name`、`path` 三个只读属性，`__eq__` / `__hash__` 只由 `(lora_name, lora_int_id)` 决定。
+
+同一文件里还有 `_TensorLoRARequest`：这是 worker 本地、供 verl 等内部集成使用的请求类型，携带 `_lora_tensors` 和 `_peft_config`，绕开磁盘 checkpoint，直接走 `LoRAModel.from_lora_tensors()`。
+
 ---
 
 ## 3. WorkerLoRAManager 负责把请求变成 LoRAModel
 
-入口：`worker_manager.py:273`
+`WorkerLoRAManager.add_adapter()` 在 `gpu_sync_allowed()` 作用域内执行：
 
-LRU worker manager 的 `add_adapter()` 流程是：
+```python
+loaded_adapter = self._load_adapter(adapter_request)
+loaded = self._adapter_manager.add_adapter(loaded_adapter)
+self._adapter_manager.activate_adapter(loaded_adapter.id)
+```
+
+LRU worker manager 的 `LRUCacheWorkerLoRAManager.add_adapter()` 流程是：
 
 ```python
 if lora_request.lora_int_id not in self.list_adapters() or lora_request.load_inplace:
@@ -133,7 +142,7 @@ else:
 self._adapter_manager.activate_adapter(lora_request.lora_int_id)
 ```
 
-位置：`worker_manager.py:273` 到 `worker_manager.py:307`
+`WorkerLoRAManager` 路径也类似，只是 `add_adapter()` 先判重，然后加载、注册、激活，没有 LRU 自动淘汰；容量淘汰由 `LRUCacheLoRAModelManager` 负责。
 
 这说明：
 
@@ -145,10 +154,6 @@ self._adapter_manager.activate_adapter(lora_request.lora_int_id)
 5. 最后激活 adapter 到 GPU slot。
 ```
 
-普通 `WorkerLoRAManager` 路径也类似，只是没有 LRU 自动淘汰：
-
-位置：`worker_manager.py:194` 到 `worker_manager.py:219`
-
 ---
 
 ## 4. 路径解析：本地路径、HF、ModelScope
@@ -158,8 +163,6 @@ self._adapter_manager.activate_adapter(lora_request.lora_int_id)
 ```python
 lora_path = get_adapter_absolute_path(lora_request.lora_path)
 ```
-
-位置：`worker_manager.py:112`
 
 `get_adapter_absolute_path()` 逻辑：
 
@@ -174,13 +177,12 @@ lora_path = get_adapter_absolute_path(lora_request.lora_path)
   转成 abspath。
 
 否则：
-  按配置尝试从 ModelScope 或 Hugging Face Hub snapshot_download。
+  按 envs.VLLM_USE_MODELSCOPE 选择 ModelScope 或 Hugging Face Hub，
+  调用 snapshot_download。
 
 下载失败：
   记录异常，返回原始路径；后续读取 checkpoint 时再失败。
 ```
-
-位置：`utils.py:303` 到 `utils.py:357`
 
 所以 `lora_path` 支持：
 
@@ -201,14 +203,11 @@ lora_path = get_adapter_absolute_path(lora_request.lora_path)
 `WorkerLoRAManager._load_adapter()` 中：
 
 ```python
+lora_path = get_adapter_absolute_path(lora_request.lora_path)
 peft_helper = PEFTHelper.from_local_dir(
-    lora_path,
-    self.max_position_embeddings,
-    lora_request.tensorizer_config_dict,
+    lora_path, self.max_position_embeddings
 )
 ```
-
-位置：`worker_manager.py:114` 到 `worker_manager.py:118`
 
 `PEFTHelper.from_local_dir()` 会读取：
 
@@ -216,9 +215,9 @@ peft_helper = PEFTHelper.from_local_dir(
 adapter_config.json
 ```
 
-位置：`peft_helper.py:81` 到 `peft_helper.py:112`
+并把 `vllm_max_position_embeddings` 注入配置后调用 `from_dict()`。
 
-如果是 tensorizer，则从 tensorizer_dir 读取对应 config。
+如果是 `_TensorLoRARequest`，则直接用 `PEFTHelper.from_dict({**lora_request._peft_config, "vllm_max_position_embeddings": ...})`，不读磁盘。
 
 ### 5.2 PEFTHelper 关心哪些字段
 
@@ -230,48 +229,54 @@ lora_alpha: int
 target_modules: list[str] | str
 ```
 
-位置：`peft_helper.py:27` 到 `peft_helper.py:30`
-
 其他字段：
 
 ```python
 bias: Literal["none"] = "none"
 modules_to_save: list[str] | None = None
+task_type: str | None = None
 use_rslora: bool = False
 use_dora: bool = False
+lora_bias: bool = False
+init_lora_weights: bool | str = True
+alora_invocation_tokens: list[int] | None = None
+layer_replication: list[list[int]] | None = None
+use_bdlora: dict | None = None
+use_qalora: bool = False
+rank_pattern: dict[str, int] = {}
+alpha_pattern: dict[str, float] = {}
 vllm_lora_scaling_factor: float = 1.0
 vllm_max_position_embeddings: int | None = False
 ```
 
-位置：`peft_helper.py:32` 到 `peft_helper.py:40`
+`rank_pattern` / `alpha_pattern` 是 PEFT 的 per-module 覆盖，vLLM 通过 `PEFTHelper.get_rank_and_scaling(module_name)` 解析。
 
 ### 5.3 scaling 如何计算
 
-`PEFTHelper.__post_init__()` 中：
+`PEFTHelper.__post_init__()` 中会调用 `_scaling()`：
 
 ```python
-if self.use_rslora:
-    self.vllm_lora_scaling_factor = self.lora_alpha / math.sqrt(self.r)
-else:
-    self.vllm_lora_scaling_factor = self.lora_alpha / self.r
+def _scaling(self, rank: int, alpha: float) -> float:
+    if self.use_rslora:
+        return alpha / math.sqrt(rank)
+    return alpha / rank
 ```
 
-位置：`peft_helper.py:53` 到 `peft_helper.py:59`
+如果存在 `rank_pattern` / `alpha_pattern`，`get_rank_and_scaling()` 会先按 PEFT 规则匹配 module 名，再返回该 module 的 rank 和 scaling。
 
-后面 `LoRALayerWeights.from_config()` 会把这个 scaling 写入权重对象：
+后面 `LoRALayerWeights.from_config()` 会把解析出的 scaling 写入权重对象：
 
 ```python
+rank, scaling = peft_helper.get_rank_and_scaling(peft_module_name or module_name)
 return cls(
     module_name,
-    peft_helper.r,
+    rank,
     peft_helper.lora_alpha,
     None,
     None,
-    peft_helper.vllm_lora_scaling_factor,
+    scaling,
 )
 ```
-
-位置：`lora_weights.py:57` 到 `lora_weights.py:70`
 
 ### 5.4 合法性校验
 
@@ -281,20 +286,21 @@ return cls(
 peft_helper.validate_legal(self.lora_config)
 ```
 
-位置：`worker_manager.py:120` 到 `worker_manager.py:122`
-
 校验内容：
 
 ```text
-modules_to_save 必须为 None；
+modules_to_save 只能是 None 或 ["classifier", "score"]；
 DoRA 不支持；
-r 不能大于 LoRAConfig.max_lora_rank；
+lora_bias 不支持；
+init_lora_weights 只接受受支持的初始化；
+aLoRA、layer_replication、BD-LoRA、QALoRA 不支持；
+rank（含 rank_pattern 的最大值）不能大于 LoRAConfig.max_lora_rank；
 bias 必须为 none。
 ```
 
-位置：`peft_helper.py:42` 到 `peft_helper.py:51`，`peft_helper.py:114` 到 `peft_helper.py:128`
-
 这说明当前 vLLM LoRA loader 对 PEFT 特性是有明确边界的。
+
+`PEFTHelper.__post_init__()` 还会处理分类任务的隐式 `modules_to_save`：当 `task_type` 是 `SEQ_CLS` / `TOKEN_CLS` 时，把 `classifier` 和 `score` 加入 `modules_to_save`（并去掉 `pre_classifier`）。
 
 ---
 
@@ -306,8 +312,6 @@ bias 必须为 none。
 supported_lora_modules = self._adapter_manager.supported_lora_modules
 packed_modules_mapping = self._adapter_manager.packed_modules_mapping
 ```
-
-位置：`worker_manager.py:100` 到 `worker_manager.py:102`
 
 然后构造 expected module 列表：
 
@@ -323,8 +327,6 @@ for module in supported_lora_modules:
 expected_lora_modules = set(expected_lora_lst)
 ```
 
-位置：`worker_manager.py:103` 到 `worker_manager.py:111`
-
 含义：
 
 ```text
@@ -336,14 +338,21 @@ expected_lora_modules 要接受这些 adapter-visible 子模块名。
 `packed_modules_mapping` 来自：
 
 ```python
-process_packed_modules_mapping(self.model, force_2d_moe=...)
+process_packed_modules_mapping(
+    self.model,
+    force_2d_moe=self._enable_mixed_moe_lora_format,
+    enable_moe_shared_loras=self._enable_moe_shared_loras,
+)
 ```
-
-位置：`model_manager.py:125` 到 `model_manager.py:127`
 
 `process_packed_modules_mapping()` 会处理普通 packed modules 和 MoE experts：
 
-位置：`utils.py:360` 到 `utils.py:392`
+```text
+- 非 MoE 模型：直接返回 get_packed_modules_mapping(model)；
+- MoE 模型：
+  - enable_moe_shared_loras=True 时，experts → ["experts.w1", "experts.w2", "experts.w3"]；
+  - 2D MoE 或 force_2d_moe 时，按 get_moe_expert_mapping() 展开 per-expert 名称。
+```
 
 ---
 
@@ -355,10 +364,7 @@ process_packed_modules_mapping(self.model, force_2d_moe=...)
 adapter_model.safetensors
 adapter_model.bin
 adapter_model.pt
-adapter_model.tensors  # tensorizer
 ```
-
-位置：`lora_model.py:205` 到 `lora_model.py:207`，`lora_model.py:244` 到 `lora_model.py:295`
 
 ### 7.1 safetensors
 
@@ -366,13 +372,11 @@ adapter_model.tensors  # tensorizer
 
 ```text
 1. safe_open；
-2. 用 key 做 unexpected module 校验；
+2. 先用 f.keys() 做 expected module 校验；
 3. 遍历 f.keys()；
-4. 如开启 EP MoE slicing，跳过 remote expert key；
+4. 如启用 EP MoE slicing，跳过 remote expert key；
 5. f.get_tensor(module) 读取 tensor。
 ```
-
-位置：`lora_model.py:260` 到 `lora_model.py:277`
 
 ### 7.2 bin / pt
 
@@ -380,35 +384,26 @@ adapter_model.tensors  # tensorizer
 
 ```python
 tensors = torch.load(lora_file_path, map_location=device, weights_only=True)
-check_unexpected_modules(tensors)
+cls._validate_lora_modules(tensors, ...)
 ```
 
-位置：`lora_model.py:277` 到 `lora_model.py:284`
+如果有 `moe_ep_spec`，会在 dict 里过滤 remote expert key，避免后续 dtype 转换和 pin_memory 处理这些张量。
 
-如果有 `moe_ep_spec`，会在 dict 里过滤 remote expert key：
+### 7.3 只支持上述三种权重文件
 
-位置：`lora_model.py:285` 到 `lora_model.py:293`
-
-### 7.3 tensorizer
-
-如果有 `tensorizer_config_dict`：
+`from_local_checkpoint()` 只识别 `adapter_model.safetensors`、`adapter_model.bin`、`adapter_model.pt`。三者都不存在时直接抛：
 
 ```text
-1. 构造 TensorizerConfig；
-2. 路径指向 adapter_model.tensors；
-3. TensorDeserializer 读取；
-4. check_unexpected_modules。
+ValueError: <lora_dir> doesn't contain tensors
 ```
-
-位置：`lora_model.py:244` 到 `lora_model.py:258`
 
 ---
 
 ## 8. checkpoint key 如何解析成 vLLM module name
 
-核心函数：`parse_fine_tuned_lora_name()`。
+核心函数：`parse_fine_tuned_lora_name()`，位于 `vllm/lora/utils.py`。
 
-位置：`utils.py:155`
+位置：`vllm/lora/utils.py` 的 `parse_fine_tuned_lora_name()`。
 
 它处理 PEFT 常见命名：
 
@@ -419,6 +414,7 @@ xxx.lora_A.weight
 xxx.lora_B.weight
 xxx.lora_embedding_A
 xxx.lora_embedding_B
+score.weight / classifier.weight（分类头 modules_to_save）
 ```
 
 核心逻辑：
@@ -426,23 +422,34 @@ xxx.lora_embedding_B
 ```python
 if name.startswith("base_model.model."):
     name = name.replace("base_model.model.", "")
-    name = weights_mapper._map_name(name) if weights_mapper else name
-    name = "base_model.model." + name
+    if weights_mapper:
+        mapped_name = weights_mapper._map_name(name)
+        if mapped_name is None:
+            raise ValueError("Mapped LoRA weight name cannot be None.")
+        name = "base_model.model." + mapped_name
 else:
-    name = weights_mapper._map_name(name) if weights_mapper else name
+    if weights_mapper:
+        mapped_name = weights_mapper._map_name(name)
+        if mapped_name is None:
+            raise ValueError("Mapped LoRA weight name cannot be None.")
+        name = mapped_name
 
 start_index = 2 if name.startswith("base_model.model.") else 0
 parts = name.split(".")
-if parts[-1] == "weight" and (parts[-2] == "lora_A" or parts[-2] == "lora_B"):
-    new_name = ".".join(parts[start_index:-2])
-    return new_name, parts[-2] == "lora_A"
+if (parts[-1] == "weight" or parts[-1] == "bias") and len(parts) >= 2:
+    if parts[-2] in ["lora_A", "lora_B"] and parts[-1] == "weight":
+        new_name = ".".join(parts[start_index:-2])
+        return new_name, parts[-2] == "lora_A"
+    elif parts[-2] in ["score", "classifier"]:
+        new_name = parts[-2]
+        return new_name, False
 
 if parts[-1] == "lora_embedding_A" or parts[-1] == "lora_embedding_B":
     new_name = ".".join(parts[start_index:-1])
     return new_name, parts[-1] == "lora_embedding_A"
-```
 
-位置：`utils.py:171` 到 `utils.py:196`
+raise ValueError(f"{name} is unsupported LoRA weight")
+```
 
 返回值是：
 
@@ -462,13 +469,15 @@ base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight
   → is_lora_a = False
 ```
 
-如果模型提供 `hf_to_vllm_mapper`，会先映射名字：
+如果模型提供 `hf_to_vllm_mapper`，会先映射名字。`WorkerLoRAManager._load_adapter()` 用的是：
 
 ```python
 hf_to_vllm_mapper = getattr(model, "hf_to_vllm_mapper", None)
+if hf_to_vllm_mapper is not None:
+    hf_to_vllm_mapper = hf_to_vllm_mapper.get_rename_mapper()
 ```
 
-位置：`worker_manager.py:126` 到 `worker_manager.py:127`
+这里只保留 rename，忽略 stacking 和 deletion，因为这一步只关心 module 名。
 
 这对 Qwen-VL 等 HF checkpoint 命名和 vLLM 内部命名不一致的模型很重要。
 
@@ -476,7 +485,7 @@ hf_to_vllm_mapper = getattr(model, "hf_to_vllm_mapper", None)
 
 ## 9. unexpected module 如何报错
 
-`from_local_checkpoint()` 内部定义 `check_unexpected_modules()`。
+`LoRAModel._validate_lora_modules()` 是一个 classmethod，被 `from_local_checkpoint()` 和 `from_lora_tensors()` 复用。
 
 核心规则：
 
@@ -486,12 +495,12 @@ hf_to_vllm_mapper = getattr(model, "hf_to_vllm_mapper", None)
 跳过模型指定 skip_prefixes；
 解析 module_name；
 如果是 experts，按 expert suffix 检查 expected_lora_modules；
-否则检查 module_name 最后一段是否在 expected_lora_modules；
+否则检查 module_name 最后一段是否在 expected_lora_modules
+  或 peft_helper.modules_to_save 中；
+如果 module_name 命中 unsupported_lora_modules，也报错；
 不符合就加入 unexpected_modules；
 最后抛 ValueError。
 ```
-
-位置：`lora_model.py:212` 到 `lora_model.py:242`
 
 错误大意是：
 
@@ -512,48 +521,52 @@ Please verify that the loaded LoRA module is correct
 return cls.from_lora_tensors(...)
 ```
 
-位置：`lora_model.py:297` 到 `lora_model.py:306`
+`from_local_checkpoint()` 会传入 `lora_model_id`（未指定时用 `get_lora_id()`）、`device`、`dtype`、`model_vocab_size`、`weights_mapper`、`skip_prefixes`。
 
 `from_lora_tensors()` 的核心循环：
 
 ```python
 for tensor_name, tensor in tensors.items():
+    if moe_ep_spec is not None and _is_remote_expert_key(tensor_name, moe_ep_spec):
+        continue
     if is_base_embedding_weights(tensor_name):
         continue
     if skip_prefixes and cls._should_skip_module(tensor_name, skip_prefixes):
         continue
     module_name, is_lora_a = parse_fine_tuned_lora_name(tensor_name, weights_mapper)
+    if module_name in modules_to_save_names:
+        full_parameters.setdefault(module_name, {})[
+            tensor_name.split(".")[-1]
+        ] = tensor.to(device=device)
+        continue
     if module_name not in loras:
-        loras[module_name] = LoRALayerWeights.from_config(module_name, peft_helper)
+        peft_module_name, _ = parse_fine_tuned_lora_name(tensor_name)
+        loras[module_name] = LoRALayerWeights.from_config(
+            module_name, peft_helper, peft_module_name
+        )
     if is_lora_a:
         loras[module_name].lora_a = tensor.to(device=device, dtype=dtype)
     else:
         loras[module_name].lora_b = tensor.to(device=device, dtype=dtype)
 ```
 
-位置：`lora_model.py:117` 到 `lora_model.py:164`
-
 这里有几个关键点。
 
 ### 10.1 先按 config 建 LoRALayerWeights
 
 ```python
-LoRALayerWeights.from_config(module_name, peft_helper)
+LoRALayerWeights.from_config(module_name, peft_helper, peft_module_name)
 ```
-
-位置：`lora_model.py:140` 到 `lora_model.py:143`
 
 `from_config()` 先填：
 
 ```text
-rank = peft_helper.r
+rank = peft_helper.get_rank_and_scaling(...) 返回的 rank
 lora_alpha = peft_helper.lora_alpha
-scaling = peft_helper.vllm_lora_scaling_factor
+scaling = peft_helper.get_rank_and_scaling(...) 返回的 scaling
 lora_a = None
 lora_b = None
 ```
-
-位置：`lora_weights.py:57` 到 `lora_weights.py:70`
 
 然后再按 tensor name 填 A/B。
 
@@ -562,8 +575,6 @@ lora_b = None
 ```python
 tensor.to(device=device, dtype=dtype)
 ```
-
-位置：`lora_model.py:155`、`lora_model.py:159`
 
 `dtype` 来自 `LoRAConfig.lora_dtype`。
 
@@ -576,20 +587,20 @@ elif isinstance(self.lora_dtype, str):
     self.lora_dtype = getattr(torch, self.lora_dtype)
 ```
 
-位置：`config/lora.py:127` 到 `config/lora.py:131`
-
 ### 10.3 embedding LoRA 要校验 vocab size
 
 如果 key 是 `lora_embedding_A`，并且提供了 `model_vocab_size`：
 
 ```python
-if model_vocab_size is not None and model_vocab_size != tensor.shape[1]:
+if (
+    "lora_embedding_A" in tensor_name
+    and model_vocab_size is not None
+    and model_vocab_size < tensor.shape[1]
+):
     raise RuntimeError(...)
 ```
 
-位置：`lora_model.py:146` 到 `lora_model.py:154`
-
-说明 embedding LoRA 不能和 base model vocab size 不一致。
+说明 embedding LoRA 的 vocab 可以小于 base model vocab（常见于只训练部分 token 的 adapter），但不能超过。
 
 ### 10.4 base embedding weights 被跳过
 
@@ -598,8 +609,6 @@ if is_base_embedding_weights(tensor_name):
     continue
 ```
 
-位置：`lora_model.py:131` 到 `lora_model.py:133`
-
 `is_base_embedding_weights()` 硬编码跳过：
 
 ```text
@@ -607,7 +616,9 @@ if is_base_embedding_weights(tensor_name):
 .lm_head.base_layer.weight
 ```
 
-位置：`utils.py:199` 到 `utils.py:205`
+### 10.5 分类头走 modules_to_save
+
+如果 module 名命中 `peft_helper.modules_to_save`（`classifier` / `score`），tensor 不进入 `loras`，而是收集到 `full_parameters`，最后构造成 `LoRAFullModuleWeights`。当前一个 adapter 最多支持一个完整分类模块，否则报错。
 
 ---
 
@@ -624,15 +635,11 @@ lora_b: torch.Tensor
 scaling: float
 ```
 
-位置：`lora_weights.py:13` 到 `lora_weights.py:35`
-
 如果 scaling 没传，则默认：
 
 ```text
 scaling = lora_alpha / rank
 ```
-
-位置：`lora_weights.py:31` 到 `lora_weights.py:35`
 
 `optimize()` 会把 scaling 合进 `lora_b`：
 
@@ -643,9 +650,21 @@ self.lora_b *= self.scaling
 self.scaling = 1
 ```
 
-位置：`lora_weights.py:36` 到 `lora_weights.py:42`
-
 这样后续执行时可以少处理一个 scaling 乘法。
+
+`PackedLoRALayerWeights` 是 `LoRALayerWeights` 的子类，`lora_alpha` / `lora_a` / `lora_b` / `scaling` 都是按 slice 的列表。它提供：
+
+```text
+pack()：
+  普通 packed layer，每个子 LoRA 先 optimize，再按 slice 组合。
+
+pack_moe(loras, module_name, is_non_gated_moe=False)：
+  MoE expert 的 w1/w2/w3 按 expert 堆叠成 stacked tensor；
+  non-gated MoE 允许 w3 复用 w1，并把 w3 的 scaling 置 1 避免重复缩放。
+
+pack_moe_stacked(loras, module_name)：
+  shared-outer 布局，w1/w2/w3 已带 expert 维（expert-dim 1），直接组合。
+```
 
 ---
 
@@ -657,36 +676,36 @@ LoRA 权重能加载成功，还要模型层已经被替换成 LoRA wrapper。
 
 ```text
 1. get_supported_lora_modules(model)；
-2. process_packed_modules_mapping(model)；
-3. 初始化 punica wrapper；
-4. _create_lora_modules() 替换模型 module。
+2. 创建 registered / active 两个 AdapterLRUCache；
+3. 读取 mixed MoE / shared MoE 开关，计算 _is_3d_moe_model；
+4. process_packed_modules_mapping(model, ...)；
+5. _init_punica_wrapper()；
+6. _create_lora_modules() 替换模型 module；
+7. 识别分类头；
+8. _build_moe_ep_load_spec() 生成 EP load spec。
 ```
-
-位置：`model_manager.py:88` 到 `model_manager.py:137`
 
 ### 12.1 supported_lora_modules
 
-`get_supported_lora_modules()` 会收集：
+`get_supported_lora_modules()` 会遍历 `model.named_modules()`，收集：
 
 ```text
-- 模型声明的 embedding_modules；
+- 任意 module 声明的 embedding_modules；
 - 所有 LinearBase 的最后一段名字；
 - 所有 MoERunner 的最后一段名字。
 ```
 
-位置：`utils.py:208` 到 `utils.py:229`
-
 ### 12.2 target_modules 过滤
 
-`_match_target_modules()` 先检查 module 是否支持 LoRA，再检查部署时 `LoRAConfig.target_modules`：
+`_match_target_modules()` 现在只是转发到 `is_in_target_modules()`：
 
 ```python
-if not is_supported_lora_module(module_name, self.supported_lora_modules):
-    return False
-return is_in_target_modules(...)
+return is_in_target_modules(
+    module_name,
+    self.lora_config.target_modules,
+    self.packed_modules_mapping,
+)
 ```
-
-位置：`model_manager.py:672` 到 `model_manager.py:692`
 
 `is_in_target_modules()` 支持：
 
@@ -697,34 +716,72 @@ target_modules=None：全部支持模块通过；
 packed parent/child 互相匹配。
 ```
 
-位置：`utils.py:260` 到 `utils.py:300`
+运行时是否支持还由 `is_supported_lora_module()` 检查：
+
+```python
+module_suffix not in supported_lora_modules → False
+module 必须是 LinearBase / MoERunner / VocabParallelEmbedding / BaseLayerWithLoRA
+```
 
 ### 12.3 替换 module
 
-`_create_lora_modules()` 遍历模型：
+`_create_lora_modules()` 遍历 `self.model.named_modules(remove_duplicate=False)`：
 
 ```python
-for module_name, module in self.model.named_modules(remove_duplicate=False):
+for module_name, module in named_modules:
     if isinstance(module, PPMissingLayer):
         continue
-    if not self._match_target_modules(module_name):
+    if module_name.rsplit(".", 1)[-1] in self.disabled_embedding_modules:
         continue
-    new_module = replace_submodule(
-        self.model,
-        module_name,
-        from_layer(...),
-    )
+    if isinstance(module, MoERunner):
+        if not module.moe_config.is_lora_enabled:
+            ...
+            continue
+    elif self.lora_config.target_modules is None:
+        if not is_supported_lora_module(module_name, module, self.supported_lora_modules):
+            ...
+            continue
+    elif not self._match_target_modules(module_name) and not is_classifier_head:
+        continue
+
+    punica_wrapper = self._get_punica_wrapper(module_name)
+    if punica_wrapper is None:
+        continue
+
+    parts = module_name.split(".")[-1]
+    packed_moduled_lst = self.packed_modules_mapping.get(parts, [])
+    if isinstance(module, MoERunner):
+        packed_moduled_lst = ["w13"] if self._is_3d_moe_model else ["w1", "w3"]
+
+    new_module = from_layer(...)  # 或 from_layer_classification(...)
+    new_module = replace_submodule(self.model, module_name, new_module)
 ```
 
-位置：`model_manager.py:375` 到 `model_manager.py:502`
-
-`from_layer()` 会按 `_all_lora_classes` 顺序选择第一个能替换的 wrapper：
-
-位置：`utils.py:76` 到 `utils.py:124`
-
-可替换类型包括：
+此外还有几处关键逻辑：
 
 ```text
+- 同一个 module 的 alias（例如 MoERunner 的 block 路径）会复用已包装对象，
+  避免 alias 被单独 reset 清空 canonical 权重；
+- lm_head 命中时，额外包装对应的 logits_processor；
+- 命中 target_modules 但无法被任何 wrapper 替换时，显式 target_modules 下报错，
+  否则只警告并忽略；
+- 分类头由 from_layer_classification() 包装，不走 _all_lora_classes。
+```
+
+`from_layer()` 会按 `_all_lora_classes` 顺序选择第一个能替换的 wrapper，并调用 `create_lora_weights(max_loras, lora_config, model_config)`。
+
+位置：`vllm/lora/utils.py` 的 `from_layer()`。
+
+当前 `_all_lora_classes` 顺序是：
+
+```text
+DeepseekV4CompressorKVScoreWithLoRA
+DeepseekV4GroupedWoAWithLoRA
+Step5FusedQKVIndexerWithLoRA
+Step5SparseIndexerWWithLoRA
+Glm5NextIndexerWkWeightsWithLoRA
+MLAKVBProjWithLoRA
+MLAKVBProjWithShardedLoRA
 VocabParallelEmbeddingWithLoRA
 ColumnParallelLinearWithLoRA
 MergedColumnParallelLinearWithLoRA
@@ -733,11 +790,24 @@ MergedQKVParallelLinearWithLoRA
 RowParallelLinearWithLoRA
 ReplicatedLinearWithLoRA
 LogitsProcessorWithLoRA
-各种 fully sharded LoRA wrapper
-FusedMoEWithLoRA / FusedMoE3DWithLoRA
+ColumnParallelLinearWithShardedLoRA
+QKVParallelLinearWithShardedLoRA
+MergedColumnParallelLinearWithShardedLoRA
+MergedColumnParallelLinearVariableSliceWithLoRA
+MergedQKVParallelLinearWithShardedLoRA
+RowParallelLinearWithShardedLoRA
+FusedMoEWithLoRA
+FusedMoE3DWithLoRA
 ```
 
-位置：`utils.py:76` 到 `utils.py:95`
+注意：
+
+```text
+- 顺序敏感：更具体的 wrapper 必须排在通用 merged / column parallel 之前；
+- FusedMoEWithLoRA 与 FusedMoE3DWithLoRA 不在元组开头，
+  因为 MoE 的替换还受 packed_modules_list 长度约束；
+- 分类头 wrapper 不在这个元组里，由 from_layer_classification() 单独选择。
+```
 
 ---
 
@@ -757,11 +827,11 @@ checkpoint 可能保存 unfused 子模块。vLLM 通过 `packed_modules_mapping`
 
 ```python
 self.packed_modules_mapping = process_packed_modules_mapping(
-    self.model, force_2d_moe=self._enable_mixed_moe_lora_format
+    self.model,
+    force_2d_moe=self._enable_mixed_moe_lora_format,
+    enable_moe_shared_loras=self._enable_moe_shared_loras,
 )
 ```
-
-位置：`model_manager.py:125` 到 `model_manager.py:127`
 
 普通模型走：
 
@@ -769,54 +839,42 @@ self.packed_modules_mapping = process_packed_modules_mapping(
 return get_packed_modules_mapping(model)
 ```
 
-位置：`utils.py:391` 到 `utils.py:392`
-
-MoE 模型会额外展开 expert 映射：
-
-位置：`utils.py:360` 到 `utils.py:390`
+MoE 模型会额外展开 expert 映射。
 
 ### 13.2 添加 adapter 时先合并 packed LoRA
 
 `LoRAModelManager._add_adapter()` 会先调用：
 
 ```python
+self._validate_moe_lora_format(lora)
 self._create_merged_loras_inplace(lora)
 ```
-
-位置：`model_manager.py:333` 到 `model_manager.py:336`
 
 `_create_merged_loras_inplace()` 遍历 packed modules：
 
 ```text
 1. 对每个 fused runtime module，找到对应的 checkpoint 子模块 LoRA；
-2. 缺失的子模块用 None 占位；
-3. 普通 packed layer 用 PackedLoRALayerWeights.pack()；
-4. MoE experts 用 PackedLoRALayerWeights.pack_moe()；
-5. 删除原始子模块 LoRA，保留 packed 后的 LoRA。
+2. 如果 module 名以 .experts 结尾，先用 _restrict_to_local_experts()
+   把候选列表收敛到本 rank 的 expert 块；
+3. 缺失的子模块用 None 占位；
+4. 普通 packed layer 用 PackedLoRALayerWeights.pack()；
+5. MoE experts：
+   - shared-outer 布局用 pack_moe_stacked()；
+   - 否则用 pack_moe()（non-gated MoE 先补齐三元组）；
+6. 删除原始子模块 LoRA，保留 packed 后的 LoRA。
 ```
 
-位置：`model_manager.py:724` 到 `model_manager.py:816`
+合并不是终点。`_create_merged_loras_inplace()` 还会：
 
-### 13.3 PackedLoRALayerWeights
-
-`PackedLoRALayerWeights.pack()` 会把多个子 LoRA 合成一个 packed LoRA：
-
-```python
-obj = cls(
-    module_name,
-    rank,
-    [lora.lora_alpha if lora is not None else None for lora in loras],
-    [lora.lora_a if lora is not None else None for lora in loras],
-    [lora.lora_b if lora is not None else None for lora in loras],
-    scaling=[1 if lora is not None else None for lora in loras],
-)
+```text
+- 对所有 lora 调 optimize()；
+- 对 FusedMoE3DWithLoRA 调 _stack_moe_lora_weights()；
+- 对 FusedMoEWithLoRA：
+  - mixed 格式且 adapter 声明 3D 时调 _convert_3d_to_2d_moe_lora()；
+  - 否则调 _slice_moe_lora_ep()；
+- 如果配置了 max_expert_lora_rank，检查 adapter rank 不超过 expert slot rank；
+- 最后统一做 pin_memory。
 ```
-
-位置：`lora_weights.py:126` 到 `lora_weights.py:152`
-
-`pack_moe()` 会把 expert 的 w1/w2/w3 LoRA stack 起来：
-
-位置：`lora_weights.py:154` 到 `lora_weights.py:228`
 
 ---
 
@@ -832,8 +890,6 @@ local_num_experts: int
 global_num_experts: int
 ```
 
-位置：`lora_model.py:25` 到 `lora_model.py:35`
-
 如果启用 expert parallel，`from_local_checkpoint()` 会在读取 safetensors key 时跳过远端 expert：
 
 ```python
@@ -841,23 +897,35 @@ if moe_ep_spec is not None and _is_remote_expert_key(module, moe_ep_spec):
     continue
 ```
 
-位置：`lora_model.py:271` 到 `lora_model.py:276`
+对于 `.bin/.pt`，先读入 dict，再过滤。
 
-对于 `.bin/.pt`，先读入 dict，再过滤：
-
-位置：`lora_model.py:285` 到 `lora_model.py:293`
+`_is_remote_expert_key()` 通过查找 `.experts.` 后的数字 expert index，判断是否落在本 rank 的连续 expert 区间内。
 
 ### 14.2 manager 阶段限制本 rank experts
 
-`_create_merged_loras_inplace()` 中，如果 module name 是 `.experts`，会限制到本 rank local experts：
+`_create_merged_loras_inplace()` 中，如果 module name 是 `.experts`，会限制到本 rank local experts。
 
-位置：`model_manager.py:724` 到 `model_manager.py:733`
+`_restrict_to_local_experts()` 只对非 3D 的 `FusedMoEWithLoRA` 且 `use_ep=True` 生效；它把 `[e=0,w1, e=0,w2, e=0,w3, ...]` 形式的列表切片到本 rank 的连续 expert 块。
 
-后面 `_stack_moe_lora_weights()` 也会按 `ep_rank/local_num_experts/global_num_experts` reshape 和 slice：
+`_slice_moe_lora_ep()` 对已 pack 成 list 的 per-expert tensor 再做一次本 rank 切片；shared factor 的 expert 维为 1，保持不变。
 
-位置：`model_manager.py:817` 到 `model_manager.py:880`
+### 14.3 EP 的额外约束
 
-### 14.3 mixed MoE LoRA format
+`FusedMoEWithLoRA._ep_check()` 要求：
+
+```text
+expert_placement_strategy 必须是 "linear"；
+all2all_backend 必须是 "allgather_reducescatter"；
+不支持 sequence parallel。
+```
+
+`_verify_lora_config()` 还禁止：
+
+```text
+enable_expert_parallel=True 与 fully_sharded_loras=True 同时开启。
+```
+
+### 14.4 mixed MoE LoRA format 与 shared-outer
 
 `LoRAConfig.enable_mixed_moe_lora_format`：
 
@@ -865,19 +933,20 @@ if moe_ep_spec is not None and _is_remote_expert_key(module, moe_ep_spec):
 允许 2D-format 和 3D-format MoE LoRA adapters 在同一部署中服务。
 ```
 
-位置：`config/lora.py:74` 到 `config/lora.py:79`
+启用后，`LoRAModelManager` 强制使用 universal 2D wrapper（`FusedMoEWithLoRA`），并在 adapter 声明 `is_3d_lora_weight=True` 时做 3D→2D 转换。
 
-如果启用，`LoRAModelManager` 会强制使用 universal 2D wrapper，并在需要时做 3D→2D 转换：
+`LoRAConfig.enable_moe_shared_loras`：
 
-位置：`model_manager.py:114` 到 `model_manager.py:127`，`model_manager.py:779` 到 `model_manager.py:789`
+```text
+允许 shared-outer 布局，w13 的 lora_A 和 w2 的 lora_B 在所有 expert 间共享，
+存成 expert-dim 1，执行时广播到 expert 数。
+```
 
-`LoRARequest.is_3d_lora_weight` 会被写到 LoRAModel：
+`LoRARequest.is_3d_lora_weight` 会在 `_load_adapter()` 末尾写到 LoRAModel：
 
 ```python
 lora.is_3d_lora_weight = lora_request.is_3d_lora_weight
 ```
-
-位置：`worker_manager.py:145` 到 `worker_manager.py:149`
 
 ---
 
@@ -890,15 +959,16 @@ lora.is_3d_lora_weight = lora_request.is_3d_lora_weight
 ```text
 1. 如果已经 active，返回 False；
 2. 在 lora_index_to_id 找第一个空 slot；
-3. active_adapters[lora_id] = None；
-4. lora_index_to_id[index] = lora_model.id；
-5. 遍历每个 LoRA-wrapped module；
-6. 找到这个 module 对应的 LoRALayerWeights；
-7. module.set_lora(index, lora_a, lora_b)；
-8. 如果没有对应权重，module.reset_lora(index)。
+3. 遍历每个 LoRA-wrapped module；
+4. 分类头先处理 modules_to_save（set_module_to_save / reset_module_to_save）；
+5. 找到这个 module 对应的 LoRALayerWeights；
+6. module.set_lora(index, lora_a, lora_b)；
+7. 如果没有对应权重，module.reset_lora(index)；
+8. active_adapters[lora_id] = None；
+9. lora_index_to_id[index] = lora_model.id。
 ```
 
-位置：`model_manager.py:285` 到 `model_manager.py:324`
+`LRUCacheLoRAModelManager.activate_adapter()` 额外处理 GPU active cache：如果 slot 已满，先 `remove_oldest()`，再调用父类激活，最后 `touch`。
 
 这一步才真正把 adapter 权重复制到 LoRA layer 预分配的 stacked tensor：
 
@@ -906,6 +976,8 @@ lora.is_3d_lora_weight = lora_request.is_3d_lora_weight
 lora_a_stacked[index]
 lora_b_stacked[index]
 ```
+
+值得注意的是，EP/PP 场景下某个 worker 可能一个权重都没应用，`activate_adapter()` 会输出一次 debug 提示，说明这是 pipeline / expert parallelism 下的正常现象。
 
 ---
 
@@ -924,11 +996,9 @@ end_idx = (self.tp_rank + 1) * shard_size
 lora_b = lora_b[start_idx:end_idx, :]
 ```
 
-位置：`column_parallel_linear.py:105` 到 `column_parallel_linear.py:128`
+当 `ColumnParallelLinearWithLoRA` 包住 `MergedColumnParallelLinear` 且只有一个 packed group 时，会按左右半区切。
 
-Merged column parallel 会按左右半区或 output slices 切。
-
-位置：`column_parallel_linear.py:246` 到 `column_parallel_linear.py:326`
+`MergedColumnParallelLinearWithLoRA` 则按 `output_ids` / `output_slices` 逐 slice 切 `lora_b`。
 
 ### 16.2 QKVParallelLinear
 
@@ -940,7 +1010,20 @@ K/V 按 kv heads 和 num_kv_head_replicas 切；
 最后 cat 成当前 rank 的 lora_b。
 ```
 
-位置：`column_parallel_linear.py:365` 到 `column_parallel_linear.py:428`
+对于 checkpoint 中 Q/K/V 分成三个 LoRA 的情况，使用 `MergedQKVParallelLinearWithLoRA`，它设置：
+
+```python
+self.output_slices = (
+    self.q_proj_shard_size,
+    self.kv_proj_shard_size,
+    self.kv_proj_shard_size,
+)
+self.output_ids = (
+    self.q_shard_id,
+    self.kv_shard_id,
+    self.kv_shard_id,
+)
+```
 
 ### 16.3 RowParallelLinear
 
@@ -953,11 +1036,7 @@ end_idx = (self.tp_rank + 1) * shard_size
 lora_a = lora_a[:, start_idx:end_idx]
 ```
 
-位置：`row_parallel_linear.py:22` 到 `row_parallel_linear.py:40`
-
-Fully sharded RowParallel 还会切 `lora_b`：
-
-位置：`row_parallel_linear.py:101` 到 `row_parallel_linear.py:177`
+Fully sharded RowParallel 还会切 `lora_b`，并在执行时对 shrink buffer 做 all_reduce。
 
 ---
 
@@ -965,18 +1044,22 @@ Fully sharded RowParallel 还会切 `lora_b`：
 
 LoRA 支持 embedding 和 logits processor / lm_head 路径。
 
-`get_supported_lora_modules()` 会读取模型的 `embedding_modules`：
+`get_supported_lora_modules()` 会读取模型的 `embedding_modules`。
 
-位置：`utils.py:213` 到 `utils.py:220`
+默认情况下，如果：
+
+```text
+target_modules is None 且 enable_embedding_modules=False
+```
+
+`_create_lora_modules()` 会把模型声明的 embedding modules 放进 `disabled_embedding_modules`，跳过包装；`warn_disabled_embedding_modules()` 会在 adapter 含这些权重时提示用户用 `--enable-lora-embedding-modules` 开启。
 
 `from_layer()` 支持：
 
 ```text
 VocabParallelEmbeddingWithLoRA
-LogitsProcessorWithLoRA
+LogitsProcessorWithLoRA（lm_head 路径单独调用 from_layer_logits_processor）
 ```
-
-位置：`utils.py:76` 到 `utils.py:95`
 
 `_create_lora_modules()` 遇到 `lm_head` 时，还会包装 logits processor：
 
@@ -984,15 +1067,17 @@ LogitsProcessorWithLoRA
 new_module = replace_submodule(
     self.model,
     logits_processor_module_name,
-    from_layer_logits_processor(...),
+    from_layer_logits_processor(
+        logits_processor_module,
+        module,
+        self.lora_slots,
+        self.lora_config,
+        self.model.config,
+    ),
 )
 ```
 
-位置：`model_manager.py:456` 到 `model_manager.py:480`
-
-加载 embedding LoRA 时会校验 vocab size：
-
-位置：`lora_model.py:146` 到 `lora_model.py:154`
+加载 embedding LoRA 时会校验 vocab size（LoRA vocab 不能大于 base vocab）。
 
 这说明 embedding / lm_head LoRA 不是普通 Linear 的简单拷贝，需要处理 vocab parallel 和 logits processor 的输出路径。
 
@@ -1008,15 +1093,15 @@ new_module = replace_submodule(
 lora_skip_prefixes = getattr(model, "lora_skip_prefixes", None)
 ```
 
-位置：`worker_manager.py:129` 到 `worker_manager.py:130`
-
-`LoRAModel.from_lora_tensors()` 和 `check_unexpected_modules()` 都会跳过这些 prefix：
-
-位置：`lora_model.py:134` 到 `lora_model.py:136`，`lora_model.py:220` 到 `lora_model.py:224`
+`LoRAModel.from_lora_tensors()` 和 `_validate_lora_modules()` 都会跳过这些 prefix。
 
 命名映射由模型的 `hf_to_vllm_mapper` 处理：
 
-位置：`worker_manager.py:126` 到 `worker_manager.py:127`，`utils.py:171` 到 `utils.py:180`
+```python
+hf_to_vllm_mapper = getattr(model, "hf_to_vllm_mapper", None)
+if hf_to_vllm_mapper is not None:
+    hf_to_vllm_mapper = hf_to_vllm_mapper.get_rename_mapper()
+```
 
 这解决的问题是：
 
@@ -1030,25 +1115,19 @@ HF checkpoint 名字和 vLLM 内部 module 名字不完全一致。
 
 ### 19.1 adapter_config.json 缺字段
 
-`PEFTHelper.from_dict()` 会检查 `r / lora_alpha / target_modules` 必需字段。
-
-位置：`peft_helper.py:60` 到 `peft_helper.py:78`
+`PEFTHelper.from_dict()` 会检查必需字段。
 
 ### 19.2 rank 超过 max_lora_rank
 
 ```text
-LoRA rank r > LoRAConfig.max_lora_rank
+LoRA rank（含 rank_pattern 最大值）> LoRAConfig.max_lora_rank
 ```
 
 会在 `validate_legal()` 报错。
 
-位置：`peft_helper.py:120` 到 `peft_helper.py:124`
+### 19.3 bias / DoRA / modules_to_save / 其他 PEFT 特性不支持
 
-### 19.3 bias / DoRA / modules_to_save 不支持
-
-同样在 `validate_legal()` 报错。
-
-位置：`peft_helper.py:42` 到 `peft_helper.py:51`，`peft_helper.py:125` 到 `peft_helper.py:128`
+同样在 `validate_legal()` / `_validate_features()` 报错。当前允许的 `modules_to_save` 只有 `classifier` / `score`。
 
 ### 19.4 checkpoint 没有权重文件
 
@@ -1058,7 +1137,6 @@ LoRA rank r > LoRAConfig.max_lora_rank
 adapter_model.safetensors
 adapter_model.bin
 adapter_model.pt
-adapter_model.tensors
 ```
 
 会抛：
@@ -1067,23 +1145,24 @@ adapter_model.tensors
 ValueError: <lora_dir> doesn't contain tensors
 ```
 
-位置：`lora_model.py:294` 到 `lora_model.py:295`
-
 ### 19.5 target modules 不匹配
 
-`check_unexpected_modules()` 会抛：
+`_validate_lora_modules()` 会抛：
 
 ```text
 expected target modules in ... but received ...
 ```
 
-位置：`lora_model.py:236` 到 `lora_model.py:242`
-
 ### 19.6 module 匹配到了但不能被 wrapper 替换
 
 如果用户显式指定 `target_modules`，但 vLLM 找不到可用 wrapper，会抛错：
 
-位置：`model_manager.py:481` 到 `model_manager.py:496`
+```text
+LoRA target module ... matched the deployment configuration but could not be
+wrapped by any LoRA layer implementation.
+```
+
+如果没有显式 target_modules，只记录 warning 并忽略。
 
 ---
 
@@ -1093,10 +1172,10 @@ LoRA 权重加载可以拆成四个阶段：
 
 ```text
 阶段 1：读配置
-  adapter_config.json → PEFTHelper(r, alpha, target_modules, scaling)
+  adapter_config.json → PEFTHelper(r, alpha, target_modules, rank_pattern, scaling)
 
 阶段 2：读权重
-  adapter_model.safetensors/bin/pt/tensors → tensor dict
+  adapter_model.safetensors/bin/pt → tensor dict
 
 阶段 3：名字映射
   PEFT key → parse_fine_tuned_lora_name() → vLLM module name

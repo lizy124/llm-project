@@ -2,18 +2,20 @@
 
 源码位置：
 
-- `vllm/vllm/transformers_utils/model_arch_config_convertor.py`
-- `vllm/vllm/config/model_arch.py`
-- `vllm/vllm/config/model.py`
-- `vllm/vllm/model_executor/models/llama.py`
-- `vllm/vllm/model_executor/layers/linear.py`
-- `vllm/vllm/model_executor/layers/attention/attention.py`
-- `vllm/vllm/v1/kv_cache_interface.py`
-- `vllm/vllm/v1/worker/gpu_model_runner.py`
-- `vllm/vllm/v1/attention/backend.py`
-- `vllm/vllm/v1/attention/backends/flash_attn.py`
-- `vllm/vllm/v1/attention/backends/triton_attn.py`
-- `vllm/vllm/v1/attention/ops/triton_unified_attention.py`
+- `vllm/transformers_utils/model_arch_config_convertor.py`
+- `vllm/config/model_arch.py`
+- `vllm/config/model.py`
+- `vllm/model_executor/models/llama.py`
+- `vllm/model_executor/layers/linear.py`
+- `vllm/model_executor/layers/attention/attention.py`
+- `vllm/v1/kv_cache_interface.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/attn_utils.py`
+- `vllm/v1/worker/utils.py`
+- `vllm/v1/attention/backend.py`
+- `vllm/v1/attention/backends/flash_attn.py`
+- `vllm/v1/attention/backends/triton_attn.py`
+- `vllm/v1/attention/ops/triton_unified_attention.py`
 
 本文用于梳理 MHA、MQA、GQA 的结构差异，以及这些差异如何影响 vLLM 中的 Q/K/V 投影、`num_heads` / `num_kv_heads`、KV cache shape、attention backend 参数和 Tensor Parallel 切分。
 
@@ -50,8 +52,7 @@ HF config
   → 模型 attention 层的 q_size / kv_size
   → Attention(num_heads, num_kv_heads)
   → AttentionSpec(num_kv_heads, head_size)
-  → backend.get_kv_cache_shape(..., num_kv_heads, head_size)
-  → KV cache tensor shape
+  → KV cache tensor 的 head 维
   → attention backend forward 中的 q heads / kv heads 比例
 ```
 
@@ -145,15 +146,13 @@ num_queries_per_kv = 32 / 8 = 4
 
 vLLM 会先把 HF config 转成运行时更稳定的 `ModelArchitectureConfig`。
 
-字段定义：
+字段定义（`vllm/config/model_arch.py` 中的 `ModelArchitectureConfig`）：
 
 ```python
 total_num_attention_heads: int
 head_size: int
 total_num_kv_heads: int
 ```
-
-位置：`vllm/vllm/config/model_arch.py:35` 到 `vllm/vllm/config/model_arch.py:45`
 
 其中：
 
@@ -163,7 +162,7 @@ total_num_kv_heads：模型全局 K/V heads 数；
 head_size：每个 head 的维度。
 ```
 
-转换入口在 `ModelArchConfigConvertorBase.convert()`：
+转换入口在 `ModelArchConfigConvertorBase.convert()` / `convert_layer()`：
 
 ```python
 total_num_attention_heads=self.get_total_num_attention_heads()
@@ -171,7 +170,7 @@ head_size=self.get_head_size()
 total_num_kv_heads=self.get_total_num_kv_heads()
 ```
 
-位置：`vllm/vllm/transformers_utils/model_arch_config_convertor.py:356` 到 `vllm/vllm/transformers_utils/model_arch_config_convertor.py:366`
+位置：`vllm/transformers_utils/model_arch_config_convertor.py` 中的 `ModelArchConfigConvertorBase.convert_layer()`
 
 ### 4.2 num_attention_heads 的来源
 
@@ -182,7 +181,7 @@ def get_total_num_attention_heads(self) -> int:
     return getattr(self.hf_text_config, "num_attention_heads", 0)
 ```
 
-位置：`vllm/vllm/transformers_utils/model_arch_config_convertor.py:39` 到 `vllm/vllm/transformers_utils/model_arch_config_convertor.py:40`
+位置：`vllm/transformers_utils/model_arch_config_convertor.py` 中的 `ModelArchConfigConvertorBase.get_total_num_attention_heads()`
 
 也就是说，大部分模型的 Q heads 来自 HF config 的：
 
@@ -192,19 +191,26 @@ num_attention_heads
 
 ### 4.3 num_key_value_heads 的来源
 
-默认实现会依次尝试多个常见字段：
+默认实现会按别名表依次尝试多个常见字段：
 
 ```python
-attributes = [
-    "n_head_kv",
+CONFIG_FIELD_ALIASES["total_num_kv_heads"] = (
+    "n_head_kv",             # Falcon
     "num_kv_heads",
-    "num_key_value_heads",
-    "multi_query_group_num",
-    "num_attention_groups",
-]
+    "num_key_value_heads",   # LLaMA-2
+    "multi_query_group_num", # ChatGLM
+    "num_attention_groups",  # Step3p5
+)
 ```
 
-位置：`vllm/vllm/transformers_utils/model_arch_config_convertor.py:110` 到 `vllm/vllm/transformers_utils/model_arch_config_convertor.py:127`
+位置：`vllm/transformers_utils/config.py` 中的 `CONFIG_FIELD_ALIASES`
+
+取值逻辑在 `get_total_num_kv_heads()`：
+
+```python
+default_factory = self.get_total_num_attention_heads
+return getattr_iter(self.hf_text_config, names, default_factory=default_factory)
+```
 
 如果这些字段都不存在，则默认：
 
@@ -232,7 +238,7 @@ if not new_decoder_arch_falcon and getattr(self.hf_text_config, "multi_query", F
     return 1
 ```
 
-位置：`vllm/vllm/transformers_utils/model_arch_config_convertor.py:435` 到 `vllm/vllm/transformers_utils/model_arch_config_convertor.py:447`
+位置：`vllm/transformers_utils/model_arch_config_convertor.py` 中的 `FalconModelArchConfigConvertor.get_total_num_kv_heads()`
 
 这就是典型 MQA 配置进入 vLLM 的方式之一。
 
@@ -256,7 +262,7 @@ if total_num_attention_heads % tensor_parallel_size != 0:
     raise ValueError(...)
 ```
 
-位置：`vllm/vllm/config/model.py:1206` 到 `vllm/vllm/config/model.py:1222`
+位置：`vllm/config/model.py` 中的 `ModelConfig.verify_with_parallel_config()`
 
 也就是说：
 
@@ -267,27 +273,31 @@ Q heads 按 TP 均匀切分。
 本地 Q heads 计算：
 
 ```python
-def get_num_attention_heads(self, parallel_config: ParallelConfig) -> int:
-    num_heads = self.model_arch_config.total_num_attention_heads
+def get_num_attention_heads(self, parallel_config, arch_config=None) -> int:
+    arch_config = arch_config or self.model_arch_config
+    num_heads = arch_config.total_num_attention_heads
     return num_heads // parallel_config.tensor_parallel_size
 ```
 
-位置：`vllm/vllm/config/model.py:1323` 到 `vllm/vllm/config/model.py:1325`
+位置：`vllm/config/model.py` 中的 `ModelConfig.get_num_attention_heads()`
+
+`arch_config` 参数用于异构模型（每层 head 数不同）时按单层尺寸计算。
 
 ### 5.2 KV heads 可能切分，也可能复制
 
 本地 KV heads 计算：
 
 ```python
-def get_num_kv_heads(self, parallel_config: ParallelConfig) -> int:
+def get_num_kv_heads(self, parallel_config, arch_config=None) -> int:
     if self.use_mla:
         return 1
 
-    total_num_kv_heads = self.get_total_num_kv_heads()
+    arch_config = arch_config or self.model_arch_config
+    total_num_kv_heads = arch_config.total_num_kv_heads
     return max(1, total_num_kv_heads // parallel_config.tensor_parallel_size)
 ```
 
-位置：`vllm/vllm/config/model.py:1310` 到 `vllm/vllm/config/model.py:1321`
+位置：`vllm/config/model.py` 中的 `ModelConfig.get_num_kv_heads()`
 
 关键点是：
 
@@ -308,7 +318,7 @@ else:
 self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:144` 到 `vllm/vllm/model_executor/models/llama.py:153`
+位置：`vllm/model_executor/models/llama.py` 中的 `LlamaAttention.__init__()`
 
 ---
 
@@ -322,21 +332,21 @@ self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
 
 ```python
 self.total_num_heads = num_heads
+assert self.total_num_heads % tp_size == 0
 self.num_heads = self.total_num_heads // tp_size
 self.total_num_kv_heads = num_kv_heads
 self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:125` 到 `vllm/vllm/model_executor/models/llama.py:157`
-
 然后计算：
 
 ```python
+self.head_dim = head_dim or self.hidden_size // self.total_num_heads
 self.q_size = self.num_heads * self.head_dim
 self.kv_size = self.num_kv_heads * self.head_dim
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:158` 到 `vllm/vllm/model_executor/models/llama.py:162`
+位置：`vllm/model_executor/models/llama.py` 中的 `LlamaAttention.__init__()`
 
 这说明：
 
@@ -359,9 +369,7 @@ self.qkv_proj = QKVParallelLinear(
 )
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:165` 到 `vllm/vllm/model_executor/models/llama.py:172`
-
-`QKVParallelLinear` 的注释直接说明它支持 MQA / GQA：
+`QKVParallelLinear` 的类注释直接说明它支持 MQA / GQA：
 
 ```text
 When the number of key/value heads is smaller than the number of query
@@ -369,7 +377,7 @@ heads (e.g., multi-query/grouped-query attention), the key/value head may
 be replicated while the query heads are partitioned.
 ```
 
-位置：`vllm/vllm/model_executor/layers/linear.py:942` 到 `vllm/vllm/model_executor/layers/linear.py:953`
+位置：`vllm/model_executor/layers/linear.py` 中的 `QKVParallelLinear` 类注释
 
 ### 6.3 QKVParallelLinear 内部怎么切
 
@@ -385,7 +393,7 @@ else:
     self.num_kv_head_replicas = 1
 ```
 
-位置：`vllm/vllm/model_executor/layers/linear.py:995` 到 `vllm/vllm/model_executor/layers/linear.py:1001`
+位置：`vllm/model_executor/layers/linear.py` 中的 `QKVParallelLinear.__init__()`
 
 含义是：
 
@@ -406,7 +414,7 @@ q, k = self.rotary_emb(positions, q, k)
 attn_output = self.attn(q, k, v)
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:221` 到 `vllm/vllm/model_executor/models/llama.py:231`
+位置：`vllm/model_executor/models/llama.py` 中的 `LlamaAttention.forward()`
 
 所以 GQA / MQA 的差异在进入 Attention 前就已经体现在：
 
@@ -430,7 +438,7 @@ v 的最后一维 = num_kv_heads * head_dim
 3. Return the output tensor.
 ```
 
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:221` 到 `vllm/vllm/model_executor/layers/attention/attention.py:231`
+位置：`vllm/model_executor/layers/attention/attention.py` 中的 `Attention` 类注释
 
 构造参数包含：
 
@@ -438,19 +446,20 @@ v 的最后一维 = num_kv_heads * head_dim
 num_heads: int
 head_size: int
 num_kv_heads: int | None = None
+head_size_v: int | None = None
 ```
-
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:233` 到 `vllm/vllm/model_executor/layers/attention/attention.py:252`
 
 ### 7.2 没传 num_kv_heads 时默认就是 MHA
 
 ```python
 if num_kv_heads is None:
     num_kv_heads = num_heads
-assert num_heads % num_kv_heads == 0
+assert num_heads % num_kv_heads == 0, (
+    f"num_heads ({num_heads}) is not divisible by num_kv_heads ({num_kv_heads})"
+)
 ```
 
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:326` 到 `vllm/vllm/model_executor/layers/attention/attention.py:330`
+位置：`vllm/model_executor/layers/attention/attention.py` 中的 `Attention.__init__()`
 
 这说明：
 
@@ -468,8 +477,6 @@ self.head_size = head_size
 self.head_size_v = self.head_size if head_size_v is None else head_size_v
 self.num_kv_heads = num_kv_heads
 ```
-
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:334` 到 `vllm/vllm/model_executor/layers/attention/attention.py:337`
 
 注意这里保存的是：
 
@@ -490,7 +497,7 @@ if value is not None:
     value = value.view(-1, self.num_kv_heads, self.head_size_v)
 ```
 
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:533` 到 `vllm/vllm/model_executor/layers/attention/attention.py:548`
+位置：`vllm/model_executor/layers/attention/attention.py` 中的 `Attention.forward()`
 
 所以 backend 看到的张量已经是：
 
@@ -506,21 +513,30 @@ value: [num_tokens, num_kv_heads, head_size_v]
 
 ## 8. KV cache spec 为什么只记录 num_kv_heads
 
-### 8.1 AttentionSpec / FullAttentionSpec 的字段
+### 8.1 AttentionSpec 的字段
 
 KV cache 的 attention spec 基类定义为：
 
 ```python
 @dataclass(frozen=True, kw_only=True)
 class AttentionSpec(KVCacheSpec):
+    dcp_sharded: bool = True
+    max_tp_shards: int | None = None
     num_kv_heads: int
     head_size: int
     dtype: torch.dtype
+    head_size_v: int = None
+    kv_quant_mode: KVQuantMode = KVQuantMode.NONE
+    num_head_slots: int | None = None
+    state_content_bytes: int | None = None
+    kv_head_major_slots: bool = False
+    tokens_per_state: int | Fraction = 1
+    cache_role: SparseCacheRole | None = None
+    topk_buffer_width: int | None = None
+    is_index_group_leader: bool = False
 ```
 
-普通 full attention 则由 `FullAttentionSpec` 在此基础上补充 `head_size_v`、`sliding_window`、`attention_chunk_size` 等字段。
-
-位置：`vllm/vllm/v1/kv_cache_interface.py:176` 到 `vllm/vllm/v1/kv_cache_interface.py:238`
+位置：`vllm/v1/kv_cache_interface.py` 中的 `AttentionSpec`
 
 注意这里没有 `num_heads`。
 
@@ -531,20 +547,17 @@ KV cache 存的是 K 和 V，不存 Q；
 所以 KV cache 大小只和 num_kv_heads 有关，不和 num_heads 直接相关。
 ```
 
+`AttentionSpec.num_heads` 属性在 `num_head_slots` 为 None 时直接返回 `num_kv_heads`，只在 NVFP4 这类 packing 场景下由 backend 覆盖成 `num_head_slots`。
+
 ### 8.2 page_size_bytes 的公式
 
-普通 full attention KV cache 的真实 page size：
+`KVCacheSpec.page_size_bytes` 由 `num_heads * num_states * state_content_size_bytes` 得到；`AttentionSpec.state_content_size_bytes` 是：
 
 ```python
-return (
-    self.block_size
-    * self.num_kv_heads
-    * (self.head_size + self.head_size_v)
-    * get_dtype_size(self.dtype)
-)
+return (self.head_size + self.head_size_v) * get_dtype_size(self.dtype)
 ```
 
-位置：`vllm/vllm/v1/kv_cache_interface.py:332` 到 `vllm/vllm/v1/kv_cache_interface.py:340`
+位置：`vllm/v1/kv_cache_interface.py` 中的 `AttentionSpec.state_content_size_bytes` 与 `KVCacheSpec.page_size_bytes`
 
 公式拆开是：
 
@@ -565,14 +578,14 @@ GQA：num_kv_heads < num_heads，KV cache 按比例变小；
 MQA：num_kv_heads = 1，KV cache 最小。
 ```
 
-### 8.3 Attention.get_kv_cache_spec() 写入 num_kv_heads
+### 8.3 Attention.get_kv_cache_config() 写入 num_kv_heads
 
-`Attention.get_kv_cache_spec()` 会返回 `FullAttentionSpec` 或 `SlidingWindowSpec`。
+`Attention.get_kv_cache_config()` 会返回一个 `KVCacheLayerConfig`（经由 `FullAttentionManager.layer_config()` / `SlidingWindowManager.layer_config()`），其中包含 `AttentionSpec`。
 
 普通 full attention 路径：
 
 ```python
-return FullAttentionSpec(
+spec = AttentionSpec(
     block_size=block_size,
     num_kv_heads=self.num_kv_heads,
     head_size=self.head_size,
@@ -580,9 +593,10 @@ return FullAttentionSpec(
     dtype=self.kv_cache_torch_dtype,
     kv_quant_mode=quant_mode,
 )
+return FullAttentionManager.layer_config(spec)
 ```
 
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:616` 到 `vllm/vllm/model_executor/layers/attention/attention.py:691`
+位置：`vllm/model_executor/layers/attention/attention.py` 中的 `Attention.get_kv_cache_config()`
 
 也就是说：
 
@@ -594,73 +608,70 @@ KV cache spec 从 Attention 层读取本地 num_kv_heads。
 
 ## 9. KV cache tensor shape 如何受 GQA / MQA 影响
 
-### 9.1 backend 统一暴露 get_kv_cache_shape
+### 9.1 KV cache 的统一布局
 
-`AttentionBackend` 要求每个 backend 实现：
-
-```python
-def get_kv_cache_shape(
-    num_blocks: int,
-    block_size: int,
-    num_kv_heads: int,
-    head_size: int,
-    cache_dtype_str: str = "auto",
-) -> tuple[int, ...]:
-```
-
-位置：`vllm/vllm/v1/attention/backend.py:90` 到 `vllm/vllm/v1/attention/backend.py:98`
-
-这说明 backend 层的 KV cache shape 入口也只接收：
+当前 vLLM 用 `allocate_kv_cache()` 把每层 KV cache 视图成逻辑 `[B, H, N, C]`：
 
 ```text
-num_kv_heads
+B = num_blocks
+H = num_kv_heads
+N = block_size
+C = 2 * head_size（K 和 V 拼在最后一维）
 ```
 
-而不是 `num_heads`。
+位置：`vllm/v1/worker/utils.py` 中的 `allocate_kv_cache()`
+
+具体页式布局由 `vllm/v1/kv_cache_interface.py` 的 `KVCacheLayout` 与 `create_kv_cache_views()` 决定。
+
+注意：早期版本里 `AttentionBackend.get_kv_cache_shape()` 是各 backend 自己实现的抽象方法，当前代码已移除该接口，KV cache 的形状完全由 `KVCacheSpec` + 布局统一推导。
 
 ### 9.2 FlashAttention backend 的 shape
 
-FlashAttention backend：
+FlashAttention backend 的 forward docstring 写明：
 
-```python
-return (num_blocks, 2, block_size, num_kv_heads, head_size)
+```text
+kv_cache: shape = [num_blocks, num_kv_heads, block_size, 2 * head_size]
 ```
 
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:127` 到 `vllm/vllm/v1/attention/backends/flash_attn.py:137`
+位置：`vllm/v1/attention/backends/flash_attn.py` 中的 `FlashAttentionImpl.forward()`
+
+forward 里再用：
+
+```python
+key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+```
+
+拆出 `key_cache` / `value_cache`，形状为 `[num_blocks, block_size, num_kv_heads, head_size]`。
 
 逻辑维度可以理解为：
 
 ```text
-[num_blocks, K/V, block_size, num_kv_heads, head_size]
+[num_blocks, num_kv_heads, block_size, K|V]
 ```
 
 ### 9.3 Triton backend 的 shape
 
-Triton backend 普通路径也是：
+Triton backend 普通路径同样：
 
-```python
-return (num_blocks, 2, block_size, num_kv_heads, head_size)
+```text
+kv_cache: shape = [num_blocks, num_kv_heads, block_size, 2 * head_size]
 ```
 
-位置：`vllm/vllm/v1/attention/backends/triton_attn.py:318` 到 `vllm/vllm/v1/attention/backends/triton_attn.py:348`
+位置：`vllm/v1/attention/backends/triton_attn.py` 中的 `TritonAttentionImpl.forward()`
 
-某些 KV cache 量化模式会在最后一维额外 padding scale，但 `num_kv_heads` 仍然是 shape 中的 head 维。
+forward 里同样 `kv_cache.transpose(1, 2)` 后 `split(hs, dim=-1)`。
+
+某些 KV cache 量化模式（per-token-head）会在最后一维额外 padding scale，但 `num_kv_heads` 仍然是 shape 中的 head 维。
 
 ### 9.4 ModelRunner 初始化 KV cache tensor 时传入 num_kv_heads
 
-`GPUModelRunner` 初始化 KV cache tensor 时：
+`init_kv_cache()` 会按 `KVCacheConfig` 里的 `KVCacheTensor` 和每层 `AttentionSpec` 分配底层 buffer：
 
-```python
-kv_cache_shape = attn_backend.get_kv_cache_shape(
-    kernel_num_blocks,
-    shape_block_size,
-    kv_cache_spec.num_kv_heads,
-    kv_cache_spec.head_size,
-    cache_dtype_str=self.cache_config.cache_dtype,
-)
+```text
+vllm/v1/worker/gpu/attn_utils.py::init_kv_cache()
+  → vllm/v1/worker/utils.py::allocate_kv_cache()
+      → create_kv_cache_views(buf, spec, num_blocks, layout, ...)
 ```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:7384` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:7404`
 
 这一步把：
 
@@ -745,6 +756,7 @@ KV cache 变成 1/32。
 
 ```python
 query_start_loc
+query_start_loc_cpu
 seq_lens
 num_reqs
 num_actual_tokens
@@ -752,9 +764,12 @@ max_query_len
 max_seq_len
 block_table_tensor
 slot_mapping
+causal
+positions
+is_prefilling
 ```
 
-位置：`vllm/vllm/v1/attention/backend.py:395` 到 `vllm/vllm/v1/attention/backend.py:434`
+位置：`vllm/v1/attention/backend.py` 中的 `CommonAttentionMetadata`
 
 它不直接存 `num_heads` 或 `num_kv_heads`。
 
@@ -770,20 +785,24 @@ head 数量通常来自 query/key/value tensor shape、ModelConfig 或 KVCacheSp
 FlashAttention metadata builder 初始化时读取：
 
 ```python
-self.num_heads_q = self.model_config.get_num_attention_heads(self.parallel_config)
-self.num_heads_kv = self.model_config.get_num_kv_heads(self.parallel_config)
+self.num_heads_q = get_num_attention_heads_from_layers(
+    vllm_config, layer_names
+) or self.model_config.get_num_attention_heads(self.parallel_config)
+self.num_heads_kv = kv_cache_spec.num_kv_heads
 ```
 
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:352` 到 `vllm/vllm/v1/attention/backends/flash_attn.py:356`
+位置：`vllm/v1/attention/backends/flash_attn.py` 中的 `FlashAttentionMetadataBuilder.__init__()`
 
 Triton metadata builder 也类似：
 
 ```python
-self.num_heads_q = model_config.get_num_attention_heads(vllm_config.parallel_config)
-self.num_heads_kv = model_config.get_num_kv_heads(vllm_config.parallel_config)
+self.num_heads_q = get_num_attention_heads_from_layers(
+    vllm_config, layer_names
+) or model_config.get_num_attention_heads(vllm_config.parallel_config)
+self.num_heads_kv = kv_cache_spec.num_kv_heads
 ```
 
-位置：`vllm/vllm/v1/attention/backends/triton_attn.py:117` 到 `vllm/vllm/v1/attention/backends/triton_attn.py:120`
+位置：`vllm/v1/attention/backends/triton_attn.py` 中的 `TritonAttentionMetadataBuilder.__init__()`
 
 这说明：
 
@@ -804,10 +823,8 @@ Triton backend forward 的注释非常直接：
 query: shape = [num_tokens, num_heads, head_size]
 key: shape = [num_tokens, num_kv_heads, head_size]
 value: shape = [num_tokens, num_kv_heads, head_size]
-kv_cache: shape = [num_blocks, 2, block_size, num_kv_heads, head_size]
+kv_cache: shape = [num_blocks, num_kv_heads, block_size, 2 * head_size]
 ```
-
-位置：`vllm/vllm/v1/attention/backends/triton_attn.py:576` 到 `vllm/vllm/v1/attention/backends/triton_attn.py:610`
 
 这就是 vLLM 中 MHA / MQA / GQA 的核心 runtime 形态。
 
@@ -816,7 +833,7 @@ kv_cache: shape = [num_blocks, 2, block_size, num_kv_heads, head_size]
 Triton backend 的 KV cache update：
 
 ```python
-key_cache, value_cache = kv_cache.unbind(1)
+key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
 triton_reshape_and_cache_flash(
     key,
     value,
@@ -829,7 +846,9 @@ triton_reshape_and_cache_flash(
 )
 ```
 
-位置：`vllm/vllm/v1/attention/backends/triton_attn.py:787` 到 `vllm/vllm/v1/attention/backends/triton_attn.py:821`
+位置：`vllm/v1/attention/backends/triton_attn.py` 中的 `TritonAttentionImpl.do_kv_cache_update()`
+
+per-token-head 量化模式下会走 `triton_reshape_and_cache_flash_per_token_head_quant()` 分支。
 
 因为 `key` / `value` 的 shape 已经是：
 
@@ -849,7 +868,7 @@ num_kv_heads = k.shape[2]
 num_queries_per_kv = num_query_heads // num_kv_heads
 ```
 
-位置：`vllm/vllm/v1/attention/ops/triton_unified_attention.py:927` 到 `vllm/vllm/v1/attention/ops/triton_unified_attention.py:929`
+位置：`vllm/v1/attention/ops/triton_unified_attention.py` 中的 `unified_attention()`
 
 这里的 `num_kv_heads = k.shape[2]` 是 Triton unified attention 内部对传入 `key_cache` 逻辑视图的读取，不是所有 backend 原始 KV tensor 的统一维度约定。这个 `num_queries_per_kv` 就是 GQA / MQA 的关键参数。
 
@@ -884,9 +903,7 @@ block_size
 attention type
 ```
 
-比如 `Attention` 初始化时通过 `get_attn_backend(...)` 选择 backend，传入的是 `head_size`、`dtype`、`kv_cache_dtype`、`use_mla`、`has_sink`、`attn_type` 等。
-
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:349` 到 `vllm/vllm/model_executor/layers/attention/attention.py:369`
+比如 `Attention` 初始化时通过 `get_attn_backend(...)` 选择 backend，传入的是 `head_size`、`dtype`、`kv_cache_dtype`、`use_mla`、`has_sink`、`attn_type`、`has_sliding_window` 等。
 
 但 backend 必须能处理：
 
@@ -906,6 +923,8 @@ num_queries_per_kv
 ```
 
 来表达和处理这种结构差异。
+
+间接影响也存在：FlashInfer 的 `_kernel_block_sizes()` 只有在 `num_qo_heads // num_kv_heads > 1`（GQA/MQA）且满足 TRTLLM-Gen 条件时才提供 128+ 的大 page。
 
 ---
 
@@ -933,7 +952,7 @@ head_size = 128
   q: [tokens, 8, 128]
   k: [tokens, 8, 128]
   v: [tokens, 8, 128]
-  kv_cache: [blocks, 2, block_size, 8, 128]
+  kv_cache: [blocks, 8, block_size, 2*128]
 ```
 
 ### 14.2 GQA：32 Q heads / 8 KV heads
@@ -951,7 +970,7 @@ head_size = 128
   q: [tokens, 8, 128]
   k: [tokens, 2, 128]
   v: [tokens, 2, 128]
-  kv_cache: [blocks, 2, block_size, 2, 128]
+  kv_cache: [blocks, 2, block_size, 2*128]
 
 本地 num_queries_per_kv = 8 / 2 = 4
 ```
@@ -973,7 +992,7 @@ head_size = 128
   q: [tokens, 8, 128]
   k: [tokens, 1, 128]
   v: [tokens, 1, 128]
-  kv_cache: [blocks, 2, block_size, 1, 128]
+  kv_cache: [blocks, 1, block_size, 2*128]
 
 本地 num_queries_per_kv = 8 / 1 = 8
 ```
@@ -986,24 +1005,40 @@ head_size = 128
 
 vLLM 对 decode context parallel 在 GQA / MQA 下有额外检查。
 
-当 `decode_context_parallel_size > 1` 且不是 MLA 时：
+当 `decode_context_parallel_size > prefill_context_parallel_size` 且不是 MLA 时：
 
 ```python
-assert tensor_parallel_size > total_num_kv_heads
-max_dcp_size = tensor_parallel_size // total_num_kv_heads
-assert decode_context_parallel_size <= max_dcp_size
+if decode_context_parallel_size % prefill_context_parallel_size != 0:
+    raise ValueError(...)
+
+dcp_over_tp = decode_context_parallel_size // prefill_context_parallel_size
+replicas_per_head = tensor_parallel_size // total_num_kv_heads
+
+# 支持多 KV head 的模型可以跨 KV head 切 DCP
+if replicas_per_head >= 1 and dcp_over_tp > replicas_per_head and supports_multi_kv_head_dcp:
+    if tensor_parallel_size % total_num_kv_heads or dcp_over_tp % replicas_per_head:
+        raise ValueError(...)
+    dcp_over_tp = replicas_per_head
+elif tensor_parallel_size <= total_num_kv_heads:
+    raise ValueError(...)
+
+max_dcp_size = replicas_per_head * prefill_context_parallel_size
+if dcp_over_tp > replicas_per_head:
+    raise ValueError(...)
+
 num_q_per_kv = total_num_attention_heads // total_num_kv_heads
-assert num_q_per_kv % decode_context_parallel_size == 0
+if num_q_per_kv % dcp_over_tp != 0:
+    raise ValueError(...)
 ```
 
-位置：`vllm/vllm/config/model.py:1231` 到 `vllm/vllm/config/model.py:1254`
+位置：`vllm/config/model.py` 中的 `ModelConfig.verify_with_parallel_config()`
 
 这说明 DCP 对 GQA / MQA 不是随便开的：
 
 ```text
-TP size 必须大于 total_num_kv_heads；
-DCP size 不能超过 TP / KV heads 的比例；
-每个 KV head 对应的 Q heads 数必须能被 DCP size 整除。
+dcp_size 必须是 pcp_size 的整数倍；
+TP size 必须大于 total_num_kv_heads（除非模型支持跨 KV head 切 DCP）；
+每个 KV head 对应的 Q heads 数必须能被 dcp_over_tp 整除。
 ```
 
 直观理解：
@@ -1127,7 +1162,7 @@ TP size = 4
 
 这不是把 1 个 KV head 切成 1/4，而是每个 rank 都保留一份 KV head。
 
-### 17.6 KV cache shape 中的 `2` 是什么？
+### 17.6 KV cache shape 中的 `2 * head_size` 是什么？
 
 通常表示：
 
@@ -1135,11 +1170,13 @@ TP size = 4
 2 = K + V
 ```
 
-例如 FlashAttention / Triton 常见 shape：
+当前 FlashAttention / Triton 常见 shape：
 
 ```text
-[num_blocks, 2, block_size, num_kv_heads, head_size]
+[num_blocks, num_kv_heads, block_size, 2 * head_size]
 ```
+
+最后一维把 K 和 V 拼在一起，forward 时再 `transpose(1, 2).split(head_size, dim=-1)` 拆开。
 
 ---
 
@@ -1164,7 +1201,7 @@ TP size = 4
 | 模型 attention 层 | `q_size` / `kv_size` | 切分 Q/K/V 投影输出 |
 | `Attention` | `self.num_heads` / `self.num_kv_heads` | reshape Q/K/V 并传给 backend |
 | `AttentionSpec` | `num_kv_heads` | 描述 KV cache 每 token 的 KV head 数 |
-| backend | `get_kv_cache_shape()` | 生成 KV cache tensor shape |
+| `allocate_kv_cache` / `create_kv_cache_views` | KV cache tensor | 生成 `[num_blocks, num_kv_heads, block_size, 2*head_size]` |
 | kernel | `num_queries_per_kv` | 决定几个 Q heads 共享一个 KV head |
 
 ---
@@ -1180,7 +1217,7 @@ HF config 声明 Q heads / KV heads
   → QKVParallelLinear 生成不同大小的 q / k / v
   → Attention reshape 成 [tokens, heads, head_size]
   → AttentionSpec 只记录 num_kv_heads
-  → backend 用 num_kv_heads 构造 KV cache shape
+  → allocate_kv_cache 用 num_kv_heads 构造 KV cache 视图
   → kernel 用 num_queries_per_kv 建立 Q head 到 KV head 的分组关系
 ```
 

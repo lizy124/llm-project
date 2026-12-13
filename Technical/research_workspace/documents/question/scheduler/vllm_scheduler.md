@@ -49,21 +49,29 @@ self.requests: dict[str, Request] = {}
 ### 2.2 `self.waiting`
 
 ```python
-self.waiting = create_request_queue(self.policy)
+self.waiting = create_request_queue(self.policy, tally)
 ```
 
 正常等待调度的请求队列。
 
-新请求通过 `add_request()` 进入这里，除非它处于特殊阻塞状态。
+新请求通过 `add_request()` → `_enqueue_waiting_request()` 进入这里，除非它持有 KV
+blocks，或可能发起 async KV load。
 
 
-### 2.3 `self.skipped_waiting`
+### 2.3 `self.kv_holding_waiting` / `self.async_kv_waiting`
 
 ```python
-self.skipped_waiting = create_request_queue(self.policy)
+self.kv_holding_waiting = create_request_queue(self.policy, tally)
+self.async_kv_waiting = create_request_queue(self.policy, tally)
 ```
 
-被临时跳过的 waiting 请求队列。常见原因：
+两个专门队列：
+
+- `kv_holding_waiting`：仍持有 KV blocks 的请求，永远优先于 `waiting` 被扫描；
+- `async_kv_waiting`：可能发起 async KV load 的请求，单独排队，避免限流时阻塞本地请求。
+
+本轮被跳过的请求不建常驻队列，而是记在 `self.deferred_waiting`（`set[Request]`），
+并在本轮末尾按原队列重新 `prepend` 回去。常见原因是：
 
 - 等结构化输出 grammar 初始化完成；
 - 等远端 KV load 完成；
@@ -119,14 +127,21 @@ self.parallel_config = vllm_config.parallel_config
 
 ```python
 self.max_num_running_reqs = self.scheduler_config.max_num_seqs
+self.max_num_active_reqs = (
+    self.scheduler_config.max_num_active_seqs
+    if self.scheduler_config.max_num_active_seqs is not None
+    else self.max_num_running_reqs
+)
 self.max_num_scheduled_tokens = ...
 self.max_model_len = vllm_config.model_config.max_model_len
 ```
 
 含义：
 
-- `max_num_running_reqs`：最多同时 running 的请求数；
-- `max_num_scheduled_tokens`：单步最多调度 token 数；
+- `max_num_running_reqs`：model runner 的请求槽位数；
+- `max_num_active_reqs`：允许进入 RUNNING 的请求数，单独于 runner 槽位；
+- `max_num_scheduled_tokens`：单步最多调度 token 数，未配置时回退到
+  `max_num_batched_tokens`；
 - `max_model_len`：模型最大上下文长度。
 
 
@@ -175,7 +190,16 @@ self.kv_cache_manager = KVCacheManager(...)
 多模态或 encoder-decoder 模型会使用 encoder cache：
 
 ```python
-self.encoder_cache_manager = EncoderDecoderCacheManager(...) 或 EncoderCacheManager(...)
+manager_cls_obj = vllm_config.ec_manager_config.get_encoder_cache_manager_obj()
+if manager_cls_obj is None:
+    manager_cls_obj = (
+        EncoderDecoderCacheManager
+        if self.is_encoder_decoder
+        else EncoderCacheManager
+    )
+self.encoder_cache_manager = manager_cls_obj.create_manager(
+    cache_size=encoder_cache_size, vllm_config=vllm_config
+)
 ```
 
 
@@ -186,18 +210,25 @@ self.encoder_cache_manager = EncoderDecoderCacheManager(...) 或 EncoderCacheMan
 投机解码相关字段：
 
 ```python
-self.num_spec_tokens = vllm_config.num_speculative_tokens
+self.num_spec_tokens = vllm_config.num_scheduled_spec_tokens
 self.num_lookahead_tokens = vllm_config.num_lookahead_tokens
-self.num_prefill_lookahead = 0
-self.dynamic_sd_lookup = None
+self.num_prefill_lookahead = vllm_config.num_prefill_lookahead_tokens
+self.can_skip_drafts = self.num_lookahead_tokens > 0
+self.dynamic_sd_lookup: list[int] | None = None
 ```
 
 
-如果是 EAGLE 家族，`num_prefill_lookahead` 还会根据是否启用
-multi-module MTP 设置为 `num_spec_tokens` 或 1，用于 prefill chunk 边界、
-encoder scheduling 偏移和 cache 释放。配置了
-`num_speculative_tokens_per_batch_size` 时，`dynamic_sd_lookup` 会按 batch
-size 选择下一轮的 spec token 数。
+这些都来自 `VllmConfig` 的属性，由 speculative config 推导：
+
+- `num_spec_tokens`：speculator 请求、target 能验证的 draft 数；
+- `num_lookahead_tokens`：target query 范围之外、为 drafter 预留的 KV 槽位；
+- `num_prefill_lookahead`：prefill 中 drafter 会提前读取的 token 数，用于
+  prefill chunk 边界、encoder scheduling 偏移和 cache 释放；
+- `can_skip_drafts`：只有自带 forward 的 drafter 才需要预留 lookahead，也才有
+  跳过 drafting 的余地。
+
+配置了 `num_speculative_tokens_per_batch_size` 时，`dynamic_sd_lookup` 会通过
+`build_dynamic_sd_schedule_lookup()` 按 batch size 选择下一轮的 spec token 数。
 
 ---
 
@@ -260,6 +291,8 @@ input_budget = self.scheduler_config.max_num_batched_tokens
 ```python
 if self._pause_state == PauseState.PAUSED_ALL:
     token_budget = 0
+if self.pp_microbatch_cap is not None and token_budget > 0:
+    token_budget = self.pp_microbatch_cap.apply(token_budget)
 ```
 
 
@@ -324,7 +357,7 @@ num_new_tokens = (
 
 差值就是本轮还需要补算的 token。当前源码还用 `num_in_flight_tokens` 记录这条乐观进度中尚未由 `update_from_output()` 回收的 token 数，但它不直接参与这个公式。
 
-然后会受三个限制：
+然后会受四个限制：
 
 1. `long_prefill_token_threshold` 限制长 prefill chunk；
 2. `token_budget` 限制本轮总 token；
@@ -346,7 +379,8 @@ if request.has_encoder_inputs:
 
 ### 6.4 Mamba block 对齐
 
-如果模型含 Mamba 层，并且 `mamba_cache_mode == "align"`，会执行：
+如果模型含 Mamba 层，并且 `self.need_mamba_block_aligned_split` 为真
+（Mamba 层 + 开启 prefix caching），会执行：
 
 ```python
 num_new_tokens = self._mamba_block_aligned_split(request, num_new_tokens)
@@ -407,6 +441,10 @@ self._preempt_request(preempted_req, scheduled_timestamp)
 - 释放 encoder cache；
 - 状态改成 `PREEMPTED`；
 - `num_computed_tokens` 重置为 0；
+- 清空 `spec_token_ids`；
+- 把在途输出记为 stale（`num_stale_output_tokens = num_in_flight_tokens`），
+  并清零 `num_output_placeholders` / `num_output_placeholder_steps`；
+- `num_preemptions` 加 1；
 - 放回 waiting 队列头部。
 
 
@@ -428,36 +466,31 @@ token_budget -= num_new_tokens
 
 ## 7. 第二阶段：调度 WAITING 请求
 
-只有在本轮没有发生抢占，并且 Scheduler 没有 pause new request 时，才会调度 waiting 请求：
+只有在本轮没有发生抢占，并且 Scheduler 没有 `PAUSED_ALL` 时，才会调度 waiting 请求：
 
 ```python
-if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
+if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
 ```
 
 
 ### 7.1 从哪个 waiting 队列取请求
 
-Scheduler 有两个 waiting 队列：
+候选队列有三类：
 
-- `waiting`：正常等待；
-- `skipped_waiting`：之前被跳过或阻塞。
+- `kv_holding_waiting`：仍持有 KV blocks 的请求，始终最先被取；
+- `async_kv_waiting`：可能发起 async KV load 的请求；
+- `waiting`：其余正常等待的请求。
 
-选择逻辑在：
+普通入队请求的选择逻辑在：
 
 ```python
-request_queue = self._select_waiting_queue_for_scheduling()
+request_queue = self._next_waiting_queue(take_async_kv)
 ```
 
 
-FCFS 下优先处理 `skipped_waiting`，因为它们之前已经等过一轮：
-
-```python
-if self.policy == SchedulingPolicy.FCFS:
-    return self.skipped_waiting or self.waiting or None
-```
-
-
-PRIORITY 下会比较两个队列头部请求的优先级。
+FCFS 下比较两个队列头部请求的 `arrival_time`；PRIORITY 下用 `Request.__lt__`
+（优先级、到达时间、request id）比较。若 running 槽位或 token budget 已耗尽，
+则只允许继续启动 async KV load，此时扫描的是 `async_kv_waiting`。
 
 ### 7.2 阻塞状态提升
 
@@ -469,12 +502,12 @@ WAITING_FOR_REMOTE_KVS
 WAITING_FOR_STREAMING_REQ
 ```
 
-判断逻辑：`scheduler.py`
+判断逻辑：`_handle_blocked_waiting_request()`
 
 如果是阻塞状态，会尝试提升：
 
 ```python
-self._try_promote_blocked_waiting_request(request)
+ready_to_schedule = self._handle_blocked_waiting_request(request)
 ```
 
 
@@ -483,13 +516,13 @@ self._try_promote_blocked_waiting_request(request)
 blocked 状态恢复后，Scheduler 还会检查 stale output：
 
 ```python
-if request.num_stale_output_tokens > 0 and not request.drop_stale_output:
-    request_queue.pop_request()
-    step_skipped_waiting.prepend_request(request)
+if request.num_stale_output_tokens and not request.drop_stale_output:
+    skip_request(request_queue)
     continue
 ```
 
-这是为了等待仍可交付的旧输出帧排空，避免请求恢复后对同一位置重新采样。
+`skip_request()` 会把请求记进 `deferred_waiting`，并在本轮结束时按原队列重新
+`prepend`。这是为了等待仍可交付的旧输出帧排空，避免请求恢复后对同一位置重新采样。
 
 ### 7.3 LoRA 限制
 
@@ -515,9 +548,12 @@ waiting 请求第一次被调度时，`request.num_computed_tokens == 0`。
 普通路径：
 
 ```python
-new_computed_blocks, num_new_local_computed_tokens, shared_prefix_boundary = (
-    self.kv_cache_manager.get_computed_blocks(request)
-)
+(
+    new_computed_blocks,
+    num_new_local_computed_tokens,
+    shared_prefix_boundary,
+    hit_diverged,
+) = self._get_local_prefix_cache_hit(request)
 ```
 
 
@@ -525,13 +561,14 @@ new_computed_blocks, num_new_local_computed_tokens, shared_prefix_boundary = (
 
 - `new_computed_blocks`：本地已经缓存命中的 block；
 - `num_new_local_computed_tokens`：本地命中的 token 数；
-- `shared_prefix_boundary`：稀疏 KV group 需要保留的共享前缀边界；普通模型通常为 0。
+- `shared_prefix_boundary`：稀疏 KV group 需要保留的共享前缀边界；普通模型通常为 0；
+- `hit_diverged`：connector 允许分组不一致命中时，本地命中是否深于各组一致的边界；
+  普通路径为 `False`。
 
-如果是 Hybrid + Mamba，会走特殊逻辑：
-
-```python
-find_longest_cache_hit_per_group(...)
-```
+`_get_local_prefix_cache_hit()` 对普通模型调用
+`self.kv_cache_manager.get_computed_blocks(request)`；connector 支持 divergent
+local hybrid hit 时改用 `get_computed_blocks_for_connector()`。Hybrid + Mamba 的
+分组命中在 KVCacheManager 内部按 group 处理。
 
 
 ### 8.2 外部 KV Connector 命中
@@ -539,27 +576,32 @@ find_longest_cache_hit_per_group(...)
 如果配置了 KV Connector，还会查外部 KV cache：
 
 ```python
+partial_tail = num_new_local_computed_tokens % self.block_size
+block_aligned_local = num_new_local_computed_tokens - partial_tail
 ext_tokens, load_kv_async = self.connector.get_num_new_matched_tokens(
-    request, num_new_local_computed_tokens
+    request, block_aligned_local
 )
 ```
 
 
-这里把本地已经命中的 token 数传给 connector，connector 只需要返回“外部额外可用”的 token 数。
+这里把本地命中的 block 对齐长度传给 connector，connector 只需要返回“外部额外可用”
+的 token 数；本地不足一个 block 的尾部不会掩盖更长的远端命中。
 
 例如：
 
 ```text
 prompt 总长度 = 10000
 本地 prefix cache 命中 = 3000
-外部 KVPool 命中 = 8000
-那么外部新增命中 = 8000 - 3000 = 5000
+外部 KVPool 中该请求可加载的前缀 = 8000
+connector 返回“超出本地已计算部分”的新增命中 = 5000
 ```
 
 最终：
 
 ```python
-num_computed_tokens = num_new_local_computed_tokens + num_external_computed_tokens
+num_computed_tokens = (
+    num_new_local_computed_tokens + num_external_computed_tokens
+)
 ```
 
 
@@ -569,13 +611,12 @@ num_computed_tokens = num_new_local_computed_tokens + num_external_computed_toke
 
 ```python
 if ext_tokens is None:
-    request_queue.pop_request()
-    step_skipped_waiting.prepend_request(request)
+    skip_request(request_queue)
     continue
 ```
 
 
-请求会被放入 skipped queue，等待后续再试。
+请求会被记入 `deferred_waiting` 并放回原队列，等待后续再试。
 
 ---
 
@@ -599,6 +640,10 @@ num_new_tokens = request.num_tokens - num_computed_tokens
 4. encoder input budget；
 5. Mamba block 对齐。
 
+此外，新进入 decode 的请求还会被 pad 到 `1 + num_spec_tokens`，以保持固定的
+spec decode 图形；对应的 `scheduled_spec_decode_tokens` 会填入 `-1` 作为
+draft slot 占位（`pad_spec_decode`）。
+
 ### 9.1 chunked prefill 开关
 
 如果没有启用 chunked prefill，并且当前 prompt 剩余 token 超过本轮
@@ -608,6 +653,7 @@ num_new_tokens = request.num_tokens - num_computed_tokens
 if (
     not self.scheduler_config.enable_chunked_prefill
     and num_new_tokens > request_token_budget
+    and not self.is_mm_encoder_only
 ):
     break
 ```
@@ -641,11 +687,14 @@ request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
 ```
 
 
-并放入 `skipped_waiting`：
+随后请求被 skip 出本轮扫描，等 KV 到齐后再恢复：
 
 ```python
-step_skipped_waiting.prepend_request(request)
+skip_request(request_queue)
 ```
+
+held KV blocks 的请求会在本轮结束时进入 `kv_holding_waiting`，普通请求回到
+`waiting` 或 `async_kv_waiting`。
 
 
 ---
@@ -655,14 +704,16 @@ step_skipped_waiting.prepend_request(request)
 waiting 请求分配 block 的调用更复杂：
 
 ```python
+num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)
 new_blocks = self.kv_cache_manager.allocate_slots(
     request,
-    num_new_tokens,
+    num_tokens_past_hit,
     num_new_computed_tokens=num_new_local_computed_tokens,
     new_computed_blocks=new_computed_blocks,
     num_lookahead_tokens=effective_lookahead_tokens,
     num_external_computed_tokens=num_external_computed_tokens,
     delay_cache_blocks=load_kv_async,
+    skip_zeroing_group_ids=(...),
     num_encoder_tokens=num_encoder_tokens,
     full_sequence_must_fit=self.scheduler_reserve_full_isl,
     reserved_blocks=reserved_blocks,
@@ -673,11 +724,12 @@ new_blocks = self.kv_cache_manager.allocate_slots(
 
 这些参数的含义：
 
-- `num_new_tokens`：本轮要实际计算的 token 数；
+- `num_tokens_past_hit`：本轮命中范围之外、要实际计算的 token 数；
 - `num_new_computed_tokens`：本地 prefix cache 命中的 token 数；
 - `new_computed_blocks`：本地命中的 block；
 - `num_external_computed_tokens`：外部 KV 命中的 token 数；
 - `delay_cache_blocks`：异步 KV load 时，先分配但暂不正式 cache；
+- `skip_zeroing_group_ids`：async load 已写入的 group，无需再清零；
 - `num_encoder_tokens`：encoder-decoder cross-attention 需要的 block；
 - `reserved_blocks`：异步 load 场景下，为其它 in-flight prefill 保留的 block。
 
@@ -711,22 +763,18 @@ self.connector.update_state_after_alloc(
 
 ## 12. waiting 请求进入 running
 
-如果不是异步 KV load，分配成功后：
+如果不是异步 KV load，分配成功后会把请求放进 running，并记录到 `scheduled_new_reqs`：
 
 ```python
 request = request_queue.pop_request()
+self.deferred_waiting.discard(request)
 self.running.append(request)
+scheduled_new_reqs.append(request)
 ```
 
 
-然后根据原状态记录到不同列表：
-
-```python
-if request.status == RequestStatus.WAITING:
-    scheduled_new_reqs.append(request)
-elif request.status == RequestStatus.PREEMPTED:
-    scheduled_resumed_reqs.append(request)
-```
+new 与 resumed 请求都走同一个列表：被抢占请求的 block 已释放、worker 侧状态已丢弃，
+所以恢复时按新请求重新下发完整数据，而不是只发增量。
 
 
 最后更新：
@@ -759,20 +807,22 @@ scheduler_output = SchedulerOutput(...)
 
 里面包含：
 
-- `scheduled_new_reqs`：本轮新进入模型的请求；
+- `scheduled_new_reqs`：本轮进入模型的请求，含 resumed 请求；
 - `scheduled_cached_reqs`：已经在 running batch 中、继续推进的请求；
 - `num_scheduled_tokens`：每个请求本轮调度 token 数；
 - `total_num_scheduled_tokens`：本轮总 token 数；
 - `scheduled_spec_decode_tokens`：本轮投机解码 token；
 - `scheduled_encoder_inputs`：本轮 encoder 输入；
-- `num_common_prefix_blocks`：running 请求共同 prefix block 数；
+- `encoder_input_updates`：encoder 输入 payload 的请求级更新；
 - `preempted_req_ids`：本轮被抢占的请求；
 - `finished_req_ids`：上轮到本轮之间完成的请求；
 - `kv_connector_metadata`：KV Connector 元数据；
 - `ec_connector_metadata`：Encoder Cache Connector 元数据；
 - `new_block_ids_to_zero`：需要清零的新 KV block；
 - `kv_cache_block_copies`：本轮需要执行的 KV cache block copy；
-- `num_spec_tokens_to_schedule`：动态 spec decode 下本轮建议的 spec token 数。
+- `has_sync_kv_loads` / `has_pending_kv_transfers`：本轮是否有同步 / 在途 KV 传输；
+- `num_spec_tokens_to_schedule`：动态 spec decode 下本轮建议的 spec token 数；
+- `skip_drafts`：本轮没有请求能用上后续 draft，drafter 可跳过 proposal。
 
 ---
 
@@ -790,24 +840,34 @@ cached_reqs_data = self._make_cached_request_data(...)
 它会输出：
 
 - `req_ids`：本轮继续执行的请求 ID；
-- `new_token_ids`：PP 场景下可能需要传回的 token；
+- `new_token_ids`：PP 场景下需要传回的 token；
 - `new_block_ids`：本轮新增 block；
-- `all_token_ids`：必要时传完整 token；
 - `num_computed_tokens`：调度前已计算 token 数；
-- `num_output_tokens`：已有输出 token 数；
-- `resumed_req_ids`：本轮恢复的请求。
+- `num_output_tokens`：已有输出 token 数，包含 `num_output_placeholders`。
 
-`resumed_req_ids` 的作用是区分“已有 request state，但旧 KV block table 已失效”的恢复请求。旧 model runner 看到这些请求时会用新的 `block_ids` 替换旧 block table，而不是像普通 running 请求一样追加；这样可以复用 prompt、output tokens、sampling/spec/grammar 等仍有效的 request state，只重建 KV cache 相关状态。V2 model runner 路径下，resumed 请求会合并进 `scheduled_new_reqs`，按重新下发完整 request 数据处理。
-
-这里有一个细节：
+PP 场景下，`new_token_ids` 只包含本轮非 spec 的已调度 token：
 
 ```python
-if req_id not in self.prev_step_scheduled_req_ids:
-    all_token_ids[req_id] = req.all_token_ids.copy()
+num_tokens = num_scheduled_tokens[req_id] - len(
+    spec_decode_tokens.get(req_id, ())
+)
+token_ids = req.all_token_ids[
+    req.num_computed_tokens : req.num_computed_tokens + num_tokens
+]
 ```
 
 
-如果请求上一轮已经在 ModelRunner 的 persistent batch 中，就不需要重复传完整 token ids。
+`num_output_tokens` 把在途 placeholder 也算进去：
+
+```python
+num_output_tokens.append(
+    req.num_output_tokens + req.num_output_placeholders
+)
+```
+
+
+除 PP 外，ModelRunner 自己缓存 sampled token，不需要 Scheduler 回传完整 token ids。
+resumed 请求按新请求重新下发完整数据，因此不会出现在 `scheduled_cached_reqs` 里。
 
 ---
 
@@ -921,23 +981,26 @@ generated_token_ids = sampled_token_ids[req_index] if sampled_token_ids else []
 ### 17.1 append 输出并检查 stop
 
 ```python
-new_token_ids, stopped = self._update_request_with_output(request, new_token_ids)
+new_token_ids, stopped = self._update_request_with_output(
+    request, new_token_ids, is_stale=output_is_stale
+)
 ```
 
 
-内部逻辑：
+内部逻辑是逐 token append 并检查 stop：
 
 ```python
-request.append_output_token_ids(output_token_id)
-stopped = check_stop(request, self.max_model_len)
+for num_new, output_token_id in enumerate(new_token_ids, 1):
+    request.append_output_token_ids(output_token_id)
+    stopped = check_stop(request, self.max_model_len)
+    if stopped:
+        del new_token_ids[num_new:]
+        break
 ```
 
 
-如果遇到 stop，会裁剪多余 token：
-
-```python
-del new_token_ids[num_new:]
-```
+如果遇到 stop，会裁剪多余 token，并把 `num_computed_tokens` 回退到最后一个保留
+token 之后；stale 输出不做这次回退。
 
 
 ---
@@ -968,17 +1031,22 @@ waiting 请求刚进入 decode、且需要保持固定 spec decode 图形时，�
 
 ### 18.2 输出阶段
 
-Worker 返回后，Scheduler 会在非 stale async frame 的情况下计算接受了多少 draft token：
+Worker 返回后，Scheduler 会计算接受了多少 draft token（stale 交付帧不做回退）：
 
 ```python
-if (
-    scheduled_spec_token_ids
-    and (generated_token_ids or self.num_sampled_tokens_per_step == 0)
-    and not output_is_stale
+if scheduled_spec_token_ids and (
+    generated_token_ids or self.num_sampled_tokens_per_step == 0
 ):
+    num_draft_tokens = num_drafted_tokens_per_req[req_index]
+    num_verified = num_verified_tokens_per_req[req_index]
+    num_sampled = self.num_sampled_tokens_per_step
     num_accepted = max(len(generated_token_ids) - num_sampled, 0)
-    num_rejected = num_draft_tokens - num_accepted
+    num_rejected = len(scheduled_spec_token_ids) - num_accepted
 ```
+
+
+`num_drafted_tokens_per_req` / `num_verified_tokens_per_req` 来自
+`ModelRunnerOutput`；Worker 不报送时退回 `len(scheduled_spec_token_ids)`。
 
 
 被拒绝的 token 要从 `num_computed_tokens` 回退：
@@ -995,6 +1063,8 @@ request.num_output_placeholders -= num_rejected
 ```
 
 
+这两步只在 `not output_is_stale` 时执行；stale 交付帧只交付 token，不回退计数。
+
 ### 18.3 draft token 更新
 
 外部 draft model 生成的 token 通过：
@@ -1003,10 +1073,12 @@ request.num_output_placeholders -= num_rejected
 update_draft_token_ids()
 ```
 
-写回 request。
+写回 request；prefill chunk 会忽略并清空。structured output 请求在写回前会经
+`structured_output_manager.trim_spec_tokens()` 裁掉 padding 和 grammar 无效后缀。
 
-
-如果结构化输出开启，会先用 grammar 过滤 draft token；async output 中的 spec placeholder 也会通过 `update_draft_token_ids_in_output()` 裁剪、validate，并用 `-1` pad 回原长度，记录 `num_invalid_spec_tokens`。
+async output 中的 spec placeholder 通过 `update_draft_token_ids_in_output()`
+回填：裁剪到原本 scheduled 的数量，不足部分用 `-1` pad 回原长度，保持 draft
+slot 数不变（grammar 违规交给 rejection sampling 处理）。
 
 ---
 
@@ -1026,13 +1098,12 @@ req.use_structured_output and not req.is_prefill_chunk
 ```
 
 
-生成 token 后，还会推进 grammar 状态；如果输出块里包含 reasoning content，会先裁掉 reasoning 部分，只把 grammar token 交给 grammar：
+生成 token 后，还会推进 grammar 状态：
 
 ```python
-advance_token_ids = self.structured_output_manager.trim_reasoning_for_advance(
+if new_token_ids and not self.structured_output_manager.accept_tokens(
     request, new_token_ids
-)
-if advance_token_ids and not grammar.accept_tokens(req_id, advance_token_ids):
+):
     ...
 ```
 
@@ -1084,7 +1155,7 @@ if self.encoder_cache_manager.check_and_update_cache(request, i):
 如果 `disable_chunked_mm_input` 开启，并且本轮只覆盖了 mm input 的一部分，会把 `num_new_tokens` 回退到 mm input 之前：
 
 ```python
-num_new_tokens = max(0, start_pos - (...))
+num_new_tokens = min(num_new_tokens, start_pos - num_computed_tokens)
 ```
 
 
@@ -1126,7 +1197,7 @@ finish_requests(request_ids, finished_status)
 
 它会：
 
-1. 从 running / waiting / skipped_waiting 中移除请求；
+1. 从 running / waiting / kv_holding_waiting / async_kv_waiting 中移除请求；
 2. 设置 finished status；
 3. 调用 `_free_request()` 释放资源。
 
@@ -1215,7 +1286,7 @@ self.finished_recving_kv_req_ids.add(req_id)
 下次调度 waiting 队列时，会在：
 
 ```python
-_try_promote_blocked_waiting_request()
+_handle_blocked_waiting_request()
 ```
 
 里恢复。
@@ -1268,9 +1339,15 @@ request.num_computed_tokens = idx * self.block_size
 ```
 
 
-也就是把请求回退到第一个失败 block 之前，后面 token 重新计算。
+也就是把请求回退到第一个失败 block 之前，后面 token 重新计算。对 connector 通过
+`failed_recving` 直接报告的请求，`_handle_failed_recving()` 会把
+`num_computed_tokens` 清零。
 
-当前实现会分别扫描 `skipped_waiting` 中的 async KV load 请求和 `running` 中的 sync load 请求；recompute 策略下 async 失败请求会进入 `failed_recving_kv_req_ids`，等 remote load 完成后由 `_update_waiting_for_remote_kv()` 缓存有效前缀或释放已分配 blocks。如果配置为 failure policy = fail，则直接失败请求。
+当前实现会分别扫描 `kv_holding_waiting` 中处于 `WAITING_FOR_REMOTE_KVS` 的 async
+load 请求和 `running` 中的 sync load 请求；recompute 策略下 async 失败请求会进入
+`failed_recving_kv_req_ids`，等 remote load 完成后由
+`_update_waiting_for_remote_kv()` 缓存有效前缀或释放已分配 blocks。如果配置为
+failure policy = fail，则直接失败请求。
 
 ---
 
@@ -1281,7 +1358,7 @@ request.num_computed_tokens = idx * self.block_size
 Scheduler 有三种 pause 状态，定义来自 `PauseState`：
 
 - `UNPAUSED`：正常；
-- `PAUSED_NEW`：不接新请求，只跑已有 running；
+- `PAUSED_NEW`：不接新的普通请求，仍调度 running 和持有 KV blocks 的请求；
 - `PAUSED_ALL`：全部暂停。
 
 `schedule()` 开头如果是 `PAUSED_ALL`，本轮 token budget 直接为 0。
@@ -1302,7 +1379,7 @@ reset_prefix_cache(reset_running_requests=False, reset_connector=False)
 ```python
 while self.running:
     request = self.running.pop()
-    self._preempt_request(request, timestamp)
+    self._preempt_request(request, timestamp, drop_stale_output=True)
 ```
 
 
@@ -1329,32 +1406,37 @@ _mamba_block_aligned_split(...)
 这个函数只在：
 
 ```python
-self.has_mamba_layers and self.cache_config.mamba_cache_mode == "align"
+self.need_mamba_block_aligned_split
+# = self.has_mamba_layers and self.cache_config.enable_prefix_caching
 ```
 
 时使用。
 
 
-它会尽量让 prefill chunk 按 block size 对齐：
-
-```python
-num_new_tokens = num_new_tokens // block_size * block_size
-```
+它会用 `get_reusable_prefix_length()` 求出下一个可缓存的 SSM state 位置，把
+prefill chunk 截断在 block 边界或更早的强制停点（prompt 的 partial-tail hash
+边界、检测到的共享前缀 junction）；如果 block 大于配置的 prefill chunk 上限，
+中间 chunk 保留私有 running state，直到走到下一个可缓存位置。
 
 
 原因是 Mamba state cache 对 chunk 边界更敏感，如果 chunk 不对齐，可能导致 Mamba cache miss 或无法缓存。
 
-同时也有 Marconi cache admission 优化：如果发现未缓存 common prefix 足够长，可以只调度 common prefix 长度，先把公共前缀缓存起来。
+同时也有 Marconi cache admission 优化：如果发现未缓存 common prefix 足够长，可以只调度 common prefix 长度，先把公共前缀缓存起来，并把边界记在 `request.shared_prefix_boundary`。
 
 
 ---
 
 ## 25. deferred free：异步场景下延迟释放 block
 
-如果使用 KV consumer 且存在多个 in-flight batches：
+如果存在多个 in-flight batches，且本节点是 KV consumer 或 connector 存在
+unordered loads：
 
 ```python
-self.defer_block_free = True
+multiple_inflight_batches = self.vllm_config.max_concurrent_batches > 1
+if multiple_inflight_batches and (
+    kv_transfer_config.is_kv_consumer or self.connector.has_unordered_loads
+):
+    self.defer_block_free = True
 ```
 
 
@@ -1463,7 +1545,7 @@ waiting 请求
   ├─ connector 命中外部 KV
   ├─ allocate_slots(delay_cache_blocks=True)
   ├─ 状态变为 WAITING_FOR_REMOTE_KVS
-  └─ 放入 skipped_waiting
+  └─ 记入 deferred_waiting 并放回 kv_holding_waiting
        │
        ▼
 Worker 完成 KV load
@@ -1474,7 +1556,7 @@ update_from_output() 记录 finished_recving
        ▼
 下一轮 schedule()
        │
-       ├─ _try_promote_blocked_waiting_request()
+       ├─ _handle_blocked_waiting_request()
        ├─ _update_waiting_for_remote_kv()
        └─ 重新进入 WAITING / PREEMPTED 后继续调度
 ```
@@ -1546,6 +1628,8 @@ Scheduler 操作的核心对象。重要字段包括：
 - `num_in_flight_tokens`：乐观推进中尚未由 `update_from_output()` 回收的 token 数；
 - `spec_token_ids`：投机 token；
 - `num_output_placeholders`：异步/PP 占位输出；
+- `num_output_placeholder_steps`：增加过 placeholder 的已调度 step 数；
+- `is_prefill_chunk`：当前是否仍处于非最终 prefill chunk；
 - `num_stale_output_tokens`：reset / force-preempt 后仍在途的 stale output token 数；
 - `drop_stale_output`：是否丢弃 stale output，而不是交付给客户端；
 - `kv_transfer_params` / `ec_transfer_params`：KV / Encoder Cache connector 返回上层的 transfer 参数；

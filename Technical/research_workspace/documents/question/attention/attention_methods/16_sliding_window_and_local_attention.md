@@ -2,23 +2,26 @@
 
 源码位置：
 
-- `vllm/vllm/config/model.py`
-- `vllm/vllm/config/cache.py`
-- `vllm/vllm/engine/arg_utils.py`
-- `vllm/vllm/model_executor/layers/attention/attention.py`
-- `vllm/vllm/model_executor/layers/attention/chunked_local_attention.py`
-- `vllm/vllm/model_executor/models/`
-- `vllm/vllm/v1/kv_cache_interface.py`
-- `vllm/vllm/v1/core/single_type_kv_cache_manager.py`
-- `vllm/vllm/v1/core/kv_cache_utils.py`
-- `vllm/vllm/v1/worker/gpu_model_runner.py`
-- `vllm/vllm/v1/worker/gpu/attn_utils.py`
-- `vllm/vllm/v1/attention/backend.py`
-- `vllm/vllm/v1/attention/backends/flash_attn.py`
-- `vllm/vllm/v1/attention/backends/triton_attn.py`
-- `vllm/vllm/v1/attention/backends/utils.py`
+- `vllm/config/model.py`
+- `vllm/config/cache.py`
+- `vllm/engine/arg_utils.py`
+- `vllm/model_executor/layers/attention/attention.py`
+- `vllm/model_executor/layers/attention/chunked_local_attention.py`
+- `vllm/model_executor/models/`
+- `vllm/v1/kv_cache_interface.py`
+- `vllm/v1/core/single_type_kv_cache_manager.py`
+- `vllm/v1/core/kv_cache_planning.py`
+- `vllm/v1/core/kv_cache_coordinator.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/attn_utils.py`
+- `vllm/v1/worker/gpu/block_table.py`
+- `vllm/v1/attention/selector.py`
+- `vllm/v1/attention/backends/flash_attn.py`
+- `vllm/v1/attention/backends/triton_attn.py`
+- `vllm/v1/attention/backends/flashinfer.py`
+- `vllm/v1/attention/backends/utils.py`
 
-本文用于梳理 sliding window attention / chunked local attention 在 vLLM V1 中的来源、KV cache 规格、metadata 表示、backend 执行语义，以及它们和 prefix cache / cascade attention / hybrid KV cache 的关系。
+本文用于梳理 sliding window attention / chunked local attention 在 vLLM V1 中的来源、KV cache 规格、metadata 表示、backend 执行语义，以及它们和 prefix cache / hybrid KV cache 的关系。
 
 ---
 
@@ -33,9 +36,9 @@ HF config / 模型层定义
   → ModelConfig.get_sliding_window() 或 attention_chunk_size
   → Attention(..., per_layer_sliding_window=...)
        或 ChunkedLocalAttention(..., attention_chunk_size=...)
-  → KVCacheSpec: SlidingWindowSpec / ChunkedLocalAttentionSpec / FullAttentionSpec(...window...)
+  → KVCacheLayerConfig: AttentionSpec + SlidingWindowManager / ChunkedLocalAttentionManager
   → KV cache manager 决定窗口外 block 是否可跳过 / 回收
-  → GPUModelRunner._build_attention_metadata()
+  → GPUModelRunner 调用 build_attn_metadata()
   → backend metadata builder
   → FlashAttention / Triton / FlashInfer 等 kernel 的 window_size / local virtual batch
 ```
@@ -101,7 +104,7 @@ skipped: 0 1 2 3
 
 对应 KV cache manager 的注释也使用了这个例子：`SlidingWindowManager.get_num_skipped_tokens()` 会在 `num_computed_tokens=7, sliding_window=4` 时返回 `4`，表示 token `0..3` 对下一步 attention 已经不可见。
 
-位置：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:1020`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py`
 
 ### 2.3 chunked local attention
 
@@ -124,7 +127,7 @@ num_skipped_tokens = floor(num_computed_tokens / attention_chunk_size)
 
 即已经落在当前 chunk 左侧的完整 chunk 都可以跳过。
 
-位置：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:1163`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py`
 
 ---
 
@@ -134,7 +137,7 @@ num_skipped_tokens = floor(num_computed_tokens / attention_chunk_size)
 
 `ModelConfig.get_sliding_window()` 很直接：从 `hf_text_config.sliding_window` 读取。
 
-位置：`vllm/vllm/config/model.py:1272`
+位置：`vllm/config/model.py`
 
 ```text
 hf_text_config.sliding_window
@@ -148,7 +151,7 @@ hf_text_config.sliding_window
 2. 如果用户设置 disable_sliding_window，最终会把 hf_text_config.sliding_window 置为 None。
 ```
 
-位置：`vllm/vllm/config/model.py:672`、`vllm/vllm/config/model.py:736`
+位置：`vllm/config/model.py`
 
 这意味着：
 
@@ -160,14 +163,15 @@ sliding_window = 0
 
 ### 3.2 CacheConfig.sliding_window 只适合“全模型都是 sliding window”
 
-创建 `CacheConfig` 时，`arg_utils` 会先判断模型是否是 interleaved attention。
+创建 `CacheConfig` 时，`arg_utils` 会先检查模型是否所有层都是 sliding attention。
 
-位置：`vllm/vllm/engine/arg_utils.py:1875`
+位置：`vllm/engine/arg_utils.py`
 
 关键逻辑是：
 
 ```text
-if not is_interleaved(model_config.hf_text_config):
+layer_types = getattr(model_config.hf_text_config, "layer_types", None)
+if layer_types is None or all(lt == "sliding_attention" for lt in layer_types):
     sliding_window = model_config.get_sliding_window()
 else:
     sliding_window = None
@@ -189,13 +193,13 @@ else:
 | 全层 sliding window | `CacheConfig.sliding_window` | `Attention` 默认读取 `cache_config.sliding_window` |
 | interleaved / per-layer sliding | 模型层自己判断 | `per_layer_sliding_window=...` |
 
-如果 hybrid manager 被禁用，per-layer sliding / local spec 可能被转换成 `FullAttentionSpec(sliding_window=...)` 或 `FullAttentionSpec(attention_chunk_size=...)`；但 attention compute 的窗口仍来自 layer impl 的 `sliding_window` / `attention_chunk_size`，不是全局 `CacheConfig.sliding_window`。
+如果 hybrid manager 被禁用，per-layer sliding / local 层的 manager 会被替换成 `FullAttentionManager`，spec 仍沿用 `AttentionSpec`（只调整 block size / page padding）；attention compute 的窗口仍来自 layer impl 的 `sliding_window` / `attention_chunk_size`，不是全局 `CacheConfig.sliding_window`。
 
 ### 3.3 Attention 层如何确定本层 sliding_window
 
 `Attention.__init__()` 的优先级是：
 
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:259`
+位置：`vllm/model_executor/layers/attention/attention.py`
 
 ```text
 if per_layer_sliding_window is not None:
@@ -218,7 +222,7 @@ per-layer 配置优先于全局 cache_config.sliding_window。
 
 以 Llama 相关实现为例：
 
-位置：`vllm/vllm/model_executor/models/llama.py:202`
+位置：`vllm/model_executor/models/llama.py`
 
 ```text
 layer_types[effective_layer_idx] == "sliding_attention"
@@ -228,13 +232,13 @@ layer_types[effective_layer_idx] == "sliding_attention"
 
 这类模型通常是 interleaved attention：某些层是 full attention，某些层是 sliding attention。
 
-其他模型也有类似传参，例如 Gemma、GPT-OSS、Mistral 派生模型、Cohere、Command-R、MiniMax 等。
+其他模型也按各自的 `layer_types` / 配置决定哪些层传 `per_layer_sliding_window`。
 
 ### 3.5 attention_chunk_size 从哪里来
 
 `attention_chunk_size` 也是从 HF text config 读取：
 
-位置：`vllm/vllm/config/model.py:570`
+位置：`vllm/config/model.py`
 
 ```text
 self.attention_chunk_size = getattr(hf_text_config, "attention_chunk_size", None)
@@ -242,7 +246,7 @@ self.attention_chunk_size = getattr(hf_text_config, "attention_chunk_size", None
 
 Llama4 中会根据 `config.attention_chunk_size` 选择 `ChunkedLocalAttention`：
 
-位置：`vllm/vllm/model_executor/models/llama4.py:253`
+位置：`vllm/model_executor/models/llama4.py`
 
 ```text
 use_chunked_local_attn = not self.nope and config.attention_chunk_size
@@ -268,7 +272,7 @@ attention_chunk_size → ChunkedLocalAttention 包装普通 backend
 self.sliding_window
 ```
 
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:338`
+位置：`vllm/model_executor/layers/attention/attention.py`
 
 它同时把 `sliding_window` 传给具体 backend impl：
 
@@ -276,30 +280,30 @@ self.sliding_window
 impl_cls(..., sliding_window, kv_cache_dtype, ...)
 ```
 
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:431`
+位置：`vllm/model_executor/layers/attention/attention.py`
 
 所以同一个值会进入两条链路：
 
 ```text
 self.sliding_window
-  → get_kv_cache_spec() 生成 KV cache 规格
+  → get_kv_cache_config() 生成 KVCacheLayerConfig
 
 impl.sliding_window
   → backend forward 时传给 kernel
 ```
 
-### 4.2 get_kv_cache_spec() 如何区分 full / sliding
+### 4.2 get_kv_cache_config() 如何区分 full / sliding
 
-`Attention.get_kv_cache_spec()` 会根据 `self.sliding_window` 返回不同 spec。
+`Attention.get_kv_cache_config()` 会根据 `self.sliding_window` 返回不同的 `KVCacheLayerConfig`。
 
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:616`
+位置：`vllm/model_executor/layers/attention/attention.py`
 
 ```text
 self.sliding_window is not None
-  → SlidingWindowSpec(..., sliding_window=self.sliding_window)
+  → AttentionSpec(...) + SlidingWindowManager.layer_config(spec, sliding_window=...)
 
 self.sliding_window is None
-  → FullAttentionSpec(...)
+  → AttentionSpec(...) + FullAttentionManager.layer_config(spec)
 ```
 
 这一步的意义是：
@@ -308,40 +312,58 @@ self.sliding_window is None
 Attention 层声明“我需要什么样的 KV cache 管理策略”。
 ```
 
-### 4.3 SlidingWindowSpec 表示什么
+### 4.3 SlidingWindowManager 的参数表示什么
 
-`SlidingWindowSpec` 继承自 `AttentionSpec`，核心字段是：
+sliding window 的窗口值不在 `AttentionSpec` 上，而在 `SlidingWindowManager.Params` 中：
 
-位置：`vllm/vllm/v1/kv_cache_interface.py:543`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py`
 
 ```text
-SlidingWindowSpec(
+SlidingWindowManager.Params(
+    sliding_window,
+    extra_retained_tokens=0,
+    bounded_replay=False,
+    rebuilt_by_replay=False,
+    same_step_hits=True,
+)
+```
+
+`AttentionSpec` 只描述 KV cache 的物理格式：
+
+位置：`vllm/v1/kv_cache_interface.py`
+
+```text
+AttentionSpec(
     block_size,
     num_kv_heads,
     head_size,
     dtype,
-    sliding_window,
+    kv_quant_mode,
+    ...
 )
 ```
 
-它不仅表示 mask 语义，还影响内存上限估计。
+窗口值同时影响内存上限估计。`SlidingWindowManager.max_admission_blocks()` 的核心计算是：
 
-`max_admission_blocks_per_request()` 的核心计算是：
-
-位置：`vllm/vllm/v1/kv_cache_interface.py:571`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py`
 
 ```text
-num_tokens = min(sliding_window - 1 + max_num_batched_tokens, max_model_len)
+num_tokens = min(
+    sliding_window - 1 + extra_retained_tokens + max_in_flight_tokens,
+    max_model_len,
+)
 max_blocks = ceil(num_tokens / block_size) + 1
 ```
 
-为什么是 `sliding_window - 1 + max_num_batched_tokens`？
+其中 `max_in_flight_tokens = max_concurrent_batches * max_num_batched_tokens`，见 `VllmConfig.max_in_flight_tokens`。
+
+为什么是 `sliding_window - 1 + max_in_flight_tokens`？
 
 ```text
 当前新调度的一批 token 需要写入 KV；
 每个新 token 最多还需要看前面 sliding_window - 1 个历史 token；
 所以单请求同时真实需要保留的 KV 上限约等于：
-历史窗口 + 当前调度 token。
+历史窗口 + 当前调度（可能跨多个 in-flight batch）的 token。
 ```
 
 为什么还要 `+1 block`？
@@ -351,30 +373,26 @@ max_blocks = ceil(num_tokens / block_size) + 1
 例如 block_size=4，窗口覆盖 4 个 token，可能跨两个 block。
 ```
 
-### 4.4 ChunkedLocalAttentionSpec 表示什么
+### 4.4 ChunkedLocalAttentionManager 的参数表示什么
 
-`ChunkedLocalAttention` 会返回 `ChunkedLocalAttentionSpec`。
+`ChunkedLocalAttention` 会返回 `ChunkedLocalAttentionManager.layer_config()`。
 
-位置：`vllm/vllm/model_executor/layers/attention/chunked_local_attention.py:120`
+位置：`vllm/model_executor/layers/attention/chunked_local_attention.py`
 
-核心字段是：
+它使用的 spec 也是 `AttentionSpec`，chunk 大小放在 manager 参数里：
 
 ```text
-ChunkedLocalAttentionSpec(
-    block_size,
-    num_kv_heads,
-    head_size,
-    dtype,
+ChunkedLocalAttentionManager.Params(
     attention_chunk_size,
 )
 ```
 
 它的内存上限估计是：
 
-位置：`vllm/vllm/v1/kv_cache_interface.py:506`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py`
 
 ```text
-num_tokens = min(attention_chunk_size + max_num_batched_tokens, max_model_len)
+num_tokens = min(attention_chunk_size + max_in_flight_tokens, max_model_len)
 max_blocks = ceil(num_tokens / block_size)
 ```
 
@@ -384,27 +402,20 @@ max_blocks = ceil(num_tokens / block_size)
 本轮最多保留当前 local chunk + 新调度 token 需要的 KV。
 ```
 
-### 4.5 FullAttentionSpec 也可能携带 sliding_window
+### 4.5 禁用 hybrid manager 时如何退化为 full 保存
 
-`FullAttentionSpec` 中也有：
+`_promote_local_kv_cache_specs()` 会处理这种情况：
 
-位置：`vllm/vllm/v1/kv_cache_interface.py:228`
-
-```text
-sliding_window: int | None = None
-attention_chunk_size: int | None = None
-```
-
-这看起来有点反直觉，但它用于一种特殊情况：
+位置：`vllm/v1/core/kv_cache_planning.py`
 
 ```text
 当 hybrid KV cache manager 被禁用，
 模型同时有 full attention 层和 sliding/local 层时，
-vLLM 会把 sliding/local 层的 KV cache spec 转成 FullAttentionSpec，
+vLLM 会把 sliding/local 层的 KVCacheLayerConfig 改成：
+  manager_config = FullAttentionManager.config()
+  spec          = AttentionSpec（必要时改用 full attention 的 block size / page padding）
 让所有层在 KV cache manager 视角下统一成 full 类型。
 ```
-
-位置：`vllm/vllm/v1/core/kv_cache_utils.py:1430`
 
 转换后：
 
@@ -425,17 +436,19 @@ attention backend：仍然按 sliding/local 语义计算 attention
 
 ### 5.1 SlidingWindowManager 会计算可跳过 token
 
-`SlidingWindowSpec` 会注册到 `SlidingWindowManager`。
+layer 返回 `SlidingWindowManager.layer_config()` 后，该 group 由 `SlidingWindowManager` 管理。
 
-位置：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:1815`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py`
 
 `SlidingWindowManager.get_num_skipped_tokens()`：
 
-位置：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:1020`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py`
 
 ```text
-return max(0, num_computed_tokens - sliding_window + 1)
+return max(0, num_computed_tokens - self.num_retained_tokens)
 ```
+
+其中 `num_retained_tokens = sliding_window - 1 + extra_retained_tokens`。
 
 例如：
 
@@ -452,13 +465,13 @@ get_num_skipped_tokens() = 4
 
 ### 5.2 ChunkedLocalAttentionManager 会跳过当前 chunk 左侧 token
 
-`ChunkedLocalAttentionSpec` 会注册到 `ChunkedLocalAttentionManager`。
+`ChunkedLocalAttentionManager.layer_config()` 会为该 group 选择 `ChunkedLocalAttentionManager`。
 
-位置：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:1829`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py`
 
 `ChunkedLocalAttentionManager.get_num_skipped_tokens()`：
 
-位置：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:1163`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py`
 
 ```text
 num_skipped_tokens = (num_computed_tokens // attention_chunk_size)
@@ -480,16 +493,19 @@ get_num_skipped_tokens() = 8
 
 `SingleTypeKVCacheManager.get_num_blocks_to_allocate()` 会读取 `get_num_skipped_tokens()`，并用它计算新需要的 blocks。
 
-位置：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:135`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py`
 
 核心关系是：
 
 ```text
 num_required_blocks = ceil(num_tokens / block_size)
+num_required_blocks = min(num_required_blocks, max_admission_blocks_per_request)
 num_skipped_blocks = num_skipped_tokens // block_size
 num_local_computed_blocks = 已经命中或已经分配的本地 blocks
+num_unbacked_blocks = 尚未由真实 block 覆盖的前导 blocks
 num_new_blocks = max(num_required_blocks - max(num_skipped_blocks,
-                                                num_local_computed_blocks), 0)
+                                                num_local_computed_blocks,
+                                                num_unbacked_blocks), 0)
 ```
 
 这表示：
@@ -500,11 +516,11 @@ num_new_blocks = max(num_required_blocks - max(num_skipped_blocks,
 
 同时，启动时的容量估计和运行时 admission 使用同一个上限：
 
-位置：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:173`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py`
 
 ```text
-SlidingWindowSpec / ChunkedLocalAttentionSpec
-  → max_admission_blocks_per_request()
+SlidingWindowManager / ChunkedLocalAttentionManager
+  → max_admission_blocks()
   → manager.max_admission_blocks_per_request
 ```
 
@@ -514,12 +530,12 @@ SlidingWindowSpec / ChunkedLocalAttentionSpec
 
 `unify_hybrid_kv_cache_specs()` 的 warning 说得很清楚：
 
-位置：`vllm/vllm/v1/core/kv_cache_utils.py:1446`
+位置：`vllm/v1/core/kv_cache_planning.py`
 
 ```text
-Hybrid KV cache manager is disabled ...
-This means we do not enable any optimizations for saving KV cache memory
-(e.g., dropping the KV cache outside the sliding window).
+Hybrid KV cache manager is disabled for this hybrid model,
+This means we do not enable any optimizations for saving KV cache
+memory (e.g., dropping the KV cache outside the sliding window).
 The compute of layers like sliding window is still saved.
 ```
 
@@ -527,19 +543,19 @@ The compute of layers like sliding window is still saved.
 
 | 场景 | attention 计算 | KV cache 保存 |
 |---|---|---|
-| SlidingWindowSpec + SlidingWindowManager | 只看窗口内 | 窗口外 blocks 可跳过 / 回收 |
-| FullAttentionSpec(sliding_window=...) | 只看窗口内 | 按 full attention 方式保存 |
+| SlidingWindowManager | 只看窗口内 | 窗口外 blocks 可跳过 / 回收 |
+| 禁用 HMA 后提升为 FullAttentionManager | 只看窗口内 | 按 full attention 方式保存 |
 | disable_sliding_window | 看完整历史 | 按 full attention 保存 |
 
 ---
 
 ## 6. GPUModelRunner 如何构造 attention metadata
 
-### 6.1 _build_attention_metadata() 不直接保存 sliding_window 字段
+### 6.1 build_attn_metadata() 不直接保存 sliding_window 字段
 
-`GPUModelRunner._build_attention_metadata()` 构造的是公共 metadata：
+`GPUModelRunner` 在构造本步 attention metadata 时调用 `build_attn_metadata()`：
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2254`
+位置：`vllm/v1/worker/gpu/attn_utils.py`
 
 关键字段包括：
 
@@ -555,11 +571,12 @@ positions
 is_prefilling
 dcp_local_seq_lens
 mm_req_doc_ranges
+rswa_prefix_lens
 ```
 
 这些字段放进 `CommonAttentionMetadata`：
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2394`
+位置：`vllm/v1/attention/backend.py`
 
 `CommonAttentionMetadata` 自身并没有一个通用 `sliding_window` 字段。
 
@@ -580,64 +597,29 @@ backend impl 负责把自己的 `self.sliding_window` 传给 kernel。
 
 ### 6.2 max_seq_len 在 CUDA graph capture 下会特殊处理
 
-`_build_attention_metadata()` 中：
+各 model state 在调用 `build_attn_metadata()` 前会区分 capture 与普通执行：
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2285`
+位置：`vllm/v1/worker/gpu/model_states/default.py`
 
 ```text
-if for_cudagraph_capture:
+if for_capture:
+    # Capture with worst-case max_seq_len so the graph is valid at any replay.
     max_seq_len = self.max_model_len
 else:
-    max_seq_len = max(optimistic_seq_lens_cpu)
+    max_seq_len = seq_lens_cpu_upper_bound[:num_reqs].max().item()
 ```
 
-注释说明了原因：
-
-```text
-对某些 backend，例如 FlashAttention，sliding window 模型在 capture 时
-需要让 backend 看到足够大的 max_seq_len，确保选择正确 kernel。
-```
-
-### 6.3 cascade attention 会显式判断 sliding/local
-
-`_get_cascade_attn_prefix_len()` 会判断 KV spec 是否是 sliding/local：
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2696`
-
-```text
-use_sliding_window = isinstance(kv_cache_spec, SlidingWindowSpec)
-                  or FullAttentionSpec.sliding_window is not None
-
-use_local_attention = isinstance(kv_cache_spec, ChunkedLocalAttentionSpec)
-                   or FullAttentionSpec.attention_chunk_size is not None
-```
-
-然后把这两个布尔值传给 builder 的 `use_cascade_attention()`。
-
-FlashAttention 的 cascade heuristic 会直接拒绝这些情况：
-
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:1514`
-
-```text
-if use_alibi or use_sliding_window or use_local_attention:
-    return False
-```
-
-所以：
-
-```text
-cascade attention 当前不和 sliding window / chunked local attention 同时启用。
-```
+这样 capture 出来的 graph 对任意 replay 的序列长度都成立。
 
 ---
 
 ## 7. backend 如何执行 sliding window
 
-### 7.1 Attention backend selection 本身不以 sliding_window 为独立维度
+### 7.1 Attention backend selection 会把 sliding_window 作为选择信号之一
 
 `get_attn_backend()` 的选择参数包括：
 
-位置：`vllm/vllm/v1/attention/selector.py:54`
+位置：`vllm/v1/attention/selector.py`
 
 ```text
 head_size
@@ -650,27 +632,24 @@ use_sparse
 use_mm_prefix
 use_per_head_quant_scales
 attn_type
+has_sliding_window
 use_non_causal
 use_batch_invariant
 use_kv_connector
+use_pcp
+use_adaptive_verification
+use_dcp
+use_rswa
+use_hisparse
 ```
 
-这里没有单独的 `sliding_window`。
-
-原因是：
-
-```text
-多数标准 attention backend 把 sliding window 当作 forward/kernel 参数支持，
-而不是选择 backend 的核心条件。
-```
-
-但具体 backend 仍可能在运行时对窗口组合有限制。
+`has_sliding_window` 会进入 `AttentionSelectorConfig`，并参与 `get_attn_spec_kind()` 推导 `KVCacheSpecKind`（`SLIDING_WINDOW` / `SLIDING_WINDOW_MLA`）；它也会作为 `validate_configuration()` 的输入，让 backend 声明是否支持窗口语义。但多数标准 attention backend 仍把 sliding window 当作 forward/kernel 参数处理。
 
 ### 7.2 FlashAttentionImpl 的 window_size
 
 `FlashAttentionImpl.__init__()` 会把 `sliding_window` 转成 flash-attn 风格的 window tuple。
 
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:731`
+位置：`vllm/v1/attention/backends/flash_attn.py`
 
 ```text
 sliding_window is None
@@ -679,7 +658,7 @@ sliding_window is None
 decoder attention
   → (sliding_window - 1, 0)
 
-encoder-only attention
+encoder / encoder-only attention
   → (sliding_window - 1, sliding_window - 1)
 ```
 
@@ -693,15 +672,15 @@ decoder attention 只能看左侧历史，所以右窗口为 `0`。
 
 执行时会把它传给 `flash_attn_varlen_func()`：
 
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:1010`
+位置：`vllm/v1/attention/backends/flash_attn.py`
 
 ```text
 window_size=sliding_window_size
 ```
 
-对于非 causal / dynamic causal 情况，如果右窗口是 0，FlashAttention 会在必要时改成对称窗口：
+对于非 causal / dynamic causal 情况，如果右窗口是 0，`_maybe_symmetrize_window()` 会在必要时改成对称窗口：
 
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:650`
+位置：`vllm/v1/attention/backends/flash_attn.py`
 
 ```text
 (sliding_window - 1, 0)
@@ -712,7 +691,7 @@ window_size=sliding_window_size
 
 Triton backend 也在 impl 初始化时转换窗口：
 
-位置：`vllm/vllm/v1/attention/backends/triton_attn.py:483`
+位置：`vllm/v1/attention/backends/triton_attn.py`
 
 ```text
 None → (-1, -1)
@@ -722,7 +701,7 @@ encoder / encoder_only → (sliding_window - 1, sliding_window - 1)
 
 forward 时传给 unified attention：
 
-位置：`vllm/vllm/v1/attention/backends/triton_attn.py:687`
+位置：`vllm/v1/attention/backends/triton_attn.py`
 
 ```text
 unified_attention(..., window_size=self.sliding_window, ...)
@@ -730,7 +709,7 @@ unified_attention(..., window_size=self.sliding_window, ...)
 
 encoder 路径下则传给 `context_attention_fwd()` 的：
 
-位置：`vllm/vllm/v1/attention/backends/triton_attn.py:771`
+位置：`vllm/v1/attention/backends/triton_attn.py`
 
 ```text
 sliding_window_q=self.sliding_window[0]
@@ -741,7 +720,7 @@ sliding_window_k=self.sliding_window[1]
 
 FlashInfer native / 非全 TRTLLM 路径会检查所有层的窗口左边界等全局超参是否一致。
 
-位置：`vllm/vllm/v1/attention/backends/flashinfer.py:1154`
+位置：`vllm/v1/attention/backends/flashinfer.py`
 
 如果窗口不一致，会抛错：
 
@@ -758,19 +737,6 @@ One potential fix is to set disable_sliding_window=True
 如果所有 prefill / decode 都走 TRTLLM path，则不会走这段 native wrapper 的相同超参检查。
 ```
 
-### 7.5 cascade_attention 函数本身也拒绝 sliding window
-
-FlashAttention 的 `cascade_attention()` 内部也有断言：
-
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:1596`
-
-```text
-assert sliding_window == (-1, -1),
-       "Cascade attention does not support sliding window."
-```
-
-所以即使上层 heuristic 漏掉，底层 cascade path 也会拒绝 sliding window。
-
 ---
 
 ## 8. chunked local attention 如何复用普通 backend
@@ -779,7 +745,7 @@ assert sliding_window == (-1, -1),
 
 `ChunkedLocalAttention` 继承自 `Attention`。
 
-位置：`vllm/vllm/model_executor/layers/attention/chunked_local_attention.py:81`
+位置：`vllm/model_executor/layers/attention/chunked_local_attention.py`
 
 初始化时它会先选择一个普通 underlying attention backend：
 
@@ -789,13 +755,13 @@ underlying_attn_backend = get_attn_backend(head_size, dtype, kv_cache_dtype)
 
 再通过 `create_chunked_local_attention_backend()` 创建一个子类 backend。
 
-位置：`vllm/vllm/model_executor/layers/attention/chunked_local_attention.py:102`
+位置：`vllm/model_executor/layers/attention/chunked_local_attention.py`
 
 ### 8.2 它通过 metadata builder 改写 batch，而不是让 kernel 理解 chunk
 
 关键逻辑在 `ChunkedLocalAttentionBuilder.build()`：
 
-位置：`vllm/vllm/model_executor/layers/attention/chunked_local_attention.py:51`
+位置：`vllm/model_executor/layers/attention/chunked_local_attention.py`
 
 ```text
 cm, make_virtual_batches_block_table = make_local_attention_virtual_batches(
@@ -819,7 +785,7 @@ metadata = super().build(common_prefix_len, cm, fast_build)
 
 `make_local_attention_virtual_batches()` 会把一个请求按 chunk 切成多个“虚拟请求”。
 
-位置：`vllm/vllm/v1/attention/backends/utils.py:277`
+位置：`vllm/v1/attention/backends/utils.py`
 
 例如注释里的例子：
 
@@ -837,7 +803,7 @@ block_table_local  = [virtual_batches, pages_per_local_batch]
 
 构造结果是一个新的 `CommonAttentionMetadata`：
 
-位置：`vllm/vllm/v1/attention/backends/utils.py:406`
+位置：`vllm/v1/attention/backends/utils.py`
 
 ```text
 CommonAttentionMetadata(
@@ -861,7 +827,7 @@ CommonAttentionMetadata(
 
 `ChunkedLocalAttentionBuilder.get_cudagraph_support()` 返回：
 
-位置：`vllm/vllm/model_executor/layers/attention/chunked_local_attention.py:41`
+位置：`vllm/model_executor/layers/attention/chunked_local_attention.py`
 
 ```text
 AttentionCGSupport.NEVER
@@ -890,17 +856,17 @@ local virtual batches 的数量和形状依赖当前 batch 中 query span / seq 
 
 `SlidingWindowManager.find_longest_cache_hit()` 会从右向左搜索，直到找到足够多的连续 blocks。
 
-位置：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:858`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py`
 
 其中需要的连续 block 数是：
 
-位置：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:896`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py`
 
 ```text
 ceil((sliding_window - 1) / block_size)
 ```
 
-如果启用 EAGLE，还会多要一个 block，用于后续 drop last matched block。
+搜索从右向左进行，命中足够连续 block 后会把更左侧的 block 裁掉。
 
 ### 9.2 sliding window 的 cache hit 会用 null block 填充窗口外位置
 
@@ -910,7 +876,7 @@ ceil((sliding_window - 1) / block_size)
 computed_blocks = [null_block] * max_num_blocks
 ```
 
-位置：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:908`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py`
 
 然后只把窗口附近命中的 block 填进去。
 
@@ -927,7 +893,7 @@ computed_blocks = [null_block] * max_num_blocks
 
 `ChunkedLocalAttentionManager.find_longest_cache_hit()` 的注释说明：
 
-位置：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:1064`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py`
 
 ```text
 窗口左侧完整 chunk 可以用 null blocks 标记为 computed；
@@ -949,18 +915,18 @@ max_length = 15
 
 ### 9.4 prefix cache retention interval 只作用于 sliding window
 
-环境变量 `VLLM_PREFIX_CACHE_RETENTION_INTERVAL` 的注释说明：
+`CacheConfig.prefix_cache_retention_interval` 描述的是：
 
-位置：`vllm/vllm/envs.py:1090`
+位置：`vllm/config/cache.py`
 
 ```text
 Retain local sliding-window KV checkpoints for prefix caching.
 Applies to sliding-window attention for now but not yet Mamba/linear attention.
 ```
 
-`KVCacheCoordinator` 会校验：如果设置了该变量但模型没有 `SlidingWindowSpec`，就报错。
+`KVCacheCoordinator` 初始化时会调用 `_validate_prefix_cache_retention_interval()`：如果设置了该值但模型没有 sliding-window group，就报错。
 
-位置：`vllm/vllm/v1/core/kv_cache_coordinator.py:30`
+位置：`vllm/v1/core/kv_cache_coordinator.py`
 
 这说明：
 
@@ -971,13 +937,13 @@ chunked local / Mamba / linear attention 当前不复用这个 retention 语义�
 
 ---
 
-## 10. chunked prefill / spec decode / DCP / PCP 约束
+## 10. chunked prefill / spec decode / DCP 约束
 
-### 10.1 sliding window 的内存上限考虑 max_num_batched_tokens
+### 10.1 sliding window 的内存上限考虑 max_in_flight_tokens
 
-`SlidingWindowSpec.max_admission_blocks_per_request()` 会把 `max_num_batched_tokens` 纳入计算。
+`SlidingWindowManager.max_admission_blocks()` 会把 in-flight token 纳入计算。
 
-位置：`vllm/vllm/v1/kv_cache_interface.py:571`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py`
 
 这是为了 chunked prefill：
 
@@ -990,14 +956,16 @@ chunked local / Mamba / linear attention 当前不复用这个 retention 语义�
 所以容量上限不是单纯 `sliding_window / block_size`，而是：
 
 ```text
-sliding_window - 1 + max_num_batched_tokens
+sliding_window - 1 + extra_retained_tokens + max_in_flight_tokens
 ```
 
-### 10.2 DCP / PCP 当前不支持 SlidingWindowManager / ChunkedLocalAttentionManager
+其中 `max_in_flight_tokens` 由 `VllmConfig.max_in_flight_tokens` 给出，等于 `max_concurrent_batches * max_num_batched_tokens`。
 
-`SlidingWindowSpec.max_memory_usage_bytes()` 中有断言：
+### 10.2 DCP 当前不支持 SlidingWindowManager / ChunkedLocalAttentionManager
 
-位置：`vllm/vllm/v1/kv_cache_interface.py:596`
+`SlidingWindowManager.max_allocated_blocks_per_request()` 中有断言：
+
+位置：`vllm/v1/core/single_type_kv_cache_manager.py`
 
 ```text
 DCP not support sliding window.
@@ -1005,20 +973,18 @@ DCP not support sliding window.
 
 `SlidingWindowManager.find_longest_cache_hit()` 也断言：
 
-位置：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:873`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py`
 
 ```text
 DCP not support sliding window attn now.
-PCP not support sliding window attn now.
 ```
 
 `ChunkedLocalAttentionManager.find_longest_cache_hit()` 也有类似断言：
 
-位置：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:1118`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py`
 
 ```text
 DCP not support chunked local attn now.
-PCP not support chunked local attn now.
 ```
 
 所以需要区分：
@@ -1026,14 +992,14 @@ PCP not support chunked local attn now.
 ```text
 backend forward 可能有 DCP 相关路径，
 但 recycling-aware sliding/local KV cache manager 的 prefix-cache/manager 路径
-当前显式限制 DCP/PCP。
+当前显式限制 DCP。
 ```
 
 ### 10.3 spec decode 与窗口语义
 
 spec decode 不改变 sliding window 的基本 mask 语义。
 
-在 `GPUModelRunner._build_attention_metadata()` 中，如果启用 spec decode，会额外为某些 Mamba/GDN builder 注入 accepted token 信息；普通 attention metadata 仍然使用：
+`build_attn_metadata()` 传入的普通 attention metadata 仍然是：
 
 ```text
 query_start_loc
@@ -1053,7 +1019,7 @@ slot_mapping
 | 层级 | 保存什么 | 是否包含 sliding_window |
 |---|---|---|
 | `CommonAttentionMetadata` | batch 动态信息：query_start_loc、seq_lens、block_table、slot_mapping | 通常不包含 |
-| backend `AttentionMetadata` | backend 需要的 batch 派生信息，例如 scheduler_metadata、cascade prefix 信息 | 通常不直接保存窗口，部分 backend 可用调度 metadata 间接体现 |
+| backend `AttentionMetadata` | backend 需要的 batch 派生信息，例如 scheduler_metadata、block table 派生结构 | 通常不直接保存窗口，部分 backend 可用调度 metadata 间接体现 |
 | `AttentionImpl` | layer 静态属性：num_heads、scale、sliding_window、attn_type | 包含 |
 | kernel 调用 | 真正执行 attention | 接收 `window_size` / `sliding_window` |
 
@@ -1063,7 +1029,7 @@ slot_mapping
 Attention.__init__()
   → self.impl = FlashAttentionImpl(..., sliding_window=...)
 
-GPUModelRunner._build_attention_metadata()
+GPUModelRunner 调用 build_attn_metadata()
   → CommonAttentionMetadata(seq_lens, block_table, slot_mapping, ...)
 
 FlashAttentionImpl.forward()
@@ -1086,7 +1052,7 @@ FlashAttentionImpl.forward()
 ```text
 Attention.self.sliding_window
 backend impl self.sliding_window
-KVCacheSpec.sliding_window
+SlidingWindowManager.Params.sliding_window
 ```
 
 metadata 保存的是本轮 batch 的动态信息。
@@ -1096,10 +1062,10 @@ metadata 保存的是本轮 batch 的动态信息。
 取决于 KV cache manager：
 
 ```text
-SlidingWindowSpec + hybrid KV cache manager
+SlidingWindowManager + hybrid KV cache manager
   → 窗口外完整 blocks 可跳过 / 回收
 
-FullAttentionSpec(sliding_window=...)
+禁用 HMA 后提升为 FullAttentionManager
   → compute 仍按 sliding window，但 KV cache 按 full attention 保存
 
 --disable-sliding-window
@@ -1110,13 +1076,13 @@ FullAttentionSpec(sliding_window=...)
 
 `ModelConfig` 会把 `hf_text_config.sliding_window` 设置成 `None`。
 
-位置：`vllm/vllm/config/model.py:736`
+位置：`vllm/config/model.py`
 
 结果是：
 
 ```text
 Attention.sliding_window = None
-KVCacheSpec = FullAttentionSpec
+manager = FullAttentionManager
 backend window_size = (-1, -1)
 ```
 
@@ -1134,7 +1100,7 @@ per_layer_sliding_window
 
 让每层自己声明是否 sliding。
 
-位置：`vllm/vllm/engine/arg_utils.py:1875`
+位置：`vllm/engine/arg_utils.py`
 
 ### 12.5 chunked local attention 和 sliding window 是一回事吗？
 
@@ -1152,14 +1118,6 @@ sliding window：backend kernel 接收 window_size；
 chunked local：metadata builder 把 batch 拆成 local virtual batches。
 ```
 
-### 12.6 cascade attention 为什么不支持 sliding/local？
-
-cascade attention 会把公共 prefix 拆成一个单独 kernel，并对 prefix 使用特殊的 bidirectional / no-mask 处理。
-
-sliding/local attention 的可见范围不是简单的“公共 prefix + suffix causal”，所以当前实现直接禁用。
-
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:1514`
-
 ---
 
 ## 13. 最终可以记成一张表
@@ -1168,13 +1126,11 @@ sliding/local attention 的可见范围不是简单的“公共 prefix + suffix 
 |---|---|---|
 | 配置字段 | `sliding_window` | `attention_chunk_size` |
 | 模型入口 | `Attention(per_layer_sliding_window=...)` 或 `CacheConfig.sliding_window` | `ChunkedLocalAttention(attention_chunk_size=...)` |
-| KV spec | `SlidingWindowSpec` | `ChunkedLocalAttentionSpec` |
-| fallback spec | `FullAttentionSpec(sliding_window=...)` | `FullAttentionSpec(attention_chunk_size=...)` |
+| KV spec | `AttentionSpec` | `AttentionSpec` |
 | KV manager | `SlidingWindowManager` | `ChunkedLocalAttentionManager` |
-| 跳过 token | `max(0, computed - window + 1)` | `floor(computed / chunk_size) * chunk_size` |
+| 跳过 token | `max(0, computed - (window - 1 + extra_retained))` | `floor(computed / chunk_size) * chunk_size` |
 | backend 实现 | kernel `window_size=(window-1, 0)` | metadata 拆 virtual batches 后复用普通 backend |
-| CUDA graph attention metadata | backend 依赖；capture 时 max_seq_len 特殊处理 | builder 显式 `NEVER` |
-| cascade attention | 当前禁用 | 当前禁用 |
+| CUDA graph attention metadata | backend 依赖；capture 时 max_seq_len 取 max_model_len | builder 显式 `NEVER` |
 | prefix cache | 从窗口附近找连续 blocks，用 null block 表示窗口外 computed | chunk 左侧用 null block，chunk 内查 cache |
 
 ---
@@ -1196,18 +1152,17 @@ Model layer
 Attention layer
   → self.sliding_window
   → backend impl self.sliding_window
-  → get_kv_cache_spec()
+  → get_kv_cache_config()
 
 KV cache planning
-  → SlidingWindowSpec / ChunkedLocalAttentionSpec
-  → SlidingWindowManager / ChunkedLocalAttentionManager
+  → AttentionSpec + SlidingWindowManager / ChunkedLocalAttentionManager
   → 跳过窗口外 blocks，降低真实 KV 占用
-  → hybrid manager 禁用时退化为 FullAttentionSpec(...window...)
+  → hybrid manager 禁用时 manager 提升为 FullAttentionManager
 
 ModelRunner forward
-  → _prepare_inputs()
-  → _get_slot_mappings()
-  → _build_attention_metadata()
+  → prepare_inputs()
+  → BlockTables.compute_slot_mappings()
+  → build_attn_metadata()
   → CommonAttentionMetadata(seq_lens, block_table, slot_mapping, ...)
   → set_forward_context(...)
 
@@ -1225,7 +1180,7 @@ Sliding window / local attention 在 vLLM 里可以理解成“两层优化叠�
 
 ```text
 计算层：通过 window_size / virtual local batches 限制每个 query 可见的 KV 范围；
-缓存层：通过 SlidingWindowSpec / ChunkedLocalAttentionSpec 和对应 manager，
+缓存层：通过 SlidingWindowManager / ChunkedLocalAttentionManager + AttentionSpec，
         让窗口外 blocks 可以被跳过、复用 null block 或回收。
 ```
 

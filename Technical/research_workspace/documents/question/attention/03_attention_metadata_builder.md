@@ -2,20 +2,24 @@
 
 源码位置：
 
-- `code/vllm/vllm/v1/attention/backend.py`
-- `code/vllm/vllm/v1/attention/backends/`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/v1/worker/utils.py`
-- `code/vllm/vllm/v1/worker/ubatch_utils.py`
-- `code/vllm/vllm/forward_context.py`
-- `code/vllm/vllm/model_executor/layers/attention/attention.py`
-- `code/vllm/vllm/model_executor/layers/attention/mla_attention.py`
-- `code/vllm/vllm/model_executor/layers/attention/cross_attention.py`
-- `code/vllm/vllm/model_executor/layers/attention/encoder_only_attention.py`
-- `code/vllm/vllm/model_executor/layers/attention/chunked_local_attention.py`
-- `code/vllm/vllm/model_executor/layers/attention/static_sink_attention.py`
+- `vllm/v1/attention/backend.py`
+- `vllm/v1/attention/backends/`
+- `vllm/v1/attention/backends/mla/`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/attn_utils.py`
+- `vllm/v1/worker/gpu/model_states/`
+- `vllm/v1/worker/gpu/ubatch_utils.py`
+- `vllm/v1/worker/ubatch_utils.py`
+- `vllm/v1/worker/utils.py`
+- `vllm/forward_context.py`
+- `vllm/model_executor/layers/attention/attention.py`
+- `vllm/model_executor/layers/attention/mla_attention.py`
+- `vllm/model_executor/layers/attention/cross_attention.py`
+- `vllm/model_executor/layers/attention/encoder_only_attention.py`
+- `vllm/model_executor/layers/attention/chunked_local_attention.py`
+- `vllm/model_executor/layers/attention/static_sink_attention.py`
 
-本文用于梳理 `AttentionMetadataBuilder` 如何把 `ModelRunner` 的 batch 状态、KV cache block table、slot mapping、prefill / decode 形态、CUDA graph / ubatching / cascade / spec decode 等执行条件，翻译成具体 attention backend 可以直接消费的 metadata。
+本文用于梳理 `AttentionMetadataBuilder` 如何把 `ModelRunner` 的 batch 状态、KV cache block table、slot mapping、prefill / decode 形态、CUDA graph / ubatching / spec decode 等执行条件，翻译成具体 attention backend 可以直接消费的 metadata。
 
 ---
 
@@ -25,11 +29,11 @@
 AttentionMetadataBuilder 是什么？
 它由谁创建、何时创建？
 CommonAttentionMetadata 和 backend-specific metadata 是什么关系？
-GPUModelRunner._build_attention_metadata() 给 builder 传了哪些输入？
+GPUModelRunner 给 builder 传了哪些输入？
 metadata 为什么要按 KV cache group / attention group 构造？
 prefill / decode / mixed batch / spec decode 如何影响 metadata？
 不同 backend 的 metadata builder 有什么差异？
-ubatching、CUDA graph、cascade attention、DCP 会如何改变构造路径？
+ubatching、CUDA graph、DCP 会如何改变构造路径？
 metadata 最终如何进入 attention forward？
 ```
 
@@ -44,13 +48,14 @@ metadata 最终如何进入 attention forward？
 最小链路是：
 
 ```text
-GPUModelRunner._prepare_inputs()
+GPUModelRunner.prepare_inputs()
   → query_start_loc / seq_lens / positions / num_scheduled_tokens
 
-GPUModelRunner._get_slot_mappings()
-  → slot_mapping
+GPUModelRunner.prepare_attn()
+  → block_tables / slot_mappings
 
-GPUModelRunner._build_attention_metadata()
+ModelState.prepare_attn()
+  → build_attn_metadata()
   → CommonAttentionMetadata
   → AttentionMetadataBuilder.build(...)
   → backend-specific AttentionMetadata
@@ -75,7 +80,7 @@ CommonAttentionMetadata 说明“这一批 token 和 KV cache 长什么样”，
 
 `AttentionBackend` 是 backend 家族的抽象类。
 
-位置：`code/vllm/vllm/v1/attention/backend.py:56`
+源码位置：`vllm/v1/attention/backend.py`
 
 它最关键的职责包括：
 
@@ -86,8 +91,11 @@ get_impl_cls()
 get_builder_cls()
   返回本 backend 对应的 AttentionMetadataBuilder class。
 
-get_kv_cache_shape()
-  返回本 backend 期望的 KV cache tensor 形状。
+customize_spec()
+  按本 backend kernel 的需要调整 KV cache spec。
+
+supported_kv_cache_layouts()
+  声明本 backend 能消费的 KV cache layout。
 
 validate_configuration(...)
   声明并校验当前 backend 是否支持某组模型 / dtype / KV dtype / attention type / capability。
@@ -99,7 +107,7 @@ validate_configuration(...)
 backend class
   → impl class
   → metadata builder class
-  → KV cache shape / layout
+  → KV cache spec 调整 / layout 约束
   → CUDA graph support
   → forward 中 KV cache update 与 attention kernel 的组合方式
 ```
@@ -108,9 +116,9 @@ backend class
 
 `AttentionMetadata` 是 backend-specific metadata 的基类。
 
-位置：`code/vllm/vllm/v1/attention/backend.py:387`
+源码位置：`vllm/v1/attention/backend.py`
 
-它本身只定义统一类型边界，真正字段在具体 backend 中扩展，例如：
+它本身只是类型边界，真正字段在具体 backend 中扩展，例如：
 
 ```text
 FlashAttentionMetadata
@@ -129,12 +137,13 @@ BaseMambaAttentionMetadata
 
 `CommonAttentionMetadata` 是 builder 的统一输入。
 
-位置：`code/vllm/vllm/v1/attention/backend.py:395`
+源码位置：`vllm/v1/attention/backend.py`
 
 它保存的是所有 backend 都可能需要的 batch 级信息，例如：
 
 ```text
 query_start_loc
+query_start_loc_cpu
 seq_lens
 num_reqs
 num_actual_tokens
@@ -146,9 +155,12 @@ causal
 positions
 encoder_seq_lens
 dcp_local_seq_lens
+dcp_local_seq_lens_cpu_upper_bound
 is_prefilling
 mm_req_doc_ranges
 rswa_prefix_lens
+req_idx
+mamba_prefill_checkpoints
 ```
 
 它不是最终 kernel 参数，而是公共中间表示。
@@ -167,25 +179,22 @@ InputBatch / SchedulerOutput / block table / slot mapping
 
 `AttentionMetadataBuilder` 是本文主角。
 
-位置：`code/vllm/vllm/v1/attention/backend.py:600`
+源码位置：`vllm/v1/attention/backend.py`
 
 关键接口包括：
 
 ```text
 build(common_prefix_len, common_attn_metadata, fast_build=False)
-  正常构造 backend metadata。
+  正常构造 backend metadata。common_prefix_len 已废弃，固定为 0。
 
 build_for_cudagraph_capture(common_attn_metadata)
   CUDA graph capture 时构造形状更固定、分支更保守的 metadata。
 
-build_for_drafting(common_attn_metadata, draft_index)
-  speculative decoding / drafting 场景使用。
-
 update_block_table(metadata, blk_table, slot_mapping)
   如果 metadata 结构可以复用，只更新 block table / slot mapping。
 
-use_cascade_attention(...)
-  判断当前 batch 是否值得启用 cascade attention。
+update_draft_decode_metadata(metadata)
+  spec decode 场景在原地刷新 draft decode metadata。
 ```
 
 此外 builder 还会声明：
@@ -194,6 +203,8 @@ use_cascade_attention(...)
 _cudagraph_support
 reorder_batch_threshold
 supports_update_block_table
+requires_block_table_width
+supports_draft_decode_metadata_update
 ```
 
 这些字段会反过来影响 `GPUModelRunner` 的 batch 执行形态。
@@ -202,7 +213,7 @@ supports_update_block_table
 
 `AttentionGroup` 定义在 worker utils 中。
 
-位置：`code/vllm/vllm/v1/worker/utils.py:243`
+源码位置：`vllm/v1/worker/utils.py`
 
 它把同一 KV cache group 内满足以下条件的 layer 聚在一起：
 
@@ -214,7 +225,7 @@ num_heads_q 相同。
 
 这样同一组 layer 可以共享同一份 metadata builder 和同一份 metadata。
 
-原因是这些 layer 对 attention kernel 来说形状协议一致，没必要每层重复构造 metadata。`initialize_attn_backend()` 实际用 backend 的 `full_cls_name()`、per-layer `KVCacheSpec` 和 `num_heads_q` 组成去重 key，避免动态包装 backend 类对象不稳定导致误分组。
+原因是这些 layer 对 attention kernel 来说形状协议一致，没必要每层重复构造 metadata。`init_attn_backend()` 实际用 backend 的 `full_cls_name()`、per-layer `KVCacheSpec` 和 `num_heads_q` 组成去重 key，避免动态包装 backend 类对象不稳定导致误分组。
 
 ---
 
@@ -227,17 +238,17 @@ builder 不是每轮 forward 才创建，而是在 KV cache 初始化阶段创�
 ```text
 Worker.initialize_from_config(...)
   → GPUModelRunner.initialize_kv_cache(kv_cache_config)
-  → initialize_attn_backend(kv_cache_config)
-  → initialize_metadata_builders(kv_cache_config, kernel_block_sizes)
+  → init_attn_backend(kv_cache_config, ...)
   → AttentionGroup.create_metadata_builders(...)
   → backend.get_builder_cls()(kv_cache_spec, layer_names, vllm_config, device)
+  → init_kv_cache(...)
 ```
 
-### 4.1 initialize_attn_backend() 先按 backend 分组
+### 4.1 init_attn_backend() 先按 backend 分组
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:6854`
+源码位置：`vllm/v1/worker/gpu/attn_utils.py`
 
-`initialize_attn_backend()` 会遍历 KV cache group 中的 attention layer，对每个 layer 调用：
+`init_attn_backend()` 会遍历 KV cache group 中的 attention layer，对每个 layer 调用：
 
 ```text
 layer.get_attn_backend()
@@ -247,7 +258,7 @@ layer.get_attn_backend()
 
 ```text
 AttentionGroupKey(
-  attn_backend,
+  attn_backend.full_cls_name(),
   kv_cache_spec,
   num_heads_q,
 )
@@ -269,17 +280,15 @@ KV cache group
       → metadata_builders
 ```
 
-### 4.2 initialize_metadata_builders() 创建 builder
+### 4.2 create_metadata_builders() 创建 builder
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:6961`
+源码位置：`vllm/v1/worker/utils.py`
 
 每个 `AttentionGroup` 会调用：
 
 ```text
 AttentionGroup.create_metadata_builders(...)
 ```
-
-位置：`code/vllm/vllm/v1/worker/utils.py:255`
 
 内部逻辑是：
 
@@ -292,17 +301,15 @@ builder = builder_cls(kv_cache_spec, layer_names, vllm_config, device)
 
 ### 4.3 builder 影响 batch reorder 阈值
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:7052`
-
-`GPUModelRunner.calculate_reorder_batch_threshold()` 会读取所有 builder 的：
+`AttentionMetadataBuilder` 通过：
 
 ```text
 reorder_batch_threshold
 ```
 
-然后取最保守值，用于决定 batch 是否要按 decode / prefill 形态重排。
+声明“query 长度不超过该阈值的 request 可以按 decode 处理”。builder 在 `__init__` 中通常调用 `_init_reorder_batch_threshold()` 设置它。
 
-这说明 builder 不只是“被动接收 batch”，它也能声明自己喜欢什么 batch 形态。
+当前 GPU runner 的 batch 排序由 `sort_batch_req_ids()` 完成（verification/decode → short_extend → prefill），builder 内部再用 `split_decodes_and_prefills()` 做 prefill/decode 拆分。
 
 ---
 
@@ -310,103 +317,87 @@ reorder_batch_threshold
 
 每轮 `execute_model()` 中，attention metadata 的核心入口是：
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2254`
-
 ```text
-GPUModelRunner._build_attention_metadata(...)
+ModelState.prepare_attn()
+  → build_attn_metadata()
 ```
+
+源码位置：
+
+- `vllm/v1/worker/gpu/model_states/default.py`
+- `vllm/v1/worker/gpu/attn_utils.py`
 
 它发生在：
 
 ```text
-_may_reorder_batch()
-  → _prepare_inputs()
-  → _compute_cascade_attn_prefix_lens()（可选）
-  → _determine_batch_execution_and_padding()
-  → _get_slot_mappings()
-  → _build_attention_metadata()
-  → _preprocess()
+prepare_inputs()
+  → prepare_attn()
+  → model_state.preprocess_state()
+  → build_slot_mappings_by_layer()
+  → model_state.prepare_attn()
+      → build_attn_metadata()
+  → model_state.prepare_inputs()
   → set_forward_context(...)
-  → _model_forward()
+  → model(...)
 ```
 
-其中 `_may_reorder_batch()` 会在 `_prepare_inputs()` 前根据 `reorder_batch_threshold` 重排 `InputBatch`，保证后续 `query_start_loc` 和 block table 行顺序已经与 backend 期望的 decode / prefill 分区一致。
-
-### 5.1 _build_attention_metadata() 的输入来自哪里
+### 5.1 build_attn_metadata() 的输入来自哪里
 
 它的输入大致来自四类上游：
 
 ```text
-1. _prepare_inputs()
+1. prepare_inputs() / InputBatch
    query_start_loc、seq_lens、positions、num_scheduled_tokens、logits_indices、spec decode 信息。
 
-2. _compute_cascade_attn_prefix_lens() / _determine_batch_execution_and_padding()
-   cascade_attn_prefix_lens、num_tokens_padded、num_reqs_padded、cudagraph mode、ubatch slices。
+2. batch execution 决策
+   cudagraph mode、num_tokens_padded、num_reqs_padded、ubatch slices。
 
-3. _get_slot_mappings()
-   每个 KV cache group 的 slot_mapping，并为 `forward_context.slot_mapping` 生成按 layer name 索引的视图。
+3. prepare_attn()
+   每个 KV cache group 的 block table，以及扁平的 slot_mapping。
 
-4. SchedulerOutput / InputBatch
-   block_table、num_common_prefix_blocks、encoder inputs、request 状态。
+4. SchedulerOutput / 请求状态
+   block ids、encoder inputs、is_prefilling、DCP local seq lens、R-SWA prompt lens。
 ```
 
-所以 `_build_attention_metadata()` 并不是从零计算 batch，它是在前面几个阶段已经准备好的状态上做“attention 视角的翻译”。
+所以 `build_attn_metadata()` 并不是从零计算 batch，它是在前面几个阶段已经准备好的状态上做“attention 视角的翻译”。
 
-### 5.2 先构造 CommonAttentionMetadata base
+### 5.2 先确定 padded / unpadded 尺寸
 
-runner 会先构造一份基础的 `CommonAttentionMetadata`，可以称为 `cm_base`。
-
-核心字段包括：
+`ModelState.prepare_attn()` 会根据 cudagraph mode 选择：
 
 ```text
-query_start_loc
-query_start_loc_cpu
-seq_lens
-seq_lens_cpu_upper_bound
-max_seq_len
-num_reqs
-num_actual_tokens
-max_query_len
-block_table_tensor
-slot_mapping
-causal
-positions
-is_prefilling
-encoder_seq_lens
-dcp_local_seq_lens
-mm_req_doc_ranges
-rswa_prefix_lens
+FULL CUDA graph：
+  num_reqs = input_batch.num_reqs_after_padding
+  num_tokens = input_batch.num_tokens_after_padding
+
+PIECEWISE / NONE：
+  num_reqs = input_batch.num_reqs
+  num_tokens = input_batch.num_tokens
 ```
 
-当启用 KV sharing fast prefill 且存在 logits indices 时，`cm_base` 还会额外填充：
+`max_query_len` 取 `InputBatch.max_query_len`，缺省时由 `num_scheduled_tokens.max()` 计算。
 
-```text
-logits_indices_padded
-num_logits_indices
-```
+`max_seq_len` 在 capture 阶段使用 `max_model_len`，普通执行阶段取 `seq_lens_cpu_upper_bound` 的最大值。
 
-这份 `cm_base` 是公共模板，后续会按 KV cache group 替换其中的 group-specific 字段。
+### 5.3 再按 KV cache group 构造 CommonAttentionMetadata
 
-### 5.3 再按 KV cache group 替换 block table / slot mapping
-
-不同 KV cache group 可能有不同的 block table 和 slot mapping。
+不同 KV cache group 可能有不同的 block table、slot mapping、causal 设置和 model-specific 字段。
 
 所以 runner 会按 group 循环：
 
 ```text
 for kv_cache_group_id in kv_cache_groups:
-    cm = shallow copy of cm_base
-    cm.block_table_tensor = 当前 group 的 block table
-    cm.slot_mapping = 当前 group 的 slot_mapping
-    cm.encoder_seq_lens = 当前 group 的 encoder seq lens（如有）
+    cm = CommonAttentionMetadata(
+        query_start_loc=...,
+        seq_lens=...,
+        block_table_tensor=当前 group 的 block table,
+        slot_mapping=当前 group 的 slot mapping,
+        causal=当前 group 的 causal,
+        ...
+    )
 ```
 
-这里使用浅拷贝的原因是：
-
-```text
-大部分公共字段相同；
-只有 block table、slot mapping、encoder seq lens 等 group-specific 字段不同。
-```
+每个 group 都会构造一份自己的 `CommonAttentionMetadata`，而不是 shallow copy 一个公共模板。
 
 ### 5.4 再按 attention group 调 builder
 
@@ -415,17 +406,17 @@ for kv_cache_group_id in kv_cache_groups:
 runner 会继续循环：
 
 ```text
-for attn_group in self.attn_groups[kv_cache_group_id]:
-    builder = attn_group.metadata_builders[...]
-    attn_metadata_i = builder.build(common_prefix_len, cm, ...)
+for attn_group in groups_with_metadata_builders(attn_groups[kv_cache_group_id]):
+    builder = attn_group.get_metadata_builder(ubatch_idx)
+    metadata = attn_group.build_metadata(cm, ubatch_idx, ...)
     for layer_name in attn_group.layer_names:
-        attn_metadata[layer_name] = attn_metadata_i
+        attn_metadata[layer_name] = metadata
 ```
 
 结果是：
 
 ```text
-同一个 attention group 内的多层共享同一份 attn_metadata_i；
+同一个 attention group 内的多层共享同一份 metadata；
 forward context 中仍然按 layer_name 建索引，方便 Attention.forward() 取用。
 ```
 
@@ -434,7 +425,8 @@ forward context 中仍然按 layer_name 建索引，方便 Attention.forward() �
 如果当前是 CUDA graph capture 阶段，runner 不走普通 `build()`，而是调用：
 
 ```text
-builder.build_for_cudagraph_capture(cm)
+attn_group.build_metadata_for_cudagraph_capture(cm, ubatch_idx)
+  → builder.build_for_cudagraph_capture(cm)
 ```
 
 原因是 capture 阶段需要更固定的形状和更少的动态行为，例如：
@@ -458,26 +450,22 @@ padding 到 capture size；
 supports_update_block_table = True
 ```
 
-runner 在 hybrid KV cache group 场景下可以复用已有 metadata，只调用：
+当前 `build_attn_metadata()` 只在 Mamba KV cache group 且没有 detached prefill checkpoint 时复用已有 metadata：
 
 ```text
 builder.update_block_table(metadata, blk_table, slot_mapping)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2435` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2508`
-
-这样可以减少重复构造开销。
-
-FlashAttention、部分 Mamba-like builder 都有类似能力；但如果 backend metadata 中包含强绑定 block table 的 plan / mask / wrapper，就通常不能简单复用。
+这样可以减少重复构造开销。其他 backend 即使声明了该能力，当前通用路径也不会自动复用。
 
 ### 5.7 ubatching 会切分 metadata
 
-如果启用 ubatching，runner 会先有一份全量 common metadata，再通过 ubatch 工具切成多个子 metadata。
+如果启用 ubatching，runner 会先有一份全量 batch，再通过 ubatch 工具切成多个子 batch。
 
 相关位置：
 
-- `code/vllm/vllm/v1/worker/ubatch_utils.py:134`
-- `code/vllm/vllm/v1/worker/ubatch_utils.py:251`
+- `vllm/v1/worker/gpu/ubatch_utils.py`
+- `vllm/v1/worker/ubatch_utils.py`
 
 核心动作包括：
 
@@ -544,7 +532,7 @@ max_query_len > 1
   可能是 prefill、chunked prefill、spec decode 或 mixed batch。
 ```
 
-`num_actual_tokens` 名称有历史包袱：它在 `CommonAttentionMetadata` 中由 runner 传入 `num_tokens_padded`，普通路径下等于真实 token 数；FULL CUDA graph / padding 路径下则可能等于 padded token 数。需要未 padding 的视图时，应结合调用处的 `num_tokens` / `num_reqs`，或使用 `CommonAttentionMetadata.unpadded(...)`。
+`num_actual_tokens` 名称有历史包袱：它在 `CommonAttentionMetadata` 中由 runner 传入 `num_tokens`，普通路径下等于真实 token 数；FULL CUDA graph / padding 路径下则可能等于 padded token 数。需要未 padding 的视图时，可以使用 `CommonAttentionMetadata.unpadded(...)`。
 
 ### 6.2 sequence 布局字段
 
@@ -603,7 +591,7 @@ backend builder 一般都需要这两个字段，但不同 backend 对字段形�
 
 ```text
 FlashAttention 直接把 block table / slot mapping 交给 paged KV kernel；
-FlashInfer 会进一步构造 paged_kv_indptr / paged_kv_indices / last_page_len；
+FlashInfer 会进一步构造 paged_kv_indptr / paged_kv_indices / paged_kv_last_page_len；
 FlexAttention 会利用 block table 建 physical-to-logical 映射和 block mask；
 CrossAttention wrapper 会用 encoder block table 重算 slot mapping。
 ```
@@ -657,7 +645,7 @@ slot_mapping 改成 encoder KV cache 的 slot mapping。
 
 ```text
 dcp_local_seq_lens
-dcp_local_seq_lens_cpu
+dcp_local_seq_lens_cpu_upper_bound
 ```
 
 DCP 是 decode context parallelism / context parallel 相关路径。
@@ -680,67 +668,68 @@ Triton / Flex：按各自支持程度消费或忽略。
 ```text
 logits_indices_padded
 num_logits_indices
+max_logits_per_req
 ```
 
 这组字段主要服务 KV sharing fast prefill。
 
-它们不是普通 attention 必需字段，而是 fast prefill wrapper 会先用它们把 common metadata 改写成只覆盖 logits token 的视图，再把 `logits_indices_padded` / `num_logits_indices` 附加到返回的 backend metadata 上，用于 fast prefill 的特殊执行路径。
+它们不是普通 attention 必需字段，而是 fast prefill wrapper 会先用它们把 common metadata 改写成只覆盖 logits token 的视图，再把 `logits_indices_padded` / `num_logits_indices` / `max_logits_per_req` 附加到返回的 backend metadata 上，用于 fast prefill 的特殊执行路径。
 
 ### 6.8 request 状态字段
 
 ```text
 is_prefilling
+req_idx
+mamba_prefill_checkpoints
 ```
 
 `is_prefilling` 表示 request 是否仍处于 prefill 阶段。
 
-它对普通 FlashAttention 可能不是核心字段，但对 Mamba、GDN、spec decode、batch reorder、prefill/decode 分类等路径很重要。
+`req_idx` 是 batch 行到 runner 请求表的索引，同一 request 的 PCP chunk 行相邻。
+
+`mamba_prefill_checkpoints` 是 Mamba hybrid 的 sparse checkpoint 信息，由 scheduler 规划。
 
 ---
 
-## 7. _build_attention_metadata() 主流程展开
+## 7. build_attn_metadata() 主流程展开
 
-可以把 `_build_attention_metadata()` 理解成下面这条线：
+可以把 `build_attn_metadata()` 理解成下面这条线：
 
 ```text
 输入：
-  num_tokens / num_tokens_padded
-  num_reqs / num_reqs_padded
-  max_query_len
+  num_tokens / num_reqs
+  max_query_len / max_seq_len
+  block_tables
   slot_mappings
-  logits_indices
-  use_spec_decode
-  num_scheduled_tokens
-  cascade_attn_prefix_lens
-  ubatch_slices
+  seq_lens
+  cascade / R-SWA / DCP / mm prefix 相关字段
+  ubatch_idx
   for_cudagraph_capture
 
 处理：
-  1. 计算公共 batch 字段
-  2. 构造 CommonAttentionMetadata base
+  1. 按 KV cache group 取 block table / slot mapping / causal
+  2. 构造 CommonAttentionMetadata
   3. 补充 DCP / encoder / mm_prefix / KV sharing 字段
-  4. 按 KV cache group 替换 block table、slot mapping 和 encoder_seq_lens
-  5. 按 attention group 调用 builder
-  6. 可选在 CUDA graph capture 中调用 build_for_cudagraph_capture
-  7. 可选复用 cached metadata 并 update_block_table
-  8. 可选按 ubatch 切分 metadata
+  4. 按 attention group 调 builder
+  5. 可选在 CUDA graph capture 中调用 build_for_cudagraph_capture
+  6. 可选复用 cached metadata 并 update_block_table
+  7. ubatching 时使用对应 ubatch 的 builder
 
 输出：
   attn_metadata: dict[layer_name, AttentionMetadata]
-  spec_decode_common_attn_metadata: CommonAttentionMetadata | None
 ```
 
 ### 7.1 为什么输出是 layer_name 到 metadata 的 dict
 
 模型 forward 时，attention layer 是按 `layer_name` 从 forward context 里取 metadata 的。
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:726`
+源码位置：`vllm/model_executor/layers/attention/attention.py`
 
 ```text
 get_attention_context(layer_name)
 ```
 
-因此 `_build_attention_metadata()` 最终要构造：
+因此 `build_attn_metadata()` 最终要构造：
 
 ```text
 attn_metadata[layer_name] = metadata_for_this_layer
@@ -780,17 +769,19 @@ encoder-only attention。
 
 这些 layer 的 metadata 结构不同，所以还要按 attention group 再分发到不同 builder。
 
-### 7.4 spec decode 为什么会返回 common metadata
+### 7.4 spec decode 如何进入 builder
 
-`_build_attention_metadata()` 除了返回 `attn_metadata`，还可能返回：
+spec decode 会影响本轮 token 布局，但不再有独立的 `spec_decode_common_attn_metadata` 返回值。
+
+当前流程是：
 
 ```text
-spec_decode_common_attn_metadata
+prepare_inputs() 生成 logits_indices / cu_num_logits / draft token 状态；
+build_attn_metadata() 只按本轮 token 构造 CommonAttentionMetadata；
+sampler 侧通过 InputBatch / SamplingStates 区分 draft / bonus token。
 ```
 
-这是因为 speculative drafter / proposer 有时需要复用或改写目标模型本轮的 common attention layout，必要时还会按 KV cache group 提供 block table / slot mapping，或在 padding 后通过 `unpadded(...)` 恢复真实 request/token 视图。
-
-也就是说 spec decode 不只影响 sampler 的 logits index，也会影响 attention metadata 中 query length、accepted token、draft token 边界等信息。
+也就是说 spec decode 主要影响 query length、accepted token、draft token 边界，而这些信息最终都体现在 `query_start_loc`、`seq_lens`、`positions`、`slot_mapping` 和 sampling metadata 中。
 
 ---
 
@@ -855,27 +846,26 @@ builder 常见处理方式有三类：
 2. 显式拆成 prefill 和 decode
    FlashInfer、MLA 风格，metadata 中有 prefill / decode 子对象。
 
-3. 先重排 batch 再拆分
-   通过 reorder_batch_threshold 和 split_decodes_and_prefills() 让 decode / prefill 区域更适合 kernel。
+3. 先排序 batch 再拆分
+   通过 sort_batch_req_ids() 和 split_decodes_and_prefills() 让 decode / prefill 区域更适合 kernel。
 ```
 
-### 8.5 batch reorder
+### 8.5 batch 排序
 
 相关工具：
 
-- `code/vllm/vllm/v1/attention/backends/utils.py:564`
-- `code/vllm/vllm/v1/attention/backends/utils.py:663`
+- `vllm/v1/worker/gpu/model_runner.py` 的 `sort_batch_req_ids()`
+- `vllm/v1/attention/backends/utils.py` 的 `split_decodes_and_prefills()` / `split_decodes_prefills_and_extends()`
 
-`reorder_batch_to_split_decodes_and_prefills(...)` 会把 batch 组织成：
+`sort_batch_req_ids()` 会把 batch 组织成：
 
 ```text
-decode
+verification / decode
 short_extend
-long_extend
-pure_prefill
+prefill
 ```
 
-`split_decodes_and_prefills(...)` 则在 builder 内部常用，用来把已经重排后的 common metadata 按 query lens、decode threshold、uniform 要求拆成不同区域；必要时还会结合 `is_prefilling` 把 short extend 归到 prefill。
+`split_decodes_and_prefills()` 则在 builder 内部常用，用来把已经排序后的 common metadata 按 query lens、decode threshold、uniform 要求拆成不同区域；必要时还会结合 `is_prefilling` 把 short extend 归到 prefill。
 
 这个机制的核心目的：
 
@@ -889,7 +879,7 @@ pure_prefill
 
 ### 9.1 FlashAttentionMetadataBuilder
 
-文件：`code/vllm/vllm/v1/attention/backends/flash_attn.py`
+文件：`vllm/v1/attention/backends/flash_attn.py`
 
 关键对象：
 
@@ -904,13 +894,18 @@ FlashAttention builder 的主要工作是把 common metadata 转成 FlashAttenti
 典型字段包括：
 
 ```text
+num_actual_tokens
+max_query_len
 query_start_loc
+max_seq_len
 seq_lens
 block_table
 slot_mapping
-max_query_len
-max_seq_len
 causal
+scheduler_metadata / max_num_splits
+mm_prefix_query_range_tensor
+rswa_prefix_lens / rswa_window
+dcp_context_kv_lens / max_dcp_context_kv_len
 ```
 
 它的特点：
@@ -918,48 +913,13 @@ causal
 ```text
 1. metadata 结构接近 FlashAttention kernel 参数；
 2. 支持 supports_update_block_table，可以复用 metadata 后更新 block table / slot mapping；
-3. 支持 cascade attention；
-4. 支持 DCP context KV lens；
-5. 支持 mm_prefix range tensor；
+3. 支持 DCP context KV lens；
+4. 支持 mm_prefix query range tensor；
+5. 支持 R-SWA；
 6. FA3 路径可能构造 AOT scheduler_metadata；
 7. CUDA graph 支持程度取决于 FA 版本和平台；
 8. full CUDA graph 下会把 scheduler_metadata 复制到预分配 buffer，并通过 max_num_splits 约束中间 buffer 上界。
 ```
-
-#### Cascade attention
-
-FlashAttention 是当前最典型支持 cascade attention 的 backend；其 `use_cascade_attention()` 会要求 common prefix 至少约 256 token、请求数不少于 8，且不启用 ALiBi、sliding window、local attention 或 DCP。
-
-runner 先根据 common prefix blocks 计算：
-
-```text
-common_prefix_len
-```
-
-然后调用：
-
-```text
-builder.use_cascade_attention(...)
-```
-
-如果启用，FlashAttention metadata 会把 attention 拆成：
-
-```text
-shared prefix attention
-suffix / per-request attention
-```
-
-相关字段可能包括：
-
-```text
-use_cascade
-common_prefix_len
-cu_prefix_query_lens
-prefix_kv_lens
-suffix_kv_lens
-```
-
-这样多个请求共享的 prefix KV 可以用更高效的方式处理。
 
 #### DCP
 
@@ -974,7 +934,7 @@ max_dcp_context_kv_len
 
 ### 9.2 TritonAttentionMetadataBuilder
 
-文件：`code/vllm/vllm/v1/attention/backends/triton_attn.py`
+文件：`vllm/v1/attention/backends/triton_attn.py`
 
 关键对象：
 
@@ -989,15 +949,21 @@ Triton builder 除了通用字段，还要管理 Triton kernel 的 scratch / seg
 典型字段包括：
 
 ```text
+num_actual_tokens
+max_query_len
 query_start_loc
+max_seq_len
 seq_lens
 block_table
-slot_mapping
+seq_threshold_3D
+num_par_softmax_segments
 softmax_segm_output
 softmax_segm_max
 softmax_segm_expsum
-seq_threshold_3D
-num_par_softmax_segments
+causal
+scheduler_metadata
+mm_prefix_range / mm_prefix_range_tensor
+rswa_prefix_lens / rswa_window
 ```
 
 它的特点：
@@ -1007,15 +973,16 @@ num_par_softmax_segments
 2. 可支持 decoder / encoder / encoder_only / encoder_decoder 等 attention type；
 3. 支持 non-causal、mm_prefix、sink、ALiBi sqrt、batch invariance 等特殊能力；
 4. backend 的 forward_includes_kv_cache_update=False，KV cache update 可以和 attention forward 分开；
-5. CUDA graph capture 时会先普通 build，再把 `seq_lens` 填成 1，避免 full graph capture 因 `max_model_len` 过大而过慢；
-6. backend 类声明 `use_cascade_attention()` 返回 False，metadata dataclass 虽有 cascade 字段，常规路径不会主动启用 Triton cascade。
+5. CUDA graph 支持级别为 ALWAYS；
+6. Triton metadata 不直接携带 slot_mapping，KV 写入走统一的 forward context slot mapping；
+7. metadata dataclass 有 scheduler_metadata 字段，可由 builder 预构造。
 ```
 
 Triton metadata 不像 FlashInfer 那样显式持有 `prefill` / `decode` 子 metadata，更多是统一 paged attention 参数加 Triton kernel workspace。这类 builder 的重点不是只打包 varlen 参数，还要帮自有 Triton kernel 准备执行计划和 workspace。
 
 ### 9.3 FlashInferMetadataBuilder
 
-文件：`code/vllm/vllm/v1/attention/backends/flashinfer.py`
+文件：`vllm/v1/attention/backends/flashinfer.py`
 
 关键对象：
 
@@ -1023,7 +990,8 @@ Triton metadata 不像 FlashInfer 那样显式持有 `prefill` / `decode` 子 me
 FlashInferMetadata
 FlashInferMetadataBuilder
 FIPrefill / FIDecode
-TRTLLMPrefill / TRTLLMDecode
+TRTLLMPrefill
+FlashInferTrtllmAPIDecode
 ```
 
 FlashInfer builder 的核心特点是显式拆分 prefill 和 decode。
@@ -1041,8 +1009,10 @@ num_prefill_tokens
 
 ```text
 prefill: FIPrefill | TRTLLMPrefill | None
-decode: FIDecode | TRTLLMDecode | None
-cascade_wrapper
+decode: FIDecode | FlashInferTrtllmAPIDecode | None
+kv_cache_layout
+q_data_type_prefill / q_data_type_decode
+mm_prefix_query_range_tensor / mm_wrapper / mm_prefill_ranges
 ```
 
 FlashInfer native path 会构造 paged KV 三元组：
@@ -1061,13 +1031,14 @@ FlashInfer builder 的特点：
 1. 不只是打包参数，还会做 wrapper planning；
 2. 同一个 batch 内 prefill 和 decode 可能分别选择 FlashInfer native 或 TRT-LLM kernel；
 3. TRTLLM path 会尽量使用 GPU tensor，减少 CPU sync；
-4. 默认 `reorder_batch_threshold` 为 1；如果 TRTLLM decode 可用，会通过 `_init_reorder_batch_threshold(..., supports_spec_as_decode=True)` 把阈值提升到 spec decode 可作为 uniform decode 处理的 query 长度；
-5. 代码中保留 cascade wrapper / metadata 路径：若 `common_prefix_len > 0` 会构造 `cascade_wrapper`，把 shared prefix 和 suffix paged KV metadata 交给 `MultiLevelCascadeAttentionWrapper.plan(...)`；但当前 `use_cascade_attention()` 明确返回 `False`，常规调度不会自动启用 FlashInfer cascade。
+4. 默认 `reorder_batch_threshold` 为 1；如果 TRTLLM decode 或 FA2 native decode 可用，会通过 `_init_reorder_batch_threshold(..., supports_spec_as_decode=True)` 把阈值提升到 spec decode 可作为 uniform decode 处理的 query 长度；
+5. 支持 DCP prefill wrapper / decode wrapper；
+6. 代码中没有 cascade wrapper 路径。
 ```
 
 ### 9.4 FlexAttentionMetadataBuilder
 
-文件：`code/vllm/vllm/v1/attention/backends/flex_attention.py`
+文件：`vllm/v1/attention/backends/flex_attention.py`
 
 关键对象：
 
@@ -1083,7 +1054,6 @@ FlexAttention builder 的重点是 mask，而不是传统 varlen 参数。
 
 ```text
 BlockMask
-mask_mod
 physical_to_logical
 decode_offset
 num_blocks_per_seq
@@ -1106,19 +1076,21 @@ causal mask
 bidirectional / non-causal mask
 sliding window / local attention mask
 prefix LM / multimodal prefix full attention mask
+R-SWA mask
 ```
 
-CUDA graph 下，FlexAttention builder 会尽量预构建 block mask，避免 capture 中出现不 graph-safe 的动态 mask 构造；`build_for_cudagraph_capture()` 还会用 `seq_lens_cpu_upper_bound` 重新收紧 `max_seq_len`，避免用 `max_model_len` 触发不必要的 torch.compile 重编译。
+CUDA graph 下，FlexAttention builder 会尽量预构建 block mask，避免 capture 中出现不 graph-safe 的动态 mask 构造；`build_for_cudagraph_capture()` 还会用 `seq_lens_cpu_upper_bound` 重新收紧 `max_seq_len`，避免用 `max_model_len` 触发不必要的 torch.compile 重编译。其 cudagraph 支持级别为 ALWAYS。
 
 ### 9.5 CPUAttentionMetadataBuilder
 
-文件：`code/vllm/vllm/v1/attention/backends/cpu_attn.py`
+文件：`vllm/v1/attention/backends/cpu_attn.py`
 
 关键对象：
 
 ```text
 CPUAttentionMetadata
 CPUAttentionMetadataBuilder
+CPUAttentionBackendImpl
 ```
 
 CPU builder 的重点是 host 侧 scheduler metadata。
@@ -1133,7 +1105,7 @@ ops.cpu_attn_get_scheduler_metadata(...)
 
 ```text
 1. 支持 dynamic causal；
-2. 强制使用特定 KV cache layout，例如 HND；
+2. 强制使用特定 KV cache layout（如 HND）；
 3. encoder-only path 会重建 encoder block table；
 4. encoder-only path 会重新计算 slot mapping；
 5. 可能分配 encoder_cache_tensor。
@@ -1143,7 +1115,7 @@ CPUAttention builder 比 GPU backend 更偏向“调度描述”，因为 CPU ke
 
 ### 9.6 MLACommonMetadataBuilder
 
-文件：`code/vllm/vllm/model_executor/layers/attention/mla_attention.py`
+文件：`vllm/model_executor/layers/attention/mla_attention.py`
 
 关键对象：
 
@@ -1168,10 +1140,11 @@ prefill 侧可能包含 chunked context metadata：
 ```text
 cu_seq_lens
 starts
-seq_tot
-max_seq_lens
-workspace
+seq_lens
+max_seq_len
 token_to_seq
+workspace
+chunks
 ```
 
 decode 侧则更接近 MQA-style 读取 compressed KV cache，并在 DCP 下会用 `dcp_local_seq_lens` 替换本地 `seq_lens`，同时保留 `dcp_tot_seq_lens` 供后续合并。
@@ -1190,11 +1163,12 @@ MLA builder 的特点：
 MLA 派生 backend 包括：
 
 ```text
-code/vllm/vllm/v1/attention/backends/mla/flashmla.py
-code/vllm/vllm/v1/attention/backends/mla/flashattn_mla.py
-code/vllm/vllm/v1/attention/backends/mla/flashinfer_mla.py
-code/vllm/vllm/v1/attention/backends/mla/triton_mla.py
-code/vllm/vllm/v1/attention/backends/mla/cutlass_mla.py
+vllm/v1/attention/backends/mla/flashmla.py
+vllm/v1/attention/backends/mla/flashattn_mla.py
+vllm/v1/attention/backends/mla/flashinfer_mla.py
+vllm/v1/attention/backends/mla/triton_mla.py
+vllm/v1/attention/backends/mla/cutlass_mla.py
+vllm/v1/attention/backends/mla/tokenspeed_mla.py
 ```
 
 稀疏 MLA 还有：
@@ -1202,8 +1176,11 @@ code/vllm/vllm/v1/attention/backends/mla/cutlass_mla.py
 ```text
 flashmla_sparse.py
 flashinfer_mla_sparse.py
+flashinfer_mla_sparse_sm90.py
+flashattn_mla_sparse.py
 sparse_swa.py
 indexer.py
+sparse_indexer.py
 ```
 
 ### 9.7 Mamba / GDN metadata builder
@@ -1222,7 +1199,7 @@ forward context 注入。
 
 #### Mamba
 
-文件：`code/vllm/vllm/v1/attention/backends/mamba_attn.py`
+文件：`vllm/v1/attention/backends/mamba_attn.py`、`vllm/v1/attention/backends/mamba2_attn.py`
 
 关键对象：
 
@@ -1246,7 +1223,7 @@ Mamba builder 默认支持 `supports_update_block_table`，但启用 speculative
 
 #### GDN
 
-文件：`code/vllm/vllm/v1/attention/backends/gdn_attn.py`
+文件：`vllm/v1/attention/backends/gdn_attn.py`
 
 关键对象：
 
@@ -1255,7 +1232,7 @@ GDNAttentionMetadata
 GDNAttentionMetadataBuilder
 ```
 
-GDN builder 会显式区分：
+GDN builder 的 cudagraph 支持级别为 `UNIFORM_BATCH`，会显式区分：
 
 ```text
 normal decode
@@ -1281,7 +1258,7 @@ causal conv1d metadata
 测试入口：
 
 ```text
-code/vllm/tests/v1/attention/test_gdn_metadata_builder.py
+tests/v1/attention/test_gdn_metadata_builder.py
 ```
 
 ---
@@ -1292,7 +1269,7 @@ code/vllm/tests/v1/attention/test_gdn_metadata_builder.py
 
 ### 10.1 Cross attention
 
-文件：`code/vllm/vllm/model_executor/layers/attention/cross_attention.py`
+文件：`vllm/model_executor/layers/attention/cross_attention.py`
 
 核心行为：
 
@@ -1308,7 +1285,7 @@ causal = False；
 
 ### 10.2 Encoder-only attention
 
-文件：`code/vllm/vllm/model_executor/layers/attention/encoder_only_attention.py`
+文件：`vllm/model_executor/layers/attention/encoder_only_attention.py`
 
 核心行为：
 
@@ -1321,7 +1298,7 @@ encoder-only 的复杂逻辑更多在 block table / slot mapping / CPU path 中�
 
 ### 10.3 Chunked local attention
 
-文件：`code/vllm/vllm/model_executor/layers/attention/chunked_local_attention.py`
+文件：`vllm/model_executor/layers/attention/chunked_local_attention.py`
 
 核心行为：
 
@@ -1335,7 +1312,7 @@ encoder-only 的复杂逻辑更多在 block table / slot mapping / CPU path 中�
 
 ### 10.4 Static sink attention
 
-文件：`code/vllm/vllm/model_executor/layers/attention/static_sink_attention.py`
+文件：`vllm/model_executor/layers/attention/static_sink_attention.py`
 
 核心行为：
 
@@ -1349,15 +1326,16 @@ encoder-only 的复杂逻辑更多在 block table / slot mapping / CPU path 中�
 
 ### 10.5 KV sharing fast prefill
 
-文件：`code/vllm/vllm/v1/attention/backends/utils.py`
+文件：`vllm/v1/attention/backends/utils.py`、`vllm/v1/worker/gpu/attn_utils.py`
 
 核心行为：
 
 ```text
-包装底层 builder；
-如果不是纯 decode，则先按 logits_indices 生成只覆盖 logits token 的 common metadata；
+create_fast_prefill_custom_backend() 包装底层 backend / builder；
+FastPrefillHelper 在每步决定是否启用 fast prefill，并准备 logits_indices_padded；
+make_kv_sharing_fast_prefill_common_attn_metadata() 按 logits_indices 生成只覆盖 logits token 的 common metadata；
 调用底层 builder；
-再附加 logits_indices_padded 和 num_logits_indices。
+再附加 logits_indices_padded / num_logits_indices / max_logits_per_req。
 ```
 
 它说明 builder 还可以作为功能扩展点，把非 kernel 原生字段挂到 metadata 上。
@@ -1374,7 +1352,7 @@ CUDA graph 要求执行图中 tensor shape 和控制流尽量固定。
 AttentionCGSupport
 ```
 
-位置：`code/vllm/vllm/v1/attention/backend.py:583`
+源码位置：`vllm/v1/attention/backend.py`
 
 常见支持级别可以理解为：
 
@@ -1389,7 +1367,7 @@ UNIFORM_BATCH
   支持更宽松的 uniform batch。
 
 ALWAYS
-  更强的 graph 支持。
+  更强的 graph 支持，支持 mixed prefill-decode。
 ```
 
 `GPUModelRunner` 会收集所有 builder 的支持等级，取最保守结果来决定最终 CUDA graph mode。
@@ -1413,7 +1391,7 @@ builder.build_for_cudagraph_capture(common_attn_metadata)
 
 ```text
 FlashAttention：按 FA2 / FA3 / 平台能力决定支持级别；
-Triton：可能构造简化 seq_lens，避免 capture 过慢；
+Triton：支持更稳定的 capture；
 FlexAttention：预构建 block mask；
 MLA：full graph 多数只支持 decode-only；
 Mamba / GDN：通常对 decode-only 支持更友好。
@@ -1434,56 +1412,37 @@ runner 调用处因此会同时维护真实尺寸和 padded 尺寸：
 
 ```text
 num_tokens / num_reqs：真实 token / request 数；
-batch_desc.num_tokens / num_reqs_padded：执行图看到的 padded token / request 数；
+num_tokens_after_padding / num_reqs_after_padding：执行图看到的 padded token / request 数；
 CommonAttentionMetadata.num_actual_tokens：传给 builder 的执行 token 数，FULL CUDA graph 下可能是 padded token 数；
-slot_mapping padded 区域通常填 -1；
-block table padded rows 会填 `NULL_BLOCK_ID`（当前为 0，保留给 padding）。
+slot_mapping padded 区域通常填 PAD_SLOT_ID（-1）；
+block table padded rows 使用空 block 行。
 ```
 
 builder 必须保证 backend kernel 不会把 padded token 当作真实请求处理；spec drafter 若需要真实视图，会在返回前通过 `CommonAttentionMetadata.unpadded(...)` 裁掉 padding。
 
 ---
 
-## 12. Cascade attention 对 builder 的影响
+## 12. prefix cache / common_prefix_len 对 builder 的影响
 
-cascade attention 解决的是多个请求共享 prefix KV 时的重复计算问题。
+prefix cache 解决的是多个请求共享 prefix KV 时的重复计算问题。
 
-runner 相关函数：
-
-```text
-GPUModelRunner._compute_cascade_attn_prefix_lens(...)
-GPUModelRunner._compute_cascade_attn_prefix_len(...)
-```
-
-大致流程：
+不过当前代码中：
 
 ```text
-SchedulerOutput.num_common_prefix_blocks
-  → runner 计算 common_prefix_len
-  → builder.use_cascade_attention(...) 判断是否启用
-  → builder.build(common_prefix_len, common_attn_metadata)
-  → backend metadata 中携带 cascade 所需字段
+AttentionMetadataBuilder.build() 的 common_prefix_len 参数已废弃，固定传 0；
+没有任何 backend 实现 cascade attention 选择；
+runner 不再计算 cascade_attn_prefix_lens。
 ```
 
-是否启用不只看 prefix 长度，还要看：
+因此 prefix cache 对 metadata 的影响只体现在：
 
 ```text
-backend 是否支持；
-batch 是否适合；
-当前是否 CUDA graph；
-模型是否禁用 cascade；
-query / KV 形态是否满足 backend 要求。
+Scheduler 命中 prefix cache 后减少 num_computed_tokens 中需要计算的 token；
+block table 指向可复用的 prefix blocks；
+attention 只对 suffix token 做 forward。
 ```
 
-不同 backend 差异：
-
-```text
-FlashAttention：典型支持；
-FlashInfer：代码中有 cascade wrapper 路径，但当前 `use_cascade_attention()` 返回 `False`，常规调度不会自动启用；
-FlexAttention：通常不启用；
-Triton：dataclass 可能有字段，但普通 builder 不主动启用；
-MLA / Mamba / GDN：按各自实现能力处理。
-```
+builder 不需要为 prefix / suffix 拆两套 metadata。
 
 ---
 
@@ -1522,14 +1481,14 @@ Mamba：metadata 中维护 accepted tokens、state indices 等。
 所以 spec decode metadata 不等于 sampler metadata。
 
 ```text
-SpecDecodeMetadata
+SamplingStates / InputBatch
   主要服务 logits / sampler / rejection。
 
 AttentionMetadata / CommonAttentionMetadata
   主要服务本轮 token 如何 attend、读写哪些 KV / state。
 ```
 
-两者在 `execute_model_state` 中都会被保存，后续 `sample_tokens()` 可能继续使用。
+两者在 `ExecuteModelState` 中都会被保存，后续 `sample_tokens()` 可能继续使用。
 
 ---
 
@@ -1541,7 +1500,7 @@ common metadata 中的字段是：
 
 ```text
 dcp_local_seq_lens
-dcp_local_seq_lens_cpu
+dcp_local_seq_lens_cpu_upper_bound
 ```
 
 builder 需要把它翻译成 backend 能理解的结构。
@@ -1576,7 +1535,7 @@ DCP 下一个重要原则是：
 
 metadata 构造完成后，不会作为普通参数一层层传给每个 module，而是放进 forward context。
 
-位置：`code/vllm/vllm/forward_context.py:260`
+源码位置：`vllm/forward_context.py`
 
 ```text
 set_forward_context(...)
@@ -1591,19 +1550,18 @@ dp_metadata
 cudagraph_runtime_mode
 batch_descriptor
 ubatch_slices
+is_padding
 ```
 
 attention layer 执行时再取：
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:726`
+源码位置：`vllm/model_executor/layers/attention/attention.py`
 
 ```text
 get_attention_context(layer_name)
 ```
 
 最终调用：
-
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:813`
 
 ```text
 unified_attention_with_output(...)
@@ -1631,16 +1589,16 @@ num_scheduled_tokens = [1, 1, 1]
 执行链路：
 
 ```text
-1. _prepare_inputs()
+1. prepare_inputs()
    query_start_loc = [0, 1, 2, 3]
    positions = 每个请求的新 token position
    seq_lens = 每个请求已有长度 + 1
 
-2. _get_slot_mappings()
+2. prepare_attn()
    根据 block_table 和 positions 算出三个 token 的 KV slot。
 
-3. _build_attention_metadata()
-   构造 CommonAttentionMetadata。
+3. model_state.prepare_attn()
+   build_attn_metadata() 构造 CommonAttentionMetadata。
 
 4. FlashAttentionMetadataBuilder.build(...)
    生成 FlashAttentionMetadata：
@@ -1679,8 +1637,8 @@ FlashInfer builder 的处理更复杂：
 
 ```text
 1. 根据 query_start_loc / query_lens 拆分 decode 和 prefill。
-2. 必要时要求 runner 预先 reorder batch，让 decode / prefill 连续。
-3. 构造 decode metadata：FIDecode 或 TRTLLMDecode。
+2. 依赖 runner 预先排序 batch，让 decode / prefill 连续。
+3. 构造 decode metadata：FIDecode 或 FlashInferTrtllmAPIDecode。
 4. 构造 prefill metadata：FIPrefill 或 TRTLLMPrefill。
 5. 从 block_table 构造 paged_kv_indptr / paged_kv_indices / paged_kv_last_page_len。
 6. 返回 FlashInferMetadata(prefill=..., decode=...)。
@@ -1769,13 +1727,13 @@ backend 通常固定，metadata 每轮变化。
 
 ```text
 Scheduler / KVCacheManager：决定逻辑 block 分配；
-InputBatch / block table：保存请求到 block 的映射；
-_get_slot_mappings()：把 positions + block table 展开成 token 级 slot_mapping；
-_build_attention_metadata()：把 block table / slot_mapping 放进 common metadata；
+BlockTables：保存请求到 block 的映射；
+prepare_attn()：把 positions + block table 展开成 token 级 slot_mapping；
+build_attn_metadata()：把 block table / slot_mapping 放进 common metadata；
 builder：翻译成 backend-specific 表示。
 ```
 
-### 19.5 为什么有些 builder 要 reorder batch？
+### 19.5 为什么有些 builder 要排序 batch？
 
 因为很多高性能 kernel 对 batch 形态有偏好。
 
@@ -1785,7 +1743,7 @@ prefill 连续放在一起，可以走 prefill kernel；
 short extend 和 long extend 分开，可以避免小 query 被大 query 拖慢。
 ```
 
-`reorder_batch_threshold` 是 builder 向 runner 表达这种偏好的方式。
+runner 用 `sort_batch_req_ids()` 表达这种偏好，builder 再用 `reorder_batch_threshold` 判断哪些 request 可以按 decode 处理。
 
 ### 19.6 为什么 CUDA graph 需要专门 build？
 
@@ -1819,14 +1777,14 @@ forward context 注入。
 如果要调试 attention metadata，建议按这条顺序下断点：
 
 ```text
-1. GPUModelRunner._prepare_inputs()
+1. GPUModelRunner.prepare_inputs()
    看 query_start_loc、seq_lens、positions、num_scheduled_tokens。
 
-2. GPUModelRunner._get_slot_mappings()
-   看 slot_mapping 是否和 block_table / positions 对得上。
+2. GPUModelRunner.prepare_attn()
+   看 block_tables / slot_mappings 是否和 positions 对得上。
 
-3. GPUModelRunner._build_attention_metadata()
-   看 CommonAttentionMetadata base 和 per-group 替换。
+3. ModelState.prepare_attn() / build_attn_metadata()
+   看 CommonAttentionMetadata 的构造和 per-group 替换。
 
 4. AttentionGroup.create_metadata_builders()
    看每个 group 绑定了哪个 backend builder。
@@ -1847,13 +1805,13 @@ forward context 注入。
 常用测试入口：
 
 ```text
-code/vllm/tests/v1/attention/utils.py
+tests/v1/attention/utils.py
   create_common_attn_metadata(...)
 
-code/vllm/tests/v1/attention/test_attention_backends.py
+tests/v1/attention/test_attention_backends.py
   多 backend 通用 attention 测试。
 
-code/vllm/tests/v1/attention/test_gdn_metadata_builder.py
+tests/v1/attention/test_gdn_metadata_builder.py
   GDN metadata builder 分类测试。
 ```
 
@@ -1864,12 +1822,12 @@ code/vllm/tests/v1/attention/test_gdn_metadata_builder.py
 | 阶段 | 主要函数 / 类 | 核心输入 | 核心输出 | 作用 |
 |---|---|---|---|---|
 | backend 选择 | `get_attn_backend()` / `AttentionBackend` | head size、dtype、KV dtype、attention type、平台能力 | backend class | 决定 impl / builder / KV cache 协议 |
-| backend 分组 | `initialize_attn_backend()` | layer、KVCacheSpec、backend | `AttentionGroup` | 找出可共享 metadata 的 layer 组 |
-| builder 创建 | `initialize_metadata_builders()` | `AttentionGroup`、config、device、kernel_block_size | `AttentionMetadataBuilder` | 为每个 group 创建 metadata 构造器；ubatching 时每个 group 多个实例 |
-| 输入准备 | `_prepare_inputs()` | `SchedulerOutput`、`InputBatch` | query_start_loc、seq_lens、positions | 生成 token / request 边界信息 |
-| slot 映射 | `_prepare_inputs()` / `_get_slot_mappings()` | block table、positions、padding 信息 | slot_mapping | 先由 block table kernel 生成 token 到 KV slot 的映射，再按 group / layer 取视图 |
-| 公共 metadata | `_build_attention_metadata()` | batch 字段、block table、slot mapping、encoder_seq_lens | `CommonAttentionMetadata` | 形成跨 backend 的公共 batch 描述 |
-| backend metadata | `builder.build()` / `build_for_cudagraph_capture()` | `CommonAttentionMetadata`、common_prefix_len | backend-specific `AttentionMetadata` | 生成 kernel / wrapper 可消费的 metadata |
+| backend 分组 | `init_attn_backend()` | layer、KVCacheSpec、backend | `AttentionGroup` | 找出可共享 metadata 的 layer 组 |
+| builder 创建 | `AttentionGroup.create_metadata_builders()` | `AttentionGroup`、config、device、kernel_block_size | `AttentionMetadataBuilder` | 为每个 group 创建 metadata 构造器；ubatching 时每个 group 多个实例 |
+| 输入准备 | `prepare_inputs()` | `SchedulerOutput`、请求状态 | query_start_loc、seq_lens、positions | 生成 token / request 边界信息 |
+| slot 映射 | `prepare_attn()` / `BlockTables.compute_slot_mappings()` | block table、positions、padding 信息 | slot_mapping | 由 block table kernel 生成 token 到 KV slot 的映射 |
+| 公共 metadata | `build_attn_metadata()` | batch 字段、block table、slot mapping、encoder_seq_lens | `CommonAttentionMetadata` | 形成跨 backend 的公共 batch 描述 |
+| backend metadata | `builder.build()` / `build_for_cudagraph_capture()` | `CommonAttentionMetadata` | backend-specific `AttentionMetadata` | 生成 kernel / wrapper 可消费的 metadata |
 | context 注入 | `set_forward_context()` | `attn_metadata`、slot_mapping | `ForwardContext` | 让模型层能按 layer name 取 metadata |
 | attention 执行 | `Attention.forward()` / `unified_attention_with_output()` / impl | QKV、KV cache、metadata | attention output | 调用具体 backend kernel |
 
@@ -1881,11 +1839,12 @@ code/vllm/tests/v1/attention/test_gdn_metadata_builder.py
 
 ```text
 SchedulerOutput / InputBatch
-  → _prepare_inputs()
+  → prepare_inputs()
   → query_start_loc / seq_lens / positions
-  → _get_slot_mappings()
+  → prepare_attn()
   → block_table / slot_mapping
-  → _build_attention_metadata()
+  → model_state.prepare_attn()
+  → build_attn_metadata()
   → CommonAttentionMetadata
   → backend.get_builder_cls().build(...) / build_for_cudagraph_capture(...)
   → backend-specific AttentionMetadata

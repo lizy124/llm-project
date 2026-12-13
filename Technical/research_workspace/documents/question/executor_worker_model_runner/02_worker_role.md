@@ -2,13 +2,11 @@
 
 源码位置：
 
-- `code/vllm/vllm/v1/worker/worker_base.py`
-- `code/vllm/vllm/v1/worker/gpu_worker.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/v1/worker/gpu/model_runner.py`
-- `code/vllm/vllm/v1/executor/abstract.py`
-- `code/vllm/vllm/v1/executor/uniproc_executor.py`
-- `code/vllm/vllm/v1/executor/multiproc_executor.py`
+- `vllm/v1/worker/worker_base.py`
+- `vllm/v1/worker/gpu_worker.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/cpu_worker.py`
+- `vllm/v1/executor/abstract.py`
 
 本问题关注：`Worker` 在 Executor / ModelRunner 中间到底负责什么，Worker 如何初始化设备、加载模型、profile 显存、初始化 KV cache、执行 `SchedulerOutput`、处理 pipeline parallel 中间张量、管理 sleep / wake_up / profile / LoRA / shutdown，以及它和 `Executor`、`ModelRunner` 的职责边界。
 
@@ -35,10 +33,10 @@
 
 ```text
 worker_base.py
-  → gpu_worker.py: Worker.__init__ / init_device / load_model
-  → gpu_worker.py: determine_available_memory / initialize_from_config / compile_or_warm_up_model
-  → gpu_worker.py: execute_model / sample_tokens
-  → gpu_model_runner.py: GPUModelRunner.execute_model / sample_tokens
+  → gpu_worker.py 的 Worker.__init__ / init_device / load_model
+  → gpu_worker.py 的 determine_available_memory / initialize_from_config / compile_or_warm_up_model
+  → gpu_worker.py 的 execute_model / sample_tokens
+  → gpu/model_runner.py 的 GPUModelRunner.execute_model / sample_tokens
 ```
 
 本篇不会展开 `ModelRunner` 内部的输入准备、attention metadata、forward、sampling 细节，这些留给后续：
@@ -104,17 +102,17 @@ ModelRunner 负责真正把 SchedulerOutput 变成模型执行。
 self.model_executor = executor_class(vllm_config)
 ```
 
-位置：`code/vllm/vllm/v1/engine/core.py:122` 到 `code/vllm/vllm/v1/engine/core.py:123`
-
-KV cache 初始化后，EngineCore 会创建 Scheduler：
+KV cache 初始化完成后，EngineCore 再创建 Scheduler：
 
 ```python
 kv_cache_config = self._initialize_kv_caches(vllm_config)
 ...
-self.scheduler: SchedulerInterface = Scheduler(...)
+self.scheduler: SchedulerInterface = Scheduler(
+    vllm_config=vllm_config,
+    kv_cache_config=kv_cache_config,
+    ...
+)
 ```
-
-位置：`code/vllm/vllm/v1/engine/core.py:132` 到 `code/vllm/vllm/v1/engine/core.py:158`
 
 一轮执行时，EngineCore 不直接找 Worker，而是调用 Executor：
 
@@ -135,8 +133,6 @@ output = self.collective_rpc(
 )
 return output[0]
 ```
-
-位置：`code/vllm/vllm/v1/executor/abstract.py:221` 到 `code/vllm/vllm/v1/executor/abstract.py:227`
 
 这说明 Worker 的上游是 Executor，下游是 ModelRunner：
 
@@ -164,8 +160,6 @@ class WorkerBase:
     """
 ```
 
-位置：`code/vllm/vllm/v1/worker/worker_base.py:39` 到 `code/vllm/vllm/v1/worker/worker_base.py:43`
-
 它保存了通用配置：
 
 ```python
@@ -183,18 +177,49 @@ self.kv_transfer_config = vllm_config.kv_transfer_config
 self.compilation_config = vllm_config.compilation_config
 ```
 
-位置：`code/vllm/vllm/v1/worker/worker_base.py:64` 到 `code/vllm/vllm/v1/worker/worker_base.py:75`
+同时记录 rank 信息和设备槽位：
+
+```python
+self.parallel_config.rank = rank
+self.local_rank = local_rank
+self.rank = rank
+self.distributed_init_method = distributed_init_method
+self.is_driver_worker = is_driver_worker
+
+self.device: torch.device | None = None
+self.model_runner: nn.Module | None = None
+```
 
 并定义了 Worker 必须实现或暴露的核心能力：
 
 ```text
+get_kv_cache_layer_configs()
+set_mamba_block_size()
+get_supported_kv_cache_layouts()
+set_kv_cache_layout()
+compile_or_warm_up_model()
+extensible_kv_cache_unsupported_reason()
+disable_extensible_kv_cache()
+extend_kv_cache()
+check_health()
+next_kv_transfer_poll_time()
+poll_kv_transfers()
+probe_forward()
+notify_kv_cache_ready()
+synchronize_device()
 init_device()
 load_model()
-get_kv_cache_spec()
-compile_or_warm_up_model()
 execute_model()
 sample_tokens()
 add_lora() / remove_lora() / pin_lora() / list_loras()
+reset_mm_cache()
+flush_aux_output()
+release_late_interaction_query_cache()
+get_model()
+supports_draft_weight_updates()
+has_incomplete_weight_update()
+apply_model()
+get_model_inspection()
 shutdown()
 ```
 
@@ -206,11 +231,11 @@ def execute_model(
 ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
     """If this method returns None, sample_tokens should be called immediately after
     to obtain the ModelRunnerOutput.
-    ...
+
+    Note that this design may be changed in future if/when structured outputs
+    parallelism is re-architected.
     """
 ```
-
-位置：`code/vllm/vllm/v1/worker/worker_base.py:142` 到 `code/vllm/vllm/v1/worker/worker_base.py:151`
 
 以及：
 
@@ -220,8 +245,6 @@ def sample_tokens(
 ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
     """Should be called immediately after execute_model iff it returned None."""
 ```
-
-位置：`code/vllm/vllm/v1/worker/worker_base.py:153` 到 `code/vllm/vllm/v1/worker/worker_base.py:157`
 
 这两个注释很关键：
 
@@ -236,6 +259,8 @@ Worker.execute_model() 可能不直接返回 ModelRunnerOutput；
 forward / logits 和 grammar bitmask / sampling 分阶段执行。
 ```
 
+注意：`determine_available_memory()` 和 `initialize_from_config()` 并不在 `WorkerBase` 里声明，它们是具体 `Worker` 提供、由 Executor 按方法名 RPC 调用的接口。
+
 ---
 
 ## 4. WorkerWrapperBase：Worker 进程里的懒初始化包装
@@ -246,26 +271,35 @@ forward / logits 和 grammar bitmask / sampling 分阶段执行。
 
 ```python
 class WorkerWrapperBase:
-    """
-    This class represents one process in an executor/engine. It is responsible
+    """This class represents one process in an executor/engine. It is responsible
     for lazily initializing the worker and handling the worker's lifecycle.
-    ...
+    We first instantiate the WorkerWrapper, which remembers the worker module
+    and class name. Then, when we call `update_environment_variables`, and the
+    real initialization happens in `init_worker`.
     """
 ```
-
-位置：`code/vllm/vllm/v1/worker/worker_base.py:187` 到 `code/vllm/vllm/v1/worker/worker_base.py:194`
 
 它的作用是：
 
 ```text
 1. 保存 rpc_rank / global_rank；
 2. 根据 parallel_config.worker_cls 动态解析 Worker 类；
-3. 加载插件；
+3. 加载插件、注册平台 Triton kernel override；
 4. 注入 worker extension；
 5. 创建多模态 receiver cache；
 6. 真正实例化 Worker；
 7. 把 initialize_from_config / init_device / execute_model 等调用转发给 Worker。
 ```
+
+`worker_cls` 只接受字符串：
+
+```python
+worker_class: type[WorkerBase] = resolve_obj_by_qualname(
+    parallel_config.worker_cls
+)
+```
+
+如果传入类对象会直接报错，要求用户改成“模块里的限定名”。
 
 真正创建 Worker 的地方：
 
@@ -274,8 +308,6 @@ with set_current_vllm_config(self.vllm_config):
     # To make vLLM config available during worker initialization
     self.worker = worker_class(**kwargs)
 ```
-
-位置：`code/vllm/vllm/v1/worker/worker_base.py:317` 到 `code/vllm/vllm/v1/worker/worker_base.py:319`
 
 执行入口转发也在 wrapper 中：
 
@@ -288,18 +320,22 @@ def execute_model(
     return self.worker.execute_model(scheduler_output)
 ```
 
-位置：`code/vllm/vllm/v1/worker/worker_base.py:346` 到 `code/vllm/vllm/v1/worker/worker_base.py:351`
-
 这里还有一个多模态细节：
 
 ```python
 for req_data in scheduler_output.scheduled_new_reqs:
-    req_data.mm_features = mm_cache.get_and_update_features(req_data.mm_features)
+    req_data.mm_features = mm_cache.get_and_update_features(
+        req_data.mm_features
+    )
 ```
 
-位置：`code/vllm/vllm/v1/worker/worker_base.py:341` 到 `code/vllm/vllm/v1/worker/worker_base.py:344`
-
 也就是说，Wrapper 在把 `SchedulerOutput` 交给 Worker 前，可能会把 EngineCore 侧传来的多模态特征替换为 worker receiver cache 中的版本。
+
+另外，`initialize_from_config(kv_cache_configs)` 会按 `global_rank` 取出属于本 rank 的配置：
+
+```python
+kv_cache_config = kv_cache_configs[self.global_rank]
+```
 
 ---
 
@@ -311,34 +347,26 @@ GPU Worker 的具体类是：
 class Worker(WorkerBase):
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:130`
+它继承 `WorkerBase`，代表一个 GPU 设备侧执行实体。CPU 后端则是 `CPUWorker(Worker)`，复用同一套设备生命周期框架。
 
-它继承 `WorkerBase`，代表一个 GPU 设备侧执行实体。
+它在 `__init__()` 中做的是轻量初始化：
 
-它在 `__init__()` 中做一些轻量初始化：
-
-```python
+```text
 super().__init__(...)
-...
-torch.set_float32_matmul_precision(precision)
-...
-self.elastic_ep_executor = ElasticEPScalingExecutor(self)
-...
-self._sleep_saved_buffers: dict[str, torch.Tensor] = {}
-self._sleep_rebuild_draft_metadata_buffers = False
-...
-self.weight_transfer_engine: WeightTransferEngine | None = None
+torch.set_float32_matmul_precision(...)
+self.elastic_ep_executor = self._make_elastic_ep_executor()
+self.worker_sentinel = WorkerSentinel(...)    # 仅开启 fault tolerance 时
+self.weight_transfer_engine = None            # 在 load_model 中创建
 self._weight_update_active = False
-...
-self.profiler: Any | None = None
+self._incomplete_weight_updates: set[bool] = set()
+self._kv_cache_reclaimable = False
+self._weight_update_kv_cache_loan = ExitStack()
+self.profiler = None
 self.profiler_config = vllm_config.profiler_config
-...
-self.use_v2_model_runner = vllm_config.use_v2_model_runner
-self._pp_send_work: list[Handle] = []
-self._sleep_mode_backend: SleepModeBackend | None = None
+self._pp_transport = None                     # 在 load_model 中选择
+self._sleep_mode_backend = None               # 首次 sleep/wake 时解析
+self.iteration_timer = make_iteration_timer(vllm_config, rank)
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:139` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:180`
 
 注意：这里还没有真正创建 device、加载模型、分配 KV cache。
 
@@ -346,7 +374,7 @@ GPU Worker 的重活分布在后续几个阶段：
 
 ```text
 init_device()：初始化 CUDA device / distributed / ModelRunner；
-load_model()：加载权重；
+load_model()：加载权重，创建 PP transport 与 weight transfer engine；
 determine_available_memory()：profile 可用于 KV cache 的显存；
 initialize_from_config()：分配 KV cache；
 compile_or_warm_up_model()：warmup / CUDA graph capture；
@@ -367,8 +395,6 @@ shutdown()：释放资源。
 self.driver_worker = WorkerWrapperBase(rpc_rank=0)
 ```
 
-位置：`code/vllm/vllm/v1/executor/uniproc_executor.py:48`
-
 然后准备参数：
 
 ```python
@@ -382,18 +408,17 @@ kwargs = dict(
 )
 ```
 
-位置：`code/vllm/vllm/v1/executor/uniproc_executor.py:50` 到 `code/vllm/vllm/v1/executor/uniproc_executor.py:57`
-
 初始化顺序是：
 
 ```python
+set_worker_net_device(local_rank, self.vllm_config)
 self.driver_worker.init_worker(all_kwargs=[kwargs])
 self.driver_worker.init_device()
 ...
 self.driver_worker.load_model()
 ```
 
-位置：`code/vllm/vllm/v1/executor/uniproc_executor.py:62` 到 `code/vllm/vllm/v1/executor/uniproc_executor.py:68`
+如果开启 `VLLM_ELASTIC_EP_SCALE_UP_LAUNCH`，则改成 `elastic_ep_execute("load_model")`。
 
 所以 UniProc 路径是：
 
@@ -417,16 +442,12 @@ class MultiprocExecutor(Executor):
     supports_pp: bool = True
 ```
 
-位置：`code/vllm/vllm/v1/executor/multiproc_executor.py:103` 到 `code/vllm/vllm/v1/executor/multiproc_executor.py:104`
-
 初始化时会根据 TP / PP / PCP 等并行度计算 world size：
 
 ```python
 tp_size, pp_size, pcp_size = self._get_parallel_sizes()
 assert self.world_size == tp_size * pp_size * pcp_size
 ```
-
-位置：`code/vllm/vllm/v1/executor/multiproc_executor.py:117` 到 `code/vllm/vllm/v1/executor/multiproc_executor.py:123`
 
 并创建用于广播 `SchedulerOutput`、收集 `ModelRunnerOutput` 的消息队列：
 
@@ -435,16 +456,23 @@ assert self.world_size == tp_size * pp_size * pcp_size
 # and ModelRunnerOutputs
 ```
 
-位置：`code/vllm/vllm/v1/executor/multiproc_executor.py:133` 到 `code/vllm/vllm/v1/executor/multiproc_executor.py:134`
-
 因此，多进程路径可以理解为：
 
 ```text
 MultiprocExecutor
-  → 多个 WorkerWrapperBase / Worker process
+  → WorkerProc.make_worker_process()
+  → 每个进程里 WorkerWrapperBase(rpc_rank=local_rank, global_rank=rank)
   → 每个 Worker 绑定一个 rank / local_rank
   → collective_rpc 广播控制调用
-  → worker 侧执行 execute_model / sample_tokens
+  → worker busy loop 执行 execute_model / sample_tokens
+```
+
+`WorkerProc` 还会在 busy loop 中穿插 KV transfer 轮询：
+
+```python
+while (poll_time := self.worker.next_kv_transfer_poll_time()) is not None:
+    ...
+    self.worker.poll_kv_transfers()
 ```
 
 ---
@@ -458,29 +486,28 @@ GPU Worker 的设备初始化入口是：
 def init_device(self):
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:296` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:297`
-
 ### 7.1 选择 CUDA device
 
-如果设备类型是 CUDA，Worker 会根据 local rank / DP rank 修正 device index：
+只有 `device_config.device_type == "cuda"` 才走这条路径，否则直接抛 `Unsupported device type`。
+
+选择设备时，Worker 会根据 local rank / DP rank 修正 device index：
 
 ```python
+self.local_rank = parallel_config.get_local_gpu_index(self.local_rank)
+...
 visible_device_index = (
     current_platform.logical_device_id_to_visible_device_id(self.local_rank)
 )
 self.device = torch.device(f"cuda:{visible_device_index}")
 torch.accelerator.set_device_index(self.device)
+current_stream()
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:357` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:361`
 
 并检查 dtype 是否被当前平台支持：
 
 ```python
 current_platform.check_if_supports_dtype(self.model_config.dtype)
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:363`
 
 ### 7.2 初始化分布式环境
 
@@ -496,20 +523,21 @@ init_worker_distributed_environment(
 )
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:369` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:375`
-
 源码注释说明为什么要在 snapshot 前做：
 
 ```text
-Initialize the distributed environment BEFORE taking memory snapshot
-This ensures NCCL buffers are allocated before we measure available memory
+Initialize the distributed environment BEFORE taking
+memory snapshot
+This ensures NCCL buffers are allocated before we measure
+available memory
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:365` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:368`
 
 `init_worker_distributed_environment()` 内部会：
 
 ```python
+init_batch_invariance()
+override_envs_for_eplb(...)
+set_custom_all_reduce(...)
 init_distributed_environment(...)
 ensure_model_parallel_initialized(
     tensor_parallel_size,
@@ -520,8 +548,6 @@ ensure_model_parallel_initialized(
 ensure_ec_transfer_initialized(vllm_config)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:1326` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:1368`
-
 ### 7.3 设置随机种子和显存快照
 
 Worker 设置随机种子：
@@ -530,35 +556,49 @@ Worker 设置随机种子：
 set_random_seed(self.model_config.seed)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:380` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:381`
+然后做一系列“让基线稳定”的动作：初始化 localized resources、提前创建 cuBLAS / cuBLASLt handle、`freeze_gc_heap()`、`torch.accelerator.empty_cache()`。
 
-然后清理缓存并记录初始显存：
+之后读取外部权重占用并记录初始显存：
 
 ```python
-gc.collect()
-torch.accelerator.empty_cache()
-self.init_snapshot = init_snapshot = MemorySnapshot(device=self.device)
-self.requested_memory = request_memory(init_snapshot, self.cache_config)
-```
+with self._external_weight_charges.track():
+    external_weight_memory = get_model_loader(
+        self.load_config
+    ).get_external_weight_memory(self.vllm_config)
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:383` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:390`
+self.init_snapshot = init_snapshot = MemorySnapshot(device=self.device)
+if self.cache_config.enable_extensible_kv_cache:
+    self.init_free_memory = current_platform.free_device_memory(self.device)
+self.requested_memory = request_memory(
+    init_snapshot, self.cache_config, external_weight_memory
+)
+```
 
 这个 snapshot 会在 `determine_available_memory()` 中用于计算 KV cache 可用显存。
 
 ### 7.4 创建 ModelRunner
 
-记录显存快照后，Worker 先初始化 workspace manager，再创建 ModelRunner：
+记录显存快照后，Worker 初始化 workspace manager，再创建 ModelRunner：
 
 ```python
-if self.use_v2_model_runner:
-    ...
-    self.model_runner = GPUModelRunnerV2(self.vllm_config, self.device)
-else:
-    ...
-    self.model_runner = GPUModelRunnerV1(self.vllm_config, self.device)
+init_workspace_manager(
+    self.device,
+    num_ubatches,
+    _num_workspace_lanes(self.vllm_config),
+    alloc_context=lambda: self._maybe_get_memory_pool_context("workspace"),
+)
+with self._maybe_get_memory_pool_context(tag="runtime"):
+    self.model_runner: GPUModelRunner = self._make_model_runner()
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:397` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:417`
+`_make_model_runner()` 决定具体 runner：
+
+```python
+if self.vllm_config.is_mm_encoder_only:
+    return MMEncoderModelRunner(self.vllm_config, self.device)
+from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+return GPUModelRunner(self.vllm_config, self.device)
+```
 
 这说明：
 
@@ -579,65 +619,71 @@ def load_model(self, *, load_dummy_weights: bool = False) -> None:
         self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:424` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:431`
+除了加载权重，它还会：
 
-它还会根据配置创建 weight transfer engine：
+```text
+- 释放 checkpoint page cache（release_weight_page_cache 且不是 dummy 权重）；
+- 外部权重回退后重算 requested_memory；
+- PP 场景创建 self._pp_transport = create_pp_transport(...)；
+- 启动 EC transfer worker services；
+- 若配置了 weight_transfer_config，创建 self.weight_transfer_engine；
+- 设置 runtime 线程数。
+```
+
+weight transfer engine 的创建：
 
 ```python
 if self.vllm_config.weight_transfer_config is not None:
-    self.weight_transfer_engine = WeightTransferEngineFactory.create_engine(...)
+    self.weight_transfer_engine = WeightTransferEngineFactory.create_engine(
+        self.vllm_config.weight_transfer_config,
+        self.vllm_config,
+        self.device,
+        self.model_runner.get_model(),
+    )
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:433` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:439`
 
 真正加载模型发生在 `GPUModelRunner.load_model()`：
 
 ```python
-model_loader = get_model_loader(self.load_config)
-self.model = model_loader.load_model(
-    vllm_config=self.vllm_config, model_config=self.model_config
+model_loader = get_model_loader(self.vllm_config.load_config)
+self.model = model or model_loader.load_model(
+    vllm_config=self.vllm_config,
+    model_config=self.vllm_config.model_config,
 )
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5251` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:5254`
 
 如果启用 LoRA，会包装模型：
 
 ```python
 if self.lora_config:
-    self.model = self.load_lora_model(self.model, self.vllm_config, self.device)
+    self.model = self.load_lora_model(
+        self.model, self.vllm_config, self.device
+    )
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5255` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:5258`
-
-如果启用 speculative decoding 的 drafter，也会加载 drafter model：
+如果启用 speculative decoding 的 draft model，会通过 `self.speculator` 加载：
 
 ```python
-if hasattr(self, "drafter"):
-    logger.info_once("Loading drafter model...")
-    if hasattr(self.drafter, "load_model"):
-        self.drafter.load_model(self.model)
+if isinstance(self.speculator, DraftModelSpeculator):
+    with self.draft_context(), self.jit_warmup_registry.activate():
+        self.speculator.load_model(self.model)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5259` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:5262`
+加载后会记录模型内存，并初始化 model state、sampler / rejection sampler、pooling runner、EPLB、PP intermediate tensors 和 offloader：
 
-最后还可能做：
-
-```text
-MoE / EPLB 初始化；
-prepare_communication_buffer_for_model；
-多模态能力检查；
-torch.compile / CUDA graph wrapper 包装；
-offloader post init。
+```python
+self.model_memory_usage = m.consumed_memory
+...
+self.model_state = init_model_state(
+    self.vllm_config, self.model, self.encoder_cache, self.device
+)
 ```
-
-相关位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5290` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:5408`
 
 因此：
 
 ```text
 Worker.load_model() 负责生命周期入口；
-GPUModelRunner.load_model() 负责真正模型实例化和权重加载。
+GPUModelRunner.load_model() 负责真正模型实例化、权重加载和 runner 内各组件的建立。
 ```
 
 ---
@@ -655,29 +701,35 @@ def determine_available_memory(self) -> int:
     """
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:447` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:459`
-
 如果用户显式设置了 `kv_cache_memory_bytes`，仍然会做一次 profile run 来编译模型：
 
 ```python
 if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
     # still need a profile run which compiles the model for
     # max_num_batched_tokens
-    self.model_runner.profile_run()
+    with set_current_vllm_config(self.vllm_config):
+        self.model_runner.profile_run(
+            randomize_inputs=self.randomize_dummy_inputs
+        )
+        self._reserve_dbo_workspaces()
     ...
-    return kv_cache_memory_bytes
+    return reserve_mm_ipc_gpu_memory(kv_cache_memory_bytes, ...)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:462` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:480`
-
-普通情况下，Worker 会执行 dummy forward profile：
+普通情况下，Worker 会执行 dummy forward profile，并在需要时估算 CUDA graph 显存：
 
 ```python
-with memory_profiling(...) as profile_result:
-    self.model_runner.profile_run()
-```
+with memory_profiling(
+    self.init_snapshot,
+    weights_memory=int(self.model_runner.model_memory_usage),
+) as profile_result:
+    self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
+    self._reserve_dbo_workspaces()
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:482` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:488`
+...
+if may_capture_graphs and envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS:
+    cudagraph_memory_estimate = self.model_runner.profile_cudagraph_memory()
+```
 
 然后计算：
 
@@ -685,11 +737,9 @@ with memory_profiling(...) as profile_result:
 self.available_kv_cache_memory_bytes = (
     self.requested_memory
     - profile_result.non_kv_cache_memory
-    - cudagraph_memory_estimate_applied
+    - cudagraph_memory_estimate
 )
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:541` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:545`
 
 所以 profile 阶段的含义是：
 
@@ -713,75 +763,58 @@ def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
     """Allocate GPU KV cache with the specified kv_cache_config."""
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:716` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:718`
-
 它先把 profile 后的 block 数写回本地 cache config：
 
 ```python
 self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:720` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:722`
-
-然后初始化 KV transfer：
+并把 EngineCore 解析出的 layout / block 粒度同步到本地：
 
 ```python
-ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
+record_kv_cache_layout(self.cache_config, kv_cache_config.kv_cache_layout)
+self.cache_config.hash_block_size = kv_cache_config.hash_block_size
+self.cache_config.cache_hit_alignment_tokens = ...
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:724` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:729`
-
-再让 ModelRunner 初始化 KV cache，并按需初始化 routed experts capturer / KV-zero metadata：
+然后初始化 KV transfer（extensible KV cache 场景延后到 `extend_kv_cache()`）：
 
 ```python
-with self._maybe_get_memory_pool_context(tag="kv_cache"):
-    self.model_runner.initialize_kv_cache(kv_cache_config)
+if self.cache_config.enable_extensible_kv_cache:
+    ...
+    self._kv_cache_config = kv_cache_config
+else:
+    ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
+```
+
+再让 ModelRunner 初始化 KV cache，并在需要时初始化 KV-zero metadata：
+
+```python
+self.model_runner.initialize_kv_cache(
+    kv_cache_config, kv_cache_allocation_context=allocation_context
+)
 ...
-if self.model_config.enable_return_routed_experts:
-    self.model_runner.init_routed_experts_capturer()
-...
-if kv_cache_config.needs_kv_cache_zeroing and hasattr(...):
+if kv_cache_config.needs_kv_cache_zeroing and hasattr(
+    self.model_runner, "_init_kv_zero_meta"
+):
     self.model_runner._init_kv_zero_meta()
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:731` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:743`
 
 `GPUModelRunner.initialize_kv_cache()` 内部会：
 
 ```text
-1. 保存 kv_cache_config；
-2. 初始化 attention backend；
-3. 初始化 Mamba backend；
-4. 计算 kernel block size；
-5. 创建 attention metadata builders；
-6. 初始化 / 重建 InputBatch；
-7. 分配 KV cache tensors；
-8. 注册 KV transfer group 可访问的 KV cache。
+1. 保存 kv_cache_config，必要时创建 ExtensibleKVCache；
+2. 计算每个 KV cache group 的 block table 宽度；
+3. 处理 draft / target attention layer 集合；
+4. 初始化 attention backend，得到 attn_groups / kernel_block_sizes；
+5. 创建或接入 adaptive verification manager；
+6. 创建 BlockTables；
+7. 创建 ubatch runner、初始化 Mamba backend；
+8. 解析 cudagraph mode，创建 ModelCudaGraphManager；
+9. 分配 KV cache tensors；
+10. 初始化 model_state 的 KV 相关状态；
+11. 创建 KV connector / aux output connector。
 ```
-
-对应代码：
-
-```python
-self.kv_cache_config = kv_cache_config
-...
-self.initialize_attn_backend(kv_cache_config, is_profiling=is_profiling)
-initialize_mamba_ssu_backend(...)
-kernel_block_sizes = prepare_kernel_block_sizes(...)
-self.initialize_metadata_builders(kv_cache_config, kernel_block_sizes)
-self.may_reinitialize_input_batch(kv_cache_config, kernel_block_sizes)
-kv_caches = self.initialize_kv_cache_tensors(kv_cache_config, kernel_block_sizes)
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:7467` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:7504`
-
-如果有 KV transfer group，还会注册 KV cache：
-
-```python
-kv_transfer_group.register_kv_caches(kv_caches)
-kv_transfer_group.set_host_xfer_buffer_ops(copy_kv_blocks)
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:7515` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:7524`
 
 所以：
 
@@ -801,21 +834,21 @@ Worker 的 warmup 入口：
 def compile_or_warm_up_model(self) -> CompilationTimes:
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:745` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:746`
-
 主要做这些事：
 
 ```text
-1. 根据 compilation config 准备 warmup sizes；
+1. 根据 compilation config 计算 warmup sizes；
 2. 对这些 size 做 dummy run，触发 compile / kernel 初始化；
 3. 调 kernel_warmup；
-4. capture CUDA graph；
-5. V2 runner 走 warmup_kernels，V1 last PP rank 预热 sampler / pooler；
-6. 重置随机种子；
-7. 触发 inductor lazy init；
-8. 启动 JIT monitor；
-9. freeze worker heap，减少 GC 影响；
-10. 启用 VLLM_GPU_SYNC_CHECK 后续检查。
+4. 需要时跑 warmup_kernels；
+5. capture CUDA graph；
+6. last PP rank 预热 sampler（非 pooling 模型）；
+7. 重置随机种子；
+8. 触发 inductor lazy init；
+9. 启动 JIT monitor；
+10. freeze worker heap，减少 GC 影响；
+11. 启用 VLLM_GPU_SYNC_CHECK 后续检查；
+12. extensible KV cache 场景测量可提交 block 数。
 ```
 
 部分关键代码：
@@ -823,26 +856,29 @@ def compile_or_warm_up_model(self) -> CompilationTimes:
 ```python
 for size in sorted(warmup_sizes, reverse=True):
     logger.info("Compile and warming up model for size %d", size)
-    self.model_runner._dummy_run(size, skip_eplb=True, remove_lora=False)
+    self.model_runner._dummy_run(
+        size,
+        skip_eplb=True,
+        remove_lora=False,
+        randomize_inputs=self.randomize_dummy_inputs,
+    )
 ...
 kernel_warmup(self)
 ...
 if not self.model_config.enforce_eager:
-    cuda_graph_memory_bytes = self.model_runner.capture_model()
+    with self._get_cudagraph_capture_context():
+        cuda_graph_memory_bytes = self.model_runner.capture_model()
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:773` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:784`
-
-last PP rank 还会预热 sampler / pooler：
+last PP rank 还会预热 sampler：
 
 ```python
-if self.model_runner.is_pooling_model:
-    self.model_runner._dummy_pooler_run(hidden_states)
-else:
-    self.model_runner._dummy_sampler_run(hidden_states=last_hidden_states)
+_, sample_hidden_states = self.model_runner._dummy_run(
+    num_tokens=max_num_reqs, skip_eplb=True
+)
+if get_pp_group().is_last_rank:
+    self.model_runner._dummy_sampler_run(hidden_states=sample_hidden_states)
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:861` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:884`
 
 因此，Worker 的初始化不是“加载完模型就结束”，而是：
 
@@ -852,7 +888,17 @@ load weights
   → allocate KV cache
   → warmup kernels
   → CUDA graph capture
-  → sampler / pooler buffer 预热
+  → sampler buffer 预热
+```
+
+返回值是：
+
+```python
+CompilationTimes(
+    language_model=...,
+    encoder=...,
+    num_kv_blocks=...,
+)
 ```
 
 ---
@@ -863,30 +909,26 @@ Worker 的执行入口是：
 
 ```python
 @torch.inference_mode()
+@with_gpu_sync_check
+@start_iteration_timing
 def execute_model(
     self, scheduler_output: "SchedulerOutput"
 ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:1000` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:1004`
 
 ### 12.1 等待上一次 pipeline parallel 发送完成
 
 开头先处理上一次非阻塞 PP send：
 
 ```python
-if self._pp_send_work:
-    for handle in self._pp_send_work:
-        handle.wait()
-    self._pp_send_work = []
+if self._pp_transport is not None:
+    self._pp_transport.wait_sends()
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:1005` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:1009`
 
 含义：
 
 ```text
-如果上一次这个 worker 作为非 last PP rank，异步发送了 intermediate tensors，
+如果上一次这个 worker 作为非 last PP rank 异步发送了 intermediate tensors，
 下一次执行前要确保发送完成，避免中间张量生命周期或通信顺序出问题。
 ```
 
@@ -894,12 +936,9 @@ if self._pp_send_work:
 
 ```python
 forward_pass = scheduler_output.total_num_scheduled_tokens > 0
-num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:1011` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:1014`
-
-如果本轮没有 token，ModelRunner 可能返回空输出或仅处理 KV connector 输出。
+如果本轮没有 token，ModelRunner 会返回空输出或仅处理 KV connector 输出。
 
 ### 12.3 pipeline parallel 接收中间张量
 
@@ -907,59 +946,42 @@ num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
 
 ```python
 if forward_pass and not get_pp_group().is_first_rank:
-    tensor_dict, comm_handles, comm_postprocess = get_pp_group().irecv_tensor_dict(...)
-    intermediate_tensors = AsyncIntermediateTensors(...)
+    assert self._pp_transport is not None
+    intermediate_tensors = self._pp_transport.recv(get_pp_group())
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:1047` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:1059`
-
-这里的 `AsyncIntermediateTensors` 支持 lazy communication sync：只有访问 `.tensors` 时才等待通信完成。
 
 ### 12.4 调用 ModelRunner.execute_model()
 
 核心调用：
 
 ```python
-output = self.model_runner.execute_model(
-    scheduler_output, intermediate_tensors
-)
+with self.annotate_profile(scheduler_output):
+    output = self.model_runner.execute_model(
+        scheduler_output, intermediate_tensors
+    )
+    if self.model_runner.is_pooling_model and output is None:
+        output = self.model_runner.pool()
+    if isinstance(
+        output, ModelRunnerOutput | AsyncModelRunnerOutput | NoneType
+    ):
+        return output
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:1061` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:1064`
-
-如果 V2 pooling model 返回 None，则调用 pool：
-
-```python
-if self.use_v2_model_runner and self.model_runner.is_pooling_model and output is None:
-    output = self.model_runner.pool()
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:1065` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:1070`
-
-如果 ModelRunner 已经返回 `ModelRunnerOutput` / `AsyncModelRunnerOutput` / `None`，Worker 直接返回：
-
-```python
-if isinstance(output, ModelRunnerOutput | AsyncModelRunnerOutput | NoneType):
-    return output
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:1071` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:1074`
+注意 pooling 分支：如果 ModelRunner 返回 `None` 且是 pooling model，Worker 会调用 `model_runner.pool()` 生成最终输出。
 
 ### 12.5 非 last PP rank 发送中间张量
 
 如果返回的是 `IntermediateTensors`，说明当前不是 last PP rank，需要发给下一个 PP stage：
 
 ```python
-self._pp_send_work = get_pp_group().isend_tensor_dict(
-    output.tensors,
-    all_gather_group=get_tp_group(),
-    all_gather_tensors=all_gather_tensors,
-)
+assert isinstance(output, IntermediateTensors)
+...
+self._pp_transport.send(output.tensors, get_pp_group())
 
+if self.model_runner.is_pooling_model:
+    return self.model_runner.pool()
 return None
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:1083` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:1090`
 
 因此，Worker.execute_model() 的返回值有几种情况：
 
@@ -982,112 +1004,120 @@ ModelRunner 的入口：
 @torch.inference_mode()
 def execute_model(
     self,
-    scheduler_output: "SchedulerOutput",
+    scheduler_output: SchedulerOutput,
     intermediate_tensors: IntermediateTensors | None = None,
+    dummy_run: bool = False,
+    skip_attn_for_dummy_run: bool = False,
+    is_profile: bool = False,
+    context_len: int = 0,
+    valid_dummy_state_slots: bool = False,
+    randomize_inputs: bool = False,
 ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4096` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4101`
-
-它首先更新 persistent batch 状态：
+它首先更新 worker 侧请求状态：
 
 ```python
-deferred_state_corrections_fn = self._update_states(scheduler_output)
+self.kv_connector.handle_preemptions(scheduler_output)
+if not dummy_run:
+    self.draft_tokens_handler.begin_step(scheduler_output)
+    has_forward = scheduler_output.total_num_scheduled_tokens > 0
+    self.update_pp_decode_requests(has_forward)
+    self.finish_requests(scheduler_output)
+    self.free_states(scheduler_output)
+    self.add_requests(scheduler_output)
+    self.update_requests(scheduler_output)
+    ...
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4138` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4139`
 
 如果本轮无 token：
 
 ```python
-if not num_scheduled_tokens:
-    ...
-    if not has_kv_transfer_group():
-        return EMPTY_MODEL_RUNNER_OUTPUT
-    return self.kv_connector_no_forward(scheduler_output, self.vllm_config)
+if scheduler_output.total_num_scheduled_tokens == 0:
+    empty_output = self.kv_connector.no_forward(scheduler_output)
+    output = self._merge_ec_connector_no_forward(scheduler_output, empty_output)
+    return self.kv_connector.add_kv_checksums(output)
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4149` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4165`
 
 普通有 token 的流程包括：
 
 ```text
-必要时处理 ngram GPU 的 scheduler_output 浅拷贝和 KV connector preemption
-  → _update_states(scheduler_output)
-  → _prepare_inputs(...)
-  → _determine_batch_execution_and_padding(...)
-  → DBO/ubatch slice 准备
-  → _get_slot_mappings(...)
-  → _build_attention_metadata(...)
-  → _preprocess(...)
-  → _model_forward(...)
-  → compute_logits / pooling
-  → 保存 execute_model_state
+gather_batch_req_state()
+  → dispatch_cg_and_sync_dp()
+  → prepare_inputs()
+  → prepare_attn()
+  → model_state.preprocess_state()
+  → LoRA 激活
+  → model_state.prepare_inputs_embeds() / ec_connector.maybe_get_output()
+  → model_state.prepare_inputs()
+  → PP intermediate tensors 准备
+  → eplb.prepare_forward()
+  → cudagraph / ubatch / eager forward
+  → kv_connector.finish_forward()
+  → 保存 ExecuteModelState
   → return None
 ```
 
 关键代码：
 
 ```python
-logits_indices, spec_decode_metadata = self._prepare_inputs(...)
-...
-attn_metadata, spec_decode_common_attn_metadata = self._build_attention_metadata(...)
-...
-input_ids, inputs_embeds, positions, intermediate_tensors, model_kwargs, ec_connector_output = self._preprocess(...)
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4111` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4333`
-
-真正 forward：
-
-```python
-model_output = self._model_forward(
-    input_ids=input_ids,
-    positions=positions,
-    intermediate_tensors=intermediate_tensors,
-    inputs_embeds=inputs_embeds,
-    **model_kwargs,
+input_batch = self.prepare_inputs(
+    scheduler_output, batch_req_state, batch_desc, num_active_loras
 )
+block_tables, slot_mappings = self.prepare_attn(input_batch)
+...
+attn_metadata = self.model_state.prepare_attn(...)
+...
+model_inputs = {
+    "input_ids": input_ids,
+    "positions": input_batch.positions,
+    "inputs_embeds": inputs_embeds,
+    "intermediate_tensors": None,
+    **self.model_state.prepare_inputs(input_batch, self.req_states),
+}
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4380` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4386`
-
-如果是 last PP rank 且 generation model，会计算 logits：
+真正 forward 根据 batch descriptor 走三条路：
 
 ```python
-sample_hidden_states = hidden_states[logits_indices]
-logits = self.model.compute_logits(sample_hidden_states)
+if batch_desc.cg_mode == CUDAGraphMode.FULL:
+    model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
+    model_output = self.cudagraph_manager.run_pw_graph(
+        self.model, model_inputs
+    )
+else:
+    model_output = self.model(**model_inputs)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4414` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4415`
+如果是 last PP rank 且使用 aux hidden states，会拆出 hidden_states / aux_hidden_states；否则非 last rank 得到 `IntermediateTensors`。
 
 然后保存临时状态：
 
 ```python
 self.execute_model_state = ExecuteModelState(
-    scheduler_output,
-    logits,
-    spec_decode_metadata,
-    spec_decode_common_attn_metadata,
-    hidden_states,
-    sample_hidden_states,
-    aux_hidden_states,
-    ec_connector_output,
-    cudagraph_stats,
-    slot_mappings,
+    input_batch=input_batch,
+    attn_metadata=attn_metadata,
+    slot_mappings_by_layer=slot_mappings_by_layer,
+    hidden_states=hidden_states,
+    aux_hidden_states=aux_hidden_states,
+    dp_sync_state=dp_sync_state,
+    finished_req_ids=finished_req_ids,
+    ec_connector_output=ec_connector_output,
+    cudagraph_stats=cudagraph_stats,
+    num_spec_tokens_to_schedule=...,
 )
-self.kv_connector_output = kv_connector_output
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4446` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4458`
-
-最后返回：
+非 last PP rank 返回：
 
 ```python
-return None
+return self.pp_handler.send_positions(
+    output_intermediate_tensors, model_inputs["positions"]
+)[: input_batch.num_tokens]
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4465`
+last rank 则返回 `None`。
 
 这解释了为什么 WorkerBase 说：
 
@@ -1095,7 +1125,7 @@ return None
 如果 execute_model() 返回 None，后面要马上调用 sample_tokens()。
 ```
 
-因为 generation 路径中，ModelRunner 可能先完成 forward / logits，并把采样所需状态存在 `execute_model_state` 中，等 EngineCore 拿到 grammar bitmask 后再采样。
+因为 generation 路径中，ModelRunner 可能先完成 forward，并把采样所需状态存在 `execute_model_state` 中，等 EngineCore 拿到 grammar bitmask 后再采样。
 
 ---
 
@@ -1105,89 +1135,87 @@ Worker 的 `sample_tokens()` 非常薄：
 
 ```python
 @torch.inference_mode()
+@with_gpu_sync_check
+@finish_iteration_timing
 def sample_tokens(
     self, grammar_output: "GrammarOutput | None"
 ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
     return self.model_runner.sample_tokens(grammar_output)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:993` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:998`
-
 真正采样在 `GPUModelRunner.sample_tokens()`。
 
 入口：
 
 ```python
-@torch.inference_mode
+@torch.inference_mode()
+@step_eplb_after()
 def sample_tokens(
-    self, grammar_output: "GrammarOutput | None"
-) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors:
+    self, grammar_output: GrammarOutput | None
+) -> AsyncModelRunnerOutput | ModelRunnerOutput | None:
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4482` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4485`
-
-如果没有 `execute_model_state`，说明当前 rank 可能没有采样状态，只返回 KV connector output：
+如果没有 `execute_model_state`，说明上一次 `execute_model()` 失败或没有采样状态，直接返回 `None`：
 
 ```python
 if self.execute_model_state is None:
-    kv_connector_output = self.kv_connector_output
-    self.kv_connector_output = None
-    ...
-    return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
+    # The prior execute_model call must have failed.
+    return None
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4486` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4494`
-
-否则取出 `execute_model_state`：
+正常路径会取出 `execute_model_state` 并清空：
 
 ```python
-scheduler_output, logits, spec_decode_metadata, ... = self.execute_model_state
+input_batch = self.execute_model_state.input_batch
+attn_metadata = self.execute_model_state.attn_metadata
+...
 self.execute_model_state = None
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4496` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4510`
-
-如果有结构化输出 grammar bitmask，会先应用到 logits：
+非 last PP rank 会接收 last rank 广播的 sampled tokens，更新本地状态，并只返回 KV / EC connector 输出：
 
 ```python
-if grammar_output is not None:
-    apply_grammar_bitmask(
-        scheduler_output, grammar_output, self.input_batch, logits
-    )
+all_decode_next = self.pp_handler.receive(
+    input_batch, recv_drafts=num_spec_tokens > 0
+)
+self.postprocess_num_computed_tokens(input_batch)
+...
+output = ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
+output = ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
+return self.kv_connector.add_kv_checksums(output)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4512` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4516`
-
-然后采样：
+last PP rank 则真正采样：
 
 ```python
-sampler_output = self._sample(logits, spec_decode_metadata)
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4518` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4519`
-
-采样后更新 worker 侧状态：
-
-```python
-self._update_states_after_model_execute(
-    sampler_output.sampled_token_ids, scheduler_output
+sampler_output, num_sampled, num_rejected = self.sample(
+    hidden_states, input_batch, grammar_output
 )
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4521` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4523`
-
-后续还会处理：
+`sample()` 内部会：
 
 ```text
-async scheduling 下 PP sampled token 广播；
-spec decode draft token proposal；
-bookkeeping；
-spec decode 后 finalize KV connector；
-logprobs / prompt logprobs；
-构造 ModelRunnerOutput 或 AsyncGPUModelRunnerOutput。
+- 可选 batch-sharded sampling；
+- 用 model_state.compute_sample_logits() 计算 logits；
+- 应用 masked_token_ids；
+- 通过 structured_outputs_worker.apply_grammar_bitmask() 应用 grammar；
+- 调 sampler 或 rejection_sampler；
+- 需要时 gather 各 TP rank 的 sampler 输出。
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4524` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4770`
+采样后：
+
+```text
+- PP broadcast sampled tokens；
+- 计算 prompt logprobs；
+- 构造 ModelRunnerOutput 与 AsyncOutput；
+- postprocess_sampled() 更新请求状态；
+- speculator.propose() 提出 draft tokens；
+- draft_tokens_handler.set_draft_tokens()；
+- kv_connector.post_forward() / finalize_step()；
+- 返回 add_kv_checksums(async_output)。
+```
 
 因此采样阶段的职责边界是：
 
@@ -1206,10 +1234,16 @@ ModelRunner：应用 grammar bitmask，调用 Sampler，更新 worker batch 状�
 Worker 的 profile 入口：
 
 ```python
-def profile(self, is_start: bool = True, profile_prefix: str | None = None):
+def profile(
+    self,
+    is_start: bool = True,
+    profile_prefix: str | None = None,
+    *,
+    delay_iterations: int | None = None,
+    max_iterations: int | None = None,
+    profiler_kwargs: dict | None = None,
+):
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:1095`
 
 如果没配置 profiler，会直接报错：
 
@@ -1218,18 +1252,20 @@ if self.profiler_config is None or self.profiler_config.profiler is None:
     raise RuntimeError(...)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:1096` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:1103`
-
-支持 torch profiler 和 cuda profiler：
+start 时会根据 rank 生成 trace name，并在首次 start 时创建 profiler wrapper：
 
 ```python
-if profiler_type == "torch":
-    self.profiler = TorchProfilerWrapper(...)
-elif profiler_type == "cuda":
-    self.profiler = CudaProfilerWrapper(...)
+rank_suffix = get_worker_rank_suffix(global_rank=self.rank)
+...
+self.profiler = create_worker_profiler(
+    self.profiler_config,
+    worker_name=trace_name,
+    local_rank=self.local_rank,
+    profiler_kwargs=profiler_kwargs,
+)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:1117` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:1137`
+`profile_config.profiler` 支持 torch / cuda / proton 等，由 `create_worker_profiler` 统一创建。
 
 ### 15.2 sleep
 
@@ -1239,27 +1275,36 @@ Worker 的 sleep：
 def sleep(self, level: int = 1) -> None:
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:192`
-
-它通过 sleep mode backend 暂停对应内存资源：
+它先通知 model loader，再通过 sleep mode backend 暂停对应内存资源：
 
 ```python
-self._get_sleep_mode_backend().suspend(level)
+if loader := _bound_model_loader(self.model_runner):
+    loader.on_sleep(level)
+...
+self.sleep_mode_backend.suspend(discardable)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:208`
-
-如果是 level 2，还会先保存 model buffers 到 CPU：
+如果是 level 2，会先计算可丢弃参数集合：
 
 ```python
-if level == 2:
-    model = self.model_runner.model
-    self._sleep_saved_buffers = {
-        name: buffer.cpu().clone() for name, buffer in model.named_buffers()
-    }
+discardable = (
+    self._discardable_parameters(self.model_runner.model)
+    if level == 2
+    else set()
+)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:196` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:206`
+`_discardable_parameters()` 会保留 `sleep_preserve_parameter_names` 命中的参数，其余参数存储允许被释放。
+
+sleep 还会处理 KV transfer group 与 extensible KV cache：
+
+```python
+if has_kv_transfer_group():
+    get_kv_transfer_group().unregister_kv_caches()
+extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
+if extensible_kv_cache is not None:
+    extensible_kv_cache.release_physical()
+```
 
 ### 15.3 wake_up
 
@@ -1269,39 +1314,41 @@ Worker 的 wake_up：
 def wake_up(self, tags: list[str] | None = None) -> None:
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:227`
-
 它会通过 sleep mode backend 恢复资源：
 
 ```python
-self._get_sleep_mode_backend().resume(tags)
+self.sleep_mode_backend.resume(tags)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:227` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:228`
-
-如果保存过 buffers，会拷回 GPU：
+如果唤醒 KV cache，会先恢复 extensible KV cache，再让 connector 重新注册：
 
 ```python
-if len(self._sleep_saved_buffers):
-    model = self.model_runner.model
-    for name, buffer in model.named_buffers():
-        if name in self._sleep_saved_buffers:
-            buffer.data.copy_(self._sleep_saved_buffers[name].data)
-    self._sleep_saved_buffers = {}
+wake_kv_cache = tags is None or "kv_cache" in tags
+if extensible_kv_cache is not None and wake_kv_cache:
+    extensible_kv_cache.recommit()
+if has_kv_transfer_group() and wake_kv_cache:
+    get_kv_transfer_group().restore_kv_caches()
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:230` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:244`
-
-如果唤醒 KV cache，还会通知 ModelRunner：
+最后同步设备并通知 model loader：
 
 ```python
-if tags is None or "kv_cache" in tags:
-    self.model_runner.post_kv_cache_wake_up()
+self.synchronize_device()
+if loader := _bound_model_loader(self.model_runner):
+    loader.on_wake_up(tags)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:246` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:247`
+### 15.4 discard
 
-所以 sleep / wake_up 是典型的 Worker 职责：
+Worker 还提供 `discard(tags)`：
+
+```python
+self.sleep_mode_backend.discard(tags)
+```
+
+它用于丢弃某些 tag 对应的资源（例如暂停后丢弃 KV cache），并把对应 tag 记为 sleeping。
+
+所以 sleep / wake_up / discard 是典型的 Worker 职责：
 
 ```text
 EngineCore / Executor 发起控制；
@@ -1328,8 +1375,6 @@ def pin_lora(self, lora_id: int) -> bool:
     return self.model_runner.pin_lora(lora_id)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:1152` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:1162`
-
 reset cache 也转给 ModelRunner：
 
 ```python
@@ -1339,8 +1384,6 @@ def reset_mm_cache(self) -> None:
 def reset_encoder_cache(self) -> None:
     self.model_runner.reset_encoder_cache()
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:923` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:927`
 
 weight transfer 相关能力则由 Worker 持有 `weight_transfer_engine`，并以 session 方式管理一次权重更新：
 
@@ -1353,7 +1396,7 @@ self.weight_transfer_engine.finish_weight_update()
 self.weight_transfer_engine.reset_weight_update_target()
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:1211` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:1292`
+此外还有 draft 权重更新入口 `start_draft_weight_update()`、初始化入口 `init_weight_transfer_engine()`、关闭入口 `shutdown_weight_transfer_engine()`，以及状态查询 `has_incomplete_weight_update()`。
 
 这类接口共同体现了 Worker 的控制面职责：
 
@@ -1371,6 +1414,7 @@ Worker shutdown：
 
 ```python
 def shutdown(self) -> None:
+    ...
     gc.unfreeze()
 
     if ensure_kv_transfer_shutdown is not None:
@@ -1383,20 +1427,27 @@ def shutdown(self) -> None:
     if weight_transfer_engine := getattr(self, "weight_transfer_engine", None):
         weight_transfer_engine.shutdown()
 
-    if model_runner := getattr(self, "model_runner", None):
-        model_runner.shutdown()
-```
+    self.elastic_ep_executor.shutdown()
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:1294` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:1320`
+    if model_runner := getattr(self, "model_runner", None):
+        unbind_model_loader(getattr(model_runner, "model", None))
+        model_runner.shutdown()
+
+    if current_platform.is_cuda_alike():
+        ...
+        CuMemAllocator.instance.release_pools()
+```
 
 释放对象包括：
 
 ```text
+EPLB async loop；
 GC freeze 状态；
 KV transfer group；
 EC transfer group；
 profiler；
 weight transfer engine；
+elastic EP executor；
 ModelRunner 持有的 GPU tensors、模型权重、KV cache、workspace；
 CUDA-like 平台上的 CuMem allocator kept-alive pools。
 ```
@@ -1424,14 +1475,12 @@ Executor 抽象注释：
 
 ```python
 class Executor(ABC):
-    """Abstract base class for vLLM executors."
+    """Abstract base class for vLLM executors.
 
     An executor is responsible for executing the model on one device,
     or it can be a distributed executor that can execute the model on multiple devices.
     """
 ```
-
-位置：`code/vllm/vllm/v1/executor/abstract.py:37` 到 `code/vllm/vllm/v1/executor/abstract.py:42`
 
 ### 18.2 Worker 负责什么
 
@@ -1463,7 +1512,7 @@ Worker 负责“这个 Worker 在自己的设备上怎么准备并执行”。
 Worker 不直接做：
 
 ```text
-根据 SchedulerOutput 更新 InputBatch；
+根据 SchedulerOutput 更新请求状态；
 构造 token ids / positions；
 构造 slot mapping / block table；
 构造 attention metadata；
@@ -1520,9 +1569,15 @@ num_scheduled_tokens；
 total_num_scheduled_tokens；
 scheduled_spec_decode_tokens；
 scheduled_encoder_inputs；
+encoder_input_updates；
 kv_connector_metadata；
 ec_connector_metadata；
 finished_req_ids；
+free_encoder_mm_hashes；
+new_block_ids_to_zero；
+kv_cache_block_copies；
+num_spec_tokens_to_schedule；
+skip_drafts；
 ```
 
 Worker / ModelRunner 根据这些字段更新本地 batch 状态、准备输入、执行 forward。
@@ -1550,21 +1605,23 @@ Executor._init_executor()
   → Worker.__init__()
   → Worker.init_device()
       → 设置 CUDA device
-      → 初始化 distributed / TP / PP / DCP / EC transfer
+      → 初始化 distributed / TP / PP / PCP / DCP / EC transfer
       → 记录显存 snapshot
       → 初始化 workspace manager
       → 创建 GPUModelRunner
   → Worker.load_model()
       → GPUModelRunner.load_model()
-      → 加载模型权重 / LoRA / drafter / MoE / compile wrapper
+      → 加载模型权重 / LoRA / draft model / MoE / compile wrapper
+      → 创建 PP transport 与 weight transfer engine
   → EngineCore._initialize_kv_caches()
-      → model_executor.get_kv_cache_specs()
+      → model_executor.get_kv_cache_layer_configs()
       → model_executor.determine_available_memory()
       → 生成 KVCacheConfig
   → Executor.initialize_from_config()
       → Worker.initialize_from_config()
       → GPUModelRunner.initialize_kv_cache()
-  → Worker.compile_or_warm_up_model()
+  → Executor.compile_or_warm_up_model()
+      → Worker.compile_or_warm_up_model()
       → dummy run / kernel warmup / CUDA graph capture
   → 推理循环
       → Worker.execute_model(scheduler_output)
@@ -1572,11 +1629,12 @@ Executor._init_executor()
       → Worker.sample_tokens(grammar_output)
       → GPUModelRunner.sample_tokens()
   → 控制 API
-      → profile / sleep / wake_up / reset / LoRA / weight transfer
+      → profile / sleep / wake_up / discard / reset / LoRA / weight transfer
   → shutdown
       → KV / EC transfer shutdown
       → profiler shutdown
       → weight transfer shutdown
+      → elastic EP executor shutdown
       → model_runner shutdown
 ```
 
@@ -1609,12 +1667,11 @@ EngineCore.step()
   → Executor.execute_model(non_block=True)
   → Worker.execute_model()
   → GPUModelRunner.execute_model()
-      → _update_states()
-      → _prepare_inputs()
-      → _build_attention_metadata()
-      → _preprocess()
-      → _model_forward()
-      → compute_logits()
+      → finish_requests() / free_states() / add_requests() / update_requests()
+      → prepare_inputs()
+      → prepare_attn()
+      → model_state.prepare_inputs()
+      → forward（FULL/PIECEWISE cudagraph 或 eager）
       → 保存 execute_model_state
       → return None
   → EngineCore 得到 None
@@ -1622,11 +1679,10 @@ EngineCore.step()
   → Executor.sample_tokens(grammar_output)
   → Worker.sample_tokens()
   → GPUModelRunner.sample_tokens()
-      → apply_grammar_bitmask()
-      → _sample()
-      → _update_states_after_model_execute()
-      → bookkeeping
-      → ModelRunnerOutput
+      → sample()（含 apply_grammar_bitmask）
+      → postprocess_sampled()
+      → draft token proposal
+      → ModelRunnerOutput / AsyncOutput
   → Scheduler.update_from_output()
 ```
 
@@ -1642,12 +1698,11 @@ EngineCore.step()
 
 ```text
 Worker.execute_model()
-  → 等待上一轮 _pp_send_work 完成
-  → 从前一个 PP rank irecv_tensor_dict()
-  → 包装成 AsyncIntermediateTensors
+  → _pp_transport.wait_sends()
+  → _pp_transport.recv(get_pp_group())
   → ModelRunner.execute_model(scheduler_output, intermediate_tensors)
   → 得到 IntermediateTensors
-  → isend_tensor_dict() 发给下一个 PP rank
+  → _pp_transport.send(output.tensors, get_pp_group())
   → return None
 ```
 
@@ -1655,20 +1710,14 @@ Worker.execute_model()
 
 ```python
 if forward_pass and not get_pp_group().is_first_rank:
-    tensor_dict, comm_handles, comm_postprocess = get_pp_group().irecv_tensor_dict(...)
-    intermediate_tensors = AsyncIntermediateTensors(...)
+    intermediate_tensors = self._pp_transport.recv(get_pp_group())
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:1047` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:1059`
 
 发送中间张量：
 
 ```python
-self._pp_send_work = get_pp_group().isend_tensor_dict(output.tensors, ...)
-return None
+self._pp_transport.send(output.tensors, get_pp_group())
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:1083` 到 `code/vllm/vllm/v1/worker/gpu_worker.py:1090`
 
 这说明：
 
@@ -1698,8 +1747,9 @@ Worker 内部：
 
 ```text
 level 1：主要 offload weights；
-level 2：先把 model buffers 保存到 CPU，再释放更多内存；
-allocator.sleep(...)
+level 2：先算出可丢弃参数集合，再释放更多内存；
+sleep_mode_backend.suspend(discardable)
+可选 suspend_device_comms()
 记录释放了多少显存。
 ```
 
@@ -1708,9 +1758,11 @@ wake_up 时：
 ```text
 model_executor.wake_up(tags)
   → Worker.wake_up(tags)
-  → allocator.wake_up(tags)
-  → 如有保存的 buffers，拷回 GPU
-  → 如果唤醒 kv_cache，调用 model_runner.post_kv_cache_wake_up()
+  → sleep_mode_backend.resume(tags)
+  → 如唤醒 kv_cache，extensible KV cache recommit、connector restore_kv_caches
+  → 可选 resume_device_comms()
+  → synchronize_device()
+  → model loader on_wake_up(tags)
 ```
 
 这说明 sleep / wake_up 的真实设备操作发生在 Worker。
@@ -1729,7 +1781,7 @@ Worker 调用：
 self.model_runner.execute_model(...)
 ```
 
-真正 `_model_forward()` 在 ModelRunner 中。
+真正 model forward 在 ModelRunner 中，由 `self.model(**model_inputs)`、`cudagraph_manager.run_fullgraph()` 或 `run_pw_graph()` / `ubatch_runner.run()` 完成。
 
 ### 25.2 Worker 是不是 Scheduler 的一部分？
 
@@ -1754,7 +1806,7 @@ Worker：具体 rank / device 上的执行实体。
 
 ```text
 Worker：负责初始化入口和生命周期控制；
-ModelRunner：负责物理 KV cache tensor、attention backend、slot mapping、forward 使用。
+ModelRunner：负责物理 KV cache tensor、attention backend、block table、slot mapping、forward 使用。
 Scheduler：负责逻辑 block 分配。
 ```
 
@@ -1763,7 +1815,7 @@ Scheduler：负责逻辑 block 分配。
 常见原因有两个：
 
 ```text
-1. generation 路径中，ModelRunner 先完成 forward / logits，保存 execute_model_state，等待 sample_tokens()；
+1. generation 路径中，ModelRunner 先完成 forward，保存 execute_model_state，等待 sample_tokens()；
 2. pipeline parallel 非 last rank 只发送 intermediate tensors，不产生最终 ModelRunnerOutput。
 ```
 
@@ -1818,7 +1870,7 @@ Executor 初始化
   │    └─ GPUModelRunner.load_model()
   │         ├─ get_model_loader()
   │         ├─ load_model()
-  │         ├─ LoRA / drafter / MoE
+  │         ├─ LoRA / draft model / MoE
   │         └─ compile / cudagraph wrapper
   │
   ├─ Worker.determine_available_memory()
@@ -1826,20 +1878,20 @@ Executor 初始化
   │
   ├─ Worker.initialize_from_config()
   │    └─ GPUModelRunner.initialize_kv_cache()
-  │         ├─ initialize_attn_backend()
-  │         ├─ initialize_metadata_builders()
-  │         ├─ initialize_kv_cache_tensors()
-  │         └─ register_kv_caches()
+  │         ├─ init_attn_backend()
+  │         ├─ BlockTables
+  │         ├─ init_kv_cache()
+  │         └─ get_kv_connector()
   │
   ├─ Worker.compile_or_warm_up_model()
   │    ├─ dummy run
   │    ├─ kernel_warmup
   │    ├─ capture_model
-  │    └─ sampler / pooler warmup
+  │    └─ sampler warmup
   │
   └─ 推理循环
        ├─ Worker.execute_model(SchedulerOutput)
-       │    ├─ PP receive intermediate tensors
+       │    ├─ PP recv intermediate tensors
        │    ├─ GPUModelRunner.execute_model()
        │    ├─ PP send intermediate tensors
        │    └─ return ModelRunnerOutput / None
@@ -1863,11 +1915,11 @@ Executor
 WorkerWrapperBase
   worker process 包装器，负责懒初始化 Worker 和调用转发。
 
-Worker / GPU Worker
+Worker / CPUWorker
   本 rank / 本 device 的执行实体，负责设备、模型、KV cache、profile、sleep、shutdown 等生命周期。
 
-GPUModelRunner
-  真正消费 SchedulerOutput，准备输入、attention metadata、forward、logits、sampling、ModelRunnerOutput。
+GPUModelRunner / CPUModelRunner
+  真正消费 SchedulerOutput，准备输入、attention metadata、forward、sampling、ModelRunnerOutput。
 
 SchedulerOutput
   Scheduler 发给执行层的一轮计划。
@@ -1895,13 +1947,13 @@ ModelRunnerOutput
   重点串起 Executor.execute_model → Worker.execute_model → ModelRunner.execute_model。
 
 05_input_batch_and_state_update.md
-  重点看 ModelRunner._update_states() 和 InputBatch。
+  重点看 ModelRunner 的 finish_requests / add_requests / update_requests 和 InputBatch。
 
 06_prepare_inputs_and_attention_metadata.md
-  重点看 token ids、positions、slot mapping、attention metadata。
+  重点看 token ids、positions、block table、slot mapping、attention metadata。
 
 07_model_forward_and_logits.md
-  重点看 _model_forward() 和 compute_logits()。
+  重点看模型 forward 与 compute_sample_logits()。
 
 08_sampling_and_model_runner_output.md
   重点看 sample_tokens()、Sampler、ModelRunnerOutput。

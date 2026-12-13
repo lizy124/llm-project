@@ -37,19 +37,21 @@ def update_from_output(
 
 ```text
 update_from_output()
-  → 处理 deferred free
+  → 清空 idle step 标记，处理 aux dropped objects / prefill hold
+  → 处理 deferred free 与 deferred async loads
   → 处理 KV load 失败 / invalid blocks
   → 遍历本轮 num_scheduled_tokens 中的请求
   → 从 ModelRunnerOutput 取 sampled token / pooling output / logprobs
   → 修正 spec decode 接受 / 拒绝
   → 释放已经安全的 encoder inputs
   → append 输出 token 并检查 stop
-  → 推进 structured output grammar（必要时先裁剪 reasoning token）
+  → 推进 structured output grammar（structured_output_manager.accept_tokens）
   → 请求停止后处理 streaming / resumable
   → 请求真正结束则 _free_request()
-  → 从 running / waiting 移除 stopped 请求
-  → 更新 KV / EC transfer params 与 KV Connector finished_recving / finished_sending
-  → 收集 KV events / stats
+  → 从各等待队列 / running 移除 stopped 请求，把继续的请求重新入队
+  → 把 grammar / encoder mismatch / KV load 失败请求结束为 error
+  → 更新 KV / EC transfer 状态与 KV Connector finished_recving / finished_sending
+  → 收集 KV events / connector stats
   → 返回 dict[client_index, EngineCoreOutputs]
 ```
 
@@ -89,10 +91,25 @@ self._update_after_schedule(scheduler_output)
 ```python
 request.num_computed_tokens += num_scheduled_token
 request.num_in_flight_tokens += num_scheduled_token
+request.is_prefill_chunk = request.num_computed_tokens < (
+    request.num_tokens + request.num_output_placeholders
+)
 ```
 
 
 这是一种“乐观推进”；同时 `num_in_flight_tokens` 会记录已发出但尚未由 `update_from_output()` 回收的 token 数。
+
+`AsyncScheduler` 会覆盖 `_update_after_schedule()`，在父类逻辑之上为 async 输出加占位：
+
+```python
+request.num_output_placeholders += (
+    self.num_sampled_tokens_per_step + cur_num_spec_tokens
+)
+request.num_output_placeholder_steps += 1
+request.spec_token_ids = spec_token_placeholders
+request.next_decode_eligible_step = self.current_step + self.decode_stagger
+```
+
 
 为什么要这样？
 
@@ -146,14 +163,17 @@ ModelRunnerOutput：
 sampled_token_ids = model_runner_output.sampled_token_ids
 logprobs = model_runner_output.logprobs
 prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
+prompt_token_id_logprobs_dict = (
+    model_runner_output.prompt_token_id_logprobs_dict
+)
 num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+num_drafted_tokens_per_req = model_runner_output.num_drafted_tokens_per_req
+num_verified_tokens_per_req = model_runner_output.num_verified_tokens_per_req
 pooler_outputs = model_runner_output.pooler_output
 num_nans_in_logits = model_runner_output.num_nans_in_logits
 kv_connector_output = model_runner_output.kv_connector_output
 ec_connector_output = model_runner_output.ec_connector_output
 cudagraph_stats = model_runner_output.cudagraph_stats
-routed_experts = model_runner_output.routed_experts
-sampling_masks = model_runner_output.sampling_masks
 ```
 
 
@@ -162,22 +182,25 @@ sampling_masks = model_runner_output.sampling_masks
 ```text
 num_scheduled_tokens 告诉 Scheduler 本轮哪些请求被执行了；
 sampled_token_ids / pooler_output 告诉 Scheduler Worker 实际产出了什么；
-logprobs / prompt_logprobs_dict / sampling_masks 提供采样相关附加结果；
+logprobs / prompt_logprobs_dict / prompt_token_id_logprobs_dict 提供采样相关附加结果；
+num_drafted_tokens_per_req / num_verified_tokens_per_req 提供 spec decode 的统计口径；
 kv_connector_output / ec_connector_output 告诉 Scheduler 外部 KV / encoder
-cache transfer 是否完成或失败；`routed_experts` 和 `cudagraph_stats` 分别
-用于路由专家结果和执行统计。
+cache transfer 是否完成或失败；`cudagraph_stats` 用于执行统计。
 ```
+
+`sampling_masks` 不在开头统一取出，而是在循环里按 `self.return_sampling_mask` 条件读取；routed experts 也改由 `aux_output_connector` 提供（见第 13 节）。
 
 ---
 
 ## 4. deferred free：先释放已经安全的 blocks
 
-`update_from_output()` 开头先处理 deferred free：
+`update_from_output()` 开头先处理 deferred free 与延迟启动的 async load：
 
 ```python
 if self.defer_block_free and scheduler_output.total_num_scheduled_tokens > 0:
     self.processed_step_seq += 1
     self._drain_deferred_frees()
+    self._drain_deferred_loads()
 ```
 
 
@@ -194,7 +217,7 @@ if self.defer_block_free and scheduler_output.total_num_scheduled_tokens > 0:
 processed_step_seq
 ```
 
-并尝试释放已经安全的 deferred blocks。
+并尝试释放已经安全的 deferred blocks、启动 fence 已过的 async load。
 
 `_drain_deferred_frees()` 会检查 fence：
 
@@ -208,32 +231,38 @@ while self.deferred_frees:
 ```
 
 
+`_drain_deferred_loads()` 则对 `deferred_loads` 中 fence 已过的请求补调
+`connector.update_state_after_alloc()`，让 async KV load 真正开始。
+
 这和 `06_kv_block_allocation_and_preemption.md` 中的 deferred free 逻辑形成闭环。
 
 ---
 
 ## 5. KV load failure / invalid blocks 处理
 
-外部 KV load 可能失败。Worker 会通过 `kv_connector_output.invalid_block_ids` 报告无效 blocks。
+外部 KV load 可能失败。Worker 会通过 `kv_connector_output.failed_recving` 报告失败请求，通过 `kv_connector_output.invalid_block_ids` 报告无效 blocks。
 
-`update_from_output()` 中先处理这类失败：
+`update_from_output()` 中先处理这两类失败：
 
 ```python
-failed_kv_load_req_ids = None
-if kv_connector_output and kv_connector_output.invalid_block_ids:
-    failed_kv_load_req_ids = self._handle_invalid_blocks(
-        kv_connector_output.invalid_block_ids,
-        num_scheduled_tokens,
+failed_kv_load_req_ids: set[str] = set()
+if kv_connector_output and self.kv_checksum is not None:
+    # Adds the loads that fail verification to failed_recving.
+    self.kv_checksum.update_from_output(kv_connector_output)
+if kv_connector_output and kv_connector_output.failed_recving:
+    failed_kv_load_req_ids.update(
+        self._handle_failed_recving(kv_connector_output.failed_recving)
     )
-```
-
-
-源码注释解释：
-
-```python
-# These blocks contain externally computed tokens that failed to
-# load. Identify affected requests and adjust their computed token
-# count to trigger recomputation of the invalid blocks.
+if kv_connector_output and kv_connector_output.invalid_block_ids:
+    # These blocks contain externally computed tokens that failed to
+    # load. Identify affected requests and adjust their computed token
+    # count to trigger recomputation of the invalid blocks.
+    failed_kv_load_req_ids.update(
+        self._handle_invalid_blocks(
+            kv_connector_output.invalid_block_ids,
+            num_scheduled_tokens,
+        )
+    )
 ```
 
 
@@ -250,8 +279,7 @@ Scheduler 要找出受影响请求，
 
 ```python
 if failed_kv_load_req_ids and not self.recompute_kv_load_failures:
-    requests = [self.requests[req_id] for req_id in failed_kv_load_req_ids]
-    self.finish_requests(failed_kv_load_req_ids, RequestStatus.FINISHED_ERROR)
+    error_req_ids.update(failed_kv_load_req_ids)
 ```
 
 
@@ -263,9 +291,11 @@ recompute：
 
 fail：
   直接将请求标记为 FINISHED_ERROR，并返回错误结束输出。
-
-当前实现中 `_handle_invalid_blocks()` 会分别扫描 `skipped_waiting` 中的 async load 请求和 `running` 中的 sync load 请求；recompute 策略下 async 失败请求会先进入 `failed_recving_kv_req_ids`，等 remote load 完成后再由 `_update_waiting_for_remote_kv()` 缓存有效前缀或释放已分配 blocks。
 ```
+
+`_handle_invalid_blocks()` 会分别扫描 `self.kv_holding_waiting` 中的 async load 请求（`WAITING_FOR_REMOTE_KVS`）和 `self.running` 中的 sync load 请求；`_update_requests_with_invalid_blocks()` 把 `num_computed_tokens` 截断到第一个失效 block 之前。它要求只有一个 KV cache group，多 group 时会抛错，提示 connector 改用 `failed_recving` 报告失败请求。recompute 策略下 async 失败请求会先进入 `failed_recving_kv_req_ids`，等 remote load 完成后再由 `_update_waiting_for_remote_kv()` 缓存有效前缀或释放已分配 blocks；fail 策略下返回的请求 id 会走 `finish_requests(..., RequestStatus.FINISHED_ERROR)`。
+
+另外，`kv_connector_output.mrope_position_deltas` 会在主循环之前写回请求，避免请求先被释放。
 
 ---
 
@@ -288,12 +318,18 @@ update_from_output() 只处理本轮真正调度了 token 的请求。
 
 如果某个 request 在 `self.running` 中，但本轮因为 PP cadence、DP prefill balancing、encoder budget、Mamba 对齐等原因没有被调度，它不会出现在 `num_scheduled_tokens` 中，因此本轮也没有 Worker 输出要处理。
 
-循环开头会先回收 in-flight 计数，再处理跳过条件：
+循环开头会先回收 in-flight 计数、消化 stale share，再处理跳过条件：
 
 ```python
+assert num_tokens_scheduled > 0
 request = self.requests.get(req_id)
+output_is_stale = False
 if request is not None:
     request.num_in_flight_tokens -= num_tokens_scheduled
+    if request.num_stale_output_tokens > 0:
+        output_is_stale = True
+        request.num_stale_output_tokens -= num_tokens_scheduled
+        assert request.num_stale_output_tokens >= 0
 if failed_kv_load_req_ids and req_id in failed_kv_load_req_ids:
     continue
 if request is None or request.is_finished():
@@ -314,10 +350,14 @@ if request is None or request.is_finished():
 
 ## 7. 从 ModelRunnerOutput 取 sampled token
 
-每个请求通过 `req_id_to_index` 找到自己在 model runner batch 中的行：
+每个请求通过 model runner 的 `req_ids` 找到自己在 batch 中的行：
 
 ```python
-req_index = model_runner_output.req_id_to_index[req_id]
+req_indices = {
+    req_id: i for i, req_id in enumerate(model_runner_output.req_ids)
+}
+...
+req_index = req_indices[req_id]
 generated_token_ids = (
     sampled_token_ids[req_index] if sampled_token_ids else []
 )
@@ -328,7 +368,7 @@ generated_token_ids = (
 
 ```text
 ModelRunnerOutput 是按 batch row 返回 sampled tokens；
-Scheduler 通过 req_id_to_index 把 batch row 映射回 request_id。
+Scheduler 通过 req_ids 的顺序把 batch row 映射回 request_id。
 ```
 
 不同请求类型的输出可能不同：
@@ -363,10 +403,9 @@ scheduled_spec_token_ids = (
 则根据 Worker 返回的 `generated_token_ids` 判断接受了多少 draft tokens：
 
 ```python
-num_draft_tokens = len(scheduled_spec_token_ids)
 num_sampled = self.num_sampled_tokens_per_step
 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
-num_rejected = num_draft_tokens - num_accepted
+num_rejected = len(scheduled_spec_token_ids) - num_accepted
 ```
 
 
@@ -388,26 +427,27 @@ num_accepted = len(generated_token_ids) - 1
 Worker 返回 token 数 = accepted draft tokens + target sampled token
 ```
 
+draft / verified 的统计口径来自 `num_drafted_tokens_per_req` 与
+`num_verified_tokens_per_req`；外部 model runner 不提供时退化为
+`len(scheduled_spec_token_ids)`。
+
 当前源码会先把本轮 in-flight 输出中属于 stale share 的 token 计入
 `output_is_stale`，并在 `num_stale_output_tokens` 中逐步消化。如果是
-`drop_stale_output` 模式，这一帧会直接丢弃；如果 stale output 仍需交付，
+`drop_stale_output` 模式，这一帧会直接 `continue` 丢弃；如果 stale output 仍需交付，
 则仍可 append，但不会用它执行 spec reject 回退，避免旧输出把计数扣错。
 
 如果有 draft token 被拒绝，Scheduler 要回退之前乐观推进的进度：
 
 ```python
-if request.num_computed_tokens > 0:
-    request.num_computed_tokens -= num_rejected
+if not output_is_stale:
+    if request.num_computed_tokens > 0:
+        request.num_computed_tokens -= num_rejected
+    if request.num_output_placeholders > 0:
+        request.num_output_placeholders -= num_rejected
 ```
 
 
-如果 async scheduling 中 output placeholders 也包含 spec tokens，也要同步回退：
-
-```python
-if request.num_output_placeholders > 0:
-    request.num_output_placeholders -= num_rejected
-```
-
+如果 async scheduling 中 output placeholders 也包含 spec tokens，也要同步回退。
 
 这说明 spec decode 的状态更新是两阶段：
 
@@ -452,7 +492,7 @@ cached_encoder_input_ids = self.encoder_cache_manager.get_cached_input_ids(
 
 ```python
 if self.is_encoder_decoder and request.num_computed_tokens > 0:
-    self.encoder_cache_manager.free_encoder_input(request, input_id)
+    self._free_encoder_input(request, input_id)
 ```
 
 
@@ -460,14 +500,22 @@ if self.is_encoder_decoder and request.num_computed_tokens > 0:
 
 ```python
 elif (
-    start_pos + num_tokens + spec_lookahead
+    start_pos + num_tokens
     <= request.num_computed_tokens - request.num_output_placeholders
 ):
-    self.encoder_cache_manager.free_encoder_input(request, input_id)
+    self._free_encoder_input(request, input_id)
 ```
 
 
-其中 `spec_lookahead = 1 if self.use_eagle else 0`，EAGLE drafter 可能还有 +1 read，所以普通多模态 placeholder 需要越过 placeholder 范围再加这个 lookahead 才能释放。
+释放时会同时通知 ECConnector：
+
+```python
+self.encoder_cache_manager.free_encoder_input(request, input_id)
+if self.ec_connector is not None:
+    self.ec_connector.update_state_after_free(request, input_id)
+```
+
+注意 `_update_after_schedule()` 里也会对每个被调度请求调用一次 `_free_encoder_inputs()`；注释说明这在本 step 真正执行前是安全的，因为 worker 按 step 顺序执行，被释放的条目在后续 step 淘汰前仍然存在于 worker 侧 cache。
 
 ---
 
@@ -477,7 +525,7 @@ elif (
 
 ```python
 new_token_ids, stopped = self._update_request_with_output(
-    request, new_token_ids
+    request, new_token_ids, is_stale=output_is_stale
 )
 ```
 
@@ -489,8 +537,13 @@ for num_new, output_token_id in enumerate(new_token_ids, 1):
     request.append_output_token_ids(output_token_id)
     stopped = check_stop(request, self.max_model_len)
     if stopped:
+        if not is_stale:
+            request.num_computed_tokens -= len(new_token_ids) - num_new
         del new_token_ids[num_new:]
         break
+
+if not is_stale and request.num_output_placeholders > 0:
+    request.num_output_placeholders -= num_new_tokens
 ```
 
 
@@ -499,7 +552,8 @@ for num_new, output_token_id in enumerate(new_token_ids, 1):
 ```text
 Scheduler 把 Worker 返回的新 token 逐个 append 到 request；
 每 append 一个 token，就检查是否触发 stop；
-如果触发 stop，裁剪掉后面多余 token。
+如果触发 stop，裁剪掉后面多余 token，并把 num_computed_tokens 退回到最后一个已保留 token；
+非 stale 帧还会按返回 token 数结清 num_output_placeholders。
 ```
 
 stop 条件可能包括：
@@ -545,6 +599,8 @@ pooling 请求不是自回归生成 token；
 
 这种请求的输出会通过 `EngineCoreOutput.pooling_output` 返回给上层。
 
+另外，`is_mm_encoder_only` 的 encoder 实例在 `num_computed_tokens >= num_prompt_tokens` 时也会直接停止：它只负责编码并发布 embedding，不采样。
+
 ---
 
 ## 12. Structured output grammar 如何推进
@@ -552,22 +608,18 @@ pooling 请求不是自回归生成 token；
 如果请求使用结构化输出，生成 token 后还要推进 grammar 状态：
 
 ```python
-if new_token_ids and self.structured_output_manager.should_advance(request):
-    struct_output_request = request.structured_output_request
-    assert struct_output_request is not None
-    grammar = struct_output_request.grammar
-    assert grammar is not None
-    advance_token_ids = (
-        self.structured_output_manager.trim_reasoning_for_advance(
-            request, new_token_ids
-        )
+if new_token_ids and not self.structured_output_manager.accept_tokens(
+    request, new_token_ids
+):
+    logger.error(
+        "Unexpected: grammar rejected tokens %s for request %s. "
+        "Terminating request.",
+        new_token_ids,
+        req_id,
     )
-    if advance_token_ids and not grammar.accept_tokens(
-        req_id, advance_token_ids
-    ):
-        request.status = RequestStatus.FINISHED_ERROR
-        request.resumable = False
-        stopped = True
+    request.status = RequestStatus.FINISHED_ERROR
+    request.resumable = False
+    stopped = True
 ```
 
 
@@ -575,8 +627,9 @@ if new_token_ids and self.structured_output_manager.should_advance(request):
 
 ```text
 结构化输出不只是 decode 前生成 grammar bitmask；
-decode 后也要把实际生成的 grammar token 喂给 grammar，推进 grammar 状态。
-如果输出块里先包含 reasoning content，再出现 reasoning end marker 和 grammar content，Scheduler 会先用 `trim_reasoning_for_advance()` 裁掉 reasoning 部分。
+decode 后也要把实际生成的 token 喂给 grammar，推进 grammar 状态。
+accept_tokens() 内部会先定位 reasoning 结束位置，只把 grammar 约束覆盖的
+token 交给底层 grammar。
 ```
 
 如果 grammar 拒绝这些 token：
@@ -588,24 +641,26 @@ Scheduler 会把请求标记为 FINISHED_ERROR，并停止请求。
 
 ---
 
-## 13. Routed experts 信息如何处理
+## 13. Routed experts 等辅助输出如何处理
 
-如果启用了返回 routed experts，并且 Worker 返回了 routing data：
+辅助输出改由 `aux_output_connector` 承载。只有本轮确实要产生输出时才会取：
 
 ```python
-if model_runner_output.routed_experts is not None:
-    re = model_runner_output.routed_experts
-    self.routed_experts_mgr.store_batch(re.routing_data, re.slot_mapping)
+routed_experts = None
+aux_objects = None
+should_emit_output = bool(
+    new_token_ids or pooler_output is not None or stopped
+)
+if self.aux_output_connector is not None and should_emit_output:
+    routed_experts = self.aux_output_connector.take_output(
+        request, model_runner_output.aux_output_connector_output
+    )
 ```
 
 
-后面在每个请求里，根据 prefill / decode / spec decode 的不同情况取 routed experts：
-
-```python
-if self.enable_return_routed_experts and routing_data is not None and new_token_ids:
-    ...
-```
-
+同时 `update_from_output()` 开头会调用
+`self.aux_output_connector.objects_dropped(model_runner_output.aux_dropped_objects)`
+回收被丢弃的对象；`_free_request()` 与 `_preempt_request()` 也会通知它请求结束。
 
 这不是 Scheduler 主调度逻辑的核心，但它体现了一个模式：
 
@@ -638,32 +693,42 @@ finished = self._handle_stopped_request(request)
 if not request.resumable:
     return True
 
-if request.streaming_queue:
+safe_frontier = request.num_computed_tokens - request.num_output_placeholders
+request.num_computed_tokens = safe_frontier
+request.spec_token_ids = []
+request.drop_stale_output = True
+request.num_stale_output_tokens = request.num_in_flight_tokens
+request.num_output_placeholders = 0
+request.num_output_placeholder_steps = 0
+
+while request.streaming_queue:
     update = request.streaming_queue.popleft()
     if update is None:
         # Streaming request finished.
         return True
-    self._update_request_as_session(request, update)
-else:
-    request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
-    self.num_waiting_for_streaming_input += 1
+    if self._update_request_as_session(request, update):
+        return False
 
-self._enqueue_waiting_request(request)
+request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+self.num_waiting_for_streaming_input += 1
 return False
 ```
 
 
-含义：
+含义是：
 
 ```text
 非 resumable 请求：
   stop 就是真的 finished。
 
 resumable / streaming 请求：
+  先把上一轮在途输出标记为 stale，进度回退到已物化的 frontier；
   如果 streaming_queue 里已经有下一段输入，就更新 session，继续调度；
   如果队列为空，就进入 WAITING_FOR_STREAMING_REQ，等待用户继续输入；
   如果取到 None，说明 streaming 真正结束。
 ```
+
+返回 `False` 的请求不会立刻入队，而是由 `update_from_output()` 收集到 `continuing_reqs`，在循环结束后统一调用 `_enqueue_waiting_request()`，保证每个请求最终只落在一个队列里。
 
 所以 stop 不一定等于整个请求结束。
 
@@ -684,7 +749,11 @@ if finished:
 `_free_request()` 核心逻辑是：
 
 ```python
+if self.aux_output_connector is not None:
+    self.aux_output_connector.request_finished(request)
 self._inflight_prefills.discard(request)
+self._unreserve_parked(request)
+self._set_kv_fetch_stage(request, None)
 connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
 
 ec_xfer_params: dict[str, Any] | None = None
@@ -693,6 +762,7 @@ if self.ec_connector is not None:
     connector_delay_free_blocks |= ec_delay_free
 
 self.encoder_cache_manager.free(request)
+self._pending_encoder_input_ids.pop(request.request_id, None)
 request_id = request.request_id
 self.finished_req_ids.add(request_id)
 ...
@@ -707,13 +777,14 @@ return kv_xfer_params, ec_xfer_params
 它做了几件事：
 
 ```text
-1. 从 _inflight_prefills 移除；
-2. 通知 KV Connector 请求结束；
-3. 如果配置了 EC Connector，也调用 ec_connector.request_finished()；
-4. 释放 encoder cache；
-5. 记录 finished request id；
-6. 如果不需要延迟释放 blocks，则真正 free blocks；
-7. 返回 kv_transfer_params 和 ec_transfer_params，随 EngineCoreOutput 传给上层。
+1. 通知 aux output connector 请求结束；
+2. 从 _inflight_prefills / parked reservation / KV fetch 统计中移除；
+3. 通知 KV Connector 请求结束；
+4. 如果配置了 EC Connector，也调用 ec_connector.request_finished()；
+5. 释放 encoder cache 与待回传的 encoder input payload；
+6. 记录 finished request id；
+7. 如果不需要延迟释放 blocks，则真正 free blocks；
+8. 返回 kv_transfer_params 和 ec_transfer_params，随 EngineCoreOutput 传给上层。
 ```
 
 ---
@@ -727,7 +798,7 @@ connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
 ```
 
 
-`_connector_finished()` 会先释放 out-of-window prefix blocks：
+`_connector_finished()` 会先处理 producer 侧 partial-tail 交接，再释放 out-of-window prefix blocks：
 
 ```python
 self.kv_cache_manager.remove_skipped_blocks(
@@ -753,7 +824,14 @@ block_ids = self.kv_cache_manager.get_block_ids_for_computed_tokens(
 再调用 connector：
 
 ```python
-return self.connector.request_finished_all_groups(request, block_ids)
+if not isinstance(self.connector, SupportsHMA):
+    delay_free, kv_xfer_params = self.connector.request_finished(
+        request, block_ids[0]
+    )
+else:
+    delay_free, kv_xfer_params = self.connector.request_finished_all_groups(
+        request, block_ids
+    )
 ```
 
 
@@ -763,13 +841,7 @@ return self.connector.request_finished_all_groups(request, block_ids)
 请求结束时，KV Connector 可以决定是否把该请求的 KV 保存 / 发送到外部系统。
 ```
 
-注意这里交给 connector 的 block ids 来自已计算 token 范围；释放 skipped prefix blocks 时也用 `num_computed_tokens - num_in_flight_tokens` 作为 processed-token basis，避免把仍在 in-flight 的部分当作已经安全处理。
-
-如果 connector 需要异步发送 KV，就可能返回：
-
-```text
-connector_delay_free_blocks = True
-```
+注意这里交给 connector 的 block ids 来自已计算 token 范围；释放 skipped prefix blocks 时也用 `num_computed_tokens - num_in_flight_tokens` 作为 processed-token basis，避免把仍在 in-flight 的部分当作已经安全处理。如果 connector 需要异步发送 KV，就可能返回 `delay_free=True`。
 
 这时请求虽然 finished，但 KV blocks 不能马上释放。
 
@@ -784,6 +856,7 @@ def _free_blocks(self, request: Request):
     assert request.is_finished()
     self._free_request_blocks(request)
     del self.requests[request.request_id]
+    self._kv_transfer_req_ids.discard(request.request_id)
 ```
 
 
@@ -813,6 +886,7 @@ self.requests 不是 unfinished requests 的简单集合。
 ```python
 stopped_running_reqs: set[Request] = set()
 stopped_preempted_reqs: set[Request] = set()
+continuing_reqs: list[Request] = []
 ```
 
 
@@ -826,18 +900,22 @@ else:
 ```
 
 
-循环结束后批量移除：
+循环结束后批量移除，再把继续的请求重新入队：
 
 ```python
 if stopped_running_reqs:
     self.running = remove_all(self.running, stopped_running_reqs)
 if stopped_preempted_reqs:
     self.waiting.remove_requests(stopped_preempted_reqs)
-    self.skipped_waiting.remove_requests(stopped_preempted_reqs)
+    self.kv_holding_waiting.remove_requests(stopped_preempted_reqs)
+    self.async_kv_waiting.remove_requests(stopped_preempted_reqs)
+    self.deferred_waiting.difference_update(stopped_preempted_reqs)
+for request in continuing_reqs:
+    self._enqueue_waiting_request(request)
 ```
 
 
-这样做可以避免在遍历过程中修改 running / waiting / skipped_waiting 队列。
+这样做可以避免在遍历过程中修改 running / 各等待队列。
 
 ---
 
@@ -850,17 +928,25 @@ EngineCoreOutput(
     request_id=req_id,
     new_token_ids=new_token_ids,
     finish_reason=finish_reason,
-    new_logprobs=new_logprobs,
+    new_sampling_mask=new_sampling_mask,
     new_prompt_logprobs_tensors=prompt_logprobs_tensors,
+    prompt_token_id_logprobs=prompt_token_id_logprobs,
     pooling_output=pooler_output,
     stop_reason=request.stop_reason,
     events=request.take_events(),
-    prefill_stats=request.take_prefill_stats(),
+    prefill_stats=prefill_stats,
+    spec_decode_metrics=(
+        request.spec_decode_metrics
+        if finish_reason is not None
+        else None
+    ),
     kv_transfer_params=kv_transfer_params,
     ec_transfer_params=ec_transfer_params,
     trace_headers=request.trace_headers,
     routed_experts=routed_experts,
     num_nans_in_logits=request.num_nans_in_logits,
+    watermarking=watermarking,
+    aux_objects=aux_objects,
 )
 ```
 
@@ -868,11 +954,9 @@ EngineCoreOutput(
 触发条件是：
 
 ```python
-if (
-    new_token_ids
-    or pooler_output is not None
-    or stopped
-):
+should_emit_output = bool(
+    new_token_ids or pooler_output is not None or stopped
+)
 ```
 
 
@@ -893,6 +977,7 @@ KV / EC transfer params 只有在请求本轮已经产生可发送的
 ```python
 # Invariant: EngineCore returns no partial prefill outputs.
 assert not prompt_logprobs_tensors
+assert prompt_token_id_logprobs is None
 ```
 
 
@@ -900,7 +985,7 @@ assert not prompt_logprobs_tensors
 
 ## 20. logprobs / prompt logprobs / NaN 统计
 
-如果请求需要 sample logprobs：
+如果请求需要 sample logprobs，Scheduler 只记录行位置，不在循环里切片：
 
 ```python
 if (
@@ -908,7 +993,20 @@ if (
     and request.sampling_params.num_logprobs is not None
     and logprobs
 ):
-    new_logprobs = logprobs.slice_request(req_index, len(new_token_ids))
+    num_logprob_positions = len(new_token_ids)
+```
+
+
+循环结束后按 client 批量聚合：
+
+```python
+logprob_rows[request.client_index].append(
+    (len(client_outputs), req_index, num_logprob_positions)
+)
+...
+client_eco.packed_logprobs = logprobs.gather_requests(
+    rows, len(client_eco.outputs)
+)
 ```
 
 
@@ -916,6 +1014,7 @@ prompt logprobs 通过：
 
 ```python
 prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
+prompt_token_id_logprobs = prompt_token_id_logprobs_dict.get(req_id)
 ```
 
 
@@ -927,7 +1026,7 @@ if num_nans_in_logits is not None and req_id in num_nans_in_logits:
 ```
 
 
-这些信息都会被封装进 `EngineCoreOutput`。
+这些信息都会被封装进 `EngineCoreOutput` / `EngineCoreOutputs`。
 
 ---
 
@@ -946,11 +1045,14 @@ if kv_connector_output:
 ```python
 for req_id in kv_connector_output.finished_recving or ():
     assert req_id in self.requests
+    self._kv_transfer_req_ids.discard(req_id)
     req = self.requests[req_id]
     if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
         self.finished_recving_kv_req_ids.add(req_id)
+        self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
     else:
         assert RequestStatus.is_finished(req.status)
+        self._aborted_kv_loads.discard(req_id)
         self._free_blocks(self.requests[req_id])
 ```
 
@@ -962,10 +1064,10 @@ Worker 完成 remote KV load 后，Scheduler 不会立刻把请求 append 到 ru
 它只是把 req_id 加入 finished_recving_kv_req_ids。
 ```
 
-下一轮 `schedule()` 调度 waiting / skipped_waiting 时，会在：
+下一轮 `schedule()` 调度 waiting 时，会在：
 
 ```python
-_try_promote_blocked_waiting_request()
+_handle_blocked_waiting_request()
 ```
 
 中看到这个 req_id，然后调用 `_update_waiting_for_remote_kv()`，把请求从 `WAITING_FOR_REMOTE_KVS` 恢复成 `WAITING` 或 `PREEMPTED`。
@@ -984,13 +1086,16 @@ for req_id in kv_connector_output.finished_sending or ():
 
 ## 22. KV cache events 和 connector stats
 
-`update_from_output()` 还会聚合 KV connector stats。
+`update_from_output()` 还会聚合 KV / EC connector stats。
 
 Worker 侧 stats：
 
 ```python
 kv_connector_stats = (
     kv_connector_output.kv_connector_stats if kv_connector_output else None
+)
+ec_connector_stats = (
+    ec_connector_output.ec_connector_stats if ec_connector_output else None
 )
 ```
 
@@ -999,10 +1104,11 @@ Scheduler 侧 stats：
 
 ```python
 scheduler_kv_connector_stats = self.connector.get_kv_connector_stats()
+scheduler_ec_connector_stats = self.ec_connector.get_ec_connector_stats()
 ```
 
 
-然后聚合。
+然后分别聚合。
 
 KV cache events 来自 KV cache manager：
 
@@ -1014,7 +1120,7 @@ events = self.kv_cache_manager.take_events()
 也可能来自 connector：
 
 ```python
-connector_events = self.connector.take_events()
+connector_events = list(self.connector.take_events())
 ```
 
 
@@ -1025,6 +1131,8 @@ batch = KVEventBatch(ts=time.time(), events=events)
 self.kv_event_publisher.publish(batch)
 ```
 
+
+encoder cache 事件则通过 `_publish_ec_events()` 发布，并会带上 `scheduler_output.encoder_cache_events`（只有 epoch 匹配时才使用，避免 batch 在 encoder cache reset 之后完成时发布过期事件）。
 
 ---
 
@@ -1068,6 +1176,8 @@ return engine_core_outputs
 ```
 
 
+注意 stats 即使本轮没有任何请求输出也要返回，此时会创建 `engine_core_outputs[0]`。
+
 ---
 
 ## 24. 一个完整例子：普通 decode token 返回
@@ -1083,10 +1193,10 @@ Worker 返回 sampled token [42]。
 `update_from_output()` 过程：
 
 ```text
-1. 从 req_id_to_index 找到 req-a 的 batch row；
+1. 从 req_ids 找到 req-a 的 batch row；
 2. generated_token_ids = [42]；
 3. 没有 scheduled_spec_token_ids，不做 spec 回退；
-4. _update_request_with_output(req-a, [42])；
+4. _update_request_with_output(req-a, [42], is_stale=False)；
 5. append token 42；
 6. check_stop 返回 False；
 7. 构造 EngineCoreOutput(new_token_ids=[42])；
@@ -1120,6 +1230,7 @@ req-b 不是 resumable 请求。
 3. finish_reason = request.get_finished_reason()；
 4. _handle_stopped_request(req-b) 返回 True；
 5. _free_request(req-b)：
+   - aux_output_connector.request_finished(req-b)
    - _inflight_prefills.discard(req-b)
    - _connector_finished(req-b)
    - encoder_cache_manager.free(req-b)
@@ -1155,7 +1266,6 @@ Worker 返回 generated_token_ids 长度为 3。
 则：
 
 ```text
-num_draft_tokens = 4
 num_accepted = len(generated_token_ids) - 1 = 2
 num_rejected = 4 - 2 = 2
 ```
@@ -1202,8 +1312,8 @@ kv_connector_output.finished_recving = {req-d}。
 下一轮 `schedule()` 中：
 
 ```text
-1. 从 skipped_waiting 选中 req-d；
-2. _try_promote_blocked_waiting_request(req-d)；
+1. 从等待队列（kv_holding_waiting 优先）选中 req-d；
+2. _handle_blocked_waiting_request(req-d)；
 3. req-d 在 finished_recving_kv_req_ids 中；
 4. _update_waiting_for_remote_kv(req-d)；
 5. status 恢复为 WAITING 或 PREEMPTED；
@@ -1225,11 +1335,18 @@ streaming_queue 暂时为空。
 `_handle_stopped_request()` 会：
 
 ```text
-1. request.status = WAITING_FOR_STREAMING_REQ；
-2. num_waiting_for_streaming_input += 1；
-3. _enqueue_waiting_request(request)；
-4. 因为是 blocked waiting status，进入 skipped_waiting；
-5. return False，表示请求还没有真正 finished。
+1. 把在途输出标记为 stale，进度回退到 safe frontier；
+2. request.status = WAITING_FOR_STREAMING_REQ；
+3. num_waiting_for_streaming_input += 1；
+4. return False，表示请求还没有真正 finished。
+```
+
+随后 `update_from_output()` 把 req-e 放进 `continuing_reqs`，循环结束后：
+
+```text
+5. _enqueue_waiting_request(req-e)；
+6. 因为是 blocked waiting status，同时加入 deferred_waiting；
+7. 按是否持有 KV blocks 放进对应等待队列。
 ```
 
 所以：
@@ -1299,7 +1416,7 @@ Scheduler 会先记录：
 finished_recving_kv_req_ids.add(req_id)
 ```
 
-下一轮 schedule 再通过 `_try_promote_blocked_waiting_request()` 把请求从 `WAITING_FOR_REMOTE_KVS` 恢复为 `WAITING` / `PREEMPTED`。
+下一轮 schedule 再通过 `_handle_blocked_waiting_request()` 把请求从 `WAITING_FOR_REMOTE_KVS` 恢复为 `WAITING` / `PREEMPTED`。
 
 ### 29.6 stop 是否一定表示请求结束？
 
@@ -1354,18 +1471,21 @@ update_from_output()
   │
   ├─ 读取 ModelRunnerOutput
   │    ├─ sampled_token_ids
-  │    ├─ logprobs
+  │    ├─ logprobs / prompt_logprobs
   │    ├─ pooler_output
-  │    └─ kv_connector_output
+  │    ├─ num_drafted_tokens_per_req / num_verified_tokens_per_req
+  │    └─ kv_connector_output / ec_connector_output
   │
-  ├─ deferred free
-  │    └─ _drain_deferred_frees()
+  ├─ deferred free / deferred async load
+  │    ├─ _drain_deferred_frees()
+  │    └─ _drain_deferred_loads()
   │
   ├─ KV load failure
+  │    ├─ _handle_failed_recving()
   │    └─ _handle_invalid_blocks()
   │
   ├─ for req_id in scheduler_output.num_scheduled_tokens
-  │    ├─ 跳过已 finished / aborted 请求
+  │    ├─ 跳过已 finished / aborted / 失效请求
   │    ├─ 取 generated_token_ids
   │    ├─ spec decode accepted / rejected 修正
   │    ├─ _free_encoder_inputs()
@@ -1373,19 +1493,19 @@ update_from_output()
   │    │    ├─ append_output_token_ids
   │    │    └─ check_stop
   │    ├─ pooling output 结束 pooling request
-  │    ├─ grammar.accept_tokens()
+  │    ├─ structured_output_manager.accept_tokens()
   │    ├─ stopped ?
   │    │    ├─ _handle_stopped_request()
   │    │    └─ finished ? _free_request()
-  │    ├─ 提取 logprobs / prompt logprobs / routed experts
+  │    ├─ 提取 logprobs / prompt logprobs / aux output
   │    └─ 构造 EngineCoreOutput
   │
-  ├─ 批量移除 stopped running / waiting 请求
-  ├─ 处理 failed KV load error 输出
+  ├─ 批量移除 stopped running / waiting 请求，重新入队 continuing 请求
+  ├─ 处理 grammar / encoder mismatch / failed KV load error 输出
   ├─ _update_from_kv_xfer_finished()
   │    ├─ finished_recving → finished_recving_kv_req_ids
   │    └─ finished_sending → _free_blocks()
-  ├─ 收集 KV events / connector stats / perf stats
+  ├─ 收集 KV / EC events、connector stats、perf stats
   └─ 返回 dict[client_index, EngineCoreOutputs]
 ```
 
@@ -1398,14 +1518,14 @@ update_from_output()
   for req_id in scheduler_output.num_scheduled_tokens
 
 取 Worker 输出：
-  req_index = model_runner_output.req_id_to_index[req_id]
+  req_index = req_indices[req_id]  # req_indices 由 model_runner_output.req_ids 构建
   generated_token_ids = sampled_token_ids[req_index]
 
 spec decode：
   num_accepted = max(len(generated_token_ids) - num_sampled_tokens_per_step, 0)
   num_rejected = len(scheduled_spec_token_ids) - num_accepted
-  request.num_computed_tokens -= num_rejected
-  request.num_output_placeholders -= num_rejected  # if > 0
+  request.num_computed_tokens -= num_rejected        # if not output_is_stale
+  request.num_output_placeholders -= num_rejected    # if > 0
 
 append token：
   request.append_output_token_ids(output_token_id)
@@ -1414,7 +1534,7 @@ append token：
 streaming / resumable：
   stopped and resumable and no next input
     → WAITING_FOR_STREAMING_REQ
-    → skipped_waiting
+    → continuing_reqs → _enqueue_waiting_request()
 
 真正 finished：
   finished = _handle_stopped_request(request)
@@ -1429,7 +1549,7 @@ streaming / resumable：
 远端 KV load 完成：
   kv_connector_output.finished_recving
     → finished_recving_kv_req_ids.add(req_id)
-    → 下一轮 schedule 恢复 WAITING_FOR_REMOTE_KVS
+    → 下一轮 schedule 由 _handle_blocked_waiting_request() 恢复
 
 远端 KV send 完成：
   kv_connector_output.finished_sending

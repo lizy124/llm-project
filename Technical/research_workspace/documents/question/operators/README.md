@@ -2,14 +2,13 @@
 
 源码位置：
 
-- `vllm/vllm/_custom_ops.py`
-- `vllm/vllm/_C/`
-- `vllm/vllm/attention/`
-- `vllm/vllm/model_executor/layers/`
-- `vllm/vllm/model_executor/layers/quantization/`
-- `vllm/vllm/model_executor/layers/fused_moe/`
-- `vllm/vllm/platforms/`
-- `vllm/csrc/`
+- `vllm/_custom_ops.py`
+- `csrc/`
+- `vllm/v1/attention/`
+- `vllm/model_executor/layers/`
+- `vllm/model_executor/layers/quantization/`
+- `vllm/model_executor/layers/fused_moe/`
+- `vllm/platforms/`
 
 这个目录按问题拆解 vLLM V1 里的算子与 kernel 体系，重点回答：哪些计算会落到自定义算子、算子如何被 Python 层调用、attention / KV cache / quantization / MoE / norm / activation / sampling 等算子如何协同，以及这些算子如何和 ModelRunner、CUDA Graph、编译、并行、fallback 路径衔接。
 

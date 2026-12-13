@@ -1,6 +1,6 @@
 # vLLM V1 EngineCore 问题目录
 
-源码位置：`vllm/vllm/v1/engine/core.py`
+源码位置：`vllm/v1/engine/core.py`、`vllm/v1/engine/__init__.py`
 
 这个目录按问题拆解 vLLM V1 `EngineCore` 的主执行流程，重点回答：请求如何进入 EngineCore、`step()` 如何驱动一轮调度和执行、`SchedulerOutput` 如何交给 Worker、`ModelRunnerOutput` 如何回到 Scheduler、`EngineCoreOutputs` 如何返回上层，以及 EngineCore 在同步 / 异步 / 多进程场景中的生命周期管理。
 
@@ -32,6 +32,7 @@ Engine / API
   → ModelRunnerOutput
   → Scheduler.update_from_output(scheduler_output, model_output)
   → EngineCoreOutputs
+  → EngineCore._attach_iteration_details() / _attach_weight_version()
   → EngineCoreClient.get_output() / get_output_async()
   → OutputProcessor.process_outputs()
   → RequestOutput / PoolingRequestOutput
@@ -210,7 +211,8 @@ update_from_output() 负责对账、更新请求状态并生成 EngineCoreOutput
 
 ```text
 EngineCoreOutput 和 EngineCoreOutputs 有什么区别？
-EngineCoreOutputs 里有什么？
+EngineCoreOutput 里有哪些字段（含 mm_cache_miss_hashes / error / watermarking）？
+EngineCoreOutputs 里的 scheduler_stats / packed_logprobs / weight_version 是什么？
 为什么按 client_index 分组？
 InprocClient 如何取输出？
 EngineCoreProc / MPClient 如何通过 ZMQ 返回输出？
@@ -225,7 +227,7 @@ EngineCoreOutputs 和 RequestOutput 有什么区别？
 ModelRunnerOutput
   → Scheduler.update_from_output()
   → EngineCoreOutput
-  → EngineCoreOutputs
+  → EngineCoreOutputs（含 packed_logprobs / weight_version）
   → OutputProcessor.process_outputs()
   → RequestOutput / PoolingRequestOutput
 ```
@@ -240,10 +242,11 @@ ModelRunnerOutput
 
 ```text
 同步 EngineCore 和异步 / 多进程 EngineCore 有什么区别？
+async scheduling 和 async client 的区别是什么？
 EngineCore 初始化时管理哪些组件？
-batch queue 和 async scheduling 如何接入？
+batch queue、deferred step 和 prefill 节流如何接入？
 EngineCoreProc busy loop 如何工作？
-input_queue / output_queue 如何驱动执行？
+input_queue / output_queue / deferred inputs 如何驱动执行？
 profile / reset / sleep / wake_up 如何接入？
 abort 队列如何处理？
 异常和 shutdown 如何传播？
@@ -253,7 +256,8 @@ abort 队列如何处理？
 
 ```text
 EngineCore 管理执行环境、Scheduler、model_executor 和 step_fn；
-EngineCoreProc 在此基础上增加 ZMQ、后台 busy loop、输入输出线程和 shutdown 状态机。
+EngineCoreProc 在此基础上增加 ZMQ、后台 busy loop、输入输出线程和 shutdown 状态机；
+async scheduling 是调度与执行的流水线重叠，async client 是通信与输出处理的异步。
 ```
 
 ---
@@ -351,6 +355,7 @@ EngineCoreOutputs 是返回给上层 Engine 的内部结果。
 InprocClient：同进程直接调用 EngineCore。
 SyncMPClient / AsyncMPClient：通过 ZMQ 和后台 EngineCoreProc 通信。
 EngineCoreProc：EngineCore + input/output socket threads + busy loop + shutdown 状态机。
+async scheduling：Scheduler 侧的调度与执行流水线重叠，不等于 async client。
 ```
 
 ---
@@ -376,7 +381,8 @@ EngineCoreOutput：
   Scheduler 生成的单请求增量输出。
 
 EngineCoreOutputs：
-  EngineCore 返回给某个 client 的一批内部输出。
+  EngineCore 返回给某个 client 的一批内部输出，
+  可携带 scheduler_stats / packed_logprobs / weight_version / wave 通知。
 
 RequestOutput / PoolingRequestOutput：
   OutputProcessor 转换后的用户可见输出。

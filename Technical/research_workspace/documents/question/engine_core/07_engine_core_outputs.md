@@ -1,6 +1,6 @@
 # 07. EngineCoreOutputs 如何返回给上层？
 
-源码位置：`vllm/vllm/v1/engine/core.py`
+源码位置：`vllm/v1/engine/core.py`、`vllm/v1/engine/__init__.py`
 
 本问题关注：`Scheduler.update_from_output()` 产生的 `EngineCoreOutputs` 如何被 EngineCore 返回给上层 `LLMEngine` / `AsyncLLM`，以及它和最终用户可见的 `RequestOutput` 是什么关系。
 
@@ -19,17 +19,19 @@ Scheduler.update_from_output()
   → dict[int, EngineCoreOutputs]
 ```
 
-EngineCore 拿到它后直接返回：
+EngineCore 拿到它后，会在启用 iteration 明细时补上 iteration 记录，并统一写入 weight version，然后返回：
 
 ```python
 engine_core_outputs = self.scheduler.update_from_output(
     scheduler_output, model_output
 )
+self._attach_iteration_details(engine_core_outputs, iteration_details)
+self._attach_weight_version(engine_core_outputs)
 
 return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:513` 到 `vllm/vllm/v1/engine/core.py:517`
+符号：`EngineCore.step()`、`EngineCore._attach_iteration_details()`、`EngineCore._attach_weight_version()`
 
 一句话：
 
@@ -51,19 +53,23 @@ EngineCoreOutput：
 
 EngineCoreOutputs：
   某个 client 在某一轮 step 中收到的一组 EngineCoreOutput，
-  以及本轮 scheduler_stats / timestamp / finished_requests 等附加信息。
+  以及本轮 scheduler_stats / timestamp / finished_requests / wave 等附加信息。
 ```
 
 ### 2.1 EngineCoreOutput：单个请求输出
 
-`EngineCoreOutput` 定义在：
+`EngineCoreOutput` 定义在 `vllm/v1/engine/__init__.py`：
 
 ```python
-class EngineCoreOutput(...):
+class EngineCoreOutput(
+    msgspec.Struct,
+    array_like=True,
+    omit_defaults=True,
+    gc=False,
+):
     request_id: str
     new_token_ids: list[int]
 
-    new_logprobs: LogprobsLists | None = None
     new_prompt_logprobs_tensors: LogprobsTensors | None = None
 
     pooling_output: torch.Tensor | None = None
@@ -80,9 +86,15 @@ class EngineCoreOutput(...):
 
     routed_experts: np.ndarray | None = None
     num_nans_in_logits: int = 0
-```
 
-位置：`vllm/vllm/v1/engine/__init__.py:175` 到 `vllm/vllm/v1/engine/__init__.py:202`
+    mm_cache_miss_hashes: list[str] | None = None
+    new_sampling_mask: SamplingMaskLists | None = None
+    spec_decode_metrics: RequestSpecDecodeMetrics | None = None
+    prompt_token_id_logprobs: torch.Tensor | None = None
+    error: RequestError | None = None
+    watermarking: bool | None = None
+    aux_objects: list[tuple[str, int, int]] | None = None
+```
 
 核心字段含义：
 
@@ -93,11 +105,8 @@ request_id：
 new_token_ids：
   本轮新增 token ids。
 
-new_logprobs：
-  本轮新增 token 的 logprobs。
-
 new_prompt_logprobs_tensors：
-  prompt logprobs。
+  prompt logprobs 张量。
 
 pooling_output：
   pooling / embedding 类任务的输出。
@@ -125,6 +134,36 @@ routed_experts：
 
 num_nans_in_logits：
   logits 中 NaN 数量，非 0 表示输出可能损坏。
+
+mm_cache_miss_hashes：
+  P0/P1 多模态接收缓存漂移缺失的 hash；非空表示可重试，
+  前端会丢弃发送侧缓存并携带数据重发。
+
+new_sampling_mask：
+  sampling mask 相关输出，仅在对该请求返回 sampling mask 时携带。
+
+spec_decode_metrics：
+  单请求 spec-decode 接受情况，只挂在最终输出上。
+
+prompt_token_id_logprobs：
+  prompt token 级 logprobs，形状为 [num_scored_rows, num_token_ids]。
+
+error：
+  与 FinishReason.ERROR 一起发送的请求级错误对象。
+
+watermarking：
+  本请求是否被 sampler 打水印，配置了 watermark 时只在第一条输出上发送。
+
+aux_objects：
+  aux output connector 写出的对象清单。
+```
+
+需要特别注意两点：
+
+```text
+1) 新字段都追加在末尾，以保持 array_like 位置序列化的向后兼容。
+2) 采样 logprobs 不在 EngineCoreOutput 上逐条携带，
+   而是由 Scheduler 收集成 EngineCoreOutputs.packed_logprobs。
 ```
 
 它还有一个便捷属性：
@@ -134,8 +173,6 @@ num_nans_in_logits：
 def finished(self) -> bool:
     return self.finish_reason is not None
 ```
-
-位置：`vllm/vllm/v1/engine/__init__.py:203` 到 `vllm/vllm/v1/engine/__init__.py:205`
 
 也就是说：
 
@@ -147,10 +184,15 @@ EngineCoreOutput.finished 为 True，表示这个请求在 EngineCore 层已经�
 
 ### 2.2 EngineCoreOutputs：一组请求输出
 
-`EngineCoreOutputs` 定义在：
+`EngineCoreOutputs` 同样定义在 `vllm/v1/engine/__init__.py`：
 
 ```python
-class EngineCoreOutputs(...):
+class EngineCoreOutputs(
+    msgspec.Struct,
+    array_like=True,
+    omit_defaults=True,
+    gc=False,
+):
     engine_index: int = 0
 
     outputs: list[EngineCoreOutput] = []
@@ -162,9 +204,11 @@ class EngineCoreOutputs(...):
 
     wave_complete: int | None = None
     start_wave: int | None = None
-```
 
-位置：`vllm/vllm/v1/engine/__init__.py:221` 到 `vllm/vllm/v1/engine/__init__.py:245`
+    weight_version: str | None = None
+
+    packed_logprobs: LogprobsLists | None = None
+```
 
 核心字段含义：
 
@@ -188,7 +232,14 @@ finished_requests：
   一批已经结束的 request ids，用于多 engine / 多 client 生命周期追踪。
 
 wave_complete / start_wave：
-  DP wave 控制信息。
+  DP wave 控制信息，由 DPEngineCoreProc 发往 coordinator。
+
+weight_version：
+  本轮使用的权重版本；EngineCore 在返回前统一写入。
+
+packed_logprobs：
+  本 client 所有输出的采样 logprobs，按输出顺序打包成一批；
+  cu_num_generated_tokens 记录每个输出的起始行，slice_request(i) 取第 i 个输出的行。
 ```
 
 如果创建时没有传 `timestamp`，会自动填当前 monotonic 时间：
@@ -198,8 +249,6 @@ def __post_init__(self):
     if self.timestamp == 0.0:
         self.timestamp = time.monotonic()
 ```
-
-位置：`vllm/vllm/v1/engine/__init__.py:247` 到 `vllm/vllm/v1/engine/__init__.py:249`
 
 可以理解为：
 
@@ -218,34 +267,46 @@ Scheduler 先按 `client_index` 收集单请求输出：
 
 ```python
 outputs: dict[int, list[EngineCoreOutput]] = defaultdict(list)
+logprob_rows: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:1575`
+符号：`Scheduler.update_from_output()` 中的 `outputs` / `logprob_rows`
 
-当某个请求有新 token、pooling output、KV transfer params、EC transfer params 或 stopped 时，Scheduler 添加一条 `EngineCoreOutput`：
+当某个请求本轮应该产生输出时，Scheduler 添加一条 `EngineCoreOutput`：
 
 ```python
-outputs[request.client_index].append(
+client_outputs = outputs[request.client_index]
+if num_logprob_positions is not None:
+    logprob_rows[request.client_index].append(
+        (len(client_outputs), req_index, num_logprob_positions)
+    )
+client_outputs.append(
     EngineCoreOutput(
         request_id=req_id,
         new_token_ids=new_token_ids,
         finish_reason=finish_reason,
-        new_logprobs=new_logprobs,
+        new_sampling_mask=new_sampling_mask,
         new_prompt_logprobs_tensors=prompt_logprobs_tensors,
+        prompt_token_id_logprobs=prompt_token_id_logprobs,
         pooling_output=pooler_output,
         stop_reason=request.stop_reason,
         events=request.take_events(),
-        prefill_stats=request.take_prefill_stats(),
+        prefill_stats=prefill_stats,
+        spec_decode_metrics=(
+            request.spec_decode_metrics
+            if finish_reason is not None
+            else None
+        ),
         kv_transfer_params=kv_transfer_params,
         ec_transfer_params=ec_transfer_params,
         trace_headers=request.trace_headers,
         routed_experts=routed_experts,
         num_nans_in_logits=request.num_nans_in_logits,
+        watermarking=watermarking,
+        aux_objects=aux_objects,
     )
 )
 ```
-
-位置：`vllm/vllm/v1/core/sched/scheduler.py:1787` 到 `vllm/vllm/v1/core/sched/scheduler.py:1811`
 
 最后把每个 client 的输出列表包装成 `EngineCoreOutputs`：
 
@@ -256,7 +317,27 @@ engine_core_outputs = {
 }
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:1875` 到 `vllm/vllm/v1/core/sched/scheduler.py:1880`
+再把采样 logprobs 按 client 打包到对应的 `EngineCoreOutputs` 上：
+
+```python
+for client_index, rows in logprob_rows.items():
+    client_eco = engine_core_outputs[client_index]
+    client_eco.packed_logprobs = logprobs.gather_requests(
+        rows, len(client_eco.outputs)
+    )
+```
+
+然后补两类附加信息：
+
+```text
+finished_requests：
+  把自上次输出以来结束的 request ids 填到对应 client 的 EngineCoreOutputs；
+  该 client 本轮没有其它输出时，也会单独创建一个只剩下 finished_requests 的对象。
+
+scheduler_stats：
+  make_stats() 有结果时，挂到本轮第一个 EngineCoreOutputs；
+  本轮没有任何 request 输出时，则创建 engine index 0 的空对象来承载 stats。
+```
 
 所以返回给 EngineCore 的是：
 
@@ -281,8 +362,6 @@ value：这个 client 本轮要收到的 EngineCoreOutputs
 tuple[dict[int, EngineCoreOutputs], bool]
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:488`
-
 为什么不是直接返回一个 `EngineCoreOutputs`？
 
 因为 EngineCore 可能同时服务多个前端 client。
@@ -292,10 +371,8 @@ tuple[dict[int, EngineCoreOutputs], bool]
 在生成输出时，Scheduler 使用：
 
 ```python
-outputs[request.client_index].append(...)
+client_outputs = outputs[request.client_index]
 ```
-
-位置：`vllm/vllm/v1/core/sched/scheduler.py:1794`
 
 这样可以保证：
 
@@ -315,10 +392,12 @@ in-process 模式下，通常只有一个 client。
 def get_output(self) -> EngineCoreOutputs:
     outputs, model_executed = self.engine_core.step_fn()
     self.engine_core.post_step(model_executed=model_executed)
+    # Read by LLMEngine.step() to keep the DP ranks' collectives aligned.
+    self.last_step_model_executed = model_executed
     return outputs and outputs.get(0) or EngineCoreOutputs()
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:289` 到 `vllm/vllm/v1/engine/core_client.py:292`
+符号：`InprocClient.get_output()`、`InprocClient.last_step_model_executed`
 
 也就是说：
 
@@ -330,28 +409,27 @@ def get_output(self) -> EngineCoreOutputs:
 
 ### 4.2 MPClient 按 client socket 返回
 
-多进程模式下，`EngineCoreProc` 会把 `(client_index, EngineCoreOutputs)` 放入 output queue：
+多进程模式下，`EngineCoreProc._process_engine_step()` 会把 `(client_index, EngineCoreOutputs)` 放入 output queue：
 
 ```python
 outputs, model_executed = self.step_fn()
 for output in outputs.items() if outputs else ():
     self.output_queue.put_nowait(output)
+self.post_step(model_executed)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:1313` 到 `vllm/vllm/v1/engine/core.py:1316`
-
-输出线程取出时会按 `client_index` 发送到对应 socket：
+输出线程 `EngineCoreProc.process_output_sockets()` 取出时，会设置 `engine_index`，再按 `client_index` 发送到对应 socket：
 
 ```python
 client_index, outputs = output
 outputs.engine_index = engine_index
 ...
-tracker = sockets[client_index].send_multipart(
-    buffers, copy=False, track=True
+tracker = self._send_msg_tracking_payload(
+    sockets[client_index], buffers
 )
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:1632` 到 `vllm/vllm/v1/engine/core.py:1657`
+其中 `_send_msg_tracking_payload()` 负责零拷贝发送 multipart，并返回第一帧的 `MessageTracker`，以便复用编码缓冲区。
 
 所以多进程场景中，`client_index` 是路由输出的关键字段。
 
@@ -364,7 +442,7 @@ if client_index == -1:
     continue
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:1642` 到 `vllm/vllm/v1/engine/core.py:1647`
+DP 场景下 coordinator 会收到 `wave_complete` / `start_wave` 两类通知：前者表示当前 wave 已结束、引擎暂停；后者表示收到旧 wave 的请求、需要让其它引擎启动下一 wave。这部分由 `DPEngineCoreProc` 产生，输出线程只负责按 `client_index = -1` 转发。
 
 ---
 
@@ -376,7 +454,9 @@ if client_index == -1:
 outputs = self.engine_core.get_output()
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:302` 到 `vllm/vllm/v1/engine/llm_engine.py:304`
+符号：`LLMEngine.step()`
+
+DP 场景下还会检查 `last_step_model_executed`；如果这一步没有真正执行 forward，就补一个 dummy batch，保证各 DP rank 的 collective 对齐。
 
 然后交给 `OutputProcessor`：
 
@@ -385,11 +465,21 @@ processed_outputs = self.output_processor.process_outputs(
     outputs.outputs,
     engine_core_timestamp=outputs.timestamp,
     iteration_stats=iteration_stats,
+    weight_version=outputs.weight_version,
+    packed_logprobs=outputs.packed_logprobs,
 )
+...
 self.output_processor.update_scheduler_stats(outputs.scheduler_stats)
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:306` 到 `vllm/vllm/v1/engine/llm_engine.py:315`
+如果输出里带 `mm_cache_miss_hashes`，同步路径会直接让多模态处理器缓存失效：
+
+```python
+for engine_core_output in outputs.outputs:
+    if engine_core_output.mm_cache_miss_hashes:
+        for mm_hash in engine_core_output.mm_cache_miss_hashes:
+            mm_processor_cache.invalidate(mm_hash)
+```
 
 也就是说，同步路径是：
 
@@ -407,15 +497,11 @@ LLMEngine.step()
 self.engine_core.abort_requests(processed_outputs.reqs_to_abort)
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:317` 到 `vllm/vllm/v1/engine/llm_engine.py:318`
-
-最终同步 `LLMEngine.step()` 返回的是：
+最后同步 `LLMEngine.step()` 返回的是：
 
 ```python
 return processed_outputs.request_outputs
 ```
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:334`
 
 所以：
 
@@ -428,7 +514,7 @@ RequestOutput / PoolingRequestOutput 才是 LLMEngine.step() 返回给调用方�
 
 ## 6. EngineCoreOutputs 如何回到异步 AsyncLLM
 
-异步路径中，`AsyncLLM` 有一个后台 `output_handler()`。
+异步路径中，`AsyncLLM` 通过 `EngineCoreClient.make_async_mp_client()` 创建客户端，并有一个后台 `output_handler()`。
 
 它循环从 EngineCoreClient 拉输出：
 
@@ -437,17 +523,31 @@ outputs = await engine_core.get_output_async()
 num_outputs = len(outputs.outputs)
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:656` 到 `vllm/vllm/v1/engine/async_llm.py:661`
+符号：`AsyncLLM.output_handler()`、`AsyncMPClient.get_output_async()`
 
-然后分 chunk 交给 OutputProcessor：
+然后按 `VLLM_V1_OUTPUT_PROC_CHUNK_SIZE` 分 chunk 交给 OutputProcessor，避免长时间占住 event loop：
 
 ```python
 processed_outputs = output_processor.process_outputs(
-    outputs_slice, outputs.timestamp, iteration_stats
+    outputs_slice,
+    outputs.timestamp,
+    iteration_stats,
+    weight_version=outputs.weight_version,
+    packed_logprobs=outputs.packed_logprobs,
+    first_output_idx=start,
 )
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:671` 到 `vllm/vllm/v1/engine/async_llm.py:677`
+在分 chunk 之前，异步路径会把本 chunk 中出现的 `mm_cache_miss_hashes` 交给 renderer 标记失效：
+
+```python
+missing_hashes = [
+    mm_hash
+    for eco in outputs_slice
+    for mm_hash in eco.mm_cache_miss_hashes or ()
+]
+renderer.queue_mm_cache_invalidations(missing_hashes)
+```
 
 异步模式下，`OutputProcessor.process_outputs()` 一般不会把 `RequestOutput` 直接返回给 `output_handler()`，而是推入每个请求自己的队列：
 
@@ -455,8 +555,6 @@ processed_outputs = output_processor.process_outputs(
 # NOTE: RequestOutputs are pushed to their queues.
 assert not processed_outputs.request_outputs
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:678` 到 `vllm/vllm/v1/engine/async_llm.py:679`
 
 如果有 stop string 触发的 abort，也会异步通知 EngineCore：
 
@@ -466,7 +564,11 @@ await engine_core.abort_requests_async(
 )
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:685` 到 `vllm/vllm/v1/engine/async_llm.py:689`
+所有 chunk 处理完后，再更新 scheduler stats：
+
+```python
+output_processor.update_scheduler_stats(outputs.scheduler_stats)
+```
 
 异步路径可以概括为：
 
@@ -509,19 +611,19 @@ else:
     outputs_queue.put_nowait(outputs)
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:824` 到 `vllm/vllm/v1/engine/core_client.py:830`
+符号：`SyncMPClient.__init__()` 内定义的 `process_outputs_socket()`
 
 也就是说，普通请求输出进入 `outputs_queue`，utility 输出则用于完成等待中的 utility future。
 
-同步 `get_output()` 再从队列里取：
+同步 `get_output()` 再从队列里取，并根据 `wave_complete` 更新 `engines_running`：
 
 ```python
 outputs = self.outputs_queue.get()
 ...
+if outputs.wave_complete is not None:
+    self.engines_running = False
 return outputs
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:849` 到 `vllm/vllm/v1/engine/core_client.py:859`
 
 异步 `AsyncMPClient` 也有类似任务，从 socket 接收并 decode：
 
@@ -531,27 +633,24 @@ resources.validate_alive(frames)
 outputs: EngineCoreOutputs = decoder.decode(frames)
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:1005` 到 `vllm/vllm/v1/engine/core_client.py:1010`
+它先处理 utility 输出，其中有两条特殊分支：
 
-然后只把真正需要 `AsyncLLM.output_handler()` 处理的请求输出或 scheduler stats 放入队列：
+```text
+call_id == EEP_NOTIFICATION_CALL_ID：
+  Elastic EP 的 EngineCore 通知，交给 eep_process_engine_core_notification。
+
+call_id == FT_STATUS_CALL_ID：
+  故障恢复状态，写入客户端的 _engine_status。
+```
+
+其余 utility 输出仍通过 `_process_utility_output()` 唤醒对应 future，然后 `continue`。
+
+普通输出先交给可选的 `process_engine_outputs()` 回调，再只把真正需要 `AsyncLLM.output_handler()` 处理的请求输出或 scheduler stats 放入队列：
 
 ```python
 if outputs.outputs or outputs.scheduler_stats:
     outputs_queue.put_nowait(outputs)
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:1042` 到 `vllm/vllm/v1/engine/core_client.py:1043`
-
-utility 输出不会进这个队列，而是在 socket 任务里通过 `_process_utility_output()` 唤醒对应 future：
-
-```python
-if outputs.utility_output:
-    ...
-    _process_utility_output(outputs.utility_output, utility_results)
-    continue
-```
-
-位置：`vllm/vllm/v1/engine/core_client.py:1011` 到 `vllm/vllm/v1/engine/core_client.py:1032`
 
 这说明：
 
@@ -565,23 +664,21 @@ EngineCoreOutputs 是 EngineCoreProc 跨进程返回给 EngineCoreClient 的序�
 
 不一定。
 
-Scheduler 在构造 `EngineCoreOutput` 时有条件判断：
+Scheduler 在构造 `EngineCoreOutput` 前先判断 `should_emit_output`：
 
 ```python
-if (
-    new_token_ids
-    or pooler_output is not None
-    or kv_transfer_params
-    or ec_transfer_params
-    or stopped
-):
-    outputs[request.client_index].append(EngineCoreOutput(...))
+should_emit_output = bool(
+    new_token_ids or pooler_output is not None or stopped
+)
+if should_emit_output:
+    ...
 else:
     # Invariant: EngineCore returns no partial prefill outputs.
     assert not prompt_logprobs_tensors
+    assert prompt_token_id_logprobs is None
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:1787` 到 `vllm/vllm/v1/core/sched/scheduler.py:1814`
+符号：`Scheduler.update_from_output()` 中的 `should_emit_output`
 
 这里最关键的是注释：
 
@@ -592,7 +689,7 @@ EngineCore returns no partial prefill outputs.
 也就是说：
 
 ```text
-如果某个 prefill chunk 没有生成 token、没有 pooling output、没有 stop、没有 KV transfer params，
+如果某个 prefill chunk 没有生成 token、没有 pooling output、也没有停止，
 那这一轮不会给上层返回这个请求的 EngineCoreOutput。
 ```
 
@@ -616,17 +713,18 @@ pooling 输出；
 ```text
 pooling_output 不为空；
 请求 stopped / finished；
-kv_transfer_params 不为空；
+request error 需要返回；
 scheduler_stats 需要返回；
 finished_requests 需要通知；
-utility_output 需要返回。
+utility_output 需要返回；
+DP wave_complete / start_wave 需要通知。
 ```
 
 所以要区分：
 
 ```text
 没有 token：不一定没有 EngineCoreOutputs；
-没有任何输出 / stats / utility：才可能返回空或不入队。
+没有任何输出 / stats / utility / wave：才可能返回空或不入队。
 ```
 
 ---
@@ -648,10 +746,9 @@ async queue 推送；
 
 这些由 `OutputProcessor.process_outputs()` 完成。
 
-`OutputProcessor.process_outputs()` 的注释说明它会：
+它的注释说明它会：
 
-```python
-"""
+```text
 Process the EngineCoreOutputs:
 1) Compute stats for logging
 2) Detokenize
@@ -661,10 +758,11 @@ Process the EngineCoreOutputs:
 
     * If there is no queue (for usage with LLMEngine),
       return a list of RequestOutput objects.
-"""
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:576` 到 `vllm/vllm/v1/engine/output_processor.py:593`
+符号：`OutputProcessor.process_outputs()`
+
+注意它现在的入参还包括 `weight_version`、`packed_logprobs` 和 `first_output_idx`：前者用于记录请求跨越的权重版本区间，`packed_logprobs` 按 `first_output_idx` 偏移切片回每个请求。
 
 所以对象层级是：
 
@@ -703,11 +801,11 @@ ModelRunnerOutput
 关键点：
 
 ```text
-EngineCoreOutput 是单请求增量输出；
-EngineCoreOutputs 是某个 client 的一批内部输出；
+EngineCoreOutput 是单请求增量输出，采样 logprobs 不在这里逐条携带；
+EngineCoreOutputs 是某个 client 的一批内部输出，带 stats / packed_logprobs / weight_version；
 EngineCore.step() 返回 dict[int, EngineCoreOutputs]，用于多 client 路由；
 InprocClient 通常只取 client 0；
-MPClient 会按 client_index 把输出发回对应前端；
+MPClient 会按 client_index 把输出发回对应前端，-1 发给 DP coordinator；
 OutputProcessor 才会把 EngineCoreOutputs 转成最终 RequestOutput。
 ```
 
@@ -721,8 +819,8 @@ EngineCoreOutputs 如何返回给上层？
 
 ```text
 Scheduler.update_from_output() 会把 Worker 的 ModelRunnerOutput 转成请求级 EngineCoreOutput，
-再按 request.client_index 分组为 dict[int, EngineCoreOutputs] 返回给 EngineCore。
-EngineCore.step() 把这个 dict 返回给 EngineCoreClient；
+再按 request.client_index 分组为 dict[int, EngineCoreOutputs]，
+并在 EngineCore 侧补上 iteration details 与 weight version 后返回给 EngineCoreClient。
 in-process 模式下 InprocClient 取 client 0 的 EngineCoreOutputs，
 多进程模式下 EngineCoreProc 通过 output_queue 和 ZMQ 按 client_index 发回前端。
 上层 LLMEngine / AsyncLLM 拿到 EngineCoreOutputs 后，

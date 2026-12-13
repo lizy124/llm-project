@@ -2,22 +2,21 @@
 
 源码位置：
 
-- `vllm/vllm/v1/worker/gpu/model_runner.py`
-- `vllm/vllm/v1/worker/gpu/async_utils.py`
-- `vllm/vllm/v1/worker/gpu/sample/output.py`
-- `vllm/vllm/v1/worker/gpu_model_runner.py`
-- `vllm/vllm/v1/outputs.py`
-- `vllm/vllm/v1/engine/__init__.py`
-- `vllm/vllm/v1/engine/output_processor.py`
-- `vllm/vllm/v1/engine/logprobs.py`
-- `vllm/vllm/v1/engine/detokenizer.py`
-- `vllm/vllm/v1/engine/parallel_sampling.py`
-- `vllm/vllm/v1/engine/llm_engine.py`
-- `vllm/vllm/v1/engine/async_llm.py`
-- `vllm/vllm/outputs.py`
-- `vllm/vllm/logprobs.py`
+- `vllm/v1/engine/output_processor.py`
+- `vllm/v1/engine/detokenizer.py`
+- `vllm/v1/engine/logprobs.py`
+- `vllm/v1/engine/parallel_sampling.py`
+- `vllm/v1/engine/__init__.py`
+- `vllm/v1/engine/llm_engine.py`
+- `vllm/v1/engine/async_llm.py`
+- `vllm/v1/outputs.py`
+- `vllm/outputs.py`
+- `vllm/logprobs.py`
+- `vllm/v1/metrics/stats.py`
+- `vllm/v1/worker/gpu/async_utils.py`
+- `vllm/v1/worker/gpu/sample/output.py`
 
-本问题关注：worker / scheduler 生成的 token、logprobs、pooling output、finish reason，如何经过 `OutputProcessor`、`RequestState`、detokenizer 和 logprobs processor，最终变成 API 层可见的 `RequestOutput`、`CompletionOutput`、`PoolingRequestOutput`、`EmbeddingRequestOutput`。
+本问题关注：worker / scheduler 生成的 token、logprobs、pooling output、finish reason，如何经过 `OutputProcessor`、`RequestState`、detokenizer 和 logprobs processor，最终变成 API 层可见的 `RequestOutput`、`CompletionOutput`、`PoolingRequestOutput` 以及 embedding / classification / scoring 系列输出。
 
 ---
 
@@ -30,7 +29,7 @@
 ```text
 SamplerOutput
   → ModelRunnerOutput
-  → EngineCoreOutput
+  → EngineCoreOutput（+ EngineCoreOutputs 上的 packed_logprobs）
   → OutputProcessor.process_outputs()
   → RequestState
   → IncrementalDetokenizer
@@ -53,13 +52,14 @@ Sampler 决定“下一个 token 是什么”，OutputProcessor 决定“这个 
 
 ```text
 req_id
-new_token_ids
-new_logprobs
-prompt_logprobs tensors
-pooling tensor
+sampled_token_ids
+logprobs（LogprobsLists）
+prompt_logprobs_dict
+pooler_output
 finish_reason
 stop_reason
-KV connector params
+KV connector output
+ec connector output
 routed experts
 prefill stats
 scheduler stats
@@ -70,7 +70,7 @@ scheduler stats
 ```text
 request_id
 prompt / prompt_token_ids
-prompt_logprobs
+prompt_logprobs / prompt_token_id_logprobs
 outputs[]
   → text
   → token_ids
@@ -80,7 +80,7 @@ outputs[]
   → stop_reason
 finished
 metrics
-num_cached_tokens
+num_cached_tokens / num_cache_creation_tokens
 kv_transfer_params
 ec_transfer_params
 ```
@@ -99,26 +99,31 @@ RequestOutput 是“用户这次应该看到什么”。
 从采样到 API 输出的完整链路：
 
 ```text
-SamplingMetadata
-  → Sampler.forward()
-      → SamplerOutput(sampled_token_ids, logprobs_tensors)
+InputBatch（per-request sampling state）
+  → Sampler.__call__(logits, input_batch)
+      → SamplerOutput(sampled_token_ids, logprobs_tensors, num_nans,
+                      num_sampled, num_rejected, sampling_mask_tensors)
 
-GPU ModelRunner / 旧 GPUModelRunner
-  → 新路径：AsyncOutput.get_output() / 旧路径：_bookkeeping_sync()
-      → sampled_token_ids / valid_sampled_token_ids
-      → LogprobsLists
-      → prompt_logprobs_dict
-  → ModelRunnerOutput
+GPU ModelRunner
+  → execute_model() / sample_tokens()
+      → AsyncOutput.get_output()
+      → ModelRunnerOutput(
+            sampled_token_ids,
+            logprobs,
+            prompt_logprobs_dict,
+            pooler_output,
+            ...
+        )
 
-Scheduler / EngineCore
+Scheduler
   → update_from_output()
   → EngineCoreOutput
       → new_token_ids
-      → new_logprobs
-      → new_prompt_logprobs_tensors
       → pooling_output
       → finish_reason
       → stop_reason
+  → EngineCoreOutputs.packed_logprobs
+      → 本 step 全部 sample logprobs 的批量打包
 
 Frontend engine
   → OutputProcessor.process_outputs()
@@ -142,50 +147,53 @@ Frontend engine
 
 ### 4.1 SamplerOutput
 
-`SamplerOutput` 是 sampler 的直接输出。新 GPU sampler 路径的输出是：
+`SamplerOutput` 是 GPU sampler 的直接输出，定义在 `vllm/v1/worker/gpu/sample/output.py`：
 
 ```text
-sampled_token_ids: Tensor[num_reqs, max_num_generated_tokens]
+sampled_token_ids: Tensor[num_reqs, num_generated]
 logprobs_tensors: LogprobsTensors | None
 num_nans: Tensor | None
-num_sampled: Tensor | None
-num_rejected: Tensor | None
+num_sampled: Tensor
+num_rejected: Tensor
+sampling_mask_tensors: SamplingMaskTensors | None
 ```
-
-位置：`vllm/vllm/v1/worker/gpu/sample/output.py:10` 到 `vllm/vllm/v1/worker/gpu/sample/output.py:16`
 
 它仍是 worker / GPU 侧结构，偏 tensor。
 
+另有同名类型 `vllm/v1/outputs.py` 的 `SamplerOutput`，只保留 `sampled_token_ids` 与 `logprobs_tensors`，供更通用的序列化场景使用。
+
 ### 4.2 ModelRunnerOutput
 
-`ModelRunnerOutput` 是 worker 发回 scheduler / engine core 的输出：
+`ModelRunnerOutput` 是 worker 发回 scheduler 的输出，定义在 `vllm/v1/outputs.py`，主要字段：
 
 ```text
 req_ids
-req_id_to_index
 sampled_token_ids: list[list[int]]
 logprobs: LogprobsLists | None
-prompt_logprobs_dict
-pooler_output
+prompt_logprobs_dict: dict[req_id, LogprobsTensors | None]
+prompt_token_id_logprobs_dict: dict[req_id, Tensor]
+pooler_output: list[Tensor | None] | None
 kv_connector_output
 ec_connector_output
-routed_experts
-num_nans_in_logits
+num_nans_in_logits: dict[req_id, int] | None
 cudagraph_stats
+num_drafted_tokens_per_req / num_verified_tokens_per_req
+aux_output_connector_output / aux_dropped_objects
+sampling_masks: SamplingMaskLists | None
+iteration_records
 ```
-
-位置：`vllm/vllm/v1/outputs.py:233` 到 `vllm/vllm/v1/outputs.py:281`
 
 它已经把 GPU tensor 输出尽量转成 CPU / list / numpy 形式，方便跨进程传输。
 
+注意：`ModelRunnerOutput` 里没有 `req_id_to_index`，也没有 `routed_experts`；routed experts 由 scheduler 侧装箱进 `EngineCoreOutput`。
+
 ### 4.3 EngineCoreOutput
 
-`EngineCoreOutput` 是 engine core 协议层的单请求输出：
+`EngineCoreOutput` 是 engine core 协议层的单请求输出，定义在 `vllm/v1/engine/__init__.py`：
 
 ```text
 request_id
 new_token_ids
-new_logprobs
 new_prompt_logprobs_tensors
 pooling_output
 finish_reason
@@ -193,16 +201,24 @@ stop_reason
 events
 kv_transfer_params
 ec_transfer_params
+trace_headers
 prefill_stats
 routed_experts
 num_nans_in_logits
+mm_cache_miss_hashes
+new_sampling_mask
+spec_decode_metrics
+prompt_token_id_logprobs
+error
+watermarking
+aux_objects
 ```
 
-它是 `OutputProcessor` 的输入。
+它是 `OutputProcessor` 的输入。注意 Python 侧的 `EngineCoreOutput` 没有 `new_logprobs` 字段：sample logprobs 由 `EngineCoreOutputs.packed_logprobs` 统一携带，按 output 顺序切片后交给各请求。Rust frontend 的 `EngineCoreOutput` 保留了 `new_logprobs`，但它标了 `serde(skip)`，只是 `packed_logprobs` 解码后的本地缓存。
 
 ### 4.4 CompletionOutput
 
-`CompletionOutput` 是一个 completion 分支的输出：
+`CompletionOutput` 是一个 completion 分支的输出，定义在 `vllm/outputs.py`：
 
 ```text
 index
@@ -214,32 +230,45 @@ routed_experts
 finish_reason
 stop_reason
 lora_request
+sampling_mask
+spec_decode_metrics
+weight_versions
+aux_objects
 ```
 
-位置：`vllm/vllm/outputs.py:21` 到 `vllm/vllm/outputs.py:63`
+其中：
+
+```text
+sampling_mask：每个生成 token 的采样支持集（top-k / top-p 过滤后保留的 token id）
+spec_decode_metrics：per-sequence 投机解码接受统计，仅 finish 时填充
+weight_versions：输出 token 区间到权重版本的分段标记，仅最终输出携带
+aux_objects：(key, start, end)，表示 [start, end) 是某个 aux 对象的前若干行
+```
 
 如果 `n > 1`，一个 `RequestOutput.outputs` 中可以有多个 `CompletionOutput`。
 
 ### 4.5 RequestOutput
 
-`RequestOutput` 是普通生成请求最终返回给用户的对象：
+`RequestOutput` 是普通生成请求最终返回给用户的对象，定义在 `vllm/outputs.py`：
 
 ```text
 request_id
 prompt
 prompt_token_ids
 prompt_logprobs
+prompt_token_id_logprobs
 outputs: list[CompletionOutput]
 finished
 metrics
 lora_request
 encoder_prompt / encoder_prompt_token_ids
 num_cached_tokens
+num_cache_creation_tokens
 kv_transfer_params
 ec_transfer_params
 ```
 
-位置：`vllm/vllm/outputs.py:85` 到 `vllm/vllm/outputs.py:146`
+`encoder_prompt` / `encoder_prompt_token_ids` 是构造参数，`OutputProcessor` 在生成路径上不填充它们。
 
 ### 4.6 PoolingRequestOutput / EmbeddingRequestOutput
 
@@ -252,111 +281,69 @@ PoolingRequestOutput
   → prompt_token_ids
   → num_cached_tokens
   → finished
+  → error（RequestError | None）
+  → late_chunking（LateChunkingMetadata | None）
 ```
 
-位置：`vllm/vllm/outputs.py:208` 到 `vllm/vllm/outputs.py:241`
-
-`EmbeddingRequestOutput`、`ClassificationRequestOutput`、`ScoringRequestOutput` 都是从 `PoolingRequestOutput` 转换出来的类型化视图。
+`EmbeddingRequestOutput`、`ClassificationRequestOutput`、`ScoringRequestOutput` 都是 `PoolingRequestOutput` 的参数化子类，用 `from_base()` 把基础 pooling 张量转成类型化视图。
 
 ---
 
 ## 5. SamplerOutput 是怎么来的
 
-旧 `gpu_model_runner.py` 路径中，`Sampler.forward()` 的输入是：
+GPU sampler 是 `vllm/v1/worker/gpu/sample/sampler.py` 的 `Sampler`。
 
-```text
-logits
-SamplingMetadata
-```
+它不再接收 `SamplingMetadata`；每个请求的采样参数由 `Sampler.add_request(req_idx, sampling_params)` 缓存进 sampler 自身的 per-request 状态。
 
-`SamplingMetadata` 中会携带：
-
-```text
-temperature
-top_p
-top_k
-generators
-max_num_logprobs
-prompt_token_ids
-output_token_ids
-allowed_token_ids_mask
-bad_words_token_ids
-logitsprocs
-logprob_token_ids
-spec_token_ids
-```
-
-Sampler 大致做：
-
-```text
-1. 如需要 logprobs，先保存 raw logprobs / raw logits；
-2. logits 转 float32；
-3. apply_logits_processors()；
-4. sample() 得到 sampled token；
-5. gather top-k logprobs 或指定 token logprobs；
-6. 返回 SamplerOutput。
-```
-
-位置：`vllm/vllm/v1/sample/sampler.py:72` 到 `vllm/vllm/v1/sample/sampler.py:149`
-
-新 GPU ModelRunner 路径则直接调用 stateful GPU sampler：
+调用入口是：
 
 ```text
 self.sampler(logits, input_batch)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/model_runner.py:1081` 到 `vllm/vllm/v1/worker/gpu/model_runner.py:1083`
+`Sampler.__call__` 大致做：
+
+```text
+1. 从 InputBatch 取 idx_mapping / cu_num_logits / positions / input_ids；
+2. 如启用 NaN 检测，先统计 num_nans；
+3. apply_sampling_params()：按请求应用 penalties、temperature、top-k / top-p 等；
+4. sample() 得到 sampled token；
+5. compute_topk_scores() 取 top-k logprobs 或指定 token logprobs；
+6. get_num_sampled_and_rejected() 判断哪些请求本 step 真的产出 token
+   （chunked prefill 未完成的请求不产出）；
+7. 如启用 return_sampling_mask，用 SamplingMaskTensors.from_logits() 记录支持集；
+8. 组装 SamplerOutput。
+```
 
 这里输出的 token 仍只是 token id，不包含文本。
 
 ---
 
-## 6. GPUModelRunner 如何把 SamplerOutput 变成 ModelRunnerOutput
+## 6. GPU ModelRunner 如何把 SamplerOutput 变成 ModelRunnerOutput
 
-新 GPU ModelRunner 路径中，`sample_tokens()` 会创建 `AsyncOutput`，由 `AsyncOutput.get_output()` 把 GPU 侧 `SamplerOutput` 异步拷贝并落到 `ModelRunnerOutput.sampled_token_ids` / `logprobs`。
-
-位置：`vllm/vllm/v1/worker/gpu/model_runner.py:1406` 到 `vllm/vllm/v1/worker/gpu/model_runner.py:1446`，`vllm/vllm/v1/worker/gpu/async_utils.py:12` 到 `vllm/vllm/v1/worker/gpu/async_utils.py:70`
-
-旧 `gpu_model_runner.py` 路径中，`GPUModelRunner._sample()` 调用 sampler：
+`vllm/v1/worker/gpu/model_runner.py` 的 `sample_tokens()` 创建 `AsyncOutput`（定义在 `vllm/v1/worker/gpu/async_utils.py`），由 `AsyncOutput.get_output()` 把 GPU 侧 `SamplerOutput` 异步拷贝并落到 `ModelRunnerOutput`：
 
 ```text
-self.sampler(logits, sampling_metadata)
-```
-
-如果有 speculative decoding，则会走 rejection sampler，把 draft token 和 target logits 结合处理。
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:3623` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:3652`
-
-随后 `_bookkeeping_sync()` 会把 `SamplerOutput` 转成更适合 scheduler 的结构：
-
-```text
-sampled_token_ids tensor
-  → valid_sampled_token_ids: list[list[int]]
+sampled_token_ids tensor（异步 D2H）
+  → 按 num_sampled 截断
+  → ModelRunnerOutput.sampled_token_ids: list[list[int]]
 
 logprobs_tensors
-  → LogprobsLists
+  → to_cpu_nonblocking()
+  → logprobs_tensors.tolists()
+  → ModelRunnerOutput.logprobs: LogprobsLists
 
 prompt logprobs tensors
-  → prompt_logprobs_dict[req_id]
+  → ModelRunnerOutput.prompt_logprobs_dict[req_id]
+
+num_nans
+  → ModelRunnerOutput.num_nans_in_logits
+
+sampling_mask_tensors
+  → ModelRunnerOutput.sampling_masks
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:3654` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:3793`
-
-最后 `sample_tokens()` 组装：
-
-```text
-ModelRunnerOutput(
-  req_ids=...,
-  req_id_to_index=...,
-  sampled_token_ids=...,
-  logprobs=...,
-  prompt_logprobs_dict=...,
-  pooler_output=...,
-  kv_connector_output=...,
-  ec_connector_output=...,
-  routed_experts=...,
-)
-```
+如果有 speculative decoding，`sample_tokens()` 会走 `rejection_sampler`，把 draft token 和 target logits 结合处理，并额外填 `num_drafted_tokens_per_req` / `num_verified_tokens_per_req`。
 
 这一步仍然不是用户输出，而是 worker → engine core 的内部结果。
 
@@ -371,8 +358,8 @@ ModelRunnerOutput(
 ```text
 request_id：内部请求 id
 new_token_ids：本轮新生成 token ids
-new_logprobs：本轮采样 token 的 logprobs
 new_prompt_logprobs_tensors：prompt logprobs
+prompt_token_id_logprobs：prompt token id 维 logprobs
 pooling_output：pooling 模型输出 tensor
 finish_reason：请求是否结束以及结束原因
 stop_reason：具体 stop token id 或 stop string
@@ -381,9 +368,12 @@ ec_transfer_params：encoder-cache transfer 返回给用户的参数
 prefill_stats：prefill 统计，如 num_cached_tokens
 routed_experts：MoE routed experts 输出
 num_nans_in_logits：logits NaN 检测
+mm_cache_miss_hashes：多模态缓存未命中的 hash
+new_sampling_mask：本轮新 token 的采样支持集
+spec_decode_metrics：per-sequence 投机解码统计
+error：请求级错误（如 paused engine 拒收）
+aux_objects：aux 输出对象的位置信息
 ```
-
-位置：`vllm/vllm/v1/engine/__init__.py:175` 到 `vllm/vllm/v1/engine/__init__.py:206`
 
 `OutputProcessor.process_outputs()` 只消费 `EngineCoreOutput`，不直接碰 sampler 或 model runner。
 
@@ -396,7 +386,7 @@ num_nans_in_logits：logits NaN 检测
 ```text
 1. 为新请求创建 RequestState；
 2. 根据 request id 找到对应 RequestState；
-3. 更新 stats / num_cached_tokens；
+3. 更新 stats / num_cached_tokens / num_cache_creation_tokens；
 4. detokenize 新 token ids；
 5. 检查 stop strings，并在必要时修正 finish_reason / stop_reason；
 6. 更新 sample logprobs / prompt logprobs；
@@ -432,18 +422,24 @@ request_id：内部请求 id
 external_req_id：用户提供的 request id
 parent_req：parallel sampling 的父请求
 request_index：n > 1 时当前 child 的 index
-lora_request
+lora_request / lora_name
 output_kind
-prompt / prompt_token_ids / prompt_embeds
+prompt / prompt_token_ids / prompt_embeds / prompt_len
 logprobs_processor
 detokenizer
-max_tokens_param
+max_tokens_param / top_p / n / temperature
+queue
 stats
+is_prefilling
+num_cached_tokens / num_cache_creation_tokens / remote_prefill_cached_tokens
+spec_decode_metrics
+routed_experts_chunks
+aux_objects
+sampling_mask_chunks
+weight_version_starts
 stream_interval
 sent_tokens_offset
 streaming_input / input_chunk_queue
-routed_experts_chunks
-num_cached_tokens
 ```
 
 可以把它理解成：
@@ -463,7 +459,13 @@ RequestState 记住“到目前为止已经输出了什么、还应该怎么输�
 OutputProcessor.add_request(...)
 ```
 
-如果是新 request，会调用：
+如果 request id 已存在，会走：
+
+```text
+_update_streaming_request_state()
+```
+
+否则调用：
 
 ```text
 RequestState.from_new_request(...)
@@ -473,11 +475,14 @@ RequestState.from_new_request(...)
 
 ```text
 sampling_params 存在
-  → 根据 sampling_params.detokenize 决定是否使用 tokenizer
+  → 如果 sampling_params.detokenize=False，强制 tokenizer=None
+  → stream_interval = max(sampling_params.stream_interval, engine stream_interval)
   → 创建 LogprobsProcessor
   → 创建 IncrementalDetokenizer
   → output_kind = sampling_params.output_kind
-  → max_tokens / top_p / n / temperature 等用于 stats / tracing
+  → max_tokens / top_p / n / temperature 用于 stats / tracing
+  → 从 extra_args.kv_transfer_params 里读 remote_prefill_cached_tokens
+  → 记录 watermarking 相关 stats 标记
 ```
 
 对 pooling 请求：
@@ -486,10 +491,8 @@ sampling_params 存在
 pooling_params 存在
   → 不创建 detokenizer
   → 不创建 logprobs_processor
-  → output_kind = pooling_params.output_kind
+  → output_kind = pooling_params.output_kind（强制 FINAL_ONLY）
 ```
-
-位置：`vllm/vllm/v1/engine/output_processor.py:210` 到 `vllm/vllm/v1/engine/output_processor.py:270`
 
 这决定了后续走 completion 分支还是 pooling 分支。
 
@@ -502,20 +505,35 @@ pooling_params 存在
 它对每个 `EngineCoreOutput` 做：
 
 ```text
-1. 根据 request_id 找 RequestState；
-2. 更新 iteration stats；
-3. 读取 new_token_ids / pooling_output / finish_reason / stop_reason；
-4. 记录 routed_experts；
-5. 如果是 prefill 后的第一轮，记录 num_cached_tokens；
-6. completion 分支：
+1. 根据 request_id 找 RequestState，找不到直接跳过（已 abort 的请求）；
+2. 如果带 error（如 paused engine 拒收）：
+     queue 存在则把异常交给 generate()，清理状态；
+     如果是 streaming input 请求，加入 reqs_to_abort；
+3. 更新 iteration stats；
+4. 读取 new_token_ids / pooling_output / finish_reason / stop_reason /
+   kv_transfer_params / ec_transfer_params；
+5. 记录 routed_experts 到 routed_experts_chunks，记录 aux_objects；
+6. 如果还在 prefill 阶段，记录 num_cached_tokens / num_cache_creation_tokens；
+7. 记录 spec_decode_metrics；
+8. 如果 detokenizer 不存在且是 multimodal cache miss 错误：
+     生成 retryable RequestError，并用 EMPTY_CPU_TENSOR 占位 pooling_output；
+9. completion 分支（pooling_output is None）：
      detokenizer.update(new_token_ids, stop_terminated)
-     如果发现 stop string，设置 finish_reason=STOP、stop_reason=stop_string
-     logprobs_processor.update_from_output(engine_core_output)
-7. RequestState.make_request_output(...)
-8. 如果 AsyncLLM，有 queue 则 put 到 queue；
-   如果 LLMEngine，无 queue 则 append 到返回列表；
-9. 如果请求完成，清理 RequestState；
-10. 如果 stop string 是 detokenizer 发现的但 EngineCore 还没结束，加入 reqs_to_abort。
+     如果发现 stop string，设置 finish_reason=STOP、stop_reason=stop_string，
+       并调用 _trim_surplus_tokens() 丢掉 stop string 之后多余的 token
+     记录 new_sampling_mask
+     logprobs_processor.update_from_output(engine_core_output, packed_logprobs, output_idx)
+10. streaming_chunk_boundary = streaming_input 且 finish_reason 不是 ABORT / ERROR；
+11. RequestState.make_request_output(...)
+      streaming_chunk_boundary 时把 request_output.finished 置回 False；
+      如果 AsyncLLM，有 queue 则 put 到 queue；
+      如果 LLMEngine，无 queue 则 append 到返回列表；
+12. 如果请求完成：
+      非 chunk 边界：清理 RequestState，
+        如果 streaming_input 或 EngineCore 还没 finished，加入 reqs_to_abort；
+      记录 finished stats / tracing；
+      chunk 边界：取出下一个输入 chunk 调 apply_streaming_update()，
+        没有更多 chunk 则把 input_chunk_queue 置 None。
 ```
 
 最后返回：
@@ -527,8 +545,6 @@ OutputProcessorOutput(
 )
 ```
 
-位置：`vllm/vllm/v1/engine/output_processor.py:584` 到 `vllm/vllm/v1/engine/output_processor.py:703`
-
 ---
 
 ## 12. detokenizer 如何生成 text
@@ -538,19 +554,19 @@ OutputProcessorOutput(
 如果：
 
 ```text
-tokenizer is None 或 sampling_params.detokenize=False
+tokenizer is None（含 sampling_params.detokenize=False）
 ```
 
 则使用基础 `IncrementalDetokenizer`，只保存 token ids，不生成文本。
 
-否则：
+否则按 `uses_fast_detokenizer()` 判断：
 
 ```text
-fast tokenizer + tokenizers >= 0.22.0
-  → FastIncrementalDetokenizer
+tokenizer 是 TokenizersBackend
+  → FastIncrementalDetokenizer（tokenizers.decoders.DecodeStream）
 
 其他情况
-  → SlowIncrementalDetokenizer
+  → SlowIncrementalDetokenizer（Python 侧 detokenize_incrementally）
 ```
 
 detokenizer 每轮做：
@@ -560,11 +576,11 @@ detokenizer 每轮做：
 2. 增量 decode；
 3. 追加到 output_text；
 4. 检查 stop strings；
-5. 必要时截断 output_text；
+5. 必要时截断 output_text 和 token_ids；
 6. 在 get_next_output_text() 中根据 delta / final 输出文本。
 ```
 
-位置：`vllm/vllm/v1/engine/detokenizer.py:30` 到 `vllm/vllm/v1/engine/detokenizer.py:65`，`vllm/vllm/v1/engine/detokenizer.py:95` 到 `vllm/vllm/v1/engine/detokenizer.py:164`
+Fast 路径在 `DecodeStream` 初始化时用 `get_decode_stream_seed()` 只喂 prompt 尾部若干 token，避免 O(prompt) 的首次 decode；遇到 invalid prefix 错误会重建 decode stream。
 
 ---
 
@@ -604,6 +620,8 @@ stop_terminated=True
 
 且 `include_stop_str_in_output=False`，最后一个 stop token 不参与 detokenization，但仍会被加入 token id 列表。
 
+`min_tokens` 也参与判定：只有当输出 token 数超过 `min_tokens` 后才开始检查 stop string。
+
 ---
 
 ## 14. stop string 为什么可能触发 abort
@@ -622,7 +640,7 @@ OutputProcessor 在 detokenize 后才发现 stop string。
 ```text
 如果 finish_reason is not None：
   清理请求
-  如果 engine_core_output.finished 为 False：
+  如果 req_state.streaming_input 或 engine_core_output.finished 为 False：
     reqs_to_abort.append(req_id)
 ```
 
@@ -630,7 +648,8 @@ OutputProcessor 在 detokenize 后才发现 stop string。
 
 ```text
 前端已经决定输出结束；
-但 EngineCore 侧还没停止该请求；
+但 EngineCore 侧可能还没停止该请求（stop string 是本端发现的），
+或者 streaming input 请求后续 chunk 还会再建会话；
 需要再通知 EngineCore abort。
 ```
 
@@ -645,11 +664,14 @@ OutputProcessor 在 detokenize 后才发现 stop string。
 它维护：
 
 ```text
+tokenizer
 logprobs: SampleLogprobs | None
 prompt_logprobs: PromptLogprobs | None
 cumulative_logprob: float | None
 num_logprobs
 num_prompt_logprobs
+prompt_token_id_logprobs
+detokenize_sample_logprobs
 ```
 
 初始化时根据 sampling params：
@@ -657,9 +679,9 @@ num_prompt_logprobs
 ```text
 num_logprobs = sampling_params.num_logprobs
 num_prompt_logprobs = sampling_params.prompt_logprobs
+prompt_logprob_start 之前的 prompt 位置先补齐 None
+flat_logprobs 决定用 FlatLogprobs 还是 list 容器
 ```
-
-位置：`vllm/vllm/v1/engine/logprobs.py:29` 到 `vllm/vllm/v1/engine/logprobs.py:67`，`vllm/vllm/sampling_params.py:720` 到 `vllm/vllm/sampling_params.py:727`
 
 如果用户没请求 logprobs，对应字段就是 None。
 
@@ -667,20 +689,22 @@ num_prompt_logprobs = sampling_params.prompt_logprobs
 
 ## 16. sample logprobs 如何更新
 
-当 `EngineCoreOutput.new_logprobs` 不为空，调用：
+`process_outputs()` 每轮都会调用：
 
 ```text
-_update_sample_logprobs(logprobs_lists)
+logprobs_processor.update_from_output(engine_core_output, packed_logprobs, output_idx)
 ```
+
+sample logprobs 来自 `EngineCoreOutputs.packed_logprobs`，按 `output_idx` 切出本 output 的行后调用 `_update_sample_logprobs(logprobs_lists)`。
 
 它会对每个生成位置：
 
 ```text
 1. 取出 token_ids / logprobs / ranks；
-2. 如果有 tokenizer，非增量地把候选 token ids 转成 token 字符串；
-3. 修正 byte fallback / UTF-8 replacement char；
-4. 把 sampled token 的 logprob 累加到 cumulative_logprob；
-5. append_logprobs_for_next_position() 写入 API logprobs 容器。
+2. 累加 cumulative_logprob；
+3. 如果有 tokenizer，非增量地把候选 token ids 转成 token 字符串；
+4. 修正 byte fallback / UTF-8 replacement char；
+5. append 到 API logprobs 容器。
 ```
 
 注意：
@@ -689,9 +713,7 @@ _update_sample_logprobs(logprobs_lists)
 sampler 会把 sampled token 的 logprob 放在第一位。
 ```
 
-所以 cumulative logprob 用的是 `logprobs[0]`。
-
-位置：`vllm/vllm/v1/engine/logprobs.py:69` 到 `vllm/vllm/v1/engine/logprobs.py:119`
+所以 cumulative logprob 用的是 `logprobs[:, 0]`。
 
 ---
 
@@ -706,14 +728,14 @@ _update_prompt_logprobs(prompt_logprobs_tensors)
 它会：
 
 ```text
-1. 从 tensor 中取 token_ids / logprobs / ranks；
+1. 从 LogprobsTensors 中取 token_ids / logprobs / ranks（转 numpy）；
 2. 展平成 token ids 做非增量 detokenize；
 3. 按 prompt position 重建 Logprob 容器；
 4. 修正 UTF-8 / byte fallback；
 5. append 到 self.prompt_logprobs。
 ```
 
-位置：`vllm/vllm/v1/engine/logprobs.py:121` 到 `vllm/vllm/v1/engine/logprobs.py:187`
+另有 `prompt_token_id_logprobs`：`EngineCoreOutput.prompt_token_id_logprobs` 会在最终 prefill chunk 上一次性设置，单独进入 `RequestOutput.prompt_token_id_logprobs`。
 
 prompt logprobs 和 sample logprobs 是两条独立链路：
 
@@ -732,7 +754,8 @@ sample logprobs → CompletionOutput.logprobs
 CompletionOutput.text 只返回新增文本；
 CompletionOutput.token_ids 只返回新增 token ids；
 CompletionOutput.logprobs 只返回新增 token 对应的 logprobs；
-RequestOutput.prompt_logprobs 通过 pop_prompt_logprobs() 一次性返回后清空。
+RequestOutput.prompt_logprobs 通过 pop_prompt_logprobs() 一次性返回后清空；
+RequestOutput.prompt_token_id_logprobs 通过 pop_prompt_token_id_logprobs() 一次性返回后清空。
 ```
 
 为什么 prompt logprobs 要 pop？
@@ -743,15 +766,13 @@ DELTA 语义下不能每次重复返回全部 prompt logprobs；
 因此在合适时机一次性吐出并清空。
 ```
 
-位置：`vllm/vllm/v1/engine/logprobs.py:189` 到 `vllm/vllm/v1/engine/logprobs.py:206`
-
 ---
 
 ## 19. RequestState.make_request_output 的分支
 
 `make_request_output()` 是从状态生成输出对象的入口。
 
-主要逻辑：
+主要逻辑（注意判定顺序）：
 
 ```text
 finished = finish_reason is not None
@@ -760,29 +781,28 @@ final_only = output_kind == FINAL_ONLY
 如果未 finished 且 FINAL_ONLY：
   return None
 
+如果 pooling_output is not None：
+  直接返回 PoolingRequestOutput（不受 stream_interval 影响）
+
 如果 stream_interval > 1：
   未达到输出间隔则 return None
   DELTA 模式下只取 sent_tokens_offset 之后的新 token
 
-如果 pooling_output is not None：
-  返回 PoolingRequestOutput
-
-否则：
-  构造 CompletionOutput
-  如果没有 parent_req：
-    outputs = [completion]
-  如果有 parent_req：
-    交给 ParentRequest.get_outputs() 聚合
-  最后构造 RequestOutput
+构造 CompletionOutput
+如果没有 parent_req：
+  outputs = [completion]
+如果有 parent_req：
+  交给 ParentRequest.get_outputs() 聚合
+  聚合结果为空则 return None
+最后构造 RequestOutput
 ```
-
-位置：`vllm/vllm/v1/engine/output_processor.py:272` 到 `vllm/vllm/v1/engine/output_processor.py:336`
 
 这说明：
 
 ```text
 OutputProcessor 不是每个 engine step 都一定返回用户输出；
-它会受 output_kind、stream_interval、parallel sampling 聚合状态影响。
+它会受 output_kind、stream_interval、parallel sampling 聚合状态影响；
+pooling 分支在 stream_interval 之前判定，所以 pooling 不受 token 节流影响。
 ```
 
 ---
@@ -797,10 +817,14 @@ CompletionOutput(
   text=...,
   token_ids=...,
   routed_experts=...,
+  aux_objects=...,
+  sampling_mask=...,
   logprobs=...,
   cumulative_logprob=...,
   finish_reason=str(finish_reason) if finished else None,
   stop_reason=stop_reason if finished else None,
+  spec_decode_metrics=... if finished else None,
+  weight_versions=... if finished else None,
 )
 ```
 
@@ -814,19 +838,23 @@ text 来自 detokenizer.get_next_output_text(finished, delta)
 
 DELTA：
   token_ids = 当前新增 token_ids
-  logprobs = logprobs[-len(token_ids):]
+  logprobs = logprobs[-num_new_tokens:]（num_new_tokens 为 0 时改用空切片，
+             避免 [-0:] 把全部历史带出来）
+
+sampling_mask：
+  delta 或 finished 且 sampling_mask_chunks 非空时，
+  把各 chunk 的 nested list 拼成 SamplingMask；
+  delta 模式下拼完清空。
 
 finished 且 routed_experts_chunks 不为空：
-  routed_experts = concatenate(chunks)
+  routed_experts = np.concatenate(chunks, axis=0)
 ```
 
 因此 `CompletionOutput` 是：
 
 ```text
-单条 completion 的文本、token、logprobs、结束信息。
+单条 completion 的文本、token、logprobs、采样支持集、结束信息。
 ```
-
-位置：`vllm/vllm/v1/engine/output_processor.py:383` 到 `vllm/vllm/v1/engine/output_processor.py:418`
 
 ---
 
@@ -839,14 +867,16 @@ finished 且 routed_experts_chunks 不为空：
 ```text
 RequestOutput(
   request_id=external_req_id,
+  lora_request=lora_request,
   prompt=prompt,
   prompt_token_ids=prompt_token_ids,
   prompt_logprobs=prompt_logprobs,
+  prompt_token_id_logprobs=prompt_token_id_logprobs,
   outputs=list[CompletionOutput],
   finished=finished,
-  metrics=stats,
-  lora_request=lora_request,
+  metrics=copy.copy(stats),
   num_cached_tokens=num_cached_tokens,
+  num_cache_creation_tokens=num_cache_creation_tokens,
   kv_transfer_params=kv_transfer_params,
   ec_transfer_params=ec_transfer_params,
 )
@@ -858,6 +888,8 @@ RequestOutput(
 request_id 使用 external_req_id，
 也就是用户传入的 request id，
 不是 EngineCore 内部 child request id。
+
+metrics 是 RequestStateStats 的浅拷贝，collect_stats=False 时为 None。
 ```
 
 如果请求使用 `prompt_embeds` 而没有 prompt token ids：
@@ -868,23 +900,28 @@ prompt_token_ids = [0] * len(prompt_embeds)
 
 这是为了 API 输出结构仍然有 prompt_token_ids 字段。
 
-位置：`vllm/vllm/v1/engine/output_processor.py:338` 到 `vllm/vllm/v1/engine/output_processor.py:381`
-
 ---
 
 ## 22. PoolingRequestOutput 如何组装
 
 如果 `EngineCoreOutput.pooling_output is not None`，走 pooling 分支。
 
-输出对象是：
+`make_request_output()` 第一层包装成：
+
+```text
+self._new_pooling_output(pooling_output) → PoolingOutput(data=pooling_output)
+```
+
+再由 `_new_request_output()` 识别 `PoolingOutput` 并返回：
 
 ```text
 PoolingRequestOutput(
   request_id=external_req_id,
   outputs=PoolingOutput(data=pooling_output),
-  prompt_token_ids=prompt_token_ids,
   num_cached_tokens=num_cached_tokens,
+  prompt_token_ids=prompt_token_ids,
   finished=finished,
+  error=error,
 )
 ```
 
@@ -896,8 +933,6 @@ logprobs_processor
 CompletionOutput
 finish text
 ```
-
-位置：`vllm/vllm/v1/engine/output_processor.py:313` 到 `vllm/vllm/v1/engine/output_processor.py:361`
 
 上层如果需要 embedding / classification / scoring，会再从 `PoolingRequestOutput` 转：
 
@@ -911,14 +946,24 @@ ScoringRequestOutput.from_base()
 
 ## 23. FinishReason 和 stop_reason 的区别
 
-`FinishReason` 是枚举：
+`FinishReason` 是 `int` 枚举（更紧凑的序列化）：
 
 ```text
-STOP
-LENGTH
-ABORT
-ERROR
-REPETITION
+STOP = 0
+LENGTH = 1
+ABORT = 2
+ERROR = 3
+REPETITION = 4
+```
+
+`__str__` 映射到外部字符串：
+
+```text
+"stop"
+"length"
+"abort"
+"error"
+"repetition"
 ```
 
 它表示结束类别。
@@ -942,21 +987,7 @@ None
 | 内部可重试错误 | ERROR | None |
 | 重复模式检测 | REPETITION | None |
 
-`CompletionOutput.finish_reason` 最终是字符串：
-
-```text
-str(finish_reason)
-```
-
-例如：
-
-```text
-"stop"
-"length"
-"abort"
-"error"
-"repetition"
-```
+`CompletionOutput.finish_reason` 最终是字符串，即 `str(finish_reason)`。
 
 ---
 
@@ -973,14 +1004,14 @@ sampling_params.output_kind
 典型语义：
 
 ```text
-FINAL_ONLY：
-  只在请求完成时返回最终完整输出。
+CUMULATIVE：
+  每轮返回当前为止的完整输出。
 
 DELTA：
   流式返回增量 text / token ids / logprobs。
 
-其他非 delta 模式：
-  可以返回当前累积完整输出。
+FINAL_ONLY：
+  只在请求完成时返回最终完整输出。
 ```
 
 `OutputProcessor` 中直接体现为：
@@ -990,17 +1021,21 @@ DELTA：
 DELTA：只取新增 token 和新增文本
 ```
 
+pooling 请求的 `output_kind` 被 `PoolingParams` 强制为 `FINAL_ONLY`。
+
 ---
 
 ## 25. stream_interval 如何节流输出
 
 `RequestState.stream_interval` 控制每隔多少 token 才输出一次。
 
+引擎级 interval 来自 `scheduler_config.stream_interval`；请求级 `sampling_params.stream_interval` 只能把它抬高，取 `max()`。
+
 如果 `stream_interval > 1`，只有满足以下条件才输出：
 
 ```text
 1. 请求 finished；
-2. 或这是第一个 token；
+2. 或这是第一个 token（sent_tokens_offset == 0）；
 3. 或从上次发送后新增 token 数达到 stream_interval。
 ```
 
@@ -1026,6 +1061,8 @@ child_sampling_params.n = 1
 如果 seed 不为空，每个 child seed = seed + index
 ```
 
+`ParentRequest.get_child_info(index)` 负责分配，并登记到 `child_requests`。
+
 每个 child 都有自己的 `RequestState`，但共享一个 `ParentRequest`。
 
 当 child 输出 `CompletionOutput` 时：
@@ -1038,12 +1075,15 @@ ParentRequest.get_outputs(child_request_id, completion_output)
 
 ```text
 非 FINAL_ONLY：
-  streaming 时直接返回当前 child output。
+  streaming 时直接返回当前 child output；
+  已经完成并返回过的 child 不再重复输出。
 
 FINAL_ONLY：
   聚合到 output_aggregator[index]；
-  直到所有 child 完成才返回完整 outputs。
+  直到所有 child 完成（child_requests 为空）才返回完整 outputs。
 ```
+
+parent 还会用 `observe_prefill()` 记录各 child 的最小 `num_cached_tokens`。
 
 所以用户看到的仍是一个 external request id，对应多个 completion outputs。
 
@@ -1063,7 +1103,7 @@ RequestOutputCollector
 
 ```text
 OutputProcessor 后台 put(output)
-AsyncLLM.generate() 前台 await get()
+AsyncLLM.generate() 前台 await get() / get_nowait()
 ```
 
 如果 output_kind 是 DELTA：
@@ -1080,7 +1120,13 @@ RequestOutput.add(next_output, aggregate=True)
 
 这样可以减少队列堆积，并保持 delta 输出语义。
 
-位置：`vllm/vllm/v1/engine/output_processor.py:45` 到 `vllm/vllm/v1/engine/output_processor.py:86`
+对于 streaming input 请求，使用子类：
+
+```text
+StreamingInputOutputCollector
+```
+
+它在 chunk 边界（未 finished 但某个 completion 已 finished）处不跨越合并，而是先放进 `_backlog`，逐段吐出。
 
 ---
 
@@ -1090,7 +1136,9 @@ RequestOutput.add(next_output, aggregate=True)
 
 ```text
 1. outputs = engine_core.get_output()
-2. processed_outputs = output_processor.process_outputs(outputs.outputs, ...)
+2. processed_outputs = output_processor.process_outputs(
+       outputs.outputs, engine_core_timestamp=outputs.timestamp, ...
+   )
 3. engine_core.abort_requests(processed_outputs.reqs_to_abort)
 4. 记录 stats
 5. return processed_outputs.request_outputs
@@ -1103,8 +1151,6 @@ RequestState.queue is None
 ```
 
 所以 `process_outputs()` 生成的 `RequestOutput` 会直接 append 到返回列表。
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:296` 到 `vllm/vllm/v1/engine/llm_engine.py:334`
 
 ---
 
@@ -1130,8 +1176,6 @@ VLLM_V1_OUTPUT_PROC_CHUNK_SIZE
 
 避免一次处理太多 outputs 阻塞 event loop。
 
-位置：`vllm/vllm/v1/engine/async_llm.py:280` 到 `vllm/vllm/v1/engine/async_llm.py:398`，`vllm/vllm/v1/engine/async_llm.py:637` 到 `vllm/vllm/v1/engine/async_llm.py:707`
-
 ---
 
 ## 30. abort 请求如何产生最终输出
@@ -1154,7 +1198,7 @@ pooling_output = None
 finish_reason = ABORT
 ```
 
-pooling 请求：
+pooling 请求（detokenizer is None）：
 
 ```text
 pooling_output = EMPTY_CPU_TENSOR
@@ -1163,7 +1207,7 @@ finish_reason = ABORT
 
 这样前端 generator 可以收到 finished=True 的结束信号。
 
-位置：`vllm/vllm/v1/engine/output_processor.py:457` 到 `vllm/vllm/v1/engine/output_processor.py:518`
+如果传入的是 parent request id，会先递归 abort 其所有 child。
 
 ---
 
@@ -1197,17 +1241,17 @@ queue / schedule 事件
 engine_core_output.prefill_stats.num_cached_tokens
 ```
 
-只在 request 还处于 prefill 状态时记录一次。
+或 remote prefill 场景下的 `remote_prefill_cached_tokens`；`num_cache_creation_tokens` 同样来自 prefill stats。
+
+只在 request 还处于 prefill 状态（`is_prefilling`）时记录一次，随后把 `is_prefilling` 置 False；streaming input 应用新 chunk 时会重新置 True。
 
 最终它们进入：
 
 ```text
 RequestOutput.metrics
-RequestOutput.num_cached_tokens
+RequestOutput.num_cached_tokens / num_cache_creation_tokens
 PoolingRequestOutput.num_cached_tokens
 ```
-
-位置：`vllm/vllm/v1/engine/output_processor.py:784` 到 `vllm/vllm/v1/engine/output_processor.py:828`
 
 ---
 
@@ -1232,8 +1276,6 @@ RequestState.make_request_output(..., kv_transfer_params, ec_transfer_params)
 RequestOutput.kv_transfer_params
 RequestOutput.ec_transfer_params
 ```
-
-位置：`vllm/vllm/v1/engine/output_processor.py:626` 到 `vllm/vllm/v1/engine/output_processor.py:667`，`vllm/vllm/v1/engine/output_processor.py:369` 到 `vllm/vllm/v1/engine/output_processor.py:381`
 
 这用于 P/D、remote KV transfer / encoder-cache transfer 等场景，让 connector 产生的参数能跟随请求输出返回给调用方。
 
@@ -1265,9 +1307,9 @@ np.concatenate(routed_experts_chunks, axis=0)
 CompletionOutput.routed_experts
 ```
 
-因此 routed experts 不是每个 streaming chunk 都完整返回，而是在 finish 时汇总。
+如果 detokenizer 命中 stop string 并丢掉了末尾多余的 token，`_trim_surplus_tokens()` 会同步把最后一个 chunk 的尾部裁掉，保持 token 与 experts 对齐。
 
-位置：`vllm/vllm/v1/engine/output_processor.py:632` 到 `vllm/vllm/v1/engine/output_processor.py:635`，`vllm/vllm/v1/engine/output_processor.py:404` 到 `vllm/vllm/v1/engine/output_processor.py:407`
+因此 routed experts 不是每个 streaming chunk 都完整返回，而是在 finish 时汇总。
 
 ---
 
@@ -1281,26 +1323,32 @@ CompletionOutput.routed_experts
 _update_streaming_request_state()
 ```
 
-而不是创建新状态。
+而不是创建新状态。逻辑分两种：
 
-当当前 chunk 完成：
+```text
+request.resumable = True：
+  构造 StreamingUpdate(prompt, prompt_token_ids, arrival_time)；
+  如果 input_chunk_queue 为 None（上一段已结束），立即 apply_streaming_update()
+  并新建队列；否则 append 到队列等当前子请求结束。
+
+request.resumable = False（最终空请求，表示输入流结束）：
+  如果没有 pending 队列，说明引擎侧已结束：
+    _finish_request(req_state)
+    queue.put(STREAM_FINISHED) 解阻塞 generate()
+  否则把队列最后一项标记 final=True。
+```
+
+`apply_streaming_update()` 会拼接 prompt / prompt_token_ids、刷新 prompt_len、重置 arrival_time 与 `is_prefilling`。
+
+当当前 chunk 完成（finish_reason 非空且 streaming_input）：
 
 ```text
 如果 input_chunk_queue 里还有 update：
   apply_streaming_update(update)
   继续下一段输入
-
 否则：
   input_chunk_queue = None
 ```
-
-如果最终输入流结束，会发送：
-
-```text
-STREAM_FINISHED
-```
-
-用于解除 `generate()` 等待。
 
 ---
 
@@ -1315,7 +1363,7 @@ LogprobsTensors
 
 LogprobsLists
   → numpy.ndarray
-  → 适合 ModelRunnerOutput / EngineCoreOutput
+  → 适合 ModelRunnerOutput / EngineCoreOutputs
 ```
 
 API 输出：
@@ -1388,7 +1436,7 @@ stop_reason：具体 stop token id 或 stop string。
 
 增量。
 
-非 DELTA 模式下通常返回 detokenizer 当前完整 output token ids。
+非 DELTA 模式下返回 detokenizer 当前完整 output token ids。
 
 ### 37.6 PoolingRequestOutput 有没有 CompletionOutput？
 
@@ -1396,14 +1444,18 @@ stop_reason：具体 stop token id 或 stop string。
 
 Pooling 输出直接是 `PoolingOutput(data=tensor)`，再由上层转成 embedding / classification / scoring 等具体格式。
 
+### 37.7 EngineCoreOutput 里为什么没有 new_logprobs？
+
+sample logprobs 现在由 `EngineCoreOutputs.packed_logprobs` 统一携带，`process_outputs()` 按 output 顺序切片后交给每个请求的 `LogprobsProcessor`。`EngineCoreOutput` 只保留 prompt logprobs 相关张量。
+
 ---
 
 ## 38. 最终可以记成一张表
 
 | 阶段 | 主要对象 | 核心字段 | 作用 |
 |---|---|---|---|
-| 采样输入 | `SamplingMetadata` | temperature / top_p / logprobs / logitsprocs | 控制 sampler |
-| 采样输出 | `SamplerOutput` | sampled_token_ids / logprobs_tensors | GPU sampler 结果 |
+| 采样状态 | `InputBatch` + sampler per-request state | idx_mapping / seq_lens / sampling params | 控制 sampler |
+| 采样输出 | `SamplerOutput` | sampled_token_ids / logprobs_tensors / num_sampled | GPU sampler 结果 |
 | Worker 输出 | `ModelRunnerOutput` | sampled_token_ids / logprobs / pooler_output | worker 返回给 scheduler |
 | Engine 输出 | `EngineCoreOutput` | new_token_ids / finish_reason / stop_reason | OutputProcessor 的输入 |
 | 请求状态 | `RequestState` | detokenizer / logprobs_processor / stats | 前端输出状态机 |
@@ -1424,7 +1476,7 @@ EngineCoreOutput
   → RequestState
   → detokenizer.update(new_token_ids)
   → stop string check
-  → logprobs_processor.update_from_output()
+  → logprobs_processor.update_from_output(packed_logprobs)
   → make_request_output()
       → CompletionOutput
       → RequestOutput

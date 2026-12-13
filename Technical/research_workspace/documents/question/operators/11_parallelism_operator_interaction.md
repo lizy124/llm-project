@@ -2,17 +2,20 @@
 
 源码位置：
 
-- `D:\lzy\project\kv_pool\code\vllm\vllm\distributed\communication_op.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\distributed\parallel_state.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\distributed\device_communicators\all2all.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\layers\linear.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\layers\vocab_parallel_embedding.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\layers\logits_processor.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\layers\fused_moe\`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\worker\gpu_model_runner.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\worker\dp_utils.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\worker\cp_utils.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\attention\`
+- `vllm/distributed/communication_op.py`
+- `vllm/distributed/parallel_state.py`
+- `vllm/distributed/device_communicators/all2all.py`
+- `vllm/distributed/pp_transport/`
+- `vllm/model_executor/layers/linear.py`
+- `vllm/model_executor/layers/vocab_parallel_embedding.py`
+- `vllm/model_executor/layers/logits_processor.py`
+- `vllm/model_executor/layers/fused_moe/`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/pp_utils.py`
+- `vllm/v1/worker/dp_utils.py`
+- `vllm/v1/worker/gpu/dp_utils.py`
+- `vllm/v1/worker/cp_utils.py`
+- `vllm/v1/attention/`
 
 这个问题关注：tensor parallel、pipeline parallel、data parallel、expert parallel、context parallel 如何改变算子的输入输出布局、通信边界和 backend 选择。
 
@@ -76,25 +79,23 @@ CP + attention backend：backend 必须支持返回额外 metadata 或支持 PCP
 
 ## 3. 通信 primitive 的基础入口
 
-TP 相关通信入口在：`vllm/distributed/communication_op.py`
+TP 相关通信入口在 `vllm/distributed/communication_op.py`：
 
 ```python
-def tensor_model_parallel_all_reduce(input_):
+def tensor_model_parallel_all_reduce(input_: torch.Tensor) -> torch.Tensor:
     return get_tp_group().all_reduce(input_)
 
-def tensor_model_parallel_all_gather(input_, dim=-1):
+def tensor_model_parallel_all_gather(input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
     return get_tp_group().all_gather(input_, dim)
 
-def tensor_model_parallel_reduce_scatter(input_, dim=-1):
+def tensor_model_parallel_reduce_scatter(input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
     return get_tp_group().reduce_scatter(input_, dim)
 
-def tensor_model_parallel_gather(input_, dst=0, dim=-1):
+def tensor_model_parallel_gather(input_: torch.Tensor, dst: int = 0, dim: int = -1) -> torch.Tensor:
     return get_tp_group().gather(input_, dst, dim)
 ```
 
-位置：`vllm/distributed/communication_op.py:12`
-
-这些函数背后是 `GroupCoordinator`，它封装了：
+这些函数背后是 `GroupCoordinator`（`vllm/distributed/parallel_state.py`），它封装了：
 
 ```text
 device group / CPU group
@@ -104,29 +105,28 @@ send / recv / tensor dict send-recv
 MoE dispatch / combine
 ```
 
-位置：`vllm/distributed/parallel_state.py`
-
 ---
 
 ## 4. TP 如何影响 linear 算子
 
 TP 最典型地体现在 linear layer。
 
-vLLM 里有三类常见 linear：
+vLLM 里有几类常见 linear：
 
 ```text
 ReplicatedLinear：每个 rank 有完整权重，无 TP 切分；
 ColumnParallelLinear：按输出维度切分权重；
-RowParallelLinear：按输入维度切分权重。
+RowParallelLinear：按输入维度切分权重；
+StackedColumnParallelLinear / MergedColumnParallelLinear / QKVParallelLinear：在列并行基础上处理多个逻辑 shard。
 ```
 
-源码位置：`vllm/model_executor/layers/linear.py`
+源码位置：`vllm/model_executor/layers/linear.py`。
 
 ---
 
 ## 5. ColumnParallelLinear：切输出维度
 
-`ColumnParallelLinear` 定义在：`linear.py:393`
+`ColumnParallelLinear` 定义在 `vllm/model_executor/layers/linear.py`。
 
 数学形式：
 
@@ -139,11 +139,12 @@ rank i 计算 Y_i = X A_i
 初始化时：
 
 ```python
+self.input_size_per_partition = input_size
 self.output_size_per_partition = divide(output_size, self.tp_size)
 self.output_partition_sizes = [self.output_size_per_partition]
 ```
 
-位置：`vllm/model_executor/layers/linear.py:434`
+对 QKV、Merged 等带 `output_sizes` 的子类，`output_partition_sizes` 会按每个逻辑输出列分别除以 `tp_size`。
 
 forward 时：
 
@@ -155,8 +156,6 @@ if self.gather_output and self.tp_size > 1:
 else:
     output = output_parallel
 ```
-
-位置：`vllm/model_executor/layers/linear.py:548`
 
 因此 ColumnParallelLinear 的语义是：
 
@@ -179,7 +178,7 @@ MLP gate_up projection
 
 ## 6. RowParallelLinear：切输入维度
 
-`RowParallelLinear` 定义在：`linear.py:1493`
+`RowParallelLinear` 定义在 `vllm/model_executor/layers/linear.py`。
 
 数学形式：
 
@@ -195,10 +194,8 @@ rank i 计算 partial Y_i = X_i A_i
 
 ```python
 self.input_size_per_partition = divide(input_size, self.tp_size)
-self.output_size_per_partition = output_size
+self.output_partition_sizes = [output_size]
 ```
-
-位置：`vllm/model_executor/layers/linear.py:1543`
 
 forward 时：
 
@@ -209,6 +206,7 @@ else:
     split_input = split_tensor_along_last_dim(input_, num_partitions=self.tp_size)
     input_parallel = split_input[self.tp_rank].contiguous()
 
+bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
 output_parallel = self.quant_method.apply(self, input_parallel, bias_)
 
 if self.reduce_results and self.tp_size > 1:
@@ -217,8 +215,6 @@ else:
     output = output_parallel
 ```
 
-位置：`vllm/model_executor/layers/linear.py:1628`
-
 这里有两个关键点：
 
 ```text
@@ -226,15 +222,7 @@ input_is_parallel=True：上游已经给了本 rank 的 hidden shard；
 reduce_results=True：通过 all-reduce 把各 rank 的 partial output 求和。
 ```
 
-bias 只在 rank 0 加一次：
-
-```python
-bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
-```
-
-位置：`vllm/model_executor/layers/linear.py:1641`
-
-否则 TP>1 时 bias 会被重复累加。
+bias 只在 rank 0 加一次，否则 TP>1 时 bias 会被重复累加。
 
 ---
 
@@ -247,9 +235,7 @@ QKV projection：q_proj + k_proj + v_proj
 MLP gate_up projection：gate_proj + up_proj
 ```
 
-`MergedColumnParallelLinear` 继承自 `ColumnParallelLinear`，但 `output_partition_sizes` 是多个 logical output size 的列表。
-
-位置：`vllm/model_executor/layers/linear.py:577`
+`MergedColumnParallelLinear` 继承自 `StackedColumnParallelLinear`，而后者继承自 `ColumnParallelLinear`。它的 `output_sizes` 是多个 logical output size 的列表，`output_partition_sizes` 由此展开；可选的 padding 会把最后一个 shard 补齐到 `tp_size` 的倍数。
 
 它的 weight loader 会按 shard id 分别处理：
 
@@ -261,9 +247,7 @@ Marlin / FP8 block scale shard
 bitsandbytes 4bit shard
 ```
 
-位置：`vllm/model_executor/layers/linear.py:662`
-
-所以 TP 不只是 forward 时切 tensor，也影响权重加载、量化 scale、packed layout 的 offset 计算。
+所以 TP 不只是 forward 时切 tensor，也影响权重加载、量化 scale、packed layout 的 offset 计算。`QKVParallelLinear` 同样基于 `StackedColumnParallelLinear`，额外处理 GQA / MQA 的 KV head 复用。
 
 ---
 
@@ -276,8 +260,6 @@ self.quant_method.apply(self, x, bias)
 ```
 
 执行。
-
-位置：`vllm/model_executor/layers/linear.py:217`
 
 这意味着 TP 切分后的每个 rank-local matrix 仍然可以是：
 
@@ -309,15 +291,15 @@ marlin tile offset
 
 `VocabParallelEmbedding` 按 vocabulary 维度切分 embedding table。
 
-定义位置：`vllm/model_executor/layers/vocab_parallel_embedding.py:197`
+定义位置：`vllm/model_executor/layers/vocab_parallel_embedding.py`。
 
 初始化时：
 
 ```python
-self.num_embeddings_per_partition = divide(self.num_embeddings_padded, self.tp_size)
+self.num_embeddings_per_partition = divide(
+    self.num_embeddings_padded, self.tp_size
+)
 ```
-
-位置：`vllm/model_executor/layers/vocab_parallel_embedding.py:300`
 
 forward 时：
 
@@ -329,16 +311,13 @@ forward 时：
 5. TP all-reduce 求和，得到完整 embedding。
 ```
 
-代码：
+代码路径有两条：`use_fused_embedding` 时走融合算子 `ops.vocab_parallel_embedding`，否则用 `get_masked_input_and_mask` + `masked_fill_`。两条路径最终都在 `reduce_results=True` 时做 all-reduce：
 
 ```python
-masked_input, input_mask = get_masked_input_and_mask(...)
-output_parallel = self.quant_method.embedding(self, masked_input.long())
-output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
-output = tensor_model_parallel_all_reduce(output_parallel)
+output_parallel = self.parallel_group.all_reduce(output_parallel) \
+    if self.parallel_group is not None \
+    else tensor_model_parallel_all_reduce(output_parallel)
 ```
-
-位置：`vllm/model_executor/layers/vocab_parallel_embedding.py:472`
 
 所以 embedding 的 TP 语义是：
 
@@ -354,7 +333,7 @@ all-reduce 后每个 rank 都得到完整 hidden state。
 
 `ParallelLMHead` 继承自 `VocabParallelEmbedding`。
 
-定义位置：`vllm/model_executor/layers/vocab_parallel_embedding.py:504`
+定义位置：`vllm/model_executor/layers/vocab_parallel_embedding.py`。
 
 它不直接 forward：
 
@@ -362,8 +341,6 @@ all-reduce 后每个 rank 都得到完整 hidden state。
 def forward(self, input_):
     raise RuntimeError("LMHead's weights should be used in the sampler.")
 ```
-
-位置：`vllm/model_executor/layers/vocab_parallel_embedding.py:562`
 
 原因是 LM head 权重通常被 logits processor / sampler 使用，输出 logits 是 vocab parallel 的：
 
@@ -381,7 +358,7 @@ added embeddings
 padding
 ```
 
-位置：`vllm/model_executor/layers/vocab_parallel_embedding.py:365`
+`LogitsProcessor` 在 `vllm/model_executor/layers/logits_processor.py`，负责把 hidden states 投影成 vocab parallel 的 logits 并处理 sampling 侧索引。
 
 ---
 
@@ -420,7 +397,7 @@ column parallel projection → local attention / MLP → row parallel projection
 
 Pipeline Parallelism 按 layer 切分模型。不同 PP rank 不拥有完整模型层。
 
-在 `GPUModelRunner` 里，PP 影响：
+在 V1 中，PP 由 `PPHandler`（`vllm/v1/worker/gpu/pp_utils.py`）管理。`GPUModelRunner` 中 PP 影响：
 
 ```text
 first rank：接收 input ids / embeddings；
@@ -429,21 +406,17 @@ last rank：产生 logits / sampler output；
 非 last rank：通常只向下一 stage 发送 intermediate tensors。
 ```
 
-`_preprocess()` 中可以看到：
+非 first rank 在 forward 前把上一 stage 收到的 intermediate tensors 拷进 persistent buffer：
 
 ```python
-if is_first_rank:
-    intermediate_tensors = None
-else:
-    assert intermediate_tensors is not None
-    intermediate_tensors = self.sync_and_gather_intermediate_tensors(...)
+self.intermediate_tensors = self.pp_handler.allocate_intermediate_tensors(...)
+...
+intermediate_tensors = self.intermediate_tensors[:num_tokens]
 ```
 
-位置：`vllm/v1/worker/gpu_model_runner.py:3544`
+`PPHandler.prepare_intermediate_tensors` 会把 received 张量拷进 persistent 张量，并按 padded batch 取视图。由于不同 stage 的 cudagraph padding 可能不同，只拷贝 unpadded tokens。
 
-PP stage 之间通信使用 `get_pp_group()` 的 tensor dict send / recv 机制。
-
-`GroupCoordinator.send_tensor_dict()` 和 `recv_tensor_dict()` 支持：
+PP stage 之间的张量字典传输仍走 `GroupCoordinator` 的 `send_tensor_dict` / `recv_tensor_dict`（以及异步版本 `isend_tensor_dict` / `irecv_tensor_dict`），`pp_transport` 就基于这些接口实现。它支持：
 
 ```text
 metadata 走 CPU group；
@@ -452,8 +425,6 @@ GPU tensor 走 device group；
 irecv / isend handle；
 record_stream 避免异步发送期间 tensor 被复用。
 ```
-
-位置：`vllm/distributed/parallel_state.py:980`
 
 ---
 
@@ -476,7 +447,9 @@ forward 当前 stage；
 hidden_states → logits → Sampler → ModelRunnerOutput
 ```
 
-因此 PP 会把“模型算子链”切成 stage-local 子链，stage 边界就是 send / recv 算子。
+sampled token 的跨 stage 传递由 `PPHandler` 的 broadcast / receive 机制完成（基于 `pp_transport` 的 NCCL broadcast 等），在独立 stream 上运行并用 event / record_stream 管理生命周期。
+
+因此 PP 会把“模型算子链”切成 stage-local 子链，stage 边界就是 send / recv 或 broadcast 算子。
 
 ---
 
@@ -492,15 +465,11 @@ linear / attention / sampler 仍在本 rank 本地执行；
 但调度、padding、CUDA Graph、metrics、负载均衡需要跨 DP rank 协调。
 ```
 
-V1 中 DP batch 协调在：`vllm/v1/worker/dp_utils.py`
-
-入口：
+V1 中 DP batch 协调在 `vllm/v1/worker/dp_utils.py`，入口：
 
 ```python
 def coordinate_batch_across_dp(...)
 ```
-
-位置：`vllm/v1/worker/dp_utils.py:164`
 
 它会通过 DP group all-reduce 同步：
 
@@ -510,8 +479,6 @@ def coordinate_batch_across_dp(...)
 是否 microbatch；
 cudagraph mode。
 ```
-
-位置：`vllm/v1/worker/dp_utils.py:36`
 
 ---
 
@@ -530,7 +497,7 @@ DP 下一个重要问题是：不同 rank 的 batch token 数可能不同。
 4. 决定是否所有 rank 都使用 microbatch。
 ```
 
-位置：`vllm/v1/worker/dp_utils.py:101`
+`_post_process_cudagraph_mode` 取 min，`_post_process_dp_padding` 做 padding，`_post_process_ubatch` 决定 microbatch。这些都在 `vllm/v1/worker/dp_utils.py`。
 
 所以 DP 对算子的影响不是权重切分，而是：
 
@@ -538,6 +505,8 @@ DP 下一个重要问题是：不同 rank 的 batch token 数可能不同。
 本 rank 算子可能因为其他 DP rank 的 shape 而被 pad；
 本 rank cudagraph mode 可能因为其他 rank 不能 replay 而降级。
 ```
+
+runtime 侧 `GPUModelRunner.execute_model` 通过 `dispatch_cg_and_sync_dp`（`vllm/v1/worker/gpu/dp_utils.py`）在 dispatch 阶段就完成这套协调。
 
 ---
 
@@ -570,11 +539,9 @@ def dispatch(hidden_states, topk_weights, topk_ids, ...)
 def combine(hidden_states, ...)
 ```
 
-位置：`vllm/distributed/parallel_state.py:1186`
-
 实际通信由 device communicator 实现，常见是 all2all。
 
-源码位置：`vllm/distributed/device_communicators/all2all.py`
+源码位置：`vllm/distributed/device_communicators/all2all.py`。
 
 ---
 
@@ -598,8 +565,6 @@ topk_ids
 extra_tensors
 sequence parallel 标记
 ```
-
-位置：`vllm/distributed/parallel_state.py:1206`
 
 这意味着 MoE kernel 的输入不再是“原 batch token 顺序”，而往往是按 expert / rank 重排后的 token buffer。
 
@@ -646,15 +611,11 @@ router local compute
 
 Context Parallelism 主要影响 attention / KV cache。
 
-V1 里 CP 兼容性检查在：`vllm/v1/worker/cp_utils.py`
-
-入口：
+V1 里 CP 兼容性检查在 `vllm/v1/worker/cp_utils.py`，入口：
 
 ```python
-def check_attention_cp_compatibility(vllm_config)
+def check_attention_cp_compatibility(vllm_config, target_layer_names=None)
 ```
-
-位置：`vllm/v1/worker/cp_utils.py:14`
 
 它检查：
 
@@ -668,20 +629,20 @@ attention layer impl capability
 关键要求：
 
 ```text
-DCP：attention implementation 必须在 decode 时返回 softmax LSE；
-PCP：attention implementation 必须支持 PCP；
+PCP：attention backend 必须 supports_pcp()；
+DCP：attention implementation 必须在 decode 时返回 softmax LSE（need_to_return_lse_for_decode）；
 MTP + cp_kv_cache_interleave_size > 1：backend 需要显式支持。
 ```
 
-代码：
+代码中对应的断言：
 
 ```python
-assert layer_impl.need_to_return_lse_for_decode
-assert layer_impl.supports_pcp
+assert backend.supports_pcp()
 assert layer_impl.supports_mtp_with_cp_non_trivial_interleave_size
+assert layer_impl.need_to_return_lse_for_decode
 ```
 
-位置：`vllm/v1/worker/cp_utils.py:24`
+此外，sparse MLA PCP 在未声明 `supports_sparse_pcp_cudagraph` 时不允许开启 CUDA graph。
 
 ---
 
@@ -762,16 +723,22 @@ DP ranks 的 cudagraph mode 一致；
 PP stage 的 send / recv tensor metadata 一致；
 EP dispatch token buffer shape 可 capture 或 fallback；
 CP attention metadata 和 LSE merge buffer shape 稳定；
-LoRA active count / ubatch slices / padded num_tokens 命中 capture key。
+LoRA active count / ubatch slices / padded num_tokens 命中 capture descriptor。
 ```
 
-`GPUModelRunner._determine_batch_execution_and_padding()` 会在 DP 场景下协调 cudagraph mode 和 padding：
+`GPUModelRunner.execute_model` 会在 DP 场景下通过 `dispatch_cg_and_sync_dp` 协调 cudagraph mode 和 padding：
 
 ```python
-coordinate_batch_across_dp(...)
+batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
+    self.cudagraph_manager,
+    num_reqs,
+    num_toks,
+    uniform_tok_count,
+    self.dp_size,
+    self.dp_rank,
+    ...
+)
 ```
-
-位置：`vllm/v1/worker/gpu_model_runner.py:3882`
 
 ---
 
@@ -836,7 +803,7 @@ coordinate_batch_across_dp(...)
 
 ```text
 TP：切权重 / hidden / vocab / heads，用 all-reduce 或 all-gather 恢复语义；
-PP：切 layer，用 send / recv 传 intermediate tensors；
+PP：切 layer，用 send / recv / broadcast 传 intermediate tensors；
 DP：复制模型，用 batch 协调和 padding 保持 runtime 一致；
 EP：切 expert，用 all2all dispatch / combine 连接 router 和 expert GEMM；
 CP：切 context，用 attention backend 的 LSE / merge 能力恢复全局 attention。

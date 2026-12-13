@@ -2,22 +2,27 @@
 
 源码位置：
 
-- `vllm/vllm/config/model.py`
-- `vllm/vllm/config/parallel.py`
-- `vllm/vllm/distributed/parallel_state.py`
-- `vllm/vllm/model_executor/layers/attention/attention.py`
-- `vllm/vllm/model_executor/layers/attention/mla_attention.py`
-- `vllm/vllm/v1/attention/selector.py`
-- `vllm/vllm/v1/attention/backend.py`
-- `vllm/vllm/v1/attention/backends/flash_attn.py`
-- `vllm/vllm/v1/attention/backends/flashinfer.py`
-- `vllm/vllm/v1/attention/backends/mla/`
-- `vllm/vllm/v1/attention/ops/common.py`
-- `vllm/vllm/v1/attention/ops/dcp_alltoall.py`
-- `vllm/vllm/v1/worker/gpu_model_runner.py`
-- `vllm/vllm/v1/worker/utils.py`
+- `vllm/config/model.py`
+- `vllm/config/parallel.py`
+- `vllm/distributed/parallel_state.py`
+- `vllm/model_executor/layers/attention/attention.py`
+- `vllm/model_executor/layers/attention/mla_attention.py`
+- `vllm/v1/attention/selector.py`
+- `vllm/v1/attention/backend.py`
+- `vllm/v1/attention/backends/flash_attn.py`
+- `vllm/v1/attention/backends/flashinfer.py`
+- `vllm/v1/attention/backends/utils.py`
+- `vllm/v1/attention/backends/mla/`
+- `vllm/v1/attention/ops/dcp.py`
+- `vllm/v1/attention/ops/merge_attn_states.py`
+- `vllm/v1/attention/ops/shardq.py`
+- `vllm/v1/worker/cp_utils.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/attn_utils.py`
+- `vllm/v1/worker/gpu/pcp_manager.py`
+- `vllm/v1/worker/utils.py`
 
-本问题关注：attention backend 如何受到 TP / PP / DP / EP / DCP / PCP 的影响，`num_heads / num_kv_heads` 如何按 TP 分布，GQA / MQA / MLA 在并行下如何执行，DCP 为什么要求 backend 返回 LSE，以及 FlashAttention / FlashInfer / Triton / FlashMLA 等 backend 对并行特性的支持边界。
+本问题关注：attention backend 如何受到 TP / PP / DP / EP / DCP / PCP 的影响，`num_heads / num_kv_heads` 如何按 TP 分布，GQA / MQA / MLA 在并行下如何执行，DCP 为什么要求 backend 返回 LSE，以及 FlashAttention / FlashInfer / MLA 等 backend 对并行特性的支持边界。
 
 ---
 
@@ -82,10 +87,11 @@ ParallelConfig / ModelConfig
       选择 attention backend
 
   → ModelRunner 初始化 KV cache
-      get_kv_cache_spec() 记录本 rank num_kv_heads / head_size / block_size
+      get_kv_cache_spec() 记录本 rank num_kv_heads / head_size / block_size / dcp_sharded
       bind_kv_cache() 把本 rank KV cache 绑定到 attention layer
 
-  → GPUModelRunner._build_attention_metadata()
+  → GPUModelRunner.prepare_attn()
+      → model_state.prepare_attn() → build_attn_metadata()
       构造 CommonAttentionMetadata
       填入 block_table / slot_mapping / seq_lens / dcp_local_seq_lens
       交给 backend MetadataBuilder
@@ -112,19 +118,15 @@ ParallelConfig / ModelConfig
 total_num_attention_heads % tensor_parallel_size == 0
 ```
 
-位置：`vllm/vllm/config/model.py:1206`
-
 否则每个 TP rank 无法拿到相同数量的 Q heads。
 
 ### 4.2 本 rank num_heads
 
-本 rank 的 attention heads 数量由：
+本 rank 的 attention heads 数量由 `ModelConfig.get_num_attention_heads()` 返回：
 
 ```python
 num_heads = total_num_attention_heads // tensor_parallel_size
 ```
-
-位置：`vllm/vllm/config/model.py:1323`
 
 这意味着模型定义里传给 `Attention(...)` 的 `num_heads` 已经是本 rank 局部值，而不是全局值。
 
@@ -135,8 +137,6 @@ num_heads = total_num_attention_heads // tensor_parallel_size
 ```python
 return max(1, total_num_kv_heads // tensor_parallel_size)
 ```
-
-位置：`vllm/vllm/config/model.py:1310`
 
 这个 `max(1, ...)` 很关键：
 
@@ -156,17 +156,25 @@ if self.use_mla:
     return 1
 ```
 
-位置：`vllm/vllm/config/model.py:1261`
-
 `MLAAttention` 里也明确：
 
 ```python
 self.num_kv_heads = 1
 ```
 
-位置：`vllm/vllm/model_executor/layers/attention/mla_attention.py:385`
-
 原因是 MLA decode 路径在计算形态上更接近 MQA：KV cache 存的是 compressed latent KV，而不是每个 query head 一份传统 K/V。
+
+### 4.5 DCP 对 GQA / MQA 的额外约束
+
+`verify_with_parallel_config()` 在非 MLA 且 `dcp_size > pcp_size` 时还会校验：
+
+```text
+tp_size 必须大于 total_num_kv_heads
+（除非模型声明 supports_multi_kv_head_dcp，让 DCP group 横跨整个 KV head）
+query heads per KV head 必须能被 dcp_size（或 dcp_size // pcp_size）整除
+```
+
+这是“head 维度”和“context 维度”同时并行时必须满足的整除关系。
 
 ---
 
@@ -214,8 +222,6 @@ TP 后可能出现两种情况：
 self.num_queries_per_kv = self.num_heads // self.num_kv_heads
 ```
 
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:766`
-
 注意这里的 `num_heads / num_kv_heads` 都是本 rank 局部值。
 
 ### 5.3 MQA
@@ -245,13 +251,12 @@ self.attn_backend = get_attn_backend(
     kv_cache_dtype,
     use_mla=False,
     has_sink=self.has_sink,
-    use_mm_prefix=self.use_mm_prefix,
+    use_mm_prefix=...,
     use_per_head_quant_scales=use_per_head_quant_scales,
     attn_type=attn_type,
+    has_sliding_window=sliding_window is not None,
 )
 ```
-
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:349`
 
 MLA 则调用：
 
@@ -263,14 +268,13 @@ self.attn_backend = get_attn_backend(
     use_mla=True,
     use_sparse=use_sparse,
     num_heads=self.num_heads,
+    has_sliding_window=sliding_window is not None,
 )
 ```
 
-位置：`vllm/vllm/model_executor/layers/attention/mla_attention.py:404`
-
 ### 6.2 selector 会把能力需求打包成 AttentionSelectorConfig
 
-`get_attn_backend()` 会构造：
+`AttentionSelectorConfig`（`vllm/v1/attention/selector.py`）包含：
 
 ```text
 head_size
@@ -283,18 +287,23 @@ use_sparse
 use_mm_prefix
 use_per_head_quant_scales
 attn_type
+has_sliding_window
 use_non_causal
 use_batch_invariant
 use_kv_connector
+use_pcp
+use_adaptive_verification
+use_dcp
+use_rswa
+use_hisparse
 ```
-
-位置：`vllm/vllm/v1/attention/selector.py:21`
 
 这些不全是“并行配置”，但很多会和并行一起决定 backend 能不能用：
 
 ```text
 TP 改变本地 head 数 / kv head 数；
-DCP 要求 backend 能返回 LSE 或有专门 merge 路径；
+DCP 要求 backend 支持 supports_dcp 且能返回 LSE；
+PCP 要求 backend 支持 supports_pcp()；
 batch invariance 会限制某些 backend 与 prefix cache 的组合；
 KV connector 要求 backend 支持 KV transfer 场景。
 ```
@@ -305,6 +314,7 @@ KV connector 要求 backend 支持 KV transfer 场景。
 
 ```text
 supports_head_size
+supports_head_size_v
 supports_dtype
 supports_kv_cache_dtype
 supports_block_size
@@ -314,12 +324,14 @@ supports_batch_invariance
 supports_kv_connector
 supports_attn_type
 supports_per_head_quant_scales
-get_required_kv_cache_layout
+supports_pcp
+supports_dcp
+supports_non_causal_dcp
+supports_sink / supports_sliding_window / supports_rswa
+supported_kv_cache_layouts
 ```
 
-位置：`vllm/vllm/v1/attention/backend.py:56`
-
-backend 不是在 forward 时才发现不支持，而是在选择和初始化阶段尽量过滤。
+backend 不是在 forward 时才发现不支持，而是在选择和初始化阶段尽量过滤（`validate_configuration()` 会逐项给出 `invalid_reasons`）。
 
 ---
 
@@ -327,34 +339,31 @@ backend 不是在 forward 时才发现不支持，而是在选择和初始化阶
 
 `Attention.get_kv_cache_spec()` 会把本 rank 的 `num_kv_heads` 写入 KV cache spec。
 
-普通 full attention：
+普通 attention：
 
 ```python
-FullAttentionSpec(
+AttentionSpec(
     block_size=...,
     num_kv_heads=self.num_kv_heads,
     head_size=self.head_size,
     head_size_v=self.head_size_v,
     dtype=...,
+    kv_quant_mode=...,
 )
 ```
 
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:616`
-
-Sliding window attention 类似，只是返回 `SlidingWindowSpec`。
+`AttentionSpec.dcp_sharded` 默认为 True，表示该 group 的 token positions 会被 DCP 分片；不参与 DCP 分片的 group（sliding window、draft 复制 cache 等）会被显式设为 False。
 
 MLA 返回：
 
 ```python
 MLAAttentionSpec(
     block_size=...,
-    num_kv_heads=1,
-    head_size=self.head_size,
+    num_kv_heads=...,
+    head_size=...,
     dtype=...,
 )
 ```
-
-位置：`vllm/vllm/model_executor/layers/attention/mla_attention.py:1000`
 
 这说明：
 
@@ -374,11 +383,7 @@ KV cache 的物理形状是 per-rank 的，已经包含 TP 后的本地 KV heads
 compilation_config.static_forward_context[prefix] = self
 ```
 
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:443`
-
-MLA 也一样：
-
-位置：`vllm/vllm/model_executor/layers/attention/mla_attention.py:491`
+MLA 也一样。
 
 这使得后续 attention custom op 能通过 `layer_name` 找回 layer 对象。
 
@@ -387,10 +392,8 @@ MLA 也一样：
 Worker 初始化 KV cache 后，会调用 `bind_kv_cache()`：
 
 ```text
-kv_caches[layer_name] → forward_context[layer_name].kv_cache
+kv_caches[layer_name] → forward_context.no_compile_layers[layer_name].kv_cache
 ```
-
-位置：`vllm/vllm/v1/worker/utils.py:482`
 
 它说明：
 
@@ -409,8 +412,6 @@ kv_cache
 layer_slot_mapping
 ```
 
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:726`
-
 所以 attention forward 的隐式输入是：
 
 ```text
@@ -425,9 +426,7 @@ layer_name
 
 ## 9. CommonAttentionMetadata 中哪些字段和并行有关
 
-`CommonAttentionMetadata` 是所有 backend builder 的公共输入。
-
-位置：`vllm/vllm/v1/attention/backend.py:395`
+`CommonAttentionMetadata` 是所有 backend builder 的公共输入（`vllm/v1/attention/backend.py`）。
 
 和并行最相关的字段包括：
 
@@ -439,13 +438,13 @@ slot_mapping：
   本轮 token 写本 rank KV cache 的 slot。
 
 seq_lens / max_seq_len：
-  每个请求全局逻辑序列长度。CP/DCP backend 会再转换成本地 context 长度。
+  每个请求全局逻辑序列长度。DCP backend 会再转换成本地 context 长度。
 
 query_start_loc / max_query_len：
   varlen batch 边界，影响 backend 是否能走 decode / prefill / cudagraph 路径。
 
-dcp_local_seq_lens：
-  DCP 下当前 rank 的本地 context 长度。
+dcp_local_seq_lens / dcp_local_seq_lens_cpu_upper_bound：
+  DCP 下当前 rank 的本地 context 长度及其 CPU 上界。
 
 positions：
   token 逻辑位置，影响 paged KV slot、RoPE、某些稀疏 / MLA backend metadata。
@@ -457,11 +456,10 @@ encoder_seq_lens：
 ModelRunner 在 DCP 下会额外计算：
 
 ```python
-self.dcp_local_seq_lens.cpu[:num_reqs] = get_dcp_local_seq_lens(...)
-cm_base.dcp_local_seq_lens = self.dcp_local_seq_lens.gpu[:num_reqs_padded]
+input_batch.dcp_local_seq_lens = prepare_dcp_local_seq_lens(...)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2415`
+再经 `build_attn_metadata()` 写入 `CommonAttentionMetadata`。
 
 ---
 
@@ -469,34 +467,33 @@ cm_base.dcp_local_seq_lens = self.dcp_local_seq_lens.gpu[:num_reqs_padded]
 
 所有 attention impl 都继承 `AttentionImplBase`。
 
-位置：`vllm/vllm/v1/attention/backend.py:769`
-
-它在 `__new__()` 里尝试读取：
+它在 `__new__()` 里读取：
 
 ```python
-self.dcp_world_size = get_dcp_group().world_size
-self.dcp_rank = get_dcp_group().rank_in_group
+self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
+    config is None or config.parallel_config.decode_context_parallel_size > 1
+)
 self.pcp_world_size = get_pcp_group().world_size
 self.pcp_rank = get_pcp_group().rank_in_group
 ```
 
-位置：`vllm/vllm/v1/attention/backend.py:834`
-
-并计算：
+并设置：
 
 ```text
-total_cp_world_size = pcp_world_size * dcp_world_size
-total_cp_rank = pcp_rank * dcp_world_size + dcp_rank
+total_cp_world_size = dcp_world_size
+total_cp_rank = dcp_rank
 ```
 
 如果 group 还没初始化，则默认：
 
 ```text
 dcp_world_size = 1, dcp_rank = 0
-pcp_world_size = 1, pcp_rank = 0
+pcp_world_size = 1, pcp_rank = 0（捕获 get_pcp_group 的 AssertionError）
 ```
 
 这就是 attention backend “感知 CP/DCP”的最底层入口。
+
+注意 PCP 不参与 `total_cp_*`：PCP 下 KV cache 是复制的，context 切分只由 DCP 决定。
 
 ---
 
@@ -529,14 +526,12 @@ softmax(Q [K_0, K_1, ...]^T) [V_0, V_1, ...]
 `AttentionImplBase` 中的标记是：
 
 ```python
-need_to_return_lse_for_decode = self.dcp_world_size > 1
-
-随后兼容性检查会要求 backend 具备返回 decode LSE 的能力。
+need_to_return_lse_for_decode = self.dcp_world_size > 1 and self.can_return_lse_for_decode
 ```
 
-位置：`vllm/vllm/v1/attention/backend.py:851`
+随后兼容性检查（`check_attention_cp_compatibility()`）会要求 backend 具备返回 decode LSE 的能力。
 
-`ops/common.py` 中 `correct_attn_out()` 正是在做这件事：
+`ops/dcp.py` 中 `correct_attn_out()` 正是在做这件事：
 
 ```text
 all-gather 各 rank lse
@@ -544,8 +539,6 @@ all-gather 各 rank lse
   → 用 exp(local_lse - final_lse) 修正 local output
   → reduce_scatter / all_reduce 合并 output
 ```
-
-位置：`vllm/vllm/v1/attention/ops/common.py:111`
 
 ---
 
@@ -557,9 +550,8 @@ all-gather 各 rank lse
 
 ```python
 can_return_lse_for_decode = True
+supports_dcp = True
 ```
-
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:729`
 
 这使它可以参与 DCP 合并。
 
@@ -568,23 +560,18 @@ can_return_lse_for_decode = True
 `FlashAttentionMetadataBuilder` 在初始化时读取 DCP group：
 
 ```python
-self.dcp_world_size = get_dcp_group().world_size
-self.dcp_rank = get_dcp_group().rank_in_group
+self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank()
 ```
-
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:318`
 
 在 `build()` 中，如果 `dcp_world_size > 1`，它会：
 
 ```text
 1. query_lens = query_start_loc 差分；
 2. context_kv_lens = seq_lens - query_lens；
-3. local_context_kv_lens = get_dcp_local_seq_lens(...);
+3. local_context_kv_lens = get_dcp_local_seq_lens(...)；
 4. max_dcp_context_kv_len 按 dcp_world_size 和 interleave size 取上界；
-5. scheduler_metadata 用 local context length 生成。
+5. scheduler_metadata 用 local context length 生成（causal=False）。
 ```
-
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:418`
 
 ### 12.3 forward 时分两段计算
 
@@ -594,8 +581,6 @@ FlashAttention 普通路径中，如果 DCP 开启：
 if self.dcp_world_size > 1:
     self._forward_with_dcp(...)
 ```
-
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:916`
 
 `_forward_with_dcp()` 做两段 attention：
 
@@ -610,31 +595,27 @@ if self.dcp_world_size > 1:
    用 LSE 把 context attention 和 query attention 合并。
 ```
 
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:1103`
-
 其中 context attention 会调用：
 
 ```python
 query_across_dcp = get_dcp_group().all_gather(query, dim=1)
 ```
 
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:1151`
-
 然后通过：
 
 ```python
-self.dcp_combine(..., get_dcp_group(), return_lse=True)
+self.dcp_combine(context_attn_out, context_lse.transpose(0, 1), get_dcp_group(), return_lse=True)
 ```
 
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:1240`
-
 把跨 DCP rank 的 partial context 输出合并。
+
+如果 `attn_metadata.max_dcp_context_kv_len == 0`（本轮没有历史 context），则退化为一次普通 varlen attention，不做 all-gather 和 merge。
 
 ---
 
 ## 13. cp_lse_ag_out_rs 和 dcp_a2a_lse_reduce 的区别
 
-FlashAttention / MLA 都会在 DCP 下选择合并函数。
+FlashAttention / MLA 都会在 DCP 下选择合并函数（都在 `vllm/v1/attention/ops/dcp.py`）。
 
 默认路径：
 
@@ -650,7 +631,7 @@ all-gather LSE
   → reduce-scatter output head 维度
 ```
 
-位置：`vllm/vllm/v1/attention/ops/common.py:213`
+同文件还有 `cp_lse_ag_out_ar`，区别是最后用 all-reduce 而不是 reduce-scatter。
 
 如果配置：
 
@@ -658,7 +639,7 @@ all-gather LSE
 parallel_config.dcp_comm_backend == "a2a"
 ```
 
-则可能使用：
+且 `decode_context_parallel_size > 1`，则可能使用：
 
 ```text
 dcp_a2a_lse_reduce
@@ -666,11 +647,19 @@ dcp_a2a_lse_reduce
 
 相关选择在 FlashAttention：
 
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:756`
+```python
+self.dcp_combine = dcp_a2a_lse_reduce if dcp_a2a else cp_lse_ag_out_rs
+```
 
-MLA 中也有相同判断：
+MLA 侧由 `MLADCPManager`（`ops/dcp.py`）统一选择：
 
-位置：`vllm/vllm/model_executor/layers/attention/mla_attention.py:508`
+```text
+use_a2a
+combine
+query_gather
+v_up_proj_combine
+direct_a2a（symmetric memory workspace）
+```
 
 两者目标相同：
 
@@ -688,10 +677,9 @@ MLA 中也有相同判断：
 
 ```python
 num_heads=self.num_heads
-num_kv_heads=1
 ```
 
-位置：`vllm/vllm/model_executor/layers/attention/mla_attention.py:463`
+同时 `self.num_kv_heads = 1`。
 
 ### 14.2 MLA decode 是 MQA-style
 
@@ -701,8 +689,6 @@ num_kv_heads=1
 For decode the attention "simulates" multi-head attention,
 while the compute is similar to multi-query attention.
 ```
-
-位置：`vllm/vllm/model_executor/layers/attention/mla_attention.py:26`
 
 MLA KV cache 存的是：
 
@@ -720,20 +706,15 @@ k_pe：position embedding 部分
 ```text
 num_decodes
 num_decode_tokens
-num_prefills
 prefill metadata
 decode metadata
 ```
-
-位置：`vllm/vllm/model_executor/layers/attention/mla_attention.py:1291`
 
 `MLACommonMetadataBuilder.build()` 会调用：
 
 ```python
 split_decodes_and_prefills(...)
 ```
-
-位置：`vllm/vllm/model_executor/layers/attention/mla_attention.py:1641`
 
 这使 MLA 可以：
 
@@ -747,25 +728,32 @@ prefill / chunked prefill 走 forward_mha 或专门 prefill backend。
 MLA decode 中如果 `dcp_world_size > 1`：
 
 ```python
-mqa_q = torch.cat(mqa_q, dim=-1)
-mqa_q = get_dcp_group().all_gather(mqa_q, dim=1)
-attn_out, lse = self.impl.forward_mqa(...)
-attn_out = cp_lse_ag_out_rs(...) 或 dcp_a2a_lse_reduce(...)
+mqa_q = self.dcp_manager.query_gather(mqa_q)   # 或复制 query 投影时跳过
+attn_out, lse = self.impl.forward_mqa(mqa_q, mqa_kv_cache, mqa_metadata, self)
+attn_out = self.dcp_manager.combine(attn_out, lse, seq_lens=..., query_start_loc=...)
 ```
-
-位置：`vllm/vllm/model_executor/layers/attention/mla_attention.py:802`
 
 这和 FlashAttention 的核心思想一致：
 
 ```text
-DCP 下先扩大 query heads / 可见上下文，再用 LSE 做正确合并。
+DCP 下先扩大 query 可见的 heads / context，再用 LSE 做正确合并。
 ```
 
-### 14.5 MLA DCP 对 FP8 KV cache 的限制
+`dcp_q_replicate` 打开时，MLA 在权重加载阶段就复制 query 投影（`process_weights_after_loading` 里会做后端兼容性校验），从而跳过每步的 query all-gather。
 
-MLA 当前实现里，DCP 分支只在 `fp8_attention and self.impl.supports_quant_query_input` 时走量化 query 拼接，否则退回非量化拼接；对应 DCP all-gather 和 LSE merge 逻辑见：
+### 14.5 MLA PCP 路径
 
-位置：`vllm/vllm/model_executor/layers/attention/mla_attention.py:794`
+`use_pcp` 为真时，MLA 不走 `dcp_manager.query_gather`，而是在 decode 合并后调用：
+
+```text
+finalize_mla_pcp_decode(attn_out, self.num_heads)
+```
+
+并把 `seq_lens` / `query_start_loc` 截到 decode 行，因为 PCP+DCP 下 prefill 行是对着 gathered KV 算的，只有 decode 行带 LSE 参与合并。
+
+### 14.6 MLA DCP 对 FP8 KV cache 的限制
+
+MLA 当前实现里，DCP 分支只在 `fp8_attention and self.impl.supports_quant_query_input` 时走量化 query 拼接，否则退回非量化拼接。
 
 所以这里更稳妥的结论是：MLA + DCP 对 FP8 KV cache 不是“无条件支持”，具体要看底层 impl 是否支持 quant query input，而不是一条通用断言。
 
@@ -780,29 +768,36 @@ PCP 是 prefill context parallel。
 ```text
 pcp_world_size
 pcp_rank
-total_cp_world_size = pcp_world_size * dcp_world_size
-total_cp_rank = pcp_rank * dcp_world_size + dcp_rank
 ```
 
-位置：`vllm/vllm/v1/attention/backend.py:843`
+但 `total_cp_world_size / total_cp_rank` 仍然等于 `dcp_world_size / dcp_rank`。
 
-`ParallelConfig.cp_kv_cache_interleave_size` 的注释说明，DCP 和 PCP 会共同决定 KV cache token 在 total CP ranks 上的 interleave 方式：
+PCP 对 attention 的影响主要不在 kernel 内部，而在 worker 侧 batch 改写：
 
 ```text
-total_cp_rank = pcp_rank * dcp_world_size + dcp_rank
-total_cp_world_size = pcp_world_size * dcp_world_size
+PCPManager.partition_batch()
+  → 把全局 prefill batch 切成 rank-local DualChunkSwap 行
+  → 每个 rank 的 query_start_loc / seq_lens 都只看本地行
+  → attention 对着本 rank 的完整 KV cache 副本执行
+  → restore_hidden_states() 用 get_pcp_group().all_gather 拼回全局
 ```
 
-位置：`vllm/vllm/config/parallel.py:359`
-
-因此 PCP 不是简单“多一个 group”，它会影响：
+block table / slot mapping 仍按全局 batch 计算，再通过 `prepare_slot_mappings()` 复制成 gathered 形式：
 
 ```text
-- 本地 KV cache token 分布；
-- prefill attention 的 context 切分；
-- backend 是否支持 PCP；
-- CP interleave size 是否与 block size / kernel 对齐。
+gathered_kv_write_mask 保证复制行只由规范 rank 写入。
 ```
+
+因此 PCP 需要关注的是：
+
+```text
+- 本地 KV cache 是否完整（PCP 复制，DCP 分片）；
+- prefill attention 的 query 切分；
+- backend 是否支持 PCP（supports_pcp）；
+- PCP + DCP 是否满足 sparse MLA / ag_rs 等限制。
+```
+
+具体约束在 `PCPManager.validate_config()` 里列得很清楚（MLA only、无 encoder-decoder、无 LoRA、PCP+DCP 只支持 sparse MLA、full CUDA graph 只支持 decode-only 等）。
 
 ---
 
@@ -810,15 +805,13 @@ total_cp_world_size = pcp_world_size * dcp_world_size
 
 Pipeline parallel 会把 transformer layers 切到不同 PP ranks。
 
-`ModelConfig.get_layers_start_end_indices()` 当前按 `DP x PP x TP` 布局计算：
+`ModelConfig.get_layers_start_end_indices()` 当前按 `DP x PP x PCP x TP` 布局计算：
 
 ```text
-pp_rank = (rank // tensor_parallel_size) % pipeline_parallel_size
+pp_rank = (rank // (tensor_parallel_size * prefill_context_parallel_size)) % pipeline_parallel_size
 ```
 
 计算当前 rank 负责的 layer 范围。
-
-位置：`vllm/vllm/config/model.py:1333`
 
 这意味着：
 
@@ -867,7 +860,7 @@ DP 主要影响：
 ```text
 - 多个 replica 是否还有未完成请求的状态同步；
 - pause / stop / engine progress 同步；
-- MoE expert parallel 中 DP 与 TP 共同组成 EP group；
+- MoE expert parallel 中 DP 与 TP / PCP 共同组成 EP group；
 - 某些 profile / 0-token / external launcher 场景下的协调。
 ```
 
@@ -888,7 +881,7 @@ Expert parallel 主要作用于 MoE MLP 层，不直接改变 dense attention �
 
 ```text
 1. MoE 模型中 attention 和 expert layers 交替出现；
-2. static_forward_context 同时保存 Attention 和 FusedMoE 等运行时需要访问的 layer；
+2. `ForwardContext` 通过 `no_compile_layers`（来自 `static_forward_context`）暴露 attention 等不参与编译的 layer，MoE layer 则单独收在 `all_moe_layers` 里；
 3. DP + EP 场景下 profile run / padding / zero fill 要保证 DP group 内 expert 输出一致；
 4. sequence parallel MoE 可能要求 attention / projection 后的 hidden states 处于合适的 shard / replicate 状态。
 ```
@@ -899,8 +892,6 @@ Expert parallel 主要作用于 MoE MLP 层，不直接改变 dense attention �
 The zero fill is required when used with DP + EP
 to ensure all ranks within a DP group compute the same expert outputs.
 ```
-
-位置：`vllm/vllm/model_executor/layers/attention/mla_attention.py:672`
 
 所以 EP 不直接改 attention kernel，但会影响 attention 周边 tensor 在 MoE 前后的并行布局约束。
 
@@ -913,13 +904,11 @@ to ensure all ranks within a DP group compute the same expert outputs.
 例如 FlashAttention backend 声明：
 
 ```text
-supports_batch_invariance = True
-supports_non_causal = True
-supports_attn_type 支持 decoder / encoder / encoder_only / encoder_decoder
-get_supported_kernel_block_sizes 要求 block size 是 16 的倍数
+supports_batch_invariance() = True
+supports_non_causal() = True
+supports_attn_type() 支持 decoder / encoder / encoder_only / encoder_decoder
+get_supported_kernel_block_sizes() 要求 block size 是 16 的倍数
 ```
-
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:80`
 
 ### 19.2 impl class 负责声明“能不能返回 LSE / 支持 CP”
 
@@ -927,22 +916,21 @@ get_supported_kernel_block_sizes 要求 block size 是 16 的倍数
 
 ```text
 can_return_lse_for_decode
+lse_base_on_e
 supports_pcp
+supports_dcp
 supports_mtp_with_cp_non_trivial_interleave_size
 supports_quant_query_input
 ```
-
-位置：`vllm/vllm/v1/attention/backend.py:769`
 
 FlashAttention 设置：
 
 ```python
 can_return_lse_for_decode = True
+supports_dcp = True
 ```
 
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:626`
-
-MLA backend 则要看具体实现类是否支持 `forward_mqa` 返回 LSE、是否支持 sparse、是否支持 varlen query。
+MLA backend 则要看具体实现类是否声明 `supports_dcp` / `can_return_lse_for_decode`（例如 `flashattn_mla.py`、`flashmla.py`、`triton_mla.py`、`cutlass_mla.py`、`flashinfer_mla.py` 等都声明了，部分 impl 明确 `supports_dcp = False`）。
 
 ### 19.3 metadata builder 负责声明 cudagraph / reorder 能力
 
@@ -952,18 +940,18 @@ MLA backend 则要看具体实现类是否支持 `forward_mqa` 返回 LSE、是�
 _cudagraph_support
 reorder_batch_threshold
 supports_update_block_table
+supports_draft_decode_metadata_update
 ```
 
-位置：`vllm/vllm/v1/attention/backend.py:600`
-
-DCP 下如果 backend 不支持 varlen DCP，builder 会把 batch reorder threshold 限制成 decode-only：
+DCP 下如果 backend 不支持 varlen DCP（`supports_dcp_with_varlen == False`），且当前 KV cache spec 是 DCP 分片的，builder 会把 batch reorder threshold 限制成 decode-only：
 
 ```python
 if decode_context_parallel_size > 1 and not supports_dcp_with_varlen:
-    self.reorder_batch_threshold = 1
+    if not is_dcp_replicated_cache:
+        self.reorder_batch_threshold = 1
 ```
 
-位置：`vllm/vllm/v1/attention/backend.py:664`
+注意新增的例外：如果该 group 是 DCP 复制的 cache（`AttentionSpec.dcp_sharded == False`，例如 DCP target 下按 DCP=1 跑的 draft），则不强制 decode-only。
 
 ---
 
@@ -992,7 +980,7 @@ KV 读取依赖：
 block_table + seq_lens：历史 KV blocks 在哪里、每个请求读多长
 ```
 
-DCP / PCP 下还要考虑：
+DCP 下还要考虑：
 
 ```text
 某个 position 的 KV 是否属于当前 CP rank；
@@ -1006,7 +994,7 @@ DCP / PCP 下还要考虑：
 
 ## 21. 与 CUDA graph / batch invariance 的关系
 
-Attention metadata builder 会声明 cudagraph 支持等级：
+Attention metadata builder 会声明 cudagraph 支持等级（`AttentionCGSupport`）：
 
 ```text
 ALWAYS
@@ -1015,11 +1003,7 @@ UNIFORM_SINGLE_TOKEN_DECODE
 NEVER
 ```
 
-位置：`vllm/vllm/v1/attention/backend.py:583`
-
 FlashAttention builder 对 FA3 / XPU 设置更强支持，对 FA2 则更保守。
-
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:318`
 
 batch invariance 也会影响 backend：
 
@@ -1031,10 +1015,9 @@ VLLM_BATCH_INVARIANT 开启时，selector 会把 use_batch_invariant 传入 back
 普通 Attention 中有示例：
 
 ```text
-FLASHINFER / TRITON_MLA + prefix caching + batch invariance 时禁用 prefix cache。
+FLASHINFER / TRITON_MLA + prefix caching + batch invariance 时禁用 prefix cache；
+hybrid Mamba 模型下直接报错，要求 --no-enable-prefix-caching。
 ```
-
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:341`
 
 ---
 
@@ -1056,7 +1039,7 @@ FLASHINFER / TRITON_MLA + prefix caching + batch invariance 时禁用 prefix cac
 
 不是。
 
-DCP 复用 TP 相关 rank，但它切的是 context / attention 计算，不是模型权重矩阵本身。
+DCP 复用现有 rank，但它切的是 context / attention 计算，不是模型权重矩阵本身。
 
 ### 22.4 DCP 输出能不能直接 all_reduce？
 
@@ -1088,13 +1071,13 @@ EP 主要作用在 MoE expert 层，但会影响 attention 前后 hidden states 
 
 | 并行维度 | 对 attention 的直接影响 | 关键源码 |
 |---|---|---|
-| TP | 切分 Q heads / KV heads，决定本 rank `num_heads / num_kv_heads` | `config/model.py:1310`、`attention.py:349` |
-| PP | 决定当前 rank 持有哪些 attention layers / KV cache | `config/model.py:1333`、`worker/utils.py:482` |
-| DCP | 切分 decode context，要求 LSE merge partial attention | `backend.py:834`、`flash_attn.py:1103`、`ops/common.py:111` |
-| PCP | 切分 prefill context，和 DCP 共同组成 total CP rank | `backend.py:843`、`config/parallel.py:359` |
-| DP | replica-local attention state，外层同步执行状态 | `config/parallel.py:517` |
-| EP | 不改 dense attention kernel，但影响 MoE 交替层和 hidden layout | `parallel_state.py:1400`、`mla_attention.py:672` |
-| paged KV | 本 rank KV cache 读写依赖 block table / slot mapping | `gpu_model_runner.py:2415`、`attention.py:726` |
+| TP | 切分 Q heads / KV heads，决定本 rank `num_heads / num_kv_heads` | `ModelConfig.get_num_kv_heads`、`Attention.__init__` |
+| PP | 决定当前 rank 持有哪些 attention layers / KV cache | `ModelConfig.get_layers_start_end_indices`、`bind_kv_cache` |
+| DCP | 切分 decode context，要求 LSE merge partial attention | `AttentionImplBase.__new__`、`FlashAttentionImpl._forward_with_dcp`、`ops/dcp.py` |
+| PCP | 切分 prefill query chunk，KV 复制 | `PCPManager`、`ops/pcp.py` |
+| DP | replica-local attention state，外层同步执行状态 | `vllm/config/parallel.py` |
+| EP | 不改 dense attention kernel，但影响 MoE 交替层和 hidden layout | `parallel_state.py` 的 EP group、`mla_attention.py` 的 DP+EP zero fill |
+| paged KV | 本 rank KV cache 读写依赖 block table / slot mapping | `BlockTables.compute_slot_mappings`、`get_attention_context` |
 
 ---
 
@@ -1110,11 +1093,11 @@ ModelConfig / ParallelConfig
   → ModelRunner 构造 per-layer metadata
   → AttentionImplBase 读取 DCP / PCP group
   → backend forward 用本 rank Q/K/V + paged KV cache 执行
-  → DCP / PCP 场景用 LSE 正确合并 partial attention
+  → DCP 场景用 LSE 正确合并 partial attention
 ```
 
 如果只记最后一句：
 
 ```text
-TP 决定 attention 的 head 形状，PP 决定 layer 归属，DCP/PCP 决定 context 切分与 LSE 合并，DP/EP 主要影响 attention 周边的执行一致性和 hidden state 布局。
+TP 决定 attention 的 head 形状，PP 决定 layer 归属，DCP / PCP 决定 context 切分与 LSE 合并，DP / EP 主要影响 attention 周边的执行一致性和 hidden state 布局。
 ```

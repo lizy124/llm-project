@@ -2,14 +2,14 @@
 
 源码位置：
 
-- `vllm/vllm/config/parallel.py`
-- `vllm/vllm/distributed/parallel_state.py`
-- `vllm/vllm/v1/worker/gpu_worker.py`
-- `vllm/vllm/v1/executor/multiproc_executor.py`
-- `vllm/vllm/v1/executor/ray_executor.py`
-- `vllm/vllm/v1/engine/core.py`
+- `vllm/config/parallel.py`
+- `vllm/distributed/parallel_state.py`
+- `vllm/v1/worker/gpu_worker.py`
+- `vllm/v1/executor/multiproc_executor.py`
+- `vllm/v1/executor/ray_executor_v2.py`
+- `vllm/v1/engine/core.py`
 
-本问题关注：vLLM 的并行规模从哪里来，`tensor_parallel_size / pipeline_parallel_size / data_parallel_size / prefill_context_parallel_size / decode_context_parallel_size / expert_parallel` 等配置如何共同决定 world size，global rank / local rank / group rank 如何映射，以及这些配置如何影响 Worker 初始化、模型加载、KV cache 和 forward。
+本问题关注：vLLM 的并行规模从哪里来，`tensor_parallel_size / pipeline_parallel_size / data_parallel_size / prefill_context_parallel_size / decode_context_parallel_size / enable_expert_parallel` 等配置如何共同决定 world size，global rank / local rank / group rank 如何映射，以及这些配置如何影响 Worker 初始化、模型加载、KV cache 和 forward。
 
 ---
 
@@ -83,7 +83,6 @@ Multiproc / Ray / external launcher 下 rank 如何分配？
 
 `ParallelConfig.__post_init__()` 中计算：
 
-位置：`vllm/config/parallel.py:793`
 
 ```text
 self.world_size = pipeline_parallel_size
@@ -109,16 +108,17 @@ PCP：prefill context parallel 维度
 
 ```text
 DCP 不乘进 world_size；
-DCP 复用 TP group 内的 GPU，要求 tp_size 能被 dcp_size 整除。
+没有 PCP 时，DCP 复用 TP rank，要求 tp_size 能被 dcp_size 整除；
+有 PCP 时，DCP 要么沿 PCP 轴展开，要么横跨整个 TP x PCP block。
 ```
 
-校验位置：`vllm/config/parallel.py:503` 到 `vllm/config/parallel.py:507`
+对应校验在 `ParallelConfig._validate_parallel_config()`：PCP=1 时检查 `tp % dcp == 0`；PCP>1 时只允许 `dcp` 取 1、`pcp` 或 `tp * pcp`。
+
 
 ### 3.2 包含 DP 后的 world_size_across_dp
 
 `world_size_across_dp` 是属性：
 
-位置：`vllm/config/parallel.py:517`
 
 ```text
 world_size_across_dp = world_size * data_parallel_size
@@ -141,7 +141,7 @@ world_size_across_dp = world_size * data_parallel_size
   并把 torch world_size 调整成 world_size_across_dp。
 ```
 
-对应逻辑在 `vllm/distributed/parallel_state.py:1555` 到 `vllm/distributed/parallel_state.py:1586`。
+对应逻辑在 `vllm/distributed/parallel_state.py`。
 
 ### 3.3 external launcher 是特殊情况
 
@@ -151,7 +151,6 @@ world_size_across_dp = world_size * data_parallel_size
 self.world_size *= self.data_parallel_size
 ```
 
-位置：`vllm/config/parallel.py:799` 到 `vllm/config/parallel.py:802`
 
 这是因为 external launcher 下，外部启动器已经把 DP rank 也作为进程维度纳入了全局 world。
 
@@ -161,7 +160,6 @@ self.world_size *= self.data_parallel_size
 
 ### 4.1 TP / PP / PCP / DP
 
-定义位置：`vllm/config/parallel.py:117`
 
 核心字段：
 
@@ -207,19 +205,26 @@ enable_ep_weight_filter：
   EP 启用时，模型加载阶段跳过非本地 expert 权重。
 
 enable_eplb：
-  开启 expert parallel load balancing。
+  开启 expert parallel load balancing；EPLB group 只在 `enable_eplb` 且
+  `eplb_config.rebalance=True` 时创建。
 
 eplb_config：
-  EPLB 的窗口、重排间隔、冗余 experts、通信 backend 等。
+  EPLB 的窗口、重排间隔、冗余 experts、初始放置、通信 backend 等。
 
 expert_placement_strategy：
   experts 放置策略，支持 linear / round_robin。
 
 all2all_backend：
-  MoE expert parallel 的 all-to-all 通信 backend。
+  MoE expert parallel 的 all-to-all 通信 backend，默认 "auto"，由
+  `_resolve_all2all_backend()` 依据平台和模型解析。
+
+enable_elastic_ep / elastic_ep_max_dp_size：
+  弹性 EP，要求同时开启 EPLB、PP=1，且不与 hybrid LB 组合。
 ```
 
-字段位置：`vllm/config/parallel.py:160` 到 `vllm/config/parallel.py:195`。
+相关字段定义在 `ParallelConfig` 中；字段默认值和解析逻辑见
+`vllm/config/parallel.py` 与 `_resolve_all2all_backend()`。
+
 
 EP 的重要特点：
 
@@ -242,32 +247,34 @@ EP group 不是新增 worker 维度，而是在已有模型执行拓扑上重组
 
 ```text
 decode_context_parallel_size：
-  DCP group 大小。
+  DCP group 大小；不扩展 process world size。
 
 dcp_comm_backend：
   DCP 通信 backend，支持 ag_rs 或 a2a。
 
 cp_kv_cache_interleave_size：
-  DCP / PCP 下 KV cache 按 total CP rank 交错存放的粒度。
-```
+  DCP 下 KV cache 的交错粒度：连续 interleave_size 个 token 放在
+  dcp_rank i，再放到 dcp_rank i+1。
 
-位置：`vllm/config/parallel.py:339` 到 `vllm/config/parallel.py:371`
+dcp_kv_cache_interleave_size：
+  旧字段，已被 cp_kv_cache_interleave_size 取代，处于待废弃状态。
+```
 
 关键约束：
 
 ```text
-tensor_parallel_size % decode_context_parallel_size == 0
+PCP=1：tensor_parallel_size % decode_context_parallel_size == 0
+PCP>1：decode_context_parallel_size 只能是 1、pcp 或 tp * pcp
 ```
 
-原因在源码注释中写得很明确：
+原因在字段注释中写得很明确：
 
 ```text
-DCP 不改变 world size；
-它复用 TP group 内的 GPU；
-一个 TP group 会被拆成 tp_size / dcp_size 个 DCP groups。
+DCP 不扩展 process world size；
+没有 PCP 时复用 TP rank；
+有 PCP 时跨 PCP 轴或整个 TP x PCP block。
 ```
 
-对应校验位置：`vllm/config/parallel.py:503` 到 `vllm/config/parallel.py:507`。
 
 ---
 
@@ -286,8 +293,8 @@ UniProcExecutor：
 MultiprocExecutor：
   主进程创建 WorkerProc 时为每个 worker 分配 rank。
 
-RayExecutor：
-  构造 Ray worker 参数时传入 rank。
+RayExecutorV2：
+  按 placement group bundle 排序生成 rank，再传入 Ray worker 参数。
 
 external launcher / torchrun：
   由外部启动器通过环境变量或 torch distributed 进程上下文提供 rank。
@@ -305,19 +312,25 @@ rank 这个值在不同部署后端下由不同组件提供；
 
 不能理解为同一个 worker 的 rank 可以任选来自 Multiproc、Ray 或 external launcher。
 
-Multiproc 中创建 worker 的位置：`vllm/v1/executor/multiproc_executor.py:176`
+Multiproc 中创建 worker 的位置见 `vllm/v1/executor/multiproc_executor.py` 的
+`MultiprocExecutor._init_executor()`：
 
 ```text
 for local_rank in range(local_world_size):
   global_rank = global_start_rank + local_rank
 ```
 
-Ray 中创建 worker kwargs 的位置：`vllm/v1/executor/ray_executor.py:345`
+Ray 中创建 worker 的位置见 `vllm/v1/executor/ray_executor_v2.py` 的
+`RayExecutorV2._init_executor()`：
 
 ```text
-for rank, (node_id, _) in enumerate(worker_node_and_physical_gpu_ids):
-  local_rank = node_workers[node_id].index(rank)
+for rank, (bundle_id_idx, node_id, node_ip) in enumerate(bundle_to_node_id):
+  ...
+RayWorkerHandle(actor=actor, rank=bundle["rank"], local_rank=-1, ...)
 ```
+
+Ray 的 rank 来自 placement group 的 bundle 排序，local_rank 在 GPU ID 发现后
+再回填。
 
 ### 5.2 local_rank
 
@@ -333,7 +346,6 @@ rank_in_group：
   当前 rank 在某个 group 内的位置。
 ```
 
-位置：`vllm/distributed/parallel_state.py:351` 到 `vllm/distributed/parallel_state.py:373`。
 
 ### 5.3 rank_in_group
 
@@ -356,10 +368,9 @@ EP rank = 5
 
 ```text
 rank X in world size Y is assigned as
-DP rank ..., PP rank ..., PCP rank ..., TP rank ..., EP rank ..., EPLB rank ...
+DP rank ..., PP rank ..., PCP rank ..., TP rank ..., ETP rank ..., EP rank ..., EPLB rank ...
 ```
 
-位置：`vllm/distributed/parallel_state.py:1923`。
 
 ---
 
@@ -367,26 +378,31 @@ DP rank ..., PP rank ..., PCP rank ..., TP rank ..., EP rank ..., EPLB rank ...
 
 ### 6.1 Worker 先调整 local_rank
 
-`GPUWorker.init_device()` 中，如果不是 Ray / external launcher，并且不是跨 DP 多节点特殊场景，会根据 DP local rank 调整本地 GPU 编号。
+`GPUWorker.init_device()` 会调用 `ParallelConfig.get_local_gpu_index()` 计算本进程
+最终使用的逻辑 GPU 编号。
 
-位置：`vllm/v1/worker/gpu_worker.py:252`
-
-核心逻辑：
+该方法的核心逻辑：
 
 ```text
-tp_pp_world_size = pipeline_parallel_size * tensor_parallel_size
-local_rank += dp_local_rank * tp_pp_world_size
+if distributed_executor_backend not in ("ray", "external_launcher")
+   and data_parallel_backend != "ray"
+   and nnodes_within_dp == 1:
+       return local_rank + dp_local_rank * world_size
+return local_rank
 ```
 
-位置：`vllm/v1/worker/gpu_worker.py:313` 到 `vllm/v1/worker/gpu_worker.py:316`
+注意偏移量是 `world_size`，也就是 TP x PP x PCP，而不是 TP x PP。
 
 含义是：
 
 ```text
 同一节点上如果有多个 DP replica，
-每个 DP replica 占用一段 TP x PP GPU，
+每个 DP replica 占用一段 world_size 个 GPU，
 local_rank 需要加上 DP replica 的偏移。
 ```
+
+Ray / external launcher 以及跨节点 DP 场景下，local_rank 由启动器给出，不再
+在这里做 DP 偏移。
 
 ### 6.2 Worker 绑定 device
 
@@ -398,7 +414,6 @@ device = torch.device(f"cuda:{visible_device_index}")
 torch.accelerator.set_device_index(device)
 ```
 
-位置：`vllm/v1/worker/gpu_worker.py:357` 到 `vllm/v1/worker/gpu_worker.py:360`
 
 这一步决定当前 worker 真正用哪张卡。
 
@@ -406,7 +421,6 @@ torch.accelerator.set_device_index(device)
 
 Worker 在拿显存快照前先初始化 distributed：
 
-位置：`vllm/v1/worker/gpu_worker.py:318` 到 `vllm/v1/worker/gpu_worker.py:328`
 
 ```text
 init_worker_distributed_environment(
@@ -431,15 +445,14 @@ NCCL buffers 会占显存；
 
 入口在 `vllm/v1/worker/gpu_worker.py`：
 
-位置：`vllm/v1/worker/gpu_worker.py:1326`
 
 主链路：
 
 ```text
 init_worker_distributed_environment()
   → init_batch_invariance()
-  → override_envs_for_eplb()
-  → set_custom_all_reduce(...)
+  → override_envs_for_eplb(parallel_config, moe_backend=...)
+  → set_custom_all_reduce(not parallel_config.disable_custom_all_reduce)
   → init_distributed_environment(...)
   → ensure_model_parallel_initialized(
       tensor_parallel_size,
@@ -449,7 +462,6 @@ init_worker_distributed_environment()
     )
 ```
 
-对应源码位置：`vllm/v1/worker/gpu_worker.py:1326` 到 `vllm/v1/worker/gpu_worker.py:1357`。
 
 这里有两个阶段：
 
@@ -465,7 +477,7 @@ init_worker_distributed_environment()
 
 ## 8. init_distributed_environment 如何处理 DP
 
-入口：`vllm/distributed/parallel_state.py:1555`
+入口：`vllm/distributed/parallel_state.py`
 
 普通情况下它会按传入的：
 
@@ -492,7 +504,6 @@ rank = data_parallel_rank * world_size + rank
 world_size = world_size_across_dp
 ```
 
-位置：`vllm/distributed/parallel_state.py:1554` 到 `vllm/distributed/parallel_state.py:1570`。
 
 这解释了一个容易混淆的点：
 
@@ -508,25 +519,27 @@ data_parallel_master_ip
 data_parallel_master_port / get_next_dp_init_port()
 ```
 
-位置：`vllm/distributed/parallel_state.py:1577` 到 `vllm/distributed/parallel_state.py:1586`。
+如果启用了 `enable_elastic_ep`，`init_distributed_environment()` 会改走
+`_init_elastic_ep_world()`：用 `data_parallel_rank * world_size + rank` 计算
+global rank，但仍以 `world_size_across_dp` 作为全局 world，把每个 rank 单独
+建成一个 stateless world group。
+
 
 ---
 
 ## 9. initialize_model_parallel 如何切 rank mesh
 
-入口：`vllm/distributed/parallel_state.py:1713`
+入口：`vllm/distributed/parallel_state.py`
 
 ### 9.1 rank mesh 的布局顺序
 
-源码中明确写了 layout order：
-
-位置：`vllm/distributed/parallel_state.py:1779`
+源码中的 layout order 注释与 reshape 已经一致：
 
 ```text
-ExternalDP x DP x PP x TP
+ExternalDP x DP x PP x PCP x TP
 ```
 
-当前实现实际 reshape 为：
+对应的 reshape：
 
 ```text
 all_ranks = torch.arange(world_size).reshape(
@@ -538,12 +551,10 @@ all_ranks = torch.arange(world_size).reshape(
 )
 ```
 
-位置：`vllm/distributed/parallel_state.py:1788` 到 `vllm/distributed/parallel_state.py:1793`
-
-也就是可以理解成：
+因此可以直接理解成：
 
 ```text
-ExternalDP x DP x PP x PCP x TP
+all_ranks[external_dp, dp, pp, pcp, tp]
 ```
 
 其中：
@@ -567,7 +578,6 @@ TP：
 
 ### 9.2 TP group
 
-构造位置：`vllm/distributed/parallel_state.py:1799`
 
 ```text
 group_ranks = all_ranks.view(-1, tensor_model_parallel_size)
@@ -582,25 +592,33 @@ group_ranks = all_ranks.view(-1, tensor_model_parallel_size)
 
 例如 `TP=4` 时，相邻 4 个 rank 通常组成一个 TP group。
 
+开启 elastic EP 时，TP group 改为从 `local_all_ranks`（只用本 DP rank 的
+`PP x PCP x TP` 个 rank）切出。
+
 ### 9.3 DCP group
 
-构造位置：`vllm/distributed/parallel_state.py:1820`
 
 ```text
-group_ranks = all_ranks.reshape(-1, decode_context_model_parallel_size)
+dcp_ranks = all_ranks
+if decode_context_model_parallel_size > 1:
+    dcp_ranks = dcp_ranks.transpose(-1, -2)
+group_ranks = dcp_ranks.reshape(-1, decode_context_model_parallel_size)
+group_ranks = [sorted(x.tolist()) for x in group_ranks]
 ```
 
 关键点：
 
 ```text
 DCP 不是新扩展 world_size 的维度；
-它按 decode_context_model_parallel_size 在现有 TP 相关 rank 上切组；
-因此 tp_size 必须能被 dcp_size 整除。
+没有 PCP 时它按 decode_context_model_parallel_size 在 TP 维上切组，
+因此 tp_size 必须能被 dcp_size 整除；
+有 PCP 时先转置最后两维，让 DCP 先跨 PCP、再跨 TP，
+从而支持 dcp = pcp 或 dcp = tp * pcp；
+group 成员按 global rank 排序，保证 rank_in_group 与 collective 顺序一致。
 ```
 
 ### 9.4 PCP group
 
-构造位置：`vllm/distributed/parallel_state.py:1838`
 
 ```text
 group_ranks = all_ranks.transpose(3, 4)
@@ -616,7 +634,6 @@ PCP 是显式乘进 world_size 的维度；
 
 ### 9.5 PP group
 
-构造位置：`vllm/distributed/parallel_state.py:1858`
 
 ```text
 group_ranks = all_ranks.transpose(2, 4)
@@ -636,11 +653,13 @@ group_ranks = all_ranks.transpose(2, 4)
 [g1, g3, g5, g7]
 ```
 
-这也和文件顶部注释中的 Megatron 风格例子一致，位置：`vllm/distributed/parallel_state.py:1711` 到 `vllm/distributed/parallel_state.py:1718`。
+这也和 `initialize_model_parallel()` docstring 中的 Megatron 风格例子一致。
+
+PP>1 时还会额外创建 `_PP_SINGLE_STAGE`：每个 rank 单独构成一个 group，
+供 `single_pp_stage()` 在需要单 stage 语义的路径中使用。
 
 ### 9.6 DP group
 
-构造位置：`vllm/distributed/parallel_state.py:1874`
 
 ```text
 group_ranks = all_ranks.transpose(1, 4)
@@ -658,7 +677,6 @@ group_ranks = all_ranks.transpose(1, 4)
 
 ### 9.7 EP group
 
-构造位置：`vllm/distributed/parallel_state.py:1892`
 
 只有 MoE 模型或 model_config 还未确定时才创建 EP group：
 
@@ -674,7 +692,9 @@ data_parallel_size
 * tensor_model_parallel_size
 ```
 
-构造逻辑：`vllm/distributed/parallel_state.py:1893` 到 `vllm/distributed/parallel_state.py:1903`
+构造逻辑见 `initialize_model_parallel()`：把 `all_ranks` 的 DP 与 PP 维转置后，
+按上面的乘积 reshape；`use_all2all` 由 `ParallelConfig.use_all2all` 决定，
+并传给 `init_model_parallel_group()`。
 
 含义：
 
@@ -696,9 +716,13 @@ PP 维度被排除在单个 EP group 外：
 换句话说，EP 不是新增一批 expert-only workers，而是在已有模型 worker 上重新分配 experts。
 这样 token 可以在持有相关 MoE layer 的 rank 之间通过 all-to-all dispatch 到目标 expert，expert 计算完成后再 combine 回原 token 路径。
 
-如果 `enable_eplb=True`，还会用同样的 ranks 创建独立的 EPLB group，避免 EPLB 通信和 MoE forward collectives 互相死锁。
+如果 `enable_eplb=True` 且 `eplb_config.rebalance=True`，还会用同样的 ranks 创建独立的
+EPLB group，避免 EPLB 通信和 MoE forward collectives 互相死锁。
+`rebalance=False` 表示静态放置、expert 权重不会迁移，此时不创建 EPLB group。
 
-位置：`vllm/distributed/parallel_state.py:1898` 到 `vllm/distributed/parallel_state.py:1919`。
+启用 elastic EP 时，EP 和 EPLB 都改用 `_init_stateless_group()` 创建
+`StatelessGroupCoordinator`。
+
 
 ---
 
@@ -766,7 +790,6 @@ DP groups:
 
 `MultiprocExecutor._init_executor()` 会先读取并行规模：
 
-位置：`vllm/v1/executor/multiproc_executor.py:117`
 
 ```text
 tp_size, pp_size, pcp_size = self._get_parallel_sizes()
@@ -775,7 +798,6 @@ assert world_size == tp_size * pp_size * pcp_size
 
 然后每个本地 rank 创建一个 Worker 进程：
 
-位置：`vllm/v1/executor/multiproc_executor.py:176` 到 `vllm/v1/executor/multiproc_executor.py:191`
 
 ```text
 for local_rank in range(local_world_size):
@@ -789,7 +811,6 @@ driver worker 的判定：
 rank % tensor_parallel_size == 0
 ```
 
-位置：`vllm/v1/executor/multiproc_executor.py:265`。
 
 含义：
 
@@ -799,16 +820,19 @@ rank % tensor_parallel_size == 0
 
 ### 11.2 RayExecutor
 
+当前实现是 `RayExecutorV2`（`vllm/v1/executor/ray_executor_v2.py`），它继承
+`MultiprocExecutor`，复用同一套 `_get_parallel_sizes()` 和
+`_is_driver_worker()`。
+
 Ray 中会为每个 worker 计算：
 
 ```text
 rank
-local_rank
+local_rank（GPU ID 发现后回填）
 assigned_physical_gpu_ids
 is_driver_worker
+is_driver_node
 ```
-
-位置：`vllm/v1/executor/ray_executor.py:345` 到 `vllm/v1/executor/ray_executor.py:357`。
 
 driver worker 同样按：
 
@@ -818,22 +842,14 @@ rank % tensor_parallel_size == 0
 
 判断。
 
-RayExecutor 还会构造 `pp_tp_workers`：
-
-位置：`vllm/v1/executor/ray_executor.py:370` 到 `vllm/v1/executor/ray_executor.py:379`
+rank 与节点的对应关系来自 placement group bundle：
 
 ```text
-rank = pp_rank * tensor_parallel_size + tp_rank
+for rank, (bundle_id_idx, node_id, node_ip) in enumerate(bundle_to_node_id)
 ```
 
-注释示例：
-
-```text
-PP=2, TP=4
-pp_tp_workers = [[0, 1, 2, 3], [4, 5, 6, 7]]
-```
-
-这个结构用于 Ray executor 内部按 PP / TP 组织 worker DAG。
+actor 名称由 `build_actor_name(instance_id, rank, tp_size, pp_size, pcp_size)`
+生成；当前代码不再构造 `pp_tp_workers` 这样的二维 DAG 结构。
 
 ---
 
@@ -841,7 +857,6 @@ pp_tp_workers = [[0, 1, 2, 3], [4, 5, 6, 7]]
 
 `EngineCore.run_engine_core()` 中会判断是否 data parallel：
 
-位置：`vllm/v1/engine/core.py:1151`
 
 ```text
 data_parallel = data_parallel_size > 1 or dp_rank > 0
@@ -854,7 +869,6 @@ parallel_config.data_parallel_rank_local = local_dp_rank
 parallel_config.data_parallel_index = dp_rank
 ```
 
-位置：`vllm/v1/engine/core.py:1161` 到 `vllm/v1/engine/core.py:1186`。
 
 对 MoE 和 dense 模型处理不同：
 
@@ -865,11 +879,15 @@ MoE DP：
 
 非 MoE DP：
   每个 DP rank 完全独立；
-  把 data_parallel_size / data_parallel_size_local 重置成 1；
+  调用 parallel_config.reconfigure_for_independent_dp_rank()，
+  把 data_parallel_size / data_parallel_size_local / data_parallel_rank
+  重置成 1；
   data_parallel_index 仍保留原始 DP rank。
 ```
 
-位置：`vllm/v1/engine/core.py:1187` 到 `vllm/v1/engine/core.py:1198`。
+`data_parallel_index` 在分支之前就设置为 `dp_rank`，所以 dense DP 也能保留
+原始 DP 身份用于日志、KV transfer engine_id 等外部标识。
+
 
 这说明：
 
@@ -915,7 +933,7 @@ PCP / DCP 下 KV cache 是否按 context parallel rank 交错；
 DP 下 KV cache 是否 replica-local。
 ```
 
-`cp_kv_cache_interleave_size` 的说明位置：`vllm/config/parallel.py:359`。
+`cp_kv_cache_interleave_size` 的说明见 `ParallelConfig` 字段注释。
 
 相关后续文档：
 
@@ -935,12 +953,17 @@ backend 是否需要返回 LSE；
 FlashAttention / FlashInfer / Triton / MLA backend 是否支持当前组合。
 ```
 
-`AttentionImplBase` 会在实例创建时读取 DCP / PCP group：
+`AttentionImplBase.__new__()` 会在实例创建时读取 DCP / PCP group：
 
 ```text
-self.dcp_world_size = get_dcp_group().world_size
+self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(...)
 self.pcp_world_size = get_pcp_group().world_size
+self.pcp_rank = get_pcp_group().rank_in_group
 ```
+
+当前实现中 `total_cp_world_size` / `total_cp_rank` 仍直接取 DCP 的值；
+`need_to_return_lse_for_decode` 由 `dcp_world_size > 1` 和 backend 的
+`can_return_lse_for_decode` 共同决定。
 
 后续详见：
 
@@ -949,19 +972,20 @@ self.pcp_world_size = get_pcp_group().world_size
 09_attention_and_parallelism.md
 ```
 
-### 13.4 CUDA graph / communication buffer
+### 13.4 CUDA graph / device communicator
 
-`parallel_state.py` 中的 `graph_capture()` 会同时进入 TP / PP group 的 graph capture context：
+`parallel_state.py` 中的 `graph_capture()` 会同时进入 TP / PP / DP group 的
+graph capture context：
 
-位置：`vllm/distributed/parallel_state.py:1410` 到 `vllm/distributed/parallel_state.py:1427`
-
-通信 buffer 准备也会遍历：
-
-```text
-TP / PCP / PP / DP / EP / EPLB
+```python
+with tp.graph_capture(context), pp.graph_capture(context), dp.graph_capture(context):
+    yield context
 ```
 
-位置：`vllm/distributed/parallel_state.py:1983` 到 `vllm/distributed/parallel_state.py:2001`。
+`GroupCoordinator.__init__()` 在 `use_device_communicator=True` 且 group
+大小大于 1 时，通过
+`current_platform.get_device_communicator_cls()` 创建 device communicator；
+WORLD group 则显式使用 `use_device_communicator=False`。
 
 这说明拓扑不仅影响 group，还会影响 compile / graph / communicator 的资源准备。
 
@@ -984,16 +1008,19 @@ DP 是否直接乘进 torch world，要看 executor backend、DP 模式和初始
 
 DCP 不乘进 `world_size`。
 
-源码注释明确说：
+`decode_context_parallel_size` 的字段注释明确说：
 
 ```text
-DCP simply reuse the GPUs of TP group。
+DCP does not expand the process world size.
+Without PCP, DCP reuses TP ranks.
+With PCP, DCP either spans the PCP axis or the full TP x PCP block.
 ```
 
 所以它要求：
 
 ```text
-TP % DCP == 0
+PCP=1：TP % DCP == 0
+PCP>1：DCP ∈ {1, PCP, TP * PCP}
 ```
 
 ### 14.3 误区：local_rank 等于 rank_in_group
@@ -1046,11 +1073,12 @@ Dense：每个 DP rank 更像独立 EngineCore，把 data_parallel_size 重置�
 2. vllm/v1/executor/multiproc_executor.py
    看 mp 模式如何创建 worker rank / local_rank。
 
-3. vllm/v1/executor/ray_executor.py
-   看 Ray 模式如何设置 worker rank 和 pp_tp_workers。
+3. vllm/v1/executor/ray_executor_v2.py
+   看 Ray 模式如何按 placement group bundle 设置 worker rank。
 
-4. vllm/v1/worker/gpu_worker.py
-   看 Worker 如何调整 local_rank、绑定 device、初始化 distributed。
+4. vllm/v1/worker/gpu_worker.py 与 vllm/config/parallel.py
+   看 Worker 如何通过 get_local_gpu_index 调整 local_rank、绑定 device、
+   初始化 distributed。
 
 5. vllm/v1/worker/gpu_worker.py
    看 init_worker_distributed_environment 主链路。
@@ -1075,7 +1103,8 @@ Dense：每个 DP rank 更像独立 EngineCore，把 data_parallel_size 重置�
 3. data_parallel_size 通过 world_size_across_dp 扩展全局规模，
    但是否直接纳入 torch distributed world 取决于 executor backend 和初始化路径。
 
-4. DCP 不增加 world_size，而是复用 TP group，要求 TP size 能被 DCP size 整除。
+4. DCP 不增加 world_size；没有 PCP 时复用 TP group 并要求 TP size 能被 DCP size
+   整除，有 PCP 时只允许 DCP 取 1、pcp 或 tp * pcp。
 
 5. initialize_model_parallel 使用 ExternalDP x DP x PP x PCP x TP 的 rank mesh，
    再通过 transpose / reshape 切出 TP、DCP、PCP、PP、DP、EP、EPLB groups。

@@ -2,20 +2,22 @@
 
 源码位置：
 
-- `vllm/vllm/v1/attention/selector.py`
-- `vllm/vllm/v1/attention/backend.py`
-- `vllm/vllm/v1/attention/backends/registry.py`
-- `vllm/vllm/v1/attention/backends/fa_utils.py`
-- `vllm/vllm/v1/attention/backends/flash_attn.py`
-- `vllm/vllm/v1/attention/backends/flash_attn_diffkv.py`
-- `vllm/vllm/v1/attention/backends/flashinfer.py`
-- `vllm/vllm/v1/attention/backends/triton_attn.py`
-- `vllm/vllm/v1/attention/backends/mla/flashattn_mla.py`
-- `vllm/vllm/v1/attention/backends/mla/flashinfer_mla.py`
-- `vllm/vllm/v1/attention/backends/mla/flashmla.py`
-- `vllm/vllm/platforms/cuda.py`
-- `vllm/vllm/platforms/rocm.py`
-- `vllm/vllm/vllm_flash_attn/flash_attn_interface.py`
+- `vllm/v1/attention/selector.py`
+- `vllm/v1/attention/backend.py`
+- `vllm/v1/attention/backends/registry.py`
+- `vllm/v1/attention/backends/fa_utils.py`
+- `vllm/v1/attention/backends/flash_attn.py`
+- `vllm/v1/attention/backends/flash_attn_diffkv.py`
+- `vllm/v1/attention/backends/triton_attn.py`
+- `vllm/v1/attention/backends/triton_attn_diffkv.py`
+- `vllm/v1/attention/backends/flashinfer.py`
+- `vllm/v1/attention/backends/mla/flashattn_mla.py`
+- `vllm/v1/attention/backends/mla/flashinfer_mla.py`
+- `vllm/v1/attention/backends/mla/flashmla.py`
+- `vllm/v1/attention/backends/mla/prefill/selector.py`
+- `vllm/platforms/cuda.py`
+- `vllm/platforms/rocm.py`
+- `vllm/vllm_flash_attn/flash_attn_interface.py`
 
 本文用于梳理 FlashAttention family 的版本脉络、vLLM 中的 backend 接入方式、与 PagedAttention / FlashInfer / FlashMLA / Triton / ROCm AITER 的关系。这里的 FlashAttention 是 attention kernel / backend 家族，不等同于 PagedAttention，也不等同于 MHA / GQA / MLA 这类模型结构。
 
@@ -35,7 +37,7 @@ ModelRunner
   → unified_kv_cache_update / unified_attention_with_output
   → backend Impl.do_kv_cache_update()
   → backend Impl.forward()
-  → flash_attn_varlen_func / FlashInfer wrapper / Triton op / FlashMLA kernel
+  → FA4DenseAttentionKernel / flash_attn_varlen_func / FlashInfer wrapper / Triton op / FlashMLA kernel
 ```
 
 所以：
@@ -107,7 +109,7 @@ MLA:
 
 ### 3.3 FlashAttention backend 不是唯一的高性能 attention backend
 
-vLLM V1 里 attention backend 由 registry 管理。常见 backend 包括：
+vLLM V1 里 attention backend 由 `AttentionBackendEnum` 统一注册，定义在 `vllm/v1/attention/backends/registry.py`。常见 backend 包括：
 
 ```text
 普通 attention:
@@ -116,6 +118,7 @@ vLLM V1 里 attention backend 由 registry 管理。常见 backend 包括：
   FLASHINFER
   TRITON_ATTN
   TRITON_ATTN_DIFFKV
+  TRITON_FLASH_ATTN
   ROCM_ATTN
   ROCM_AITER_FA
   ROCM_AITER_UNIFIED_ATTN
@@ -134,7 +137,7 @@ MLA attention:
   ROCM_AITER_MLA
 ```
 
-对应枚举在 `vllm/v1/attention/backends/registry.py:34` 开始。
+对应枚举类就是 `vllm/v1/attention/backends/registry.py` 中的 `AttentionBackendEnum`。
 
 ---
 
@@ -181,7 +184,7 @@ ALiBi 会让 FA3/FA4 回退到 FA2；
 batch invariant 模式下 FA4 会回退到 FA2。
 ```
 
-选择逻辑见 `vllm/v1/attention/backends/fa_utils.py:56`。
+选择逻辑见 `vllm/v1/attention/backends/fa_utils.py` 中的 `get_flash_attn_version()`。
 
 ### 4.3 v3：面向 Hopper 的 FA 路径
 
@@ -197,18 +200,18 @@ FlashAttention v3 面向 Hopper SM90 做了更深的硬件适配。
 FLASH_ATTN_MLA 依赖 FA3 + SM90。
 ```
 
-vLLM 对 FA3 的支持判断在 `vllm/vllm_flash_attn/flash_attn_interface.py:62`：
+vLLM 对 FA3 的支持判断在 `vllm/vllm_flash_attn/flash_attn_interface.py` 的 `_is_fa3_supported()`：
 
 ```text
 FA3 extension 可导入；
 当前设备是 compute capability 9.x。
 ```
 
-FA3 的 scheduler metadata 入口是 `get_scheduler_metadata()`，在 `vllm/vllm_flash_attn/flash_attn_interface.py:121`。`FlashAttentionMetadataBuilder` 在 full cuda graph + FA3 时会预分配 scheduler metadata buffer，见 `vllm/v1/attention/backends/flash_attn.py:396`。
+FA3 的 scheduler metadata 入口是 `get_scheduler_metadata()`，同样位于 `vllm/vllm_flash_attn/flash_attn_interface.py`。`FlashAttentionMetadataBuilder` 在 full cuda graph + FA3 时会预分配 scheduler metadata buffer，见 `vllm/v1/attention/backends/flash_attn.py` 中的 `_get_scheduler_metadata()` / `_store_scheduler_metadata()`。
 
 ### 4.4 v4：CuTe / Blackwell 相关的新路径
 
-vLLM 中 FA4 通过 `vllm.vllm_flash_attn.cute.interface` 判断是否可用，支持的设备族包括 9.x、10.x、11.x，见 `vllm/vllm_flash_attn/flash_attn_interface.py:72`。
+vLLM 中 FA4 通过 `vllm.vllm_flash_attn.cute.interface` 判断是否可用，`_is_fa4_supported()` 支持的设备族包括 9.x、10.x、11.x；`is_fa_version_supported()` / `fa_version_unsupported_reason()` 是统一入口，均在 `vllm/vllm_flash_attn/flash_attn_interface.py`。
 
 在 vLLM 当前实现里，FA4 主要带来这些能力或约束：
 
@@ -217,11 +220,27 @@ Blackwell SM100 优先尝试 FA4；
 mm_prefix / PrefixLM bidirectional multimodal ranges 需要 FA4；
 per-sequence causal / dynamic_causal 需要 FA4；
 SM90 上 head_size > 256 的部分场景可从 FA3 升级到 FA4；
-SM100 上 FA4 受 TMEM 容量限制，head_size > 128 且不是 192 时会回退到 FA2；
+SM100 上 FA4 受 TMEM 容量限制，head_size > 128 且不是 192/256 时会回退到 FA2；
 batch invariant 模式下 FA4 会回退到 FA2。
 ```
 
-这些逻辑集中在 `vllm/v1/attention/backends/fa_utils.py:118` 到 `vllm/v1/attention/backends/fa_utils.py:174`。
+这些逻辑集中在 `vllm/v1/attention/backends/fa_utils.py` 的 `get_flash_attn_version()` 中。
+
+### 4.5 FA4DenseAttentionKernel：FA4 的 JIT 预热封装
+
+当前 `vllm/v1/attention/backends/flash_attn.py` 里还有一层 `FA4DenseAttentionKernel`（继承 `VllmJitKernel`）。它的 `__call__()` 最终调用 `kernel()`，而 `kernel()` 直接转给 `flash_attn_varlen_func()`。
+
+```text
+FA4DenseAttentionKernel 负责：
+  根据 q_stage / dtype / GQA 比例 / head_dim / page_size / window / softcap 等
+  生成 CompileKey；
+  在 warmup 阶段预编译 FA4 dense kernel；
+  运行期按同一套 key 复用已编译实现。
+
+真正的 attention 计算仍然是 flash_attn_varlen_func。
+```
+
+因此“vLLM 调 flash_attn_varlen_func”这件事没有变，只是多了一层可 JIT 预热的封装。
 
 ---
 
@@ -246,11 +265,11 @@ Attention.__init__
   → self.impl = backend impl
 ```
 
-对应位置：`vllm/model_executor/layers/attention/attention.py:349` 到 `vllm/model_executor/layers/attention/attention.py:431`。
+对应位置：`vllm/model_executor/layers/attention/attention.py` 中的 `Attention.__init__`。
 
 ### 5.2 selector 负责把模型条件整理成 AttentionSelectorConfig
 
-`get_attn_backend()` 会把选择条件整理成：
+`get_attn_backend()` 会把选择条件整理成 `AttentionSelectorConfig`：
 
 ```text
 head_size
@@ -263,9 +282,15 @@ use_sparse
 use_mm_prefix
 use_per_head_quant_scales
 attn_type
+has_sliding_window
 use_non_causal
 use_batch_invariant
 use_kv_connector
+use_pcp
+use_adaptive_verification
+use_dcp
+use_rswa
+use_hisparse
 ```
 
 然后调用平台侧的：
@@ -274,7 +299,9 @@ use_kv_connector
 current_platform.get_attn_backend_cls(...)
 ```
 
-对应位置：`vllm/v1/attention/selector.py:54` 到 `vllm/v1/attention/selector.py:144`。
+对应位置：`vllm/v1/attention/selector.py` 中的 `AttentionSelectorConfig`、`get_attn_spec_kind()` 和 `get_attn_backend()`。
+
+另外 `attention_config.backend_per_kind` 允许按 `KVCacheSpecKind` 覆盖全局 backend，未命中的 kind 回退到全局 `backend`。
 
 ### 5.3 backend 的通用合法性检查
 
@@ -289,36 +316,36 @@ block_size 是否支持；
 是否支持 per-head quant scales；
 是否支持当前 compute capability；
 是否支持 decoder / encoder / cross attention；
-是否支持 non-causal；
+是否支持 sliding window / R-SWA / non-causal；
 是否支持 batch invariance；
 是否支持 KV connector。
 ```
 
-对应位置：`vllm/v1/attention/backend.py:308` 到 `vllm/v1/attention/backend.py:375`。
+对应位置：`vllm/v1/attention/backend.py` 中的 `AttentionBackend.validate_configuration()`。
 
 ### 5.4 CUDA 平台的默认优先级
 
-CUDA 平台根据 `use_mla` 和 `device_capability` 给出默认 backend 优先级。
+CUDA 平台根据 `use_mla`、`device_capability`、`kv_cache_dtype`、`num_heads`、`use_non_causal`、`use_mm_prefix` 给出默认 backend 优先级，实现在 `vllm/platforms/cuda.py` 的 `_get_backend_priorities()`。
 
 普通非 MLA attention：
 
 ```text
-Blackwell / SM100:
+Blackwell / SM100（且非 non-causal）:
+  TRITON_FLASHINFER（仅 mm_prefix 时插入）
   FLASHINFER
   FLASH_ATTN
   TRITON_ATTN
   FLEX_ATTENTION
   TURBOQUANT
 
-其他 CUDA:
+其他 CUDA（含 SM100 non-causal）:
+  TRITON_FLASH_ATTN（仅 SM90 且 mm_prefix 时插入）
   FLASH_ATTN
   FLASHINFER
   TRITON_ATTN
   FLEX_ATTENTION
   TURBOQUANT
 ```
-
-对应位置：`vllm/platforms/cuda.py:137` 到 `vllm/platforms/cuda.py:153`。
 
 MLA attention：
 
@@ -330,27 +357,32 @@ Blackwell / SM100:
   FLASH_ATTN_MLA
   FLASHMLA
   TRITON_MLA
-  FLASHINFER_MLA_SPARSE / FLASHMLA_SPARSE
+  *sparse_backends
 
-其他 CUDA:
+SM120（major == 12）:
+  TRITON_MLA
+  FLASHINFER_MLA_SPARSE_SM120
+
+其他 CUDA（SM90 等）:
   FLASH_ATTN_MLA
   FLASHMLA
   FLASHINFER_MLA
   TRITON_MLA
-  FLASHMLA_SPARSE
+  *sparse_tail
 ```
 
-SM100 sparse MLA 的 `FLASHINFER_MLA_SPARSE` / `FLASHMLA_SPARSE` 顺序不是固定的：量化 KV cache 或 BF16 且本地 head 数较少时优先 FlashInfer sparse；BF16 且 head 数较多时优先 FlashMLA sparse。
-
-对应位置：`vllm/platforms/cuda.py:92` 到 `vllm/platforms/cuda.py:136`。
+SM100 上 `sparse_backends` 的顺序不是固定的：量化 KV cache 时优先 `FLASHINFER_MLA_SPARSE → FLASHMLA_SPARSE`；BF16 且本地 head 数较少时是 `FLASH_ATTN_MLA_SPARSE_FA4 → FLASHINFER_MLA_SPARSE → FLASHMLA_SPARSE`；BF16 且 head 数较多时是 `FLASHMLA_SPARSE → FLASHINFER_MLA_SPARSE`。SM90 上 `sparse_tail` 默认是 `FLASH_ATTN_MLA_SPARSE, FLASHMLA_SPARSE`，当 `head_size == 512` 时把 `FLASHINFER_MLA_SPARSE_SM90` 插到最前。
 
 ### 5.5 显式配置可以覆盖自动选择
 
-配置项在 `vllm/config/attention.py`：
+配置项在 `vllm/config/attention.py` 的 `AttentionConfig`：
 
 ```text
 backend:
   显式指定 attention backend；auto / None 表示自动选择。
+
+backend_per_kind:
+  按 KVCacheSpecKind 覆盖某类 KV cache group 的 backend。
 
 flash_attn_version:
   强制使用 FA2 / FA3 / FA4，仅对 flash-attention backend 有意义。
@@ -378,7 +410,7 @@ FA4 availability: vllm.vllm_flash_attn.cute.interface
 FA3 scheduler: get_scheduler_metadata()
 ```
 
-代码注释说明 vLLM 主要关心 `flash_attn_varlen_func` 和 KV cache 相关路径，见 `vllm/vllm_flash_attn/flash_attn_interface.py:111`。当前 V1 ordinary FlashAttention 主链路实际调用的是 `flash_attn_varlen_func()`；注释中提到的 `flash_attn_with_kvcache` 更像历史/扩展说明，不应作为本文主链路。
+代码注释说明 vLLM 主要关心 `flash_attn_varlen_func` 和 KV cache 相关路径。当前 V1 ordinary FlashAttention 主链路最终仍然调用 `flash_attn_varlen_func()`，只是在 `FlashAttentionImpl.forward()` 里先经过 `FA4DenseAttentionKernel` 这一层 JIT 预热封装；`flash_attn_with_kvcache` 更像历史/扩展说明，不应作为本文主链路。
 
 `flash_attn_varlen_func()` 接收的核心参数包括：
 
@@ -398,6 +430,7 @@ fa_version
 num_splits
 dynamic_causal
 mask_mod / aux_tensors
+s_aux
 ```
 
 这说明 vLLM 的 FlashAttention 路径不是只服务“连续 KV”，也可以通过 `block_table` 读取 paged KV cache。
@@ -408,7 +441,7 @@ mask_mod / aux_tensors
 
 ### 7.1 Backend 能力声明
 
-`FlashAttentionBackend` 位于 `vllm/v1/attention/backends/flash_attn.py:71`。
+`FlashAttentionBackend` 位于 `vllm/v1/attention/backends/flash_attn.py`。
 
 它声明的基础能力是：
 
@@ -417,11 +450,11 @@ supported_dtypes:
   fp16 / bf16
 
 supported_kv_cache_dtypes:
-  auto / float16 / bfloat16
-  fp8 / fp8_e4m3 在 CUDA 上需要特定平台和 FA3 + SM90；XPU 路径另行支持
+  auto / float16 / bfloat16 / fp8 / fp8_e4m3
+  （fp8 的具体可用性由 flash_attn_supports_kv_cache_dtype() 再判）
 
 block_size:
-  MultipleOf(16)
+  MultipleOf(16)；SM90 d512 + FP8 KV 场景下固定 64
 
 head_size:
   必须 8 对齐；
@@ -435,17 +468,19 @@ attn_type:
   decoder / encoder / encoder_only / encoder_decoder
 ```
 
-KV cache shape 是：
+KV cache 的逻辑布局是：
 
 ```text
-(num_blocks, 2, block_size, num_kv_heads, head_size)
+[num_blocks, num_kv_heads, block_size, 2 * head_size]
 ```
 
-对应位置：`vllm/v1/attention/backends/flash_attn.py:127` 到 `vllm/v1/attention/backends/flash_attn.py:137`。
+其中最后一维把 K 和 V 拼在一起，forward 时用 `kv_cache.transpose(1, 2).split(self.head_size, dim=-1)` 拆回 key_cache / value_cache。
+
+`forward_includes_kv_cache_update = False`，因此 KV cache 写入由外部统一调用 `do_kv_cache_update()` 完成。
 
 ### 7.2 Metadata 的作用
 
-`FlashAttentionMetadata` 位于 `vllm/v1/attention/backends/flash_attn.py:228`。
+`FlashAttentionMetadata` 位于 `vllm/v1/attention/backends/flash_attn.py`。
 
 它包含：
 
@@ -457,11 +492,13 @@ max_seq_len
 seq_lens
 block_table
 slot_mapping
-use_cascade
-common_prefix_len
+max_dcp_context_kv_len / dcp_context_kv_lens
+num_decode_reqs / num_prefill_reqs / num_decode_tokens / num_prefill_tokens
 scheduler_metadata
+max_num_splits
 causal
-mm_prefix_range_tensor
+mm_prefix_query_range_tensor
+rswa_prefix_lens / rswa_window / rswa_window_tensor
 ```
 
 其中：
@@ -482,13 +519,16 @@ slot_mapping:
 scheduler_metadata:
   FA3 AOT scheduler 使用。
 
-mm_prefix_range_tensor:
+mm_prefix_query_range_tensor:
   FA4 mm_prefix / PrefixLM multimodal bidirectional attention 使用。
+
+rswa_*:
+  Reference Sliding Window Attention 使用。
 ```
 
 ### 7.3 MetadataBuilder 从 CommonAttentionMetadata 翻译 backend metadata
 
-`FlashAttentionMetadataBuilder.build()` 位于 `vllm/v1/attention/backends/flash_attn.py:443`。
+`FlashAttentionMetadataBuilder.build()` 位于 `vllm/v1/attention/backends/flash_attn.py`。
 
 它做的事情可以拆成：
 
@@ -502,12 +542,11 @@ mm_prefix_range_tensor:
 3. 处理 DCP：
    计算每个 DCP rank 看到的 context KV 长度。
 
-4. 处理 cascade attention：
-   公共 prefix 单独作为 prefix attention；
-   剩余部分作为 suffix attention。
+4. 处理 mm_prefix：
+   把多模态 bidirectional ranges 转成 mm_prefix_query_range_tensor。
 
-5. 处理 mm_prefix：
-   把多模态 bidirectional ranges 转成 mm_prefix_range_tensor。
+5. 处理 R-SWA：
+   把每请求 prefix 长度拷进持久 buffer，供 forward 期 mask_mod 使用。
 ```
 
 构造出的 metadata 会在 attention forward 阶段被每层 backend impl 使用。
@@ -520,12 +559,12 @@ FlashAttention backend 不在 `forward()` 内部更新 KV cache：
 forward_includes_kv_cache_update = False
 ```
 
-真正写 KV cache 的方法是 `do_kv_cache_update()`，见 `vllm/v1/attention/backends/flash_attn.py:1067`。
+真正写 KV cache 的方法是 `do_kv_cache_update()`，见 `vllm/v1/attention/backends/flash_attn.py`。
 
 逻辑是：
 
 ```text
-key_cache, value_cache = kv_cache.unbind(1)
+key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
 reshape_and_cache_flash(
   key,
   value,
@@ -542,28 +581,36 @@ reshape_and_cache_flash(
 
 ### 7.5 Forward 主路径
 
-普通 decoder 路径的核心调用在 `vllm/v1/attention/backends/flash_attn.py:1010`：
+普通 decoder 路径的核心调用在 `vllm/v1/attention/backends/flash_attn.py` 的 `FlashAttentionImpl.forward()`：
 
 ```text
-flash_attn_varlen_func(
+_FA4_DENSE_ATTENTION_KERNEL(
   q=query,
   k=key_cache,
   v=value_cache,
   out=output,
   cu_seqlens_q=query_start_loc,
-  seqused_k=seq_lens,
   max_seqlen_q=max_query_len,
+  seqused_k=seq_lens,
   max_seqlen_k=max_seq_len,
-  block_table=block_table,
+  softmax_scale=self.scale,
   causal=causal,
-  window_size=sliding_window,
   alibi_slopes=alibi_slopes,
+  window_size=sliding_window_size,
+  block_table=block_table,
   softcap=logits_soft_cap,
   scheduler_metadata=scheduler_metadata,
   fa_version=vllm_flash_attn_version,
   q_descale/k_descale/v_descale=...,
+  dynamic_causal=dynamic_causal,
+  num_splits=max_num_splits,
+  s_aux=sinks,
+  mask_mod=...,
+  aux_tensors=...,
 )
 ```
+
+`_FA4_DENSE_ATTENTION_KERNEL` 是模块级的 `FA4DenseAttentionKernel` 实例，最终转到 `flash_attn_varlen_func()`。
 
 注意这里的 `k/v` 是 paged KV cache，而不是当前 step 的连续 K/V tensor。当前 step 的 K/V 先通过 `reshape_and_cache_flash()` 写入 cache，再由 attention kernel 按 `block_table` 读取。
 
@@ -573,10 +620,10 @@ encoder attention 不使用 KV cache，直接用当前 batch 的 Q/K/V：
 
 ```text
 query / key / value
-  → flash_attn_varlen_func(..., cu_seqlens_q, cu_seqlens_k, causal=False)
+  → _forward_encoder_attention(..., cu_seqlens_q, cu_seqlens_k, causal=False)
 ```
 
-对应位置：`vllm/v1/attention/backends/flash_attn.py:1061` 到 `vllm/v1/attention/backends/flash_attn.py:1128`。
+对应位置：`vllm/v1/attention/backends/flash_attn.py` 中的 `FlashAttentionImpl._forward_encoder_attention()`，且量化 KV cache 在 encoder 路径会显式 `NotImplementedError`。
 
 ### 7.7 DCP 路径
 
@@ -587,57 +634,17 @@ context attention:
   query_across_dcp attend to paged KV cache 的 context 部分；
 
 query attention:
-  当前 query attend to 本轮新 token 部分；
+  当前 query attend 本轮新 token 部分；
 
 最后：
   merge_attn_states(context_out, context_lse, query_out, query_lse)
 ```
 
-对应位置：`vllm/v1/attention/backends/flash_attn.py:962` 到 `vllm/v1/attention/backends/flash_attn.py:1059`。
+对应位置：`vllm/v1/attention/backends/flash_attn.py` 中的 `_forward_with_dcp()`（这里的 context/query 两段直接调用 `flash_attn_varlen_func()`，不走 FA4 dense 封装）。
 
 ---
 
-## 8. Cascade attention：公共 prefix 的特殊优化
-
-当一个 batch 中多个请求共享很长 prefix 时，vLLM 可以把 attention 拆成：
-
-```text
-prefix attention:
-  所有 query 一起 attend 到 shared prefix。
-
-suffix attention:
-  每个请求 attend 到自己的 suffix KV。
-
-merge:
-  用 LSE 合并 prefix/suffix 两部分 attention state。
-```
-
-是否启用由 `use_cascade_attention()` 决定，见 `vllm/v1/attention/backends/flash_attn.py:1490`。
-
-启用条件大致是：
-
-```text
-common_prefix_len >= 256；
-请求数 >= 8；
-不使用 ALiBi；
-不使用 sliding window / local attention；
-DCP world size == 1；
-启发式判断 cascade 比普通 FlashDecoding 更划算。
-```
-
-真正执行在 `cascade_attention()`，见 `vllm/v1/attention/backends/flash_attn.py:1568`。
-
-限制：
-
-```text
-不支持 ALiBi；
-不支持 sliding window；
-common_prefix_len 必须按 block_size 对齐。
-```
-
----
-
-## 9. FLASH_ATTN_DIFFKV：QK head size 和 V head size 不同的路径
+## 8. FLASH_ATTN_DIFFKV：QK head size 和 V head size 不同的路径
 
 `FlashAttentionDiffKVBackend` 用于：
 
@@ -648,7 +655,7 @@ head_size_qk != head_size_v
 普通 FlashAttention backend 默认 K/V head dim 相同；DiffKV backend 把 K/V pack 到同一个 cache 的最后一维：
 
 ```text
-(num_blocks, block_size, num_kv_heads, head_size_qk + head_size_v)
+[num_blocks, num_kv_heads, block_size, head_size_qk + head_size_v]
 ```
 
 核心逻辑：
@@ -663,19 +670,21 @@ Forward:
   要求 FA3 / FA4。
 ```
 
+对应位置：`vllm/v1/attention/backends/flash_attn_diffkv.py` 中的 `FlashAttentionDiffKVImpl.do_kv_cache_update()` 与 `FlashAttentionDiffKVImpl.forward()`。
+
 适用场景主要是一些 K/Q 和 V 维度不同的模型或变体。
 
 ---
 
-## 10. FlashAttention 和 FlashInfer 的关系
+## 9. FlashAttention 和 FlashInfer 的关系
 
-### 10.1 二者是不同 backend
+### 9.1 二者是不同 backend
 
 在 vLLM 中：
 
 ```text
 FLASH_ATTN:
-  使用 vllm.vllm_flash_attn 的 flash_attn_varlen_func。
+  使用 vllm.vllm_flash_attn 的 flash_attn_varlen_func（经 FA4DenseAttentionKernel 封装）。
 
 FLASHINFER:
   使用 flashinfer 的 BatchPrefillWithPagedKVCacheWrapper、
@@ -684,9 +693,9 @@ FLASHINFER:
 
 它们都可以服务 paged KV cache，但实现和调度不同。
 
-### 10.2 FlashInferBackend 的能力
+### 9.2 FlashInferBackend 的能力
 
-`FlashInferBackend` 位于 `vllm/v1/attention/backends/flashinfer.py:325`。
+`FlashInferBackend` 位于 `vllm/v1/attention/backends/flashinfer.py`。
 
 它支持：
 
@@ -695,22 +704,23 @@ dtype:
   fp16 / bf16
 
 kv_cache_dtype:
-  auto / float16 / bfloat16 / fp8 / fp8_e4m3 / fp8_e5m2 / nvfp4
+  auto / float16 / bfloat16 / fp8 / fp8_e4m3 / fp8_e5m2 / nvfp4 / nvfp4_4over6
 
 head_size:
-  64 / 128 / 256 / 512
+  get_supported_head_sizes() = 64 / 128 / 256 / 512
 
 block_size:
-  16 / 32 / 64；
-  TRTLLM GQA/MQA 动态 kernel 可支持 128 / 256 / 512 / 1024。
+  get_supported_kernel_block_sizes() 默认 16 / 32 / 64；
+  满足 TRTLLM-Gen 大 page 条件（SM100、GQA/MQA、head_size ∈ {64,128,256}、非 mm-prefix）时
+  可支持 128 / 256 / 512 / 1024。
 
 compute capability:
-  7.5 到 12.1
+  >= 8.0 且 <= 12.1
 ```
 
-Blackwell 上 FlashInfer 会要求 HND KV cache layout，见 `vllm/v1/attention/backends/flashinfer.py:447`。
+`FlashInferBackend.supported_kv_cache_layouts()` 在 SM100 上返回 `(LBHNC, BLHNC)`，其他情况返回 `get_flashinfer_kv_cache_layouts()`（NHD / HND 页式）。
 
-### 10.3 FlashInfer 内部再分 native 和 TRTLLM 路径
+### 9.3 FlashInfer 内部再分 native 和 TRTLLM 路径
 
 FlashInfer backend 不是单一 kernel。
 
@@ -730,6 +740,8 @@ TRTLLM decode:
   trtllm_batch_decode_with_kv_cache
 ```
 
+代码里用 `FIPrefill` / `FIDecode` / `TRTLLMPrefill` / `FlashInferTrtllmAPIDecode` / `FlashInferDecodeKernel` 等辅助类型做分派。
+
 所以 FlashInfer 和 FlashAttention 的关系是：
 
 ```text
@@ -740,7 +752,7 @@ FlashAttention 在常规 CUDA，尤其非 SM100 场景中仍是默认高优先�
 
 ---
 
-## 11. FlashAttention 和 Triton attention 的关系
+## 10. FlashAttention 和 Triton attention 的关系
 
 Triton attention 是 vLLM 自己维护的 Triton kernel backend，不属于 flash-attn 包。
 
@@ -774,6 +786,8 @@ TRITON_ATTN_DIFFKV
   → unified_attention_diffkv
 ```
 
+对应位置：`vllm/v1/attention/backends/triton_attn_diffkv.py` 与 `vllm/v1/attention/ops/triton_unified_attention_diffkv.py`。
+
 因此，Triton attention 和 FlashAttention 的关系是：
 
 ```text
@@ -784,9 +798,9 @@ TRITON_ATTN_DIFFKV
 
 ---
 
-## 12. FlashAttention 和 MLA / FlashMLA 的关系
+## 11. FlashAttention 和 MLA / FlashMLA 的关系
 
-### 12.1 MLA 在 vLLM 中有单独 attention 层
+### 11.1 MLA 在 vLLM 中有单独 attention 层
 
 MLA attention 不是普通 `Attention` 的一个小分支，而是有专门的 `MLAAttention` 和 `MLACommonBackend`。
 
@@ -806,18 +820,19 @@ decode:
   更偏 data-movement-friendly，走 MQA-style forward_mqa。
 ```
 
-### 12.2 FLASH_ATTN_MLA
+### 11.2 FLASH_ATTN_MLA
 
-`FlashAttnMLABackend` 位于 `vllm/v1/attention/backends/mla/flashattn_mla.py:43`。
+`FlashAttnMLABackend` 位于 `vllm/v1/attention/backends/mla/flashattn_mla.py`。
 
 限制和特点：
 
 ```text
-只支持 SM90；
+只支持 SM90（supports_compute_capability: major == 9）；
 依赖 flash_attn_supports_mla()，也就是 FA3 + SM90；
 KV dtype 只支持 auto / float16 / bfloat16；
 不支持 FP8 KV cache；
-不支持 ALiBi / sliding_window / logits_soft_cap；
+block size 为 MultipleOf(16)；
+supports_batch_invariance() = True；
 只支持 decoder attention。
 ```
 
@@ -841,9 +856,9 @@ flash_attn_varlen_func(
 )
 ```
 
-对应位置：`vllm/v1/attention/backends/mla/flashattn_mla.py:318` 到 `vllm/v1/attention/backends/mla/flashattn_mla.py:365`。
+对应位置：`vllm/v1/attention/backends/mla/flashattn_mla.py` 中的 `FlashAttnMLAImpl.forward_mqa()`。
 
-### 12.3 FlashMLA
+### 11.3 FlashMLA
 
 `FlashMLA` 是 MLA 专用 kernel backend，不等同于 FlashAttention 普通 backend。
 
@@ -851,8 +866,9 @@ flash_attn_varlen_func(
 
 ```text
 block_size 固定 64；
-支持 SM90 / SM100；
-在 vLLM registry 中，dense backend `FLASHMLA` 和 sparse backend `FLASHMLA_SPARSE` 是不同 backend；不要把 sparse 能力理解为 dense `FLASHMLA` 的普通运行分支；
+supports_compute_capability = SM90 / SM100；
+dense 可用性由 is_flashmla_dense_supported() 判定（仅 Hopper）；
+在 vLLM registry 中，dense backend `FLASHMLA` 和 sparse backend `FLASHMLA_SPARSE` 是不同 backend；
 BF16/FP16 调 flash_mla_with_kvcache；
 FP8 调 flash_mla_with_kvcache_fp8；
 不支持 ALiBi / sliding_window / logits_soft_cap；
@@ -877,7 +893,7 @@ TRITON_MLA:
 
 ---
 
-## 13. ROCm 上的 FlashAttention family
+## 12. ROCm 上的 FlashAttention family
 
 ROCm 平台不完全复用 CUDA 的 vLLM FlashAttention wrapper。
 
@@ -891,30 +907,37 @@ XPU:
   from vllm._xpu_ops import xpu_ops.flash_attn_varlen_func
 
 ROCm:
-  尝试导入 upstream flash_attn.flash_attn_varlen_func；
+  gfx1250 上尝试导入 aiter.ops.triton.mha.flash_attn_varlen_func；
+  否则尝试导入 upstream flash_attn.flash_attn_varlen_func；
   reshape_and_cache_flash 使用 vLLM custom ops；
-  scheduler metadata 返回 None。
+  scheduler metadata 返回 None；
+  FA4 compile-from-specs API 在 ROCm 上不可用。
 ```
 
-对应位置：`vllm/v1/attention/backends/fa_utils.py:18` 到 `vllm/v1/attention/backends/fa_utils.py:54`。
+对应位置：`vllm/v1/attention/backends/fa_utils.py` 的模块导入段与 `get_flash_attn_version()`；可用性判断是 `is_flash_attn_varlen_func_available()`。
 
-ROCm 平台的默认 backend 选择更偏向 ROCm 原生和 AITER：
+ROCm 平台的默认 backend 选择更偏向 ROCm 原生和 AITER，实现在 `vllm/platforms/rocm.py` 的 `_get_backend_priorities()`：
 
 ```text
 非 MLA:
-  ROCM_ATTN
-  ROCM_AITER_FA
-  ROCM_AITER_UNIFIED_ATTN
+  ROCM_ATTN（use_kv_connector 时跳过）
+  ROCM_AITER_FA（AITER MHA 启用时）
+  ROCM_AITER_UNIFIED_ATTN（AITER 可用时）
+  ROCM_AITER_UNIFIED_ATTN（RDNA 上插到最前）
   TRITON_ATTN
   TURBOQUANT
+  ROCM_OCTAVE
+  ULTRAQUANT
 
 MLA:
   ROCM_AITER_MLA
   TRITON_MLA
   ROCM_AITER_TRITON_MLA
-```
+  （AITER MLA 未启用时只返回 TRITON_MLA）
 
-AITER MLA / FA / Unified 是否进入候选取决于 AITER 是否可用或启用；如果 AITER MLA 未启用，ROCm MLA 通常只返回 `TRITON_MLA`。另外启用 KV connector 时，ROCm 普通 attention 会跳过 layout 不兼容的 `ROCM_ATTN`。
+Sparse MLA:
+  ROCM_AITER_MLA_SPARSE
+```
 
 其中：
 
@@ -933,9 +956,9 @@ ROCM_AITER_UNIFIED_ATTN:
 
 ---
 
-## 14. XPU 和 TPU 简述
+## 13. XPU 和 TPU 简述
 
-### 14.1 XPU
+### 13.1 XPU
 
 `fa_utils.py` 中 XPU 会把：
 
@@ -946,24 +969,26 @@ get_scheduler_metadata
 
 映射到 `_xpu_ops.xpu_ops`，并且 `get_flash_attn_version()` 对 XPU 返回 2。
 
+FlashAttention backend 在 XPU 上还会把 kernel block size 提升到 `MultipleOf(64)`（用户显式指定非 64 倍数时退回 `MultipleOf(16)`），head size 可支持到 512。
+
 也就是说，XPU 有自己的 FA-like op 接口，但不走 CUDA FA3/FA4 选择逻辑。
 
-### 14.2 TPU
+### 13.2 TPU
 
 vLLM 仓库内的 TPU 平台文件主要是外部包接入口：
 
 ```text
 vllm/platforms/tpu.py
-  → from tpu_inference.platforms import TpuPlatform
+  → 通过 tpu_inference 平台实现接出
 ```
 
-当前源码目录中没有看到 TPU 专属 FlashAttention backend 的实现，TPU attention backend 大概率由外部 `tpu_inference` 包提供。
+当前源码目录中没有看到 TPU 专属 FlashAttention backend 的实现，TPU attention backend 由外部 `tpu_inference` 包提供。
 
 ---
 
-## 15. prefill / decode / paged KV cache 的支持边界
+## 14. prefill / decode / paged KV cache 的支持边界
 
-### 15.1 prefill
+### 14.1 prefill
 
 prefill 的典型形态是：
 
@@ -973,7 +998,7 @@ query_len > 1；
 attention 计算量大，FlashAttention 的 IO-aware tiling 很重要。
 ```
 
-FlashAttention backend 在 prefill 中使用同一个 `flash_attn_varlen_func()`，通过：
+FlashAttention backend 在 prefill 中使用同一个 forward 路径（`FA4DenseAttentionKernel` → `flash_attn_varlen_func()`），通过：
 
 ```text
 cu_seqlens_q
@@ -985,7 +1010,7 @@ causal / non-causal
 
 描述 varlen batch 和 KV 读取范围。
 
-### 15.2 decode
+### 14.2 decode
 
 decode 的典型形态是：
 
@@ -999,7 +1024,7 @@ FlashAttention backend 仍然可以走 `flash_attn_varlen_func()` + paged KV cac
 
 FlashInfer / TRTLLM 在 decode 场景也很重要，尤其 Blackwell 和 FP8/NVFP4 场景。
 
-### 15.3 paged KV cache
+### 14.3 paged KV cache
 
 vLLM 的 paged KV cache 对 FlashAttention backend 的关键输入是：
 
@@ -1021,9 +1046,9 @@ FlashAttention backend 要求 block size 是 16 的倍数；FlashInfer 默认支
 
 ---
 
-## 16. 能力边界汇总
+## 15. 能力边界汇总
 
-### 16.1 FLASH_ATTN
+### 15.1 FLASH_ATTN
 
 ```text
 适合：
@@ -1033,20 +1058,20 @@ FlashAttention backend 要求 block size 是 16 的倍数；FlashInfer 默认支
   encoder / decoder / cross attention；
   sliding window / ALiBi / softcap；
   FA3 AOT scheduler；
-  FA4 mm_prefix / dynamic causal。
+  FA4 mm_prefix / dynamic causal / R-SWA mask_mod。
 
 限制：
   compute capability >= 8.0；
   head_size 需要 8 对齐；
   head_size > 256 依赖 FA4；
-  block_size 需要 16 的倍数；
+  block_size 需要 16 的倍数（SM90 d512 FP8 KV 固定 64）；
   sink 需要 FA3/FA4 且高算力设备；
   mm_prefix 需要 FA4；
-  fused output quantization 暂不支持；
-  cascade 不支持 ALiBi / sliding window。
+  fused output quantization 在 Impl 层显式不支持；
+  量化 KV cache 在 encoder attention 上不支持。
 ```
 
-### 16.2 FLASHINFER
+### 15.2 FLASHINFER
 
 ```text
 适合：
@@ -1057,12 +1082,13 @@ FlashAttention backend 要求 block size 是 16 的倍数；FlashInfer 默认支
 
 限制：
   head_size 主要是 64 / 128 / 256 / 512；
+  compute capability 8.0 到 12.1；
   native FlashInfer 对全局超参一致性要求更高；
   encoder/cross attention 不如 FLASH_ATTN 通用；
-  Blackwell 上强制 HND KV layout。
+  SM100 上 KV 页式布局限为 LBHNC / BLHNC。
 ```
 
-### 16.3 TRITON_ATTN
+### 15.3 TRITON_ATTN
 
 ```text
 适合：
@@ -1076,7 +1102,7 @@ FlashAttention backend 要求 block size 是 16 的倍数；FlashInfer 默认支
   不是 flash-attn 包的一部分。
 ```
 
-### 16.4 FLASH_ATTN_MLA / FLASHMLA / FLASHINFER_MLA
+### 15.4 FLASH_ATTN_MLA / FLASHMLA / FLASHINFER_MLA
 
 ```text
 FLASH_ATTN_MLA:
@@ -1086,31 +1112,33 @@ FLASHMLA:
   MLA 专用 dense kernel；SM90/SM100；block_size 固定 64。Sparse MLA 在 vLLM 中是独立 backend `FLASHMLA_SPARSE`。
 
 FLASHINFER_MLA:
-  Blackwell 上优先级高；调用 TRTLLM MLA decode kernel；强制 HND layout。
+  Blackwell 上优先级高；调用 TRTLLM MLA decode kernel；SM100 使用 LBHNC/BLHNC 页式布局。
 ```
 
 ---
 
-## 17. 最小调用链总结
+## 16. 最小调用链总结
 
 把普通 decoder attention 放到一条线上：
 
 ```text
 SchedulerOutput
-  → GPUModelRunner._update_states()
-  → GPUModelRunner._prepare_inputs()
-  → GPUModelRunner._get_slot_mappings()
-  → GPUModelRunner._build_attention_metadata()
-  → CommonAttentionMetadata
-  → FlashAttentionMetadataBuilder.build()
-  → FlashAttentionMetadata
+  → GPUModelRunner.add_requests() / update_requests()
+  → GPUModelRunner 构建 InputBatch
+  → GPUModelRunner.prepare_attn()
+      → BlockTables.gather_block_tables()
+      → BlockTables.compute_slot_mappings()
+  → build_attn_metadata()
+      → CommonAttentionMetadata
+      → FlashAttentionMetadataBuilder.build()
+      → FlashAttentionMetadata
   → set_forward_context(...)
   → model forward
   → Attention.forward()
   → backend Impl.do_kv_cache_update()
       → reshape_and_cache_flash(..., slot_mapping, ...)
   → backend Impl.forward()
-      → flash_attn_varlen_func(..., block_table, seq_lens, query_start_loc, ...)
+      → FA4DenseAttentionKernel(...) → flash_attn_varlen_func(..., block_table, ...)
   → attention output
 ```
 
@@ -1125,25 +1153,25 @@ Paged KV cache 的 block_table / slot_mapping 是 FlashAttention 在 vLLM 中运
 
 ---
 
-## 18. 阅读源码时的抓手
+## 17. 阅读源码时的抓手
 
 如果只想快速定位，可以按下面顺序读：
 
 ```text
 1. vllm/v1/attention/selector.py
-   看 backend 如何被选出来。
+   看 backend 如何被选出来（AttentionSelectorConfig / get_attn_backend）。
 
 2. vllm/platforms/cuda.py
    看 CUDA 上 FLASH_ATTN / FLASHINFER / TRITON_ATTN / MLA backend 的优先级。
 
 3. vllm/v1/attention/backends/fa_utils.py
-   看 FA2/FA3/FA4 如何选择和回退。
+   看 FA2/FA3/FA4 如何选择和回退（get_flash_attn_version / flash_attn_supports_mla）。
 
 4. vllm/vllm_flash_attn/flash_attn_interface.py
-   看 vLLM 对 flash-attn extension 的 wrapper。
+   看 vLLM 对 flash-attn extension 的 wrapper 与版本探测。
 
 5. vllm/v1/attention/backends/flash_attn.py
-   看 FLASH_ATTN 的 metadata、KV cache update、forward 调用。
+   看 FLASH_ATTN 的 metadata、KV cache update、FA4DenseAttentionKernel 与 forward 调用。
 
 6. vllm/v1/attention/backends/flashinfer.py
    看 FlashInfer native / TRTLLM prefill/decode 分派。
@@ -1160,7 +1188,7 @@ Paged KV cache 的 block_table / slot_mapping 是 FlashAttention 在 vLLM 中运
 
 ---
 
-## 19. 核心结论
+## 18. 核心结论
 
 ```text
 1. FlashAttention family 是 attention kernel 演进线：
@@ -1170,6 +1198,7 @@ Paged KV cache 的 block_table / slot_mapping 是 FlashAttention 在 vLLM 中运
    v4 面向 CuTe / Hopper / Blackwell 新路径，支持 mm_prefix、dynamic causal 等 vLLM 特性，但也有 TMEM / batch invariant 限制。
 
 2. vLLM 中的 FLASH_ATTN backend 通过 flash_attn_varlen_func 接入 paged KV cache：
+   forward 先经 FA4DenseAttentionKernel 这层 JIT 预热封装；
    block_table 负责读 cache；
    slot_mapping 负责写 cache；
    query_start_loc / seq_lens / max_seq_len 描述 varlen batch。
@@ -1183,8 +1212,8 @@ Paged KV cache 的 block_table / slot_mapping 是 FlashAttention 在 vLLM 中运
 
 5. CUDA 默认选择随硬件变化：
    非 Blackwell 常规 attention 通常 FLASH_ATTN 优先；
-   Blackwell 更偏 FLASHINFER；
-   MLA 在 Blackwell 更偏 FLASHINFER_MLA / FlashMLA / CUTLASS 等专用路径。
+   Blackwell 更偏 FLASHINFER（non-causal 时回到 FLASH_ATTN 优先）；
+   MLA 在 Blackwell 更偏 FLASHINFER_MLA / TOKENSPEED_MLA / CUTLASS_MLA 等专用路径。
 
 6. 判断一个模型最终走哪条路径，不能只看“是不是 FlashAttention”：
    要同时看 head_size、dtype、kv_cache_dtype、block_size、use_mla、sink、mm_prefix、attn_type、compute capability、batch invariant、KV connector 和用户显式配置。

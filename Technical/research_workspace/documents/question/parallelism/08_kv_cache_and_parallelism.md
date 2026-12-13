@@ -2,24 +2,28 @@
 
 源码位置：
 
-- `vllm/vllm/config/model.py`
-- `vllm/vllm/config/parallel.py`
-- `vllm/vllm/distributed/parallel_state.py`
-- `vllm/vllm/model_executor/layers/attention/attention.py`
-- `vllm/vllm/model_executor/layers/attention/mla_attention.py`
-- `vllm/vllm/v1/kv_cache_interface.py`
-- `vllm/vllm/v1/core/kv_cache_utils.py`
-- `vllm/vllm/v1/core/kv_cache_manager.py`
-- `vllm/vllm/v1/worker/gpu_input_batch.py`
-- `vllm/vllm/v1/worker/gpu_model_runner.py`
-- `vllm/vllm/v1/worker/block_table.py`
-- `vllm/vllm/v1/worker/utils.py`
-- `vllm/vllm/v1/worker/kv_connector_model_runner_mixin.py`
-- `vllm/vllm/v1/attention/backend.py`
-- `vllm/vllm/v1/attention/backends/flash_attn.py`
-- `vllm/vllm/v1/attention/ops/common.py`
+- `vllm/config/model.py`
+- `vllm/config/parallel.py`
+- `vllm/distributed/parallel_state.py`
+- `vllm/model_executor/layers/attention/attention.py`
+- `vllm/model_executor/layers/attention/mla_attention.py`
+- `vllm/v1/kv_cache_interface.py`
+- `vllm/v1/kv_cache_layout.py`
+- `vllm/v1/core/kv_cache_utils.py`
+- `vllm/v1/core/kv_cache_manager.py`
+- `vllm/v1/core/kv_cache_coordinator.py`
+- `vllm/v1/core/single_type_kv_cache_manager.py`
+- `vllm/v1/worker/gpu/input_batch.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/block_table.py`
+- `vllm/v1/worker/gpu/attn_utils.py`
+- `vllm/v1/worker/utils.py`
+- `vllm/v1/worker/gpu/kv_connector.py`
+- `vllm/v1/attention/backend.py`
+- `vllm/v1/attention/backends/utils.py`
+- `vllm/v1/attention/backends/flash_attn.py`
 
-本问题关注：KV cache 在 TP / PP / DP / EP / CP 下如何放置和访问，`block table / slot mapping` 是否随并行维度变化，KV cache shape 和 layout 如何由 attention backend 与并行配置共同决定，以及 KV connector / external KV transfer 如何适配并行执行。
+本问题关注：KV cache 在 TP / PP / DP / EP / CP 下如何放置和访问，`block table / slot mapping` 是否随并行维度变化，KV cache shape 和 layout 如何由 attention backend、`KVCacheSpec` 与 `KVCacheLayout` 共同决定，以及 KV connector / external KV transfer 如何适配并行执行。
 
 ---
 
@@ -31,11 +35,13 @@ KV cache 不是一个全局共享的大缓存，而是 **每个执行 rank 根�
 
 ```text
 ModelConfig / ParallelConfig
-  → 计算本 rank 的 attention heads / KV heads / layer 范围 / CP rank
+  → 计算本 rank 的 attention heads / KV heads / layer 范围 / DCP rank
   → Attention.get_kv_cache_spec()
-      生成本 rank、本 layer 的 KV cache spec
-  → KVCacheManager / KVCacheConfig
-      分配逻辑 blocks 和物理 cache tensor
+      生成本 rank、本 layer 的 KVCacheSpec
+  → KVCacheConfig / KVCacheGroup
+      按 manager 策略和 block size 分组成 KV cache groups
+  → allocate_kv_cache / create_kv_cache_views
+      分配统一 backing allocation，并切成 per-layer [B, H, N, C] 视图
   → ModelRunner / InputBatch
       维护 block table，计算 slot mapping
   → Attention metadata / ForwardContext
@@ -48,7 +54,7 @@ ModelConfig / ParallelConfig
 一句话记忆：
 
 ```text
-TP 决定本 rank 有多少 KV heads，PP 决定本 rank 有哪些 layers，DP 决定有多少份独立 KV cache replica，CP/DCP/PCP 决定同一请求的 KV context 是否按 position 分散到多个 ranks。
+TP 决定本 rank 有多少 KV heads，PP 决定本 rank 有哪些 layers，DP 决定有多少份独立 KV cache replica，DCP 决定同一请求的 KV context 是否按 position 分散到多个 ranks。
 ```
 
 ---
@@ -63,8 +69,8 @@ DP 下不同 replica 的 KV cache 是否共享？
 EP 会不会改变 attention KV cache？
 DCP / PCP 如何改变 KV block、slot mapping 和本地 seq_lens？
 block table / slot mapping 在并行下分别表示什么？
-KV cache shape 为什么由 attention backend 决定？
-KV cache layout 和 get_kv_cache_stride_order 有什么关系？
+KV cache shape 为什么由 attention backend 和 KVCacheSpec 共同决定？
+KV cache layout（LBNHC / LBHNC ...）是什么？
 KV connector / external KV transfer 如何适配并行 rank？
 ```
 
@@ -88,7 +94,7 @@ KV cache 与并行策略的关系可以分成六层：
    KVCacheManager 按 request 分配逻辑 blocks；Worker 按 KVCacheConfig 分配物理 tensor。
 
 5. batch 映射层
-   InputBatch.block_table 记录 request → block ids；slot_mapping 记录 token → local KV slot。
+   BlockTables.block_tables 记录 request → block ids；slot_mapping 记录 token → local KV slot。
 
 6. backend 执行层
    attention backend 根据 metadata 在本 rank KV cache 上更新和读取 KV。
@@ -98,16 +104,20 @@ KV cache 与并行策略的关系可以分成六层：
 
 ```text
 ModelConfig.get_num_kv_heads()
+ModelConfig.get_num_attention_heads()
 ModelConfig.get_layers_start_end_indices()
-  → Attention.get_kv_cache_spec()
-  → KVCacheSpec.page_size_bytes / max_memory_usage_bytes()
+  → Attention.get_kv_cache_spec() / MLAAttention.get_kv_cache_spec()
+  → AttentionSpec / MLAAttentionSpec / MambaSpec
+  → KVCacheGroup(manager_config, block_size, dcp_sharded)
+  → KVCacheConfig
   → GPUWorker.initialize_from_config()
   → GPUModelRunner.initialize_kv_cache()
-  → _reshape_kv_cache_tensors()
+  → init_kv_cache()
+  → allocate_kv_cache() / create_kv_cache_views()
   → bind_kv_cache()
-  → InputBatch.block_table.append_block_ids()
+  → BlockTables.append_block_ids()
   → BlockTables.compute_slot_mappings()
-  → CommonAttentionMetadata(block_table_tensor, slot_mapping, dcp_local_seq_lens)
+  → build_attn_metadata() → CommonAttentionMetadata(block_table_tensor, slot_mapping, dcp_local_seq_lens)
   → Attention.forward() / backend impl.forward()
 ```
 
@@ -117,32 +127,34 @@ ModelConfig.get_layers_start_end_indices()
 
 ### 4.1 KVCacheSpec：描述一层 cache 应该长什么样
 
-`KVCacheSpec` 是 per-layer 的 cache 规格。
+`KVCacheSpec`（`vllm/v1/kv_cache_interface.py`）是 per-layer 的 cache 规格。
 
-常见 attention spec 包括：
+当前代码里的具体 spec 类型包括：
 
 ```text
-FullAttentionSpec
-SlidingWindowSpec
-MLAAttentionSpec
-SlidingWindowMLASpec
-ChunkedLocalAttentionSpec
+AttentionSpec          # 普通 paged attention（full attention 与 sliding window 共用）
+MLAAttentionSpec       # MLA 的 compressed latent KV
+HiddenStateCacheSpec   # 以 MLA latent 形式缓存 hidden states
+MambaSpec              # Mamba 的 recurrent state（MultiComponentSpec）
+HiSparsePageSpec / HiSparseHotPageSpec
+ComponentSpec / MultiComponentSpec
 ```
+
+sliding window 是 **manager 策略**（`SlidingWindowManager`），不是单独的 spec 类型；它仍然使用 `AttentionSpec`。
 
 普通 attention 的核心字段是：
 
 ```text
 block_size
+dcp_sharded            # 该层/该 group 的 token positions 是否被 DCP 分片
 num_kv_heads
 head_size
 head_size_v
 dtype
 kv_quant_mode
 page_size_padded
-indexes_kv_by_block_stride
+block_stride_alignment
 ```
-
-位置：`vllm/vllm/v1/kv_cache_interface.py:100`、`vllm/vllm/v1/kv_cache_interface.py:228`、`vllm/vllm/v1/kv_cache_interface.py:385`
 
 它表达的是：
 
@@ -154,15 +166,16 @@ K/V 是否量化；
 一个 page / block 要占多少 bytes。
 ```
 
-### 4.2 KVCacheConfig：描述本 worker 实际有哪些 cache group
+### 4.2 KVCacheGroup / KVCacheConfig：描述本 worker 实际有哪些 cache group
 
-KV cache 不一定每层一组。vLLM 会把 cache spec 相同或可合并的 layers 放进 KV cache groups。
+KV cache 不一定每层一组。vLLM 会把 spec 相同、manager 策略相同、block size 相同的 layers 放进 KV cache groups。
 
 可以理解为：
 
 ```text
 KVCacheSpec：单层需要什么 cache。
-KVCacheGroupSpec：一组 layers 共享同一种 cache 规格和 metadata 构造逻辑。
+ManagerConfig：这组 layers 用哪个 SingleTypeKVCacheManager 子类、带哪些参数。
+KVCacheGroup：一组 layer 的 specs + manager 策略 + block_size + dcp_sharded + prefix_cacheable。
 KVCacheConfig：当前 worker/rank 的全部 KV cache group 配置。
 ```
 
@@ -176,27 +189,31 @@ KVCacheConfig：当前 worker/rank 的全部 KV cache group 配置。
 - encoder-decoder / cross attention 特殊路径。
 ```
 
-### 4.3 物理 KV cache tensor：真正的 GPU memory
-
-Worker 初始化时会拿到已经规划好的 KV cache tensor，然后 reshape 成 backend 需要的形状。
-
-关键路径在 GPUModelRunner 中很清楚：
+`KVCacheGroup.from_layers()` 还会断言：
 
 ```text
-_raw tensor
-  → 根据 kv_cache_spec.page_size_bytes 算 num_blocks
-  → attn_backend.get_kv_cache_shape(...)
-  → attn_backend.get_kv_cache_stride_order()
-  → _reshape_attention_kv_cache(...)
+同一 group 的 layers 必须共享 manager 策略、block size 和 dcp_sharded。
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:7195`
+### 4.3 物理 KV cache tensor：真正的 GPU memory
+
+Worker 初始化时会拿到已经规划好的 KV cache tensor，再按 layout 切成 per-layer 视图。
+
+关键路径：
+
+```text
+KVCacheTensor(size, layers, layer_stride, block_stride, offset)
+  → allocate_kv_cache() 分配一块统一 backing buffer
+  → create_kv_cache_views(raw, spec, num_blocks, layout, tensor, kernel_block_size)
+  → 每层得到一个 [B, H, N, C] 视图（C 以 bytes 计）
+  → bind_kv_cache() 绑定到 forward context 的 attention layer
+```
 
 这说明：
 
 ```text
 KV cache 的逻辑 block/page 由 KVCacheSpec 决定；
-KV cache 的张量 shape / stride 由 attention backend 决定；
+物理 stride / layout 由 KVCacheLayout（LBNHC / LBHNC / ...）和 KVCacheTensor 的 stride 字段决定；
 最终 attention layer 通过 bind_kv_cache 拿到自己的 tensor view。
 ```
 
@@ -208,13 +225,17 @@ KV cache 的张量 shape / stride 由 attention backend 决定；
 request row → block ids
 ```
 
-在新 GPU block table 实现里：
+在 GPU block table 实现里：
 
 ```text
 BlockTables.block_tables[group_id][req_index, block_index] = block_id
 ```
 
-位置：`vllm/vllm/v1/worker/block_table.py:24`
+`BlockTables` 内部维护：
+
+```text
+num_kv_cache_groups x [max_num_reqs, max_num_blocks]
+```
 
 它不直接告诉某个 token 写哪个 slot，而是告诉：
 
@@ -239,7 +260,7 @@ block_number = block_table[request, block_index]
 slot_id      = block_number * block_size + block_offset
 ```
 
-位置：`vllm/vllm/v1/worker/block_table.py:153`
+`BlockTables.compute_slot_mappings()` 用 Triton kernel 同时处理所有 group 和所有 token。
 
 attention update 时通常只消费 slot mapping，不再重新理解 request 的 block 表。
 
@@ -255,8 +276,6 @@ attention update 时通常只消费 slot mapping，不再重新理解 request �
 local_num_heads = total_num_attention_heads // tensor_parallel_size
 ```
 
-位置：`vllm/vllm/config/model.py:1323`
-
 这意味着传给 `Attention(...)` 的 `num_heads` 通常已经不是全局值。
 
 ### 5.2 TP 改变本 rank 的 KV heads
@@ -267,9 +286,7 @@ local_num_heads = total_num_attention_heads // tensor_parallel_size
 return max(1, total_num_kv_heads // parallel_config.tensor_parallel_size)
 ```
 
-决定。
-
-位置：`vllm/vllm/config/model.py:1310`
+决定（`ModelConfig.get_num_kv_heads()`）。
 
 关键点是 `max(1, ...)`：
 
@@ -292,8 +309,6 @@ return max(1, total_num_kv_heads // parallel_config.tensor_parallel_size)
 get_num_kv_heads() 直接返回 1。
 ```
 
-位置：`vllm/vllm/config/model.py:1310`
-
 因为 MLA decode 路径更接近 MQA：KV cache 存的是 compressed latent KV，而不是传统每个 query head 对应一组 K/V。
 
 ### 5.4 TP 后 KVCacheSpec 记录的是本 rank local KV heads
@@ -301,16 +316,15 @@ get_num_kv_heads() 直接返回 1。
 `Attention.get_kv_cache_spec()` 会把 `self.num_kv_heads` 写入 spec：
 
 ```text
-FullAttentionSpec(
+AttentionSpec(
   block_size=...,
   num_kv_heads=self.num_kv_heads,
   head_size=self.head_size,
   head_size_v=self.head_size_v,
   dtype=...,
+  kv_quant_mode=...,
 )
 ```
-
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:581`
 
 所以：
 
@@ -327,8 +341,6 @@ attention forward 中会把 K/V reshape 成本地形状：
 key   → [num_tokens, local_num_kv_heads, head_size]
 value → [num_tokens, local_num_kv_heads, head_size_v]
 ```
-
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:495`
 
 然后通过当前 layer 的 `kv_cache` 和 `slot_mapping` 更新本 rank KV cache。
 
@@ -417,7 +429,19 @@ total_num_kv_heads = 1
 
 否则某些 rank 会没有 KV head，attention kernel 无法正常执行。
 
-### 6.4 容易误解的点
+### 6.4 DCP + GQA 的额外校验
+
+`ModelConfig.verify_with_parallel_config()` 在非 MLA 模型上要求：
+
+```text
+dcp_size > pcp_size 时：
+  tp_size > total_num_kv_heads（除非模型声明 supports_multi_kv_head_dcp 让 DCP group 横跨整个 KV head）
+  query heads per KV head 必须能被 dcp_size（或 dcp_size // pcp_size）整除
+```
+
+这说明 GQA / MQA 下 DCP 不能随意配置。
+
+### 6.5 容易误解的点
 
 ```text
 误解：TP=8 且 total_kv_heads=1 时，只有一个 rank 持有 KV cache。
@@ -434,11 +458,9 @@ total_num_kv_heads = 1
 Pipeline parallel 根据当前 rank 计算负责的 layer 范围：
 
 ```text
-pp_rank = (rank // tensor_parallel_size) % pipeline_parallel_size
+pp_rank = (rank // (tensor_parallel_size * prefill_context_parallel_size)) % pipeline_parallel_size
 start, end = get_pp_indices(total_num_hidden_layers, pp_rank, pp_size)
 ```
-
-位置：`vllm/vllm/config/model.py:1333`
 
 所以 PP 对 KV cache 的直接影响是：
 
@@ -451,10 +473,8 @@ start, end = get_pp_indices(total_num_hidden_layers, pp_rank, pp_size)
 `bind_kv_cache()` 会把已分配的 `kv_caches[layer_name]` 绑定到 forward context 里的 attention layer：
 
 ```text
-forward_context[layer_name].kv_cache = kv_cache
+forward_context.no_compile_layers[layer_name].kv_cache = kv_cache
 ```
-
-位置：`vllm/vllm/v1/worker/utils.py:462`
 
 这意味着：
 
@@ -501,14 +521,12 @@ block id 是当前 rank / 当前 stage 本地 KV cache 的 block id；
 
 ### 7.5 PP 与 speculative decoding
 
-源码里 speculative draft model 当前通常放在 last PP rank：
+源码里 speculative draft model 相关逻辑只在 last PP rank 上初始化：
 
 ```text
-if speculative_config and get_pp_group().is_last_rank:
-  initialize drafter / rejection sampler
+if self.is_last_pp_rank:
+  self.speculator = init_speculator(...)
 ```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:547`
 
 这说明 PP 不只是影响 KV cache layer 归属，也影响：
 
@@ -552,7 +570,7 @@ DP 不共享同一份 KV cache。
 ```text
 local_num_heads / local_num_kv_heads 仍由 TP 决定；
 layer 范围仍由 PP 决定；
-context 切分仍由 DCP / PCP 决定。
+context 切分仍由 DCP 决定。
 ```
 
 DP 主要增加的是：
@@ -588,8 +606,6 @@ load / save 是否完成；
 
 Worker 侧会在 forward 前后调用 KV connector，并把 `kv_connector_worker_meta` 等信息带回 Scheduler。
 
-位置：`vllm/vllm/v1/worker/kv_connector_model_runner_mixin.py:78`
-
 所以：
 
 ```text
@@ -623,9 +639,13 @@ attention → MoE MLP → attention → MoE MLP ...
 
 EP 会影响 attention 前后的 hidden states 如何 dispatch / combine，但 attention KV cache 仍由 attention layer 自己管理。
 
-`parallel_state.py` 中 EP group 提供 expert dispatch / combine 相关通信能力。
+`parallel_state.py` 中 EP group 的宽度是：
 
-位置：`vllm/vllm/distributed/parallel_state.py:1400`
+```text
+data_parallel_size * prefill_context_parallel_size * tensor_parallel_size
+```
+
+并提供 expert dispatch / combine 相关通信能力。
 
 ### 9.3 DP + EP 场景需要更关注一致性
 
@@ -658,78 +678,84 @@ Context Parallel 的核心是：
 TP：切 heads / hidden / weights；
 PP：切 layers；
 DP：切 replica / requests；
-CP：切同一个请求的 context positions。
+DCP：切同一个请求的 context positions。
 ```
 
-### 10.2 DCP 复用 TP group，不增加 world size
+### 10.2 DCP 复用已有 rank，不增加 world size
 
 `ParallelConfig.decode_context_parallel_size` 的注释说明：
 
 ```text
-DCP does not change world size;
-it reuses GPUs of TP group;
-tp_size needs to be divisible by dcp_size.
+DCP does not expand the process world size.
+pcp == 1 时复用 TP ranks；pcp > 1 时横跨 PCP 轴或整个 TP x PCP 块。
 ```
-
-位置：`vllm/vllm/config/parallel.py:339`
 
 校验逻辑：
 
 ```text
-tensor_parallel_size % decode_context_parallel_size == 0
+pcp == 1：tp_size % dcp_size == 0
+pcp > 1 ：dcp_size ∈ {1, pcp_size, tp_size * pcp_size}
 ```
-
-位置：`vllm/vllm/config/parallel.py:503`
 
 所以 DCP 和 TP 的关系是：
 
 ```text
 TP 决定已有 rank 如何切权重 / heads；
-DCP 复用 TP 相关 rank，在现有 rank mesh 上组织 context-parallel 通信域。
+DCP 复用这些 rank，在现有 rank mesh 上组织 context-parallel 通信域。
 ```
 
-### 10.3 PCP 与 DCP 共同组成 total CP rank
+### 10.3 cp_kv_cache_interleave_size 只服务 DCP
 
-`cp_kv_cache_interleave_size` 的注释定义：
+`cp_kv_cache_interleave_size` 的注释定义的是 DCP 内部交错：
 
 ```text
-total_cp_rank = pcp_rank * dcp_world_size + dcp_rank
-total_cp_world_size = pcp_world_size * dcp_world_size
+Store interleave_size tokens on dcp_rank i, then store next
+interleave_size tokens on dcp_rank i+1.
 ```
 
-位置：`vllm/vllm/config/parallel.py:359`
+因此 CP-aware KV cache 布局看的是 dcp_rank / dcp_world_size，不是 PCP rank。
 
-因此 CP-aware KV cache 布局看的是 total CP rank，而不是只看 DCP rank。
+### 10.4 DCP 会减少每个 rank 最坏 KV memory
 
-### 10.4 CP 会减少每个 rank 最坏 KV memory
-
-`FullAttentionSpec.max_memory_usage_bytes()` 中：
+per-group 的最坏 KV 内存由 `KVCacheGroup.max_memory_usage_bytes()` 计算：
 
 ```text
-if dcp_world_size * pcp_world_size > 1:
-  max_model_len = ceil(max_model_len / (dcp_world_size * pcp_world_size))
+blocks = manager_cls.max_allocated_blocks_per_request(config, spec.block_size, spec.dcp_sharded, vllm_config)
+bytes  = blocks * spec.page_size_bytes
 ```
 
-位置：`vllm/vllm/v1/kv_cache_interface.py:236`
+而 manager 的默认实现里：
+
+```text
+if dcp_sharded and dcp_world_size > 1:
+  max_model_len = ceil(max_model_len / dcp_world_size)
+max_blocks = ceil(max_model_len / block_size)
+```
 
 含义是：
 
 ```text
-同一个请求的上下文 KV 被多个 CP ranks 分摊；
-每个 rank 只需要保存约 1 / total_cp_world_size 的 KV tokens。
+同一个请求的上下文 KV 被多个 DCP ranks 分摊；
+每个 dcp_sharded group 的每个 rank 只需要保存约 1 / dcp_world_size 的 KV tokens。
 ```
 
-### 10.5 SlidingWindowSpec 当前限制 DCP
+### 10.5 SlidingWindow / ChunkedLocal / Mamba 当前拒绝 DCP 分片
 
-`SlidingWindowSpec.max_memory_usage_bytes()` 中有断言：
+`single_type_kv_cache_manager.py` 中相关断言：
 
 ```text
-DCP not support sliding window.
+SlidingWindowManager.max_allocated_blocks_per_request：
+  "DCP not support sliding window."
+SlidingWindowManager / ChunkedLocalAttentionManager / MambaManager：
+  assert dcp_world_size == 1, "DCP not support ..."
 ```
 
-位置：`vllm/vllm/v1/kv_cache_interface.py:528`
-
 这说明 CP 不是一个能和所有 KV cache 类型无条件叠加的开关。
+
+### 10.6 PCP 不改变 KV cache 布局
+
+PCP 下 KV cache 在每个 PCP rank 上保持完整副本；PCP 只切 worker 侧的 prefill query chunk（`PCPManager`），
+并通过 `get_pcp_group().all_gather` 把 hidden states 拼回全局 batch。
 
 ---
 
@@ -742,25 +768,25 @@ DCP not support sliding window.
 ```text
 block_index  = position // block_size
 block_offset = position % block_size
-slot_id      = block_number * block_size + block_offset
+slot_id = block_number * block_size + block_offset
 ```
-
-位置：`vllm/vllm/v1/worker/block_table.py:283`
 
 ### 11.2 CP 下 slot mapping 会判断 token 属不属于当前 rank
 
-CP 下公式变成：
+CP 下（只对 `dcp_sharded` 的 group）公式变成：
 
 ```text
-block_index  = position // (block_size * CP_SIZE)
-block_offset = position %  (block_size * CP_SIZE)
+virtual_block_size   = block_size * CP_SIZE
+virtual_block_index  = position // virtual_block_size
+virtual_block_offset = position %  virtual_block_size
 
-is_local = block_offset // CP_INTERLEAVE % CP_SIZE == cp_rank
+is_local = virtual_block_offset // CP_INTERLEAVE % CP_SIZE == cp_rank
 
-rounds       = block_offset // (CP_INTERLEAVE * CP_SIZE)
-remainder    = block_offset % CP_INTERLEAVE
+rounds       = virtual_block_offset // (CP_INTERLEAVE * CP_SIZE)
+remainder    = virtual_block_offset % CP_INTERLEAVE
 local_offset = rounds * CP_INTERLEAVE + remainder
-slot_id      = block_number * block_size + local_offset
+local_position = virtual_block_index * block_size + local_offset
+slot_id = block_number * block_size + (local_position % block_size)
 ```
 
 如果不是当前 rank 负责的 token：
@@ -769,7 +795,11 @@ slot_id      = block_number * block_size + local_offset
 slot_id = PAD_SLOT_ID
 ```
 
-位置：`vllm/vllm/v1/worker/block_table.py:153`
+对非 dcp_sharded 的 group：
+
+```text
+local_position = position
+```
 
 这就是 CP 对 KV cache 写入最直接的影响：
 
@@ -820,7 +850,7 @@ position 12-15 → rank 1
 所以 `cp_kv_cache_interleave_size` 控制的是：
 
 ```text
-global positions 在 CP ranks 间交错存储的粒度。
+global positions 在 DCP ranks 间交错存储的粒度。
 ```
 
 ---
@@ -839,24 +869,25 @@ dcp_local_seq_lens：当前 DCP rank 本地实际保存 / 可见的上下文长�
 Worker 在构造 attention metadata 时会计算：
 
 ```text
-get_dcp_local_seq_lens(
-  optimistic_seq_lens,
-  dcp_world_size,
+prepare_dcp_local_seq_lens(
+  dcp_local_seq_lens,   # 调用方持有的 buffer
+  seq_lens,
+  num_reqs,
+  dcp_size,
   dcp_rank,
-  cp_kv_cache_interleave_size,
+  cp_interleave,
+  num_reqs_padded=...,
 )
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2415`
-
-然后写入：
+其 Triton kernel 使用与 slot mapping 相同的规则：
 
 ```text
-cm_base.dcp_local_seq_lens
-cm_base.dcp_local_seq_lens_cpu
+rounds      = seq_lens // (dcp_size * cp_interleave)
+remainder   = seq_lens % (dcp_size * cp_interleave)
+remainder   = clamp(remainder - dcp_rank * cp_interleave, 0, cp_interleave)
+local_lens  = rounds * cp_interleave + remainder
 ```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2424`
 
 ### 12.2 attention backend 需要它做本地 context attention
 
@@ -874,10 +905,16 @@ block table 中哪些 blocks 对应本地 context；
 
 ```text
 dcp_local_seq_lens
-dcp_local_seq_lens_cpu
+dcp_local_seq_lens_cpu_upper_bound
 ```
 
-位置：`vllm/vllm/v1/attention/backend.py:395`
+FlashAttention metadata builder 用 `get_dcp_local_seq_lens()`（`vllm/v1/attention/backends/utils.py`）把
+
+```text
+context_kv_lens = seq_lens - query_lens
+```
+
+转成 `dcp_context_kv_lens`，并据此决定 `max_dcp_context_kv_len`。
 
 ---
 
@@ -895,7 +932,7 @@ request → block ids
 当前 CP rank 本地 KV storage 中的 block。
 ```
 
-global position 到 block table index 的计算使用：
+global position 到本地 block 的索引使用：
 
 ```text
 position // (block_size * CP_SIZE)
@@ -919,123 +956,72 @@ CP 不只是 attention backend 的通信优化；
 
 ## 14. KV cache shape 为什么和 backend 相关
 
-### 14.1 backend 必须定义 get_kv_cache_shape
+### 14.1 spec 决定逻辑形状，layout 决定物理 stride
 
-`AttentionBackend` 抽象接口要求 backend 提供：
-
-```text
-get_kv_cache_shape(num_blocks, block_size, num_kv_heads, head_size, cache_dtype_str)
-```
-
-位置：`vllm/vllm/v1/attention/backend.py:90`
-
-原因是不同 backend 的 KV cache layout 不一样。
-
-例如常见逻辑可能是：
+逻辑形状由 `compute_layer_kv_cache_shape_bytes()` 给出：
 
 ```text
-普通 paged attention：
-  [2, num_blocks, block_size, num_kv_heads, head_size]
-
-MLA：
-  [num_blocks, block_size, compressed_kv_dim]
-
-某些 backend：
-  num_blocks 维度前置，或 heads 维度前置，或 K/V 分开。
+(num_blocks * blocks_per_page, num_heads, num_kernel_states, state_content_size_bytes)
 ```
 
-具体 shape 不能由 Scheduler 推断，必须由 backend 提供。
-
-### 14.2 stride order 决定物理内存布局
-
-backend 还可以提供：
+物理 stride 由 `compute_layout_strides()` 按 `KVCacheLayout.stride_order` 计算，例如：
 
 ```text
-get_kv_cache_stride_order()
+LBNHC = (0, 1, 3, 2, 4)   # [L, B, N, H, C]
+LBHNC = ...
+LHBNC = ...
+BLHNC / BLNHC / BHLNC ...
 ```
 
-位置：`vllm/vllm/v1/attention/backend.py:120`
-
-它描述的是：
-
-```text
-逻辑 shape 的各维度在物理内存中的排列顺序。
-```
-
-例如逻辑 shape 是：
-
-```text
-[2, num_blocks, block_size, num_heads, head_size]
-```
-
-如果 stride order 返回：
-
-```text
-(1, 3, 0, 2, 4)
-```
-
-则物理布局更接近：
-
-```text
-[num_blocks, num_heads, 2, block_size, head_size]
-```
-
-这会影响：
-
-```text
-- block stride；
-- connector 是否能按 blocks-first 传输；
-- cross-layer uniform KV layout；
-- backend 是否能 tolerate non-contiguous block dim。
-```
-
-### 14.3 indexes_kv_by_block_stride
-
-`AttentionBackend.indexes_kv_by_block_stride()` 会根据 stride order 判断 backend 是否按 runtime block stride 读取 KV pages。
-
-位置：`vllm/vllm/v1/attention/backend.py:204`
-
-如果 backend 支持 blocks-first 或 layered stride order，它更容易和：
-
-```text
-- page size padding；
-- packed backing tensor；
-- KV connector 的 block 传输；
-- cross-layer KV cache sharing；
-```
-
-组合。
-
-### 14.4 KV cache tensor reshape 入口
-
-GPUModelRunner 的 `_reshape_kv_cache_tensors()` 会：
-
-```text
-1. 根据 raw tensor 字节数算 num_blocks；
-2. 根据 kv_cache_spec.block_size / kernel_block_size 算 kernel_num_blocks；
-3. 调 attn_backend.get_kv_cache_shape；
-4. 调 attn_backend.get_kv_cache_stride_order；
-5. 构造最终 per-layer kv_cache tensor view。
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:7195`
+`KVCacheLayout` 定义在 `vllm/v1/kv_cache_layout.py`；旧名字 `NHD` / `HND` 分别是 `LBNHC` / `LBHNC` 的别名。
 
 所以：
 
 ```text
-KV cache layout 是 attention backend 和 KVCacheSpec 共同决定的，不是固定格式。
+具体 shape / stride 不能由 Scheduler 推断，必须由 spec + layout 共同决定。
+```
+
+### 14.2 backend 声明它能消费哪些 layout
+
+`AttentionBackend.supported_kv_cache_layouts()` 返回：
+
+```text
+该 backend kernel 能消费的 layout 元组（最优先在前）；
+None 表示 kernel 不关心 layout、没有偏好。
+```
+
+例如某些 backend 只支持 `LBNHC`，某些支持 `LBNHC / LBHNC / BLHNC` 等。
+
+### 14.3 KV cache tensor reshape 入口
+
+`allocate_kv_cache()`（`vllm/v1/worker/utils.py`）会：
+
+```text
+1. 校验所有 KVCacheTensor 共享同一块 backing allocation；
+2. 分配 raw buffer；
+3. 对每个 tensor 调 create_kv_cache_views():
+   根据 raw 字节数算 num_blocks；
+   按 spec.block_size / kernel_block_size 算 kernel blocks；
+   按 layout + layer_stride / block_stride 构造 as_strided 视图；
+4. 返回 layer_name → tensor view。
+```
+
+所以：
+
+```text
+KV cache layout 是 attention backend（支持集合）、KVCacheSpec 和 KVCacheLayout 共同决定的，不是固定格式。
 ```
 
 ---
 
 ## 15. attention metadata 如何承接 KV cache 与并行
 
-`CommonAttentionMetadata` 是 backend builder 的公共输入。
+`CommonAttentionMetadata` 是 backend builder 的公共输入（`vllm/v1/attention/backend.py`）。
 
 和 KV cache / 并行最相关的字段包括：
 
 ```text
-query_start_loc
+query_start_loc / query_start_loc_cpu
 seq_lens
 num_reqs
 num_actual_tokens
@@ -1046,12 +1032,11 @@ slot_mapping
 causal
 encoder_seq_lens
 dcp_local_seq_lens
+dcp_local_seq_lens_cpu_upper_bound
 positions
 is_prefilling
 seq_lens_cpu_upper_bound
 ```
-
-位置：`vllm/vllm/v1/attention/backend.py:395`
 
 可以按职责理解：
 
@@ -1088,7 +1073,7 @@ attention backend 不直接读 Scheduler 的 KVCacheManager；
 
 ### 16.1 为什么要分 group
 
-不同 attention layers 可能有不同 KV cache spec 或 backend metadata 需求。
+不同 attention layers 可能有不同 KV cache spec、manager 策略或 backend metadata 需求。
 
 因此 vLLM 会形成：
 
@@ -1105,16 +1090,9 @@ attention group：
 `BlockTables` 内部维护：
 
 ```text
-num_kv_cache_groups x [max_num_reqs, max_num_blocks]
+block_tables[group_id]  : [max_num_reqs, max_num_blocks]
+slot_mappings           : [num_kv_cache_groups, max_num_batched_tokens]
 ```
-
-以及：
-
-```text
-slot_mappings[num_kv_cache_groups, max_num_batched_tokens]
-```
-
-位置：`vllm/vllm/v1/worker/block_table.py:47`、`vllm/vllm/v1/worker/block_table.py:73`
 
 这说明：
 
@@ -1123,19 +1101,19 @@ slot_mappings[num_kv_cache_groups, max_num_batched_tokens]
 同一个 token 在不同 group 下也可能映射到不同 slot。
 ```
 
-### 16.3 CP + hybrid KV cache 有限制
+### 16.3 CP + hybrid KV cache 的当前限制
 
 Context Parallel 会改变 block 对齐和 slot mapping。
 
-如果再叠加多 group / 多 block size hybrid KV cache，prefix cache hash、scheduler block size、slot mapping 对齐都会更复杂。
-
-相关限制在 `resolve_kv_cache_block_sizes()` 和 CP 文档中体现：
+当前代码允许 DCP 与多 group / 多 block size 的 hybrid KV cache 共存，但有条件：
 
 ```text
-Hybrid KV cache groups with multiple block sizes do not support context parallelism。
+scheduler_block_size = LCM(各 group 有效 block size)
+每个参与 DCP 分片的 group 必须是 FullAttentionManager 及其子类；
+SlidingWindow / ChunkedLocal / Mamba group 必须 dcp_sharded == False。
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_utils.py`
+相关限制在 `resolve_kv_cache_block_sizes()`、`kv_cache_coordinator.py` 和各 manager 的断言中体现。
 
 ---
 
@@ -1181,19 +1159,21 @@ stage 1 复用 stage 1 layers 的 prefix KV；
 ...
 ```
 
-### 17.4 DCP 下 prefix cache 对齐粒度必须覆盖完整 CP group
+### 17.4 DCP 下 prefix cache 对齐粒度必须覆盖完整 DCP group
 
-启用 CP 时，Scheduler 使用更大的 scheduler block size：
+启用 DCP 分片时，Scheduler 对该 group 使用更大的 scheduler block size：
 
 ```text
-scheduler_block_size = cache_config.block_size * dcp * pcp
+scheduler_block_size = cache_config.block_size * dcp
 ```
+
+多 group 时再取 LCM；`hash_block_size` 由 `prefix_match_unit` 或可缓存 group 的 GCD 给出，并必须整除所有可缓存 group 的 block size。
 
 原因是：
 
 ```text
-prefix cache 的逻辑 block 必须覆盖所有 CP ranks 的 interleaved positions；
-否则不同 CP ranks 可能对同一个 prefix 是否完整产生不同判断。
+prefix cache 的逻辑 block 必须覆盖所有 DCP ranks 的 interleaved positions；
+否则不同 DCP ranks 可能对同一个 prefix 是否完整产生不同判断。
 ```
 
 ---
@@ -1202,26 +1182,24 @@ prefix cache 的逻辑 block 必须覆盖所有 CP ranks 的 interleaved positio
 
 ### 18.1 KV connector 包在 forward 上下文周围
 
-Worker 侧 mixin 会在 forward 前：
+`vllm/v1/worker/gpu/kv_connector.py` 中的 `KVConnector` 定义了 ModelRunner 依赖的生命周期：
 
 ```text
-kv_connector.bind_connector_metadata(scheduler_output.kv_connector_metadata)
-kv_connector.start_load_kv(get_forward_context())
+handle_preemptions(scheduler_output)
+pre_forward(scheduler_output, input_batch, attn_metadata)
+finish_forward()
+post_forward(finished_req_ids, defer_finalize) -> KVConnectorOutput | None
+finalize_step()
+no_forward(scheduler_output) -> ModelRunnerOutput
+add_kv_checksums(output)
+poll() / next_poll_time() / transfer_results_taker()
 ```
 
-forward 后：
+`ActiveKVConnector` 负责把 KV caches 注册给 `get_kv_transfer_group()`：
 
 ```text
-kv_connector.wait_for_save()
-kv_connector.get_finished(...)
-kv_connector.get_block_ids_with_load_errors()
-kv_connector.get_kv_connector_stats()
-kv_connector.get_kv_connector_kv_cache_events()
-kv_connector.build_connector_worker_meta()
-kv_connector.clear_connector_metadata()
+kv_connector.register_kv_caches(kv_caches_dict)
 ```
-
-位置：`vllm/vllm/v1/worker/kv_connector_model_runner_mixin.py:78`
 
 所以 KV connector 不是 attention forward 后的旁路补丁，而是：
 
@@ -1239,16 +1217,14 @@ supports_kv_connector()
 
 默认返回 `True`，但某些平台 / backend 可能因为 KV layout 不兼容而不支持。
 
-位置：`vllm/vllm/v1/attention/backend.py:277`
-
-例如 ROCm 平台注释提到：
+例如 ROCm 平台上：
 
 ```text
-ROCM_ATTN uses (2, num_blocks, ...) KV cache layout
-which is incompatible with KV connectors that require blocks-first layout.
+Keep ROCM_ATTN disabled for KV connectors until connector transfer
+semantics are validated for its asymmetric native K/V cache views.
 ```
 
-位置：`vllm/vllm/platforms/rocm.py`
+也就是 `ROCM_ATTN` 在 `use_kv_connector` 时不会出现在候选 backend 列表里。
 
 ### 18.3 external KV transfer 必须理解 rank-local KV cache
 
@@ -1264,16 +1240,14 @@ request X 的 block 10
 - TP rank：这份 block 对应哪些 local KV heads；
 - PP rank：这份 block 对应哪些 layers；
 - DP replica：这份 block 属于哪个 replica / worker；
-- CP rank：这份 block 对应哪些 interleaved positions；
+- CP rank：这份 block 对应哪些 interleaved positions / cp_kv_cache_interleave_size；
 - KV cache group：这份 block 属于哪个 group；
 - backend layout：这份 block 在 tensor 中如何排列。
 ```
 
-### 18.4 connector shape 也依赖 backend
+### 18.4 connector 也要按 backend layout / stride 工作
 
-KV connector mixin 中也会调用 backend 的 KV cache shape / stride order 来构造传输视图。
-
-位置：`vllm/vllm/v1/worker/kv_connector_model_runner_mixin.py:207`
+KV connector 注册的是 `kv_caches_dict` 里的真实 tensor 视图（由 `create_kv_cache_views()` 生成），并复用 `copy_kv_blocks` 等 host transfer 操作。
 
 这说明：
 
@@ -1283,13 +1257,11 @@ external KV transfer 传输的不是抽象 token，而是 backend layout 下的 
 
 ### 18.5 0-token step 也可能推进 KV connector
 
-如果本轮没有可执行 token，但有 KV transfer 需要推进，会走：
+如果本轮没有可执行 token，但有 KV transfer 需要推进，ModelRunner 会走：
 
 ```text
-kv_connector_no_forward()
+kv_connector.no_forward(scheduler_output)
 ```
-
-位置：`vllm/vllm/v1/worker/kv_connector_model_runner_mixin.py:36`
 
 因此：
 
@@ -1354,17 +1326,18 @@ slot mapping：
   EP 影响 MoE hidden state dispatch / combine，不直接影响 dense attention KV cache。
 ```
 
-### 19.5 CP / DCP / PCP
+### 19.5 CP / DCP
 
 ```text
 block table：
-  block 表示当前 CP rank 本地 storage 中的 block。
+  block 表示当前 DCP rank 本地 storage 中的 block。
 
 slot mapping：
   global position → local slot；非本 rank token → PAD_SLOT_ID。
 
 变化点：
-  同一个 request 的 context KV 被多个 CP ranks 分摊。
+  同一个 request 的 context KV 被多个 DCP ranks 分摊；
+  非 dcp_sharded 的 group 仍按原始 position 映射。
 ```
 
 ---
@@ -1380,10 +1353,10 @@ KV cache shape 中的 num_kv_heads 是 local_num_kv_heads。
 例如普通 attention 可理解为：
 
 ```text
-[num_blocks, block_size, local_num_kv_heads, head_size]
+[num_blocks, num_kv_heads, block_size, 2 * head_size]
 ```
 
-或 backend 自定义的等价布局。
+或 backend / layout 自定义的等价布局。
 
 ### 20.2 PP 改变 layer 数量
 
@@ -1409,21 +1382,21 @@ EP 不直接改变 dense attention KV shape。
 ### 20.5 CP 减少本地可保存的 context tokens
 
 ```text
-max_model_len_local ≈ ceil(max_model_len / total_cp_world_size)
+max_model_len_local ≈ ceil(max_model_len / dcp_world_size)   # 仅 dcp_sharded group
 ```
 
-但单个 local block 的 shape 仍由 backend 和 KVCacheSpec 决定。
+但单个 local block 的 shape 仍由 spec + layout 决定。
 
-### 20.6 backend 决定最终 tensor layout
+### 20.6 backend + layout 决定最终 tensor layout
 
-最终 shape 入口是：
+最终 layout 入口是：
 
 ```text
-attn_backend.get_kv_cache_shape(...)
-attn_backend.get_kv_cache_stride_order(...)
+AttentionBackend.supported_kv_cache_layouts()
+create_kv_cache_views(raw, spec, num_blocks, layout, tensor, kernel_block_size)
 ```
 
-因此即使并行参数相同，不同 backend 的物理 KV cache layout 也可能不同。
+因此即使并行参数相同，不同 backend / 不同 `VLLM_KV_CACHE_LAYOUT` 的物理 KV cache layout 也可能不同。
 
 ---
 
@@ -1437,14 +1410,15 @@ Scheduler
   → 输出 block_ids / num_computed_tokens / new_block_ids_to_zero / kv_connector_metadata
 
 Worker / ModelRunner
-  → _update_states()
-      把 block_ids 写入 InputBatch / BlockTables
-  → _prepare_inputs()
+  → add_requests / update_requests / finish_requests / free_states
+      更新请求状态，把 block_ids 写入 InputBatch / BlockTables
+  → block_tables.apply_staged_writes()
+  → prepare_inputs()
       计算 positions / query_start_loc / seq_lens
   → BlockTables.compute_slot_mappings()
       普通：position → block_id + offset
-      CP：position → 当前 CP rank local slot 或 PAD_SLOT_ID
-  → _build_attention_metadata()
+      CP：position → 当前 DCP rank local slot 或 PAD_SLOT_ID
+  → model_state.prepare_attn() → build_attn_metadata()
       构造 block_table_tensor / slot_mapping / dcp_local_seq_lens
   → set_forward_context(...)
       把 metadata 和 per-layer slot mapping 放进 forward context
@@ -1468,7 +1442,7 @@ backend 管具体 KV layout 与 attention kernel。
 
 ## 22. 与 attention backend 的关系
 
-### 22.1 backend 选择会受 KV cache dtype / block size / connector 影响
+### 22.1 backend 选择会受 KV cache dtype / block size / connector / CP 影响
 
 `AttentionBackend.validate_configuration()` 会检查：
 
@@ -1483,19 +1457,23 @@ use_sparse
 use_mm_prefix
 use_per_head_quant_scales
 attn_type
+has_sliding_window
 use_non_causal
 use_batch_invariant
 use_kv_connector
+use_pcp
+use_dcp
+use_rswa
+use_hisparse
+use_adaptive_verification
 ```
-
-位置：`vllm/vllm/v1/attention/backend.py:309`
 
 其中和 KV cache / 并行关系较强的是：
 
 ```text
 TP：改变 local heads / KV heads；
-DCP：要求 backend 能返回 decode LSE；
-PCP：要求 backend 声明 supports_pcp；
+DCP：要求 backend 能返回 decode LSE（supports_dcp + can_return_lse_for_decode）；
+PCP：要求 backend 声明 supports_pcp()；
 KV connector：要求 layout / backend 支持外部 KV 传输；
 block size：影响 paged attention kernel 支持性。
 ```
@@ -1507,8 +1485,6 @@ block size：影响 paged attention kernel 支持性。
 ```text
 need_to_return_lse_for_decode = dcp_world_size > 1 and can_return_lse_for_decode
 ```
-
-位置：`vllm/vllm/v1/attention/backend.py:851`
 
 DCP 下 partial attention output 不能直接相加，必须用 LSE 修正。
 
@@ -1532,11 +1508,12 @@ partial_lse_i = logsumexp(Q K_i^T)
 
 ```text
 cp_lse_ag_out_rs
+cp_lse_ag_out_ar
 dcp_a2a_lse_reduce
 merge_attn_states
 ```
 
-位置：`vllm/vllm/v1/attention/ops/common.py`
+它们分别位于 `vllm/v1/attention/ops/dcp.py` 和 `vllm/v1/attention/ops/merge_attn_states.py`。
 
 ---
 
@@ -1550,7 +1527,11 @@ CUDA graph 要求很多 tensor shape 稳定，因此 KV cache 映射也要支持
 PAD_SLOT_ID
 ```
 
-位置：`vllm/vllm/v1/worker/block_table.py:261`
+它从实际 token 数开始填，而不是从 padded 数开始，原因是：
+
+```text
+chunked prefill 时，真实 token 与 padded token 之间可能残留上一步的有效 slot id。
+```
 
 这很重要：
 
@@ -1600,10 +1581,10 @@ DCP 下非本 rank token 也会映射成 `PAD_SLOT_ID`。
 ### 24.3 Attention backend 负责
 
 ```text
-- 定义 KV cache shape / stride order；
+- 声明支持的 KV cache layout；
 - 更新本 rank KV cache；
 - 根据 block table / slot mapping / seq_lens 读取 KV；
-- DCP / PCP 下执行 partial attention 和 LSE merge；
+- DCP 下执行 partial attention 和 LSE merge；
 - 声明自己支持哪些 dtype / block size / connector / CP 能力。
 ```
 
@@ -1693,7 +1674,7 @@ slot mapping：token → local KV slot
 不是。
 
 ```text
-最终 shape 由 attention backend 的 get_kv_cache_shape() 决定。
+最终 shape / stride 由 KVCacheSpec、KVCacheLayout 和 backend 支持的 layout 集合共同决定。
 ```
 
 MLA、FlashInfer、ROCm、量化 KV cache、blocks-first layout 都可能不同。
@@ -1722,14 +1703,14 @@ layer / group / block id / rank / backend layout / CP interleave / load-save 状
 
 | 并行维度 | 对 KV cache 的直接影响 | 对 block table / slot mapping 的影响 | 关键源码 |
 |---|---|---|---|
-| TP | 改变本 rank `num_heads / num_kv_heads`，KV cache 保存 local KV heads | block id 仍是本地 block；slot 对应本 rank local heads | `config/model.py:1310`、`attention.py:616` |
-| PP | 当前 rank 只持有本 stage layers 的 KV cache | block table 指向本 stage 本地 layers 的 blocks | `config/model.py:1333`、`worker/utils.py:482` |
-| DP | 每个 replica 有独立 KV cache 副本 | 每个 replica 独立维护 block table / slot mapping | `config/parallel.py:516` |
-| EP | 不直接改变 dense attention KV cache | 不直接改变 block table / slot mapping | `parallel_state.py:1400` |
-| DCP | 同一请求 context KV 按 decode CP ranks 分片 | global position → local slot；非本 rank → `PAD_SLOT_ID` | `config/parallel.py:339`、`v1/worker/block_table.py:153` |
-| PCP | prefill context parallel，与 DCP 共同组成 total CP rank | 使用同一套 CP interleave 语义 | `config/parallel.py:359`、`attention/backend.py:851` |
-| backend layout | 决定 KV cache tensor shape / stride | connector 和 kernel 必须按 backend layout 解释 KV blocks | `attention/backend.py:90`、`gpu_model_runner.py:7195` |
-| KV connector | 跨实例 load/save KV blocks | 需要理解 rank-local block、group、layout、finished 状态 | `kv_connector_model_runner_mixin.py:78` |
+| TP | 改变本 rank `num_heads / num_kv_heads`，KV cache 保存 local KV heads | block id 仍是本地 block；slot 对应本 rank local heads | `ModelConfig.get_num_kv_heads`、`Attention.get_kv_cache_spec` |
+| PP | 当前 rank 只持有本 stage layers 的 KV cache | block table 指向本 stage 本地 layers 的 blocks | `ModelConfig.get_layers_start_end_indices`、`bind_kv_cache` |
+| DP | 每个 replica 有独立 KV cache 副本 | 每个 replica 独立维护 block table / slot mapping | `ParallelConfig`、`KVCacheManager` |
+| EP | 不直接改变 dense attention KV cache | 不直接改变 block table / slot mapping | `parallel_state.py` 的 EP group |
+| DCP | 同一请求 context KV 按 DCP ranks 分片（仅 dcp_sharded group） | global position → local slot；非本 rank → `PAD_SLOT_ID` | `resolve_kv_cache_block_sizes`、`BlockTables.compute_slot_mappings` |
+| PCP | KV cache 复制；只切 prefill query chunk | slot mapping 在全局 batch 上计算后再按 gather 索引复制 | `PCPManager.prepare_slot_mappings` |
+| layout | 决定 KV cache tensor shape / stride | connector 和 kernel 必须按 layout 解释 KV blocks | `KVCacheLayout`、`create_kv_cache_views` |
+| KV connector | 跨实例 load/save KV blocks | 需要理解 rank-local block、group、layout、finished 状态 | `vllm/v1/worker/gpu/kv_connector.py` |
 
 ---
 
@@ -1742,8 +1723,9 @@ TP：切 heads，所以 KV cache 存 local KV heads。
 PP：切 layers，所以 KV cache 只存在于对应 pipeline stage。
 DP：切 replica，所以每个 replica 有独立 KV cache。
 EP：切 experts，不直接切 attention KV cache。
-CP/DCP/PCP：切 context positions，所以 slot mapping 会把 global position 映射成本 rank local slot。
-backend：决定 KV cache tensor 的最终 shape / stride / kernel 读写方式。
+CP / DCP：切 context positions（仅 dcp_sharded group），所以 slot mapping 会把 global position 映射成本 rank local slot。
+PCP：切 prefill query chunk，KV cache 在每个 PCP rank 上保持完整副本。
+backend + layout：决定 KV cache tensor 的最终 shape / stride / kernel 读写方式。
 ```
 
 如果只保留一句话：

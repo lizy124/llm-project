@@ -2,19 +2,25 @@
 
 源码位置：
 
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\layers\fused_moe\layer.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\layers\fused_moe\runner\moe_runner.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\layers\fused_moe\routed_experts.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\layers\fused_moe\router\`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\layers\fused_moe\fused_moe.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\layers\fused_moe\modular_kernel.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\layers\fused_moe\experts\`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\layers\fused_moe\prepare_finalize\`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\layers\quantization\`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\_custom_ops.py`
-- `D:\lzy\project\kv_pool\code\vllm\csrc\moe\`
+- `vllm/model_executor/layers/fused_moe/layer.py`
+- `vllm/model_executor/layers/fused_moe/runner/moe_runner.py`
+- `vllm/model_executor/layers/fused_moe/routed_experts.py`
+- `vllm/model_executor/layers/fused_moe/router/`
+- `vllm/model_executor/layers/fused_moe/fused_moe.py`
+- `vllm/model_executor/layers/fused_moe/modular_kernel.py`
+- `vllm/model_executor/layers/fused_moe/config.py`
+- `vllm/model_executor/layers/fused_moe/fused_moe_method_base.py`
+- `vllm/model_executor/layers/fused_moe/unquantized_fused_moe_method.py`
+- `vllm/model_executor/layers/fused_moe/expert_map_manager.py`
+- `vllm/model_executor/layers/fused_moe/activation.py`
+- `vllm/model_executor/layers/fused_moe/utils.py`
+- `vllm/model_executor/layers/fused_moe/experts/`
+- `vllm/model_executor/layers/fused_moe/prepare_finalize/`
+- `vllm/model_executor/layers/quantization/`
+- `vllm/_custom_ops.py`
+- `csrc/moe/`
 
-本问题关注：MoE 的 router logits、top-k、token dispatch、expert 权重、grouped GEMM、activation、expert combine、量化、expert parallel 等环节，如何从模型 layer 进入 `FusedMoE`，再由 router、`RoutedExperts`、`MoERunner` 和底层 fused kernel 协作完成。
+本问题关注：MoE 的 router logits、top-k、token dispatch、expert 权重、grouped GEMM、activation、expert combine、量化、expert parallel 等环节，如何从模型 layer 进入 `FusedMoEFactory`，再由 router、`RoutedExperts`、`MoERunner` 和底层 fused kernel 协作完成。
 
 ---
 
@@ -23,7 +29,7 @@
 vLLM 里的 Fused MoE 不是一个单独的大函数，而是一条由三类对象拼起来的执行管线：
 
 ```text
-FusedMoE factory
+FusedMoEFactory
   → FusedMoERouter：从 router_logits 选 top-k expert
   → RoutedExperts：持有 expert 权重和 quant_method
   → MoERunner：组织 dispatch / expert compute / combine / all-reduce
@@ -61,11 +67,11 @@ hidden_states + router_logits
 
 ## 2. 先给结论：MoE 这几层分别负责什么
 
-### 2.1 `FusedMoE()` 是 factory，不是真正 forward 函数
+### 2.1 `FusedMoEFactory()` 是 factory，不是真正的 forward 类
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/layer.py:103`
+位置：`vllm/model_executor/layers/fused_moe/layer.py` 的 `FusedMoEFactory()`。
 
-`FusedMoE()` 会创建三样东西：
+`FusedMoEFactory()` 是一个工厂函数，会创建并返回 `MoERunner`，过程中创建三样东西：
 
 - `FusedMoERouter`：负责 routing 语义，例如 softmax top-k、sigmoid top-k、grouped top-k、自定义 routing、EPLB routing。
 - `RoutedExperts`：负责 expert 权重参数、权重加载、quant_method 初始化。
@@ -74,36 +80,32 @@ hidden_states + router_logits
 所以模型里写的：
 
 ```text
-self.moe = FusedMoE(...)
+self.experts = FusedMoEFactory(...)
 ```
 
 最后拿到的通常是一个 `MoERunner`，不是一个旧式 `nn.Module` 中只包含一个 kernel call 的对象。
 
 ### 2.2 router 只负责选 expert，不负责执行 expert MLP
 
-router 的抽象在：`code/vllm/vllm/model_executor/layers/fused_moe/router/fused_moe_router.py:12`
+router 的抽象在：`vllm/model_executor/layers/fused_moe/router/fused_moe_router.py` 的 `FusedMoERouter`。
 
 核心接口是：
 
 ```python
-select_experts(hidden_states, router_logits, topk_indices_dtype, input_ids=None)
+select_experts(hidden_states, router_logits, topk_indices_dtype=None, *, input_ids=None)
   → topk_weights, topk_ids
 ```
 
-默认 `FusedTopKRouter` 会调用 fused top-k op：
+默认 `FusedTopKRouter`（`router/fused_topk_router.py`）会调用 fused top-k op：
 
-- `ops.topk_softmax`
-- `ops.topk_sigmoid`
+- `ops.topk_softmax`（经 `vllm_topk_softmax`）
+- `ops.topk_sigmoid`（经 `vllm_topk_sigmoid`）
 
-对应位置：
-
-- `code/vllm/vllm/model_executor/layers/fused_moe/router/fused_topk_router.py:69`
-- `code/vllm/vllm/_custom_ops.py:2380`
-- `code/vllm/vllm/_custom_ops.py:2398`
+对应 wrapper 在 `vllm/_custom_ops.py` 的 `topk_softmax` / `topk_sigmoid`。
 
 ### 2.3 `RoutedExperts` 持有 expert 权重和 quant_method
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:43`
+位置：`vllm/model_executor/layers/fused_moe/routed_experts.py` 的 `RoutedExperts`。
 
 它持有的典型权重是：
 
@@ -126,7 +128,7 @@ packed weight / reordered weight
 
 ### 2.4 `FusedMoEMethodBase` 是 MoE 的量化/后端策略接口
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/fused_moe_method_base.py:31`
+位置：`vllm/model_executor/layers/fused_moe/fused_moe_method_base.py` 的 `FusedMoEMethodBase`。
 
 它继承 `QuantizeMethodBase`，但专门服务 MoE expert 权重和 grouped GEMM。
 
@@ -134,10 +136,13 @@ packed weight / reordered weight
 
 ```text
 create_weights()
+maybe_roundup_sizes()
 get_fused_moe_quant_config()
 apply()
 apply_monolithic()
 process_weights_after_loading()
+is_monolithic（property）
+moe_kernel / moe_quant_config
 ```
 
 未量化路径是：
@@ -146,13 +151,13 @@ process_weights_after_loading()
 UnquantizedFusedMoEMethod
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/unquantized_fused_moe_method.py:45`
+位置：`vllm/model_executor/layers/fused_moe/unquantized_fused_moe_method.py`。
 
 量化路径则来自 FP8、INT8、W4A16、MXFP4、NVFP4、compressed-tensors 等 quant method。
 
 ### 2.5 `MoERunner` 才是 forward 管线的组织者
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:221`
+位置：`vllm/model_executor/layers/fused_moe/runner/moe_runner.py` 的 `MoERunner`。
 
 它做这些事：
 
@@ -160,7 +165,7 @@ UnquantizedFusedMoEMethod
 - 可选地执行 routed input/output transform
 - 可选地执行 shared experts
 - 在 modular 路径下调用 router 得到 `topk_weights / topk_ids`
-- 调用 `RoutedExperts.forward_modular()` 或 `forward_monolithic()`
+- 调用 `RoutedExperts.forward_modular()` 或 `forward_monolithic()` / `forward_monolithic_routed()`
 - 处理 DP/EP/PCP/SP 下的 dispatch/combine
 - 处理 TP/EP all-reduce
 - 处理 zero expert / shared expert 输出合并
@@ -203,9 +208,9 @@ MoERunner._apply_quant_method()
 
 ---
 
-## 4. `FusedMoE()` 初始化时做了什么
+## 4. `FusedMoEFactory()` 初始化时做了什么
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/layer.py:103`
+位置：`vllm/model_executor/layers/fused_moe/layer.py`。
 
 ### 4.1 先确定并行配置
 
@@ -219,8 +224,6 @@ MoERunner._apply_quant_method()
 
 构造 `FusedMoEParallelConfig`。
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/layer.py:43`
-
 这个配置会决定后续：
 
 ```text
@@ -228,6 +231,7 @@ MoERunner._apply_quant_method()
 local_num_experts 是多少
 是否需要 dispatch/combine
 是否需要 sequence parallel 上下文
+是否需要 all2all / DeepEP 等 kernel
 ```
 
 ### 4.2 再确定 expert 数量
@@ -240,11 +244,10 @@ logical_num_experts：模型语义上的 expert 数
 num_fused_shared_experts：ROCm aiter shared expert fusion 相关数量
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/layer.py:72`
-
 ### 4.3 `ExpertMapManager` 负责 expert placement
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/layer.py:255`
+位置：`vllm/model_executor/layers/fused_moe/expert_map_manager.py` 的 `ExpertMapManager`
+（同文件的 `determine_expert_map()`、`determine_expert_placement_strategy()` 提供底层映射）。
 
 它会生成：
 
@@ -263,7 +266,7 @@ num_fused_shared_experts：ROCm aiter shared expert fusion 相关数量
 create_fused_moe_router(...)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/layer.py:271`
+位置：`vllm/model_executor/layers/fused_moe/router/router_factory.py`。
 
 router 会根据参数选择不同 routing 方式：
 
@@ -277,7 +280,7 @@ router 会根据参数选择不同 routing 方式：
 
 ### 4.5 创建 `FusedMoEConfig`
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/layer.py:309`
+位置：`vllm/model_executor/layers/fused_moe/config.py` 的 `FusedMoEConfig`。
 
 它把 MoE kernel 需要的静态信息集中起来：
 
@@ -287,6 +290,7 @@ experts_per_token
 hidden_dim
 intermediate_size
 num_local_experts
+num_logical_experts
 parallel config
 input dtype
 moe_backend
@@ -300,13 +304,15 @@ CUDA graph capture size
 
 `RoutedExperts` 在创建时会立即：
 
-1. 选择 quant_method
+1. 通过 `resolve_quant_method()` 选择 quant_method
 2. 根据 quant_method 可能 round up hidden/intermediate size
 3. 调用 `quant_method.create_weights()` 注册 expert 参数
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:114` 到 `code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:168`
+位置：`vllm/model_executor/layers/fused_moe/routed_experts.py` 的 `RoutedExperts.__init__`
+与 `RoutedExperts._get_quant_method`。
 
-最后 `MoERunner` 把 router 和 routed experts 绑定起来。
+最后 `FusedMoEFactory()` 创建 `MoERunner`，把 router、routed experts、
+shared experts、transform 和 gate 绑定起来，并返回 runner。
 
 ---
 
@@ -318,16 +324,14 @@ CUDA graph capture size
 self._forward_entry
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:628`
-
-在 CUDA 类平台上，`_forward_entry` 通常是：
+`_select_forward()` 会在构造时决定 `_forward_entry`：
 
 ```text
-torch.ops.vllm.moe_forward
-torch.ops.vllm.moe_forward_shared
+torch.ops.vllm.moe_forward        （没有 shared experts）
+torch.ops.vllm.moe_forward_shared （有 shared experts）
 ```
 
-注册位置：`code/vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:193`
+TPU / CPU 上直接返回 Python 函数 `_moe_forward` / `_moe_forward_shared`。
 
 这层 custom op 的目的不是做计算，而是：
 
@@ -336,13 +340,24 @@ torch.ops.vllm.moe_forward_shared
 再通过 forward context 里的 layer_name 找回真实 MoERunner 实例。
 ```
 
+注册与查找：
+
+```text
+register_layer_for_moe_forward_op()
+  → compilation_config.static_forward_context[layer_name] = runner
+
+get_layer_from_name(layer_name)
+  → forward_context.no_compile_layers[layer_name]
+```
+
 实际执行仍然会回到：
 
 ```text
 MoERunner._forward_impl()
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:779`
+`_moe_forward` / `_moe_forward_shared` 本身只做 layer 查找和转发；
+之所以拆成两个 op，是因为 PyTorch custom op 签名不支持 union 类型。
 
 ---
 
@@ -368,9 +383,9 @@ topk_ids:     [num_tokens, top_k]
 
 ### 6.2 默认 fused top-k
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/router/fused_topk_router.py:69`
+位置：`vllm/model_executor/layers/fused_moe/router/fused_topk_router.py` 的 `FusedTopKRouter`。
 
-默认路径会分配三个张量：
+默认路径会分配：
 
 ```text
 topk_weights
@@ -381,8 +396,8 @@ token_expert_indices
 然后根据 scoring function 调用：
 
 ```text
-ops.topk_softmax(...)
-ops.topk_sigmoid(...)
+vllm_topk_softmax → ops.topk_softmax(...)
+vllm_topk_sigmoid → ops.topk_sigmoid(...)
 ```
 
 这一步把 softmax/sigmoid、top-k 选择、可选 renormalize 放在一个 fused op 里，避免在 Python/Torch 里拆成多个临时张量和 kernel launch。
@@ -418,6 +433,9 @@ router 选择的是逻辑/全局 expert；
 expert_map 决定当前 rank 上哪些 expert 可见、如何映射到本地 expert slot。
 ```
 
+`select_experts()` 还会检查 `topk_weights` / `topk_ids` 是否 contiguous，
+因为 MoE kernel 把 routing tensor 当作 dense buffer 读取。
+
 ---
 
 ## 7. `RoutedExperts` 如何保存 expert 权重
@@ -430,8 +448,6 @@ expert_map 决定当前 rank 上哪些 expert 可见、如何映射到本地 exp
 w13_weight: [num_experts, 2 * intermediate_size_per_partition, hidden_size]
 w2_weight:  [num_experts, hidden_size, intermediate_size_per_partition]
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/unquantized_fused_moe_method.py:88`
 
 如果 `has_bias=True`，还会有：
 
@@ -454,9 +470,9 @@ vLLM 把 `w1` 和 `w3` 合并成 `w13`，这样第一段 GEMM 可以一次算出
 
 ### 7.3 weight_loader 需要处理 expert id 和 shard id
 
-`RoutedExperts.weight_loader()` 处理 checkpoint 权重到本地 expert 参数的加载。
-
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:571`
+`RoutedExperts` 的 `weight_loader()`（以及内部的 `_load_w13` / `_load_w2` /
+`_load_per_tensor_weight_scale` / `_load_model_weight_or_group_weight_scale` 等）
+处理 checkpoint 权重到本地 expert 参数的加载。
 
 它要同时考虑：
 
@@ -470,15 +486,13 @@ vLLM 把 `w1` 和 `w3` 合并成 `w13`，这样第一段 GEMM 可以一次算出
 
 ### 7.4 process_weights_after_loading 会准备 kernel 布局
 
-未量化路径中，`process_weights_after_loading()` 会根据后端做：
+未量化路径中，`UnquantizedFusedMoEMethod.process_weights_after_loading()` 会根据后端做：
 
-- ROCm padding
+- ROCm padding（`_maybe_pad_weight`）
 - CPU packed weight
 - XPU transpose
 - kernel 格式转换
-- 初始化 `moe_kernel`
-
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/unquantized_fused_moe_method.py:201`
+- 通过 `_setup_kernel()` / `_init_moe_kernel()` 初始化 `moe_kernel`
 
 这一步很关键：
 
@@ -493,21 +507,30 @@ weight layout 应该在加载后处理好，forward 只做 routing 和 GEMM。
 
 ### 8.1 runner 先选择 expert，再调用 RoutedExperts
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:551`
+位置：`vllm/model_executor/layers/fused_moe/runner/moe_runner.py` 的
+`MoERunner._apply_quant_method()`。
 
 逻辑是：
 
 ```text
-if quant_method.is_monolithic:
+if quant_method.is_monolithic and dp_size > 1 and supports_precomputed_routing
+   and 存在 padding mask:
+    topk_weights, topk_ids = router.select_experts(...)
+    routed_experts.forward_monolithic_routed(x, topk_weights, topk_ids)
+elif quant_method.is_monolithic:
+    router_logits = router.prepare_monolithic_logits(router_logits)
     routed_experts.forward_monolithic(x, router_logits)
 else:
     topk_weights, topk_ids = router.select_experts(...)
     routed_experts.forward_modular(x, topk_weights, topk_ids)
 ```
 
+第二条分支存在的原因是：monolithic kernel 自带 routing 时会把 padding 行也路由到 expert，
+所以有 padding mask 且 kernel 支持预计算 routing 时，改用 vLLM 自己的 top-k 并标记 `-1`。
+
 ### 8.2 RoutedExperts 把执行委托给 quant_method
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:1053`
+位置：`vllm/model_executor/layers/fused_moe/routed_experts.py` 的 `forward_modular`。
 
 ```python
 return self.quant_method.apply(
@@ -524,22 +547,22 @@ return self.quant_method.apply(
 
 ### 8.3 未量化路径调用 `moe_kernel.apply()`
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/unquantized_fused_moe_method.py:313`
+`UnquantizedFusedMoEMethod.forward_native()` 中：
 
-关键参数包括：
-
-```text
-hidden_states
-w1 / w13
-w2
-topk_weights
-topk_ids
-activation
-apply_router_weight_on_input
-global_num_experts
-expert_map
-shared_experts
-shared_experts_input
+```python
+return self.moe_kernel.apply(
+    hidden_states=x,
+    w1=layer.w13_weight,
+    w2=layer.w2_weight,
+    topk_weights=topk_weights,
+    topk_ids=topk_ids,
+    activation=layer.activation,
+    apply_router_weight_on_input=layer.apply_router_weight_on_input,
+    global_num_experts=layer.global_num_experts,
+    expert_map=layer.expert_map,
+    shared_experts=shared_experts,
+    shared_experts_input=shared_experts_input,
+)
 ```
 
 其中 `expert_map` 用来处理 EP rank 不持有某些 expert 的情况。
@@ -550,13 +573,13 @@ shared_experts_input
 
 虽然当前新接口逐步迁移到 modular kernel，但 `fused_moe.py` 里仍然清楚展示了传统 fused MoE 的三段式计算。
 
-入口：`code/vllm/vllm/model_executor/layers/fused_moe/fused_moe.py:1474`
+入口：`vllm/model_executor/layers/fused_moe/fused_moe.py` 的 `fused_experts()`，
+它把 `FusedMoEQuantConfig` 的字段展开后调用 `torch.ops.vllm.fused_experts`，
+实际实现是 `fused_experts_impl()`。
 
 ### 9.1 先准备 expert assignment
 
 `_prepare_expert_assignment()` 会把 `topk_ids` 转成 kernel 更好消费的结构。
-
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/fused_moe.py:1425`
 
 产物：
 
@@ -575,16 +598,16 @@ num_tokens_post_padded
 4. expert_ids 告诉每个 block 使用哪个 expert 的权重。
 ```
 
-如果 token 数很小且 expert 很稀疏，也可能走 naive block assignment，跳过完整 alignment。
+如果 token 数很小且 expert 很稀疏，也可能走 `naive_block_assignment`，
+此时 `sorted_token_ids` 返回 `None`，kernel 走 `sorted_token_ids is None` 的分支，
+跳过完整 alignment；否则调用 `moe_align_block_size()`。
 
 ### 9.2 第一段 GEMM：hidden_states × w13
-
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/fused_moe.py:1672`
 
 输入：
 
 ```text
-hidden_states 或 quantized hidden_states
+hidden_states 或 quantized hidden_states（moe_kernel_quantize_input）
 w1/w13
 sorted_token_ids
 expert_ids
@@ -597,15 +620,18 @@ topk_weights
 intermediate_cache1: [num_tokens, top_k, intermediate * 2]
 ```
 
+`intermediate_cache1` 与 `intermediate_cache3` 复用同一块 `cache13` 缓冲，
+因为需要 cache3 时 cache1 已经用完。
+
 如果 `apply_router_weight_on_input=True`，top-k weight 会在第一段 GEMM 前或过程中应用；否则后面再应用。
 
 ### 9.3 fused activation
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/fused_moe.py:1696`
-
 ```python
 apply_moe_activation(activation_enum, intermediate_cache2, intermediate_cache1.view(-1, N))
 ```
+
+`apply_moe_activation` 定义在 `vllm/model_executor/layers/fused_moe/activation.py`。
 
 这一步把 gate/up 输出合成 MLP 中间激活，例如：
 
@@ -618,12 +644,14 @@ SwiGLU-OAI / clamped activation
 输出到：
 
 ```text
-intermediate_cache2: [num_tokens * top_k, intermediate]
+intermediate_cache2: [num_tokens * top_k, activation_out_dim]
 ```
 
 ### 9.4 第二段 GEMM：activation × w2
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/fused_moe.py:1711`
+输入 `qintermediate_cache2`（由 `moe_kernel_quantize_input` 量化），
+第二段 GEMM 的 `apply_router_weight_on_input` 参数是 `not apply_router_weight_on_input`，
+保证 top-k weight 只应用一次。
 
 输出到：
 
@@ -631,15 +659,16 @@ intermediate_cache2: [num_tokens * top_k, intermediate]
 intermediate_cache3: [num_tokens, top_k, hidden]
 ```
 
-### 9.5 combine：把 top-k expert 输出加回 token
+当 `expert_map is not None` 时，`intermediate_cache3.zero_()` 会先把不归本 rank
+的 expert 输出清零。
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/fused_moe.py:1735`
+### 9.5 combine：把 top-k expert 输出加回 token
 
 ```python
 ops.moe_sum(intermediate_cache3, out_hidden_states)
 ```
 
-底层 op 位置：`code/vllm/vllm/_custom_ops.py:2228`
+底层 op 位置：`vllm/_custom_ops.py` 的 `moe_sum`。
 
 语义是：
 
@@ -655,15 +684,8 @@ MoE 并行最容易混淆，因为它同时可能涉及 TP、EP、DP、PCP、SP�
 
 ### 10.1 naive DP/EP dispatch
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:724`
-
-如果：
-
-```text
-dp_size > 1 且 quant_method 不支持 internal modular kernel
-```
-
-则 runner 会调用：
+属性 `do_naive_dispatch_combine` 为真时（DP size > 1 或 sequence parallel，
+且 quant_method 不支持 internal modular kernel），runner 会调用：
 
 ```text
 get_ep_group().dispatch_router_logits(hidden_states, router_logits, is_sequence_parallel)
@@ -672,8 +694,6 @@ get_ep_group().dispatch_router_logits(hidden_states, router_logits, is_sequence_
 把 token 和 router logits 分发到对应 EP rank。
 
 ### 10.2 combine
-
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:757`
 
 对应地，计算完成后会调用：
 
@@ -688,14 +708,12 @@ get_ep_group().combine(hidden_states, is_sequence_parallel)
 PCP 路径在 `_maybe_dispatch()` 和 `_maybe_combine()` 里也有单独处理：
 
 ```text
-forward 前 all_gather hidden_states/router_logits
+forward 前 all_gather hidden_states/router_logits（必要时先量化再 gather scale）
 forward 后 reduce_scatter hidden_states
 ```
 
-位置：
-
-- `code/vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:745`
-- `code/vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:767`
+`_maybe_dispatch()` 里的 `_quantizes_before_pcp_gather()` 决定是否在 all-gather
+之前先做 dynamic per-token-group fp8 / NVFP4 量化，避免 gather 后再量化。
 
 ### 10.4 TP/EP all-reduce
 
@@ -703,15 +721,17 @@ MoE 输出可能需要 all-reduce，但时机取决于 kernel 是否已经 reduc
 
 相关逻辑：
 
-- `_fused_output_is_reduced`: `code/vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:404`
-- `_maybe_reduce_shared_expert_output`: `code/vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:411`
-- `_maybe_reduce_final_output`: `code/vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:431`
+- `_fused_output_is_reduced`
+- `_maybe_reduce_shared_expert_output`
+- `_maybe_reduce_routed_output_before_transform`
+- `_maybe_reduce_final_output`
 
 可以记成：
 
 ```text
 如果 combine kernel 已经 reduce fused_output，shared_output 单独 reduce；
 否则先 shared + fused，再对最终结果 reduce。
+latent MoE 的 routed 输出必须在 output transform 之前 reduce。
 ```
 
 ---
@@ -749,23 +769,25 @@ MoE quant method 必须知道 expert 维度、w13/w2 布局、expert_map、top-k
 
 ### 11.3 quant config 会传进 fused kernel
 
-`fused_experts()` 里的 `FusedMoEQuantConfig` 会携带：
+`FusedMoEQuantConfig`（定义在 `vllm/model_executor/layers/fused_moe/config.py`）会携带：
 
 ```text
 use_fp8_w8a8
 use_int8_w8a8
 use_int8_w8a16
 use_int4_w4a16
+use_nvfp4_w4a4
 w1_scale / w2_scale
 w1_zp / w2_zp
 a1_scale / a2_scale
+a1_gscale / a2_gscale
 block_shape
-bias
+w1_bias / w2_bias
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/fused_moe.py:1474`
-
 这些字段会决定底层 GEMM 使用 FP8、INT8、INT4 还是未量化权重路径。
+quant method 通过 `get_fused_moe_quant_config()` 构造它，runner / kernel 通过
+`quant_method.moe_quant_config` 读取。
 
 ### 11.4 activation quantization 可能发生在两段 GEMM 前
 
@@ -776,10 +798,7 @@ hidden_states → moe_kernel_quantize_input() → qhidden_states
 activation_out → moe_kernel_quantize_input() → qintermediate_cache2
 ```
 
-位置：
-
-- `code/vllm/vllm/model_executor/layers/fused_moe/fused_moe.py:1651`
-- `code/vllm/vllm/model_executor/layers/fused_moe/fused_moe.py:1700`
+`moe_kernel_quantize_input` 定义在 `vllm/model_executor/layers/fused_moe/utils.py`。
 
 也就是说，W8A8/FP8 类路径不仅改变 weight，还可能在 forward 中增加 activation quant kernel。
 
@@ -789,13 +808,8 @@ activation_out → moe_kernel_quantize_input() → qintermediate_cache2
 
 ### 12.1 shared experts
 
-`MoERunner` 可以带 `shared_experts`，并支持和 routed experts overlap。
-
-相关位置：
-
-- `code/vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:277`
-- `code/vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:525`
-- `code/vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:600`
+`MoERunner` 可以带 `shared_experts`（`runner/shared_experts.py` 的 `SharedExperts`），
+并支持和 routed experts overlap。
 
 结果合并逻辑：
 
@@ -803,13 +817,13 @@ activation_out → moe_kernel_quantize_input() → qintermediate_cache2
 result = shared_output + fused_output
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:709`
+如果 `routed_output_transform.accumulates_residual` 为真，shared 输出会作为
+residual 传给 output transform，而不是先做加法。
 
 ### 12.2 zero expert
 
-如果 router 是 `ZeroExpertRouter`，最终还会加上 zero expert 输出。
-
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:612`
+如果 router 是 `ZeroExpertRouter`，`_maybe_add_zero_expert_output()` 会在最后
+把 zero expert 输出加到已 combined 的 routed+shared 结果上。
 
 ### 12.3 latent MoE transform
 
@@ -820,13 +834,10 @@ routed_input_transform
 routed_output_transform
 ```
 
-相关位置：
+对应 `MoERunner.apply_routed_input_transform()` / `apply_routed_output_transform()`。
 
-- `code/vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:345`
-- `code/vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:370`
-- `code/vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:466`
-
-如果 hidden dim 被 padding 到 kernel 支持的对齐尺寸，runner 会在输出处再 truncate。
+如果 hidden dim 被 padding 到 kernel 支持的对齐尺寸（`_maybe_pad_hidden_states()`），
+runner 会在输出处再 truncate。
 
 ---
 
@@ -910,7 +921,7 @@ MoE kernel 时间波动大；
 
 小 batch 下，routing、排序、padding、`moe_align_block_size()` 的开销可能接近 GEMM 本身。
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/moe_align_block_size.py`
+位置：`vllm/model_executor/layers/fused_moe/moe_align_block_size.py`。
 
 ### 14.3 expert_map 导致无效 expert block
 
@@ -918,7 +929,7 @@ EP 下当前 rank 不持有某些 expert，kernel 可能需要写零或跳过。
 
 在 Triton kernel 里，`off_experts == -1` 会写零输出。
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/fused_moe.py:160`
+位置：`vllm/model_executor/layers/fused_moe/fused_moe.py` 的 `fused_moe_kernel`。
 
 ### 14.4 quantized path 的 scale / activation quant 成本
 
@@ -1008,7 +1019,7 @@ LoRA active state
 
 | 阶段 | 主要对象 / 函数 | 核心产物 | 作用 |
 |---|---|---|---|
-| MoE 构造 | `FusedMoE()` | `MoERunner` | 创建 router、routed experts、runner |
+| MoE 构造 | `FusedMoEFactory()` | `MoERunner` | 创建 router、routed experts、runner |
 | 并行配置 | `FusedMoEParallelConfig` | TP/DP/EP/SP 配置 | 决定 expert placement 和通信方式 |
 | expert 映射 | `ExpertMapManager` | `expert_map`、routing tables | 把全局 expert 映射到本地 rank |
 | routing | `FusedMoERouter.select_experts()` | `topk_weights`、`topk_ids` | 给每个 token 选择 top-k expert |

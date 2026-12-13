@@ -422,7 +422,7 @@ def abort_requests(self, request_ids: list[str]):
 所以真正的请求状态迁移发生在 Scheduler：
 
 ```text
-running / waiting / skipped_waiting
+running / waiting / kv_holding_waiting / async_kv_waiting
   → FINISHED_ABORTED
   → 释放或延迟释放资源
   → 返回 abort output 或清理状态
@@ -2193,7 +2193,7 @@ EngineCoreClient 如何屏蔽同进程、多进程、同步、异步差异。
 `scheduler/01_request_states.md` 和 `scheduler/08_update_after_worker_output.md` 解释的是：
 
 ```text
-Scheduler 中请求如何处在 waiting / running / skipped_waiting / finished，
+Scheduler 中请求如何处在 waiting / kv_holding_waiting / async_kv_waiting / running / finished，
 以及 Worker 输出回来后如何释放资源。
 ```
 

@@ -19,9 +19,8 @@ Scheduler 的主线仍然是：
 本轮预算不只有 `token_budget`。`schedule()` 还维护：
 
 ```python
-draft_slots = (
-    spec.max_num_new_slots_for_drafting if spec is not None else 0
-)
+spec = self.vllm_config.speculative_config
+draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
 input_budget = self.scheduler_config.max_num_batched_tokens
 ```
 
@@ -43,9 +42,9 @@ input_budget = self.scheduler_config.max_num_batched_tokens
 | Structured output | waiting blocked 恢复、SchedulerOutput 后 bitmask、output 回收 | grammar 未就绪会阻塞；decode 阶段生成 bitmask；输出后推进 grammar |
 | Speculative decoding | running token 计算、KV block 分配、SchedulerOutput、output 回收 | 增加 `num_tokens_with_spec` 和 lookahead blocks；被拒绝 token 需要回退 |
 | LoRA | waiting 请求进入 running 前 | 限制一轮内最多同时调度多少种 LoRA |
-| Mamba block alignment | running / waiting token 裁剪后 | 要求 prefill chunk 尽量 block 对齐，可能让 `num_new_tokens` 变成 0 |
+| Mamba block alignment | running / waiting token 裁剪后 | 要求 prefill chunk 停在可缓存边界，可能让 `num_new_tokens` 变成 0 |
 | DP prefill balancing | schedule 开头、running / waiting 阶段 | 在某些 step 延后 prefill，把资源让给 decode |
-| Pause state | schedule 开头、waiting 阶段入口 | `PAUSED_ALL` 停止所有调度；`PAUSED_NEW` 只推进 running |
+| Pause state | schedule 开头、waiting 阶段入口 | `PAUSED_ALL` 停止所有调度；`PAUSED_NEW` 只放行持有 KV blocks 的等待请求 |
 | KV Connector metadata | SchedulerOutput 构造后 | 把 KV load / save 计划传给 Worker |
 
 所以：
@@ -68,7 +67,7 @@ schedule()
   → 调度 waiting 请求
   → 分配 KV blocks
   → 构造 SchedulerOutput
-  → 构造 KV / EC Connector metadata
+  → 构造 KV / EC / aux output connector metadata
   → _update_after_schedule()
 ```
 
@@ -76,8 +75,9 @@ schedule()
 
 ```text
 running 请求已经算出 num_new_tokens
-  → 如果有 encoder input，要检查 encoder budget/cache
-  → 如果是 Mamba，要做 block-aligned split
+  → 如果是 Mamba，先做 block-aligned split
+  → 如果有 encoder input，用 _plan_encoder_inputs() 检查 encoder budget/cache
+  → 多模块 MTP：用 _reserve_prefill_lookahead() 避免 chunk 停在 prefill 尾部窗口内
   → 如果是 spec decode，要记录 scheduled_spec_decode_tokens
   → 如果 KV block 不够，可能触发抢占
 ```
@@ -87,12 +87,14 @@ waiting 请求也是类似：
 ```text
 waiting 请求被选中
   → 先尝试恢复 blocked grammar / remote KV / streaming
+  → 检查是否还有可交付的 stale output
   → 检查 LoRA max_loras
   → 查 prefix / external KV cache
-  → 检查 encoder input / ECConnector
+  → 判断是否走 async KV load
   → 检查 Mamba alignment
+  → 检查 encoder input / ECConnector
   → 分配 KV blocks
-  → 进入 running 或被跳过
+  → 进入 running 或被 skip_request() 跳过
 ```
 
 因此理解 `07` 的关键是：
@@ -119,7 +121,10 @@ def _try_schedule_encoder_inputs(
     num_new_tokens: int,
     encoder_compute_budget: int,
     shift_computed_tokens: int = 0,
-) -> tuple[list[int], int, int, list[int]]:
+    *,
+    pending_evictions: list[tuple[str, int]] | None = None,
+    publication_inputs: list[int] | None = None,
+) -> tuple[list[int], int, int, list[int], list[int]]:
 ```
 
 源码文件：`vllm/v1/core/sched/scheduler.py`
@@ -140,7 +145,9 @@ encoder_compute_budget
 external_load_encoder_input
 ```
 
-running 阶段调用 `Scheduler.schedule()` 中的 encoder 调度分支。
+实际的调用方是 `_plan_encoder_inputs()`：它把 `_try_schedule_encoder_inputs()`
+包在 `encoder_cache_manager.plan_evictions()` 中，并把 eviction 计划一起返回。
+running 阶段在 `Scheduler.schedule()` 中这样调用：
 
 ```python
 if request.has_encoder_inputs:
@@ -149,31 +156,47 @@ if request.has_encoder_inputs:
         num_new_tokens,
         new_encoder_compute_budget,
         external_load_encoder_input,
-    ) = self._try_schedule_encoder_inputs(...)
+        duplicate_encoder_inputs,
+        evictions,
+    ) = self._plan_encoder_inputs(
+        request,
+        request.num_computed_tokens,
+        num_new_tokens,
+        encoder_compute_budget,
+        shift_computed_tokens=self.num_prefill_lookahead,
+        publication_inputs=publication_inputs,
+    )
 ```
 
 
-waiting 阶段也有同样调用：
+waiting 阶段也有同样调用，只是传入 waiting 分支算出的 `num_computed_tokens`：
 
 ```python
 if request.has_encoder_inputs:
-    (...)= self._try_schedule_encoder_inputs(...)
-    if num_new_tokens == 0:
-        break
+    (...)= self._plan_encoder_inputs(
+        request, num_computed_tokens, num_new_tokens, encoder_compute_budget, ...
+    )
 ```
+
+如果 encoder 计划让 `num_new_tokens` 变成 0，waiting 分支会调用
+`skip_request()` 把请求放回等待队列，而不是直接 break，避免阻塞后面的请求。
 
 
 ---
 
 ## 4. Encoder 调度看的是本轮 decoder token 窗口
 
-`_try_schedule_encoder_inputs()` 会先找出本轮 decoder token 范围覆盖了哪些多模态 feature：
+`_try_schedule_encoder_inputs()` 会先算出本轮 decoder token 窗口的结束位置，
+再找出这个窗口覆盖了哪些多模态 feature：
 
 ```python
+encoder_window_end = (
+    num_computed_tokens + num_new_tokens + shift_computed_tokens
+)
 lo, hi = get_mm_features_in_window(
     mm_features,
     start=num_computed_tokens,
-    end=num_computed_tokens + num_new_tokens + shift_computed_tokens,
+    end=encoder_window_end,
 )
 ```
 
@@ -220,9 +243,15 @@ if self.encoder_cache_manager.check_and_update_cache(request, i):
 
 ```python
 if item_identifier in mm_hashes_to_schedule:
+    ...
+    duplicate_encoder_inputs.append(i)
     continue
 ```
 
+
+重复 input 不会重新分配 cache，而是在调度成功后由
+`_allocate_encoder_inputs()` 对 `duplicate_encoder_inputs` 调用
+`check_and_update_cache()` 更新引用计数。
 
 所以 encoder input 的调度粒度不是简单按 request，而是按 request 中的每个 multimodal item。
 
@@ -239,14 +268,17 @@ self.scheduler_config.disable_chunked_mm_input
 并且本轮 token 范围只覆盖了某个 mm input 的一部分，Scheduler 会把 `num_new_tokens` 回退到该 mm input 之前：
 
 ```python
-num_new_tokens = max(
-    0, start_pos - (num_computed_tokens + shift_computed_tokens)
-)
+if num_computed_tokens < start_pos:
+    num_new_tokens = max(
+        0, start_pos - (num_computed_tokens + shift_computed_tokens)
+    )
+else:
+    num_new_tokens = 0
 break
 ```
 
 
-含义：
+含义是：
 
 ```text
 不能只处理半个 image/audio/video placeholder；
@@ -268,19 +300,21 @@ request 明明还有 token_budget，
 如果 encoder cache 没空间，或者本轮 encoder budget 不够：
 
 ```python
-if not self.encoder_cache_manager.can_allocate(
-    request, i, encoder_compute_budget, num_embeds_to_schedule
+if needs_readmission or not self.encoder_cache_manager.can_allocate(
+    request,
+    i,
+    num_encoder_embeds if load_from_connector else encoder_compute_budget,
+    num_embeds_to_schedule,
+    pending_evictions=pending_evictions,
 ):
-    ...
 ```
-
 
 Scheduler 会把本轮 decoder token 范围缩短到该 encoder input 之前：
 
 ```python
-if num_computed_tokens + shift_computed_tokens < start_pos:
-    num_new_tokens = start_pos - (
-        num_computed_tokens + shift_computed_tokens
+if num_computed_tokens < start_pos:
+    num_new_tokens = min(
+        num_new_tokens, start_pos - num_computed_tokens
     )
 else:
     num_new_tokens = 0
@@ -295,6 +329,10 @@ break
 只要前方必须处理的 encoder input 没法安排，
 本轮 decoder token 也只能调度到该 input 之前。
 ```
+
+注意 `can_allocate()` 的第三个参数：本地计算传 `encoder_compute_budget`，
+从 ECConnector 外部加载传 `num_encoder_embeds`，即外部加载只要求 cache 有空间、
+不消耗本轮 encoder 计算预算。
 
 ---
 
@@ -320,6 +358,7 @@ encoder_compute_budget = self.max_num_encoder_input_tokens
 ```python
 num_embeds_to_schedule += num_encoder_embeds
 encoder_compute_budget -= num_encoder_embeds
+mm_hashes_to_schedule[item_identifier] = num_encoder_embeds
 encoder_inputs_to_schedule.append(i)
 ```
 
@@ -338,13 +377,11 @@ encoder input 不直接扣 token_budget，
 如果配置了 ECConnector，并且外部有该 encoder item：
 
 ```python
-if self.ec_connector is not None and self.ec_connector.has_cache_item(
-    item_identifier
-):
-    mm_hashes_to_schedule.add(item_identifier)
-    external_load_encoder_input.append(i)
-    num_embeds_to_schedule += num_encoder_embeds
-    continue
+load_from_connector = (
+    not needs_readmission
+    and self.ec_connector is not None
+    and self.ec_connector.has_cache_item(item_identifier)
+)
 ```
 
 
@@ -355,22 +392,33 @@ if self.ec_connector is not None and self.ec_connector.has_cache_item(
 而是可以从外部 encoder cache 加载。
 ```
 
-注意这里仍会累加 `num_embeds_to_schedule`，用于同一轮 encoder cache 容量 / 已安排 embedding 数量核算；区别是它不加入 `encoder_inputs_to_schedule`，也不扣 `encoder_compute_budget`。
+注意这里仍会累加 `num_embeds_to_schedule`，用于同一轮 encoder cache 容量 / 已安排 embedding 数量核算；区别是它不加入 `encoder_inputs_to_schedule`，也不扣 `encoder_compute_budget`。如果 `requires_encoder_cache_readmission()` 返回真，说明前面的分配可能已经把这个 runner 侧命中挤出 cache，本轮先不加载，等下一轮重新准入。
 
-调度成功后，Scheduler 仍然要为它分配 encoder cache 槽位，并通知 ECConnector：
+调度成功后，`_allocate_encoder_inputs()` 为本地计算和外部加载的 input 都分配
+encoder cache 槽位，并通知 ECConnector：
 
 ```python
-for i in external_load_encoder_input:
-    self.encoder_cache_manager.allocate(request, i)
-    if self.ec_connector is not None:
-        self.ec_connector.update_state_after_alloc(request, i)
+for input_ids, external_load in (
+    (external_load_ids, True),
+    (local_input_ids, False),
+):
+    for input_id in input_ids:
+        self.encoder_cache_manager.allocate(request, input_id)
+        if self.ec_connector is not None:
+            self.ec_connector.on_encoder_cache_allocated(
+                request, input_id, external_load=external_load
+            )
 ```
 
-running / waiting 阶段都调用 `Scheduler.schedule()` 中的 encoder 调度分支。
+running / waiting 阶段都走 `_plan_encoder_inputs()` → `_allocate_encoder_inputs()`。
 
-最后构造 SchedulerOutput 时会生成 EC metadata：
+最后构造 SchedulerOutput 时会先提交本地 encode，再生成 EC metadata：
 
 ```python
+for req_id, input_ids in scheduled_encoder_inputs.items():
+    request = self.requests[req_id]
+    for input_id in input_ids:
+        self.ec_connector.commit_local_encode(request, input_id)
 ec_meta: ECConnectorMetadata = self.ec_connector.build_connector_meta(
     scheduler_output
 )
@@ -388,14 +436,15 @@ scheduler_output.ec_connector_metadata = ec_meta
 scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
 ```
 
-running / waiting 阶段都调用 `Scheduler.schedule()` 中的 encoder 调度分支。
-
 最终写入：
 
 ```python
 scheduler_output = SchedulerOutput(
     ...
     scheduled_encoder_inputs=scheduled_encoder_inputs,
+    encoder_input_updates=self._get_encoder_input_updates(
+        num_scheduled_tokens, new_reqs_data, scheduled_encoder_inputs
+    ),
     ...
 )
 ```
@@ -406,6 +455,10 @@ scheduler_output = SchedulerOutput(
 ```text
 本轮哪些请求需要同时执行 encoder input。
 ```
+
+`encoder_input_updates` 是同一组能力的补充：它携带每个请求的 CPU 侧多模态
+payload 更新，`None` 表示释放已经消费的 input，非 `None` 表示 KV load 回滚后
+需要重新编码时恢复 payload；GPU embedding 和 placeholder 元数据不受影响。
 
 ---
 
@@ -430,20 +483,22 @@ return status in (
 ```
 
 
-如果新请求进入 Scheduler 时已经是这个状态，`_enqueue_waiting_request()` 会把它放入 `skipped_waiting`。
+如果新请求进入 Scheduler 时已经是这个状态，`_enqueue_waiting_request()` 会把它加入 `deferred_waiting`，并按是否持有 KV blocks 放进对应等待队列。
 
 waiting 调度时会尝试恢复：
 
 ```python
-if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
-    structured_output_req = request.structured_output_request
-    if not (structured_output_req and structured_output_req.grammar):
+elif request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
+    struct_output_req = request.structured_output_request
+    if not struct_output_req or struct_output_req.grammar is None:
         return False
-    if isinstance(structured_output_req.grammar, Exception):
-        self.grammar_compile_error_reqs.add(request.request_id)
+    if isinstance(struct_output_req.grammar, Exception):
+        self.grammar_compile_error_reqs[request.request_id] = RequestError(
+            code="validation_error",
+            message=f"Invalid structured outputs: {struct_output_req.grammar}",
+        )
         return False
     request.status = RequestStatus.WAITING
-    return True
 ```
 
 
@@ -451,8 +506,9 @@ if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
 
 ```text
 WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
-  → grammar not ready: 继续 skipped_waiting
-  → grammar compile error: 记录错误，后续以 FINISHED_ERROR 结束
+  → grammar not ready: 本轮 skip，留在 deferred_waiting / 等待队列
+  → grammar compile error: 记录到 grammar_compile_error_reqs，后续在
+    update_from_output() 里以 FINISHED_ERROR 结束并返回 RequestError
   → grammar ready: WAITING
   → 后续可进入 RUNNING
 ```
@@ -505,7 +561,7 @@ bitmask = self.structured_output_manager.grammar_bitmask(
 ```
 
 
-注意这里还传入了 `scheduled_spec_decode_tokens`，因为结构化输出也需要和 speculative decoding 协同。
+注意这里还传入了 `scheduled_spec_decode_tokens`，因为结构化输出也需要和 speculative decoding 协同：bitmask 会为每个 speculative 位置以及 bonus token 各生成一行。
 
 ---
 
@@ -514,20 +570,18 @@ bitmask = self.structured_output_manager.grammar_bitmask(
 Worker 返回 token 后，在 `update_from_output()` 中：
 
 ```python
-if new_token_ids and self.structured_output_manager.should_advance(request):
-    struct_output_request = request.structured_output_request
-    ...
-    advance_token_ids = (
-        self.structured_output_manager.trim_reasoning_for_advance(
-            request, new_token_ids
-        )
+if new_token_ids and not self.structured_output_manager.accept_tokens(
+    request, new_token_ids
+):
+    logger.error(
+        "Unexpected: grammar rejected tokens %s for request %s. "
+        "Terminating request.",
+        new_token_ids,
+        req_id,
     )
-    if advance_token_ids and not grammar.accept_tokens(
-        req_id, advance_token_ids
-    ):
-        request.status = RequestStatus.FINISHED_ERROR
-        request.resumable = False
-        stopped = True
+    request.status = RequestStatus.FINISHED_ERROR
+    request.resumable = False
+    stopped = True
 ```
 
 
@@ -535,16 +589,21 @@ if new_token_ids and self.structured_output_manager.should_advance(request):
 
 ```text
 生成 token 后，grammar 状态要向前推进；
-如果输出里混有 reasoning 内容，会先裁剪出需要交给 grammar 的 token；
+accept_tokens() 内部会裁掉 reasoning 部分，只把 grammar 约束覆盖的 token 交给 grammar；
 如果 grammar 拒绝这些 token，说明出现不符合约束的输出，
 请求会被标记为 FINISHED_ERROR。
 ```
 
 这一部分属于 Worker 输出回收，`08_update_after_worker_output.md` 会进一步展开。
 
+另外两个相关入口是 `update_draft_token_ids()` 与
+`update_draft_token_ids_in_output()`：前者用 `structured_output_manager.trim_spec_tokens()`
+裁掉 grammar 非法后缀，后者把 worker 回传的 draft 按本轮已调度的 spec 槽位数
+裁剪/补齐，避免 draft 槽位数量与 `scheduled_spec_decode_tokens` 不一致。
+
 ---
 
-## 14. Streaming request：等待后续输入时会停在 skipped_waiting
+## 14. Streaming request：等待后续输入时会停在等待队列
 
 blocked waiting status 还包括：
 
@@ -553,19 +612,21 @@ RequestStatus.WAITING_FOR_STREAMING_REQ
 ```
 
 
-它通常来自可续写的 streaming/session 请求：当前输出停止但请求仍 `resumable`，且暂时没有下一段输入时，`_handle_stopped_request()` 会把状态设为 `WAITING_FOR_STREAMING_REQ`，并通过 `_enqueue_waiting_request()` 放入 `skipped_waiting`。
+它通常来自可续写的 streaming/session 请求：当前输出停止但请求仍 `resumable`，且暂时没有下一段输入时，`_handle_stopped_request()` 会把状态设为 `WAITING_FOR_STREAMING_REQ`，并递增计数：
 
 ```python
 request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
 self.num_waiting_for_streaming_input += 1
-self._enqueue_waiting_request(request)
+return False
 ```
 
+
+`update_from_output()` 随后把这类请求加入 `continuing_reqs`，循环结束后统一调用 `_enqueue_waiting_request()` 放回等待队列（同时进入 `deferred_waiting`）。
 
 waiting 调度遇到它时不会自行恢复：
 
 ```python
-if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
+elif request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
     assert not request.streaming_queue
     return False
 ```
@@ -580,33 +641,54 @@ if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
 Scheduler 初始化时会根据 speculative config 设置：
 
 ```python
-self.num_spec_tokens = vllm_config.num_speculative_tokens
+self.num_spec_tokens = vllm_config.num_scheduled_spec_tokens
 self.num_lookahead_tokens = vllm_config.num_lookahead_tokens
-self.num_prefill_lookahead = 0
+self.num_prefill_lookahead = vllm_config.num_prefill_lookahead_tokens
+self.can_skip_drafts = self.num_lookahead_tokens > 0
 self.dynamic_sd_lookup: list[int] | None = None
 ```
 
 
 `num_lookahead_tokens` 由 `vllm_config.num_lookahead_tokens` 提供，表示
 `allocate_slots()` 为 speculative decoding 预留的 KV lookahead 数量。
+只有自带 forward 的 drafter 才预留 lookahead，因此它同时决定 `can_skip_drafts`：
+当本轮所有请求都用不上新 draft 时，`SchedulerOutput.skip_drafts` 可以置真，
+让 model runner 跳过 drafting。
 
-EAGLE 家族还会设置 prefill 专用的 lookahead：
+`num_prefill_lookahead` 由 `vllm_config.num_prefill_lookahead_tokens` 提供，
+参与 encoder scheduling 的位置偏移、encoder cache 释放、KV cache 可重新填充窗口，
+以及 `_reserve_prefill_lookahead()` 对 prefill chunk 结束位置的约束：chunk 不能停在
+离 prefill 结尾不足 `num_prefill_lookahead` 的位置。它和 `num_lookahead_tokens`
+都会影响资源需求，但作用位置不同。
+
+如果配置了按 batch size 的动态 spec 数量：
 
 ```python
-if speculative_config is not None:
-    self.use_eagle = speculative_config.use_eagle()
-    if self.use_eagle:
-        self.num_prefill_lookahead = (
-            self.num_spec_tokens
-            if speculative_config.use_multi_module_mtp()
-            else 1
-        )
+if (
+    speculative_config is not None
+    and speculative_config.num_speculative_tokens_per_batch_size
+):
+    self.dynamic_sd_lookup = build_dynamic_sd_schedule_lookup(
+        speculative_config.num_speculative_tokens_per_batch_size,
+        vllm_max_batch_size=self.scheduler_config.max_num_seqs,
+        vllm_num_speculative_tokens=self.num_spec_tokens,
+    )
 ```
 
-`num_prefill_lookahead` 参与 encoder scheduling 的位置偏移、encoder cache
-释放、KV cache 可重新填充窗口，以及 `_reserve_prefill_lookahead()` 对
-prefill chunk 结束位置的约束。它和 `num_lookahead_tokens` 都会影响资源需求，
-但作用位置不同。
+另外 Scheduler 还会为每个 spec decode step 预留状态 blocks：
+
+```python
+num_spec_decode_tokens = (
+    1 + self.num_spec_tokens + self.num_lookahead_tokens
+    if self.num_spec_tokens
+    else 0
+)
+self._spec_decode_step_blocks = sum(
+    cdiv(num_spec_decode_tokens, manager.block_size)
+    for manager in self.kv_cache_manager.coordinator.single_type_managers
+    if not isinstance(manager, MambaManager)
+)
+```
 
 
 所以 spec decode 不只影响采样，还会影响 KV block 预留：
@@ -654,6 +736,17 @@ num_new_tokens = 109 - 104 = 5
 ```
 
 这表示本轮可能验证 4 个 draft tokens，并额外采样 1 个 token。
+
+此外 running 循环还有两个与 spec / async 相关的跳过条件：
+
+```text
+_needs_no_more_steps(request)：
+  async scheduling 下，确认在途 step 一定能到达 max_tokens，就不再排额外 step。
+
+self.current_step < request.next_decode_eligible_step：
+  PP+async 下，同一请求两次 decode 之间至少间隔 decode_stagger 个 step
+  （默认等于 PP size），与 worker 侧 sampled token 广播槽位节奏对齐。
+```
 
 ---
 
@@ -746,18 +839,24 @@ scheduled_spec_decode_tokens=scheduled_spec_decode_tokens
 
 ```python
 num_spec_tokens_to_schedule=num_spec_tokens_to_schedule
+skip_drafts=not drafts_needed
 ```
 
 
 如果启用了 dynamic speculative decoding，会根据本轮 batch size 查表：
 
 ```python
+num_spec_tokens_to_schedule = self.num_spec_tokens
 if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
     num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
         len(num_scheduled_tokens)
     ]
 ```
 
+waiting 阶段还有一个特殊分支：为了保持 full cudagraph，新 decode 请求可能被 pad 到
+`1 + num_spec_tokens` 个 token，并用 `[-1] * num_spec_tokens` 填进
+`scheduled_spec_decode_tokens` 作为占位，等 worker 回传真实 draft 后再由
+`update_draft_token_ids_in_output()` 替换。
 
 ---
 
@@ -766,12 +865,15 @@ if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
 Worker 返回后，在 `update_from_output()` 中会根据实际接受的 draft token 数修正状态：
 
 ```python
-num_draft_tokens = len(scheduled_spec_token_ids)
 num_sampled = self.num_sampled_tokens_per_step
 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
-num_rejected = num_draft_tokens - num_accepted
+num_rejected = len(scheduled_spec_token_ids) - num_accepted
 ```
 
+
+draft / verified 的统计数来自 `ModelRunnerOutput.num_drafted_tokens_per_req` 和
+`num_verified_tokens_per_req`；如果外部 model runner 不提供，则退化为
+`len(scheduled_spec_token_ids)`。
 
 如果有 token 被拒绝：
 
@@ -796,18 +898,25 @@ schedule 阶段先把 draft tokens 当作可执行 token 调度出去；
 Worker 返回后再根据接受 / 拒绝情况修正 num_computed_tokens。
 ```
 
+如果这一帧是 preemption 之后仍在途的 stale output，则只更新统计，不回退计数：
+
+```python
+if not output_is_stale:
+    ...
+```
+
 ---
 
 ## 20. LoRA max_loras 如何限制 waiting 请求
 
 LoRA 限制主要发生在 waiting 阶段。
 
-running 阶段结束后，Scheduler 先记录本轮已经调度的 LoRA：
+running 阶段结束后，Scheduler 记录本轮所有 running 请求涉及的 LoRA（包括本轮未被调度的 running 请求，它们可以加入后续 batch）：
 
 ```python
 scheduled_loras = set(
     req.lora_request.lora_int_id
-    for req in scheduled_running_reqs
+    for req in self.running
     if req.lora_request and req.lora_request.lora_int_id > 0
 )
 assert len(scheduled_loras) <= self.lora_config.max_loras
@@ -825,8 +934,8 @@ if (
         and request.lora_request.lora_int_id not in scheduled_loras
     )
 ):
-    request_queue.pop_request()
-    step_skipped_waiting.prepend_request(request)
+    # Scheduling would exceed max_loras, skip.
+    skip_request(request_queue)
     continue
 ```
 
@@ -839,17 +948,17 @@ if (
 它会被临时跳过。
 ```
 
-这类请求不是 blocked status，通常仍然是 `WAITING`，只是本轮被放入 `skipped_waiting`。
+`skip_request()` 会把它从当前队列取出、加入 `deferred_waiting`，并放入本轮对应的 `step_skipped_*` 队列，step 结束时再 prepend 回原队列。这类请求不是 blocked status，通常仍然是 `WAITING`，只是本轮被跳过。
 
 ---
 
 ## 21. Mamba block alignment 如何裁剪 token 数
 
-如果模型含 Mamba 层，并且 cache 模式是 align：
+如果模型含 Mamba 层，并且开启了 prefix caching：
 
 ```python
 self.need_mamba_block_aligned_split = (
-    self.has_mamba_layers and self.cache_config.mamba_cache_mode == "align"
+    self.has_mamba_layers and self.cache_config.enable_prefix_caching
 )
 ```
 
@@ -857,23 +966,29 @@ self.need_mamba_block_aligned_split = (
 Scheduler 会在 running / waiting 阶段调用：
 
 ```python
-num_new_tokens = self._mamba_block_aligned_split(...)
+num_new_tokens = self._mamba_block_aligned_split(
+    request,
+    num_new_tokens,
+    num_new_local_computed_tokens,
+    num_external_computed_tokens,
+)
 ```
 
-running / waiting 阶段都调用 `Scheduler.schedule()` 中的 Mamba 对齐分支。
+running / waiting 阶段都调用 `Scheduler.schedule()` 中的 Mamba 对齐分支；running 阶段传入的 local / external computed token 为 0。
 
 核心目的：
 
 ```text
 Mamba state cache 对 chunk 边界敏感；
-为了让 Mamba state 可以被缓存，prefill chunk 要尽量按 block_size 对齐。
+为了让 Mamba state 可以被缓存，prefill chunk 要尽量停在 block 边界。
 ```
 
 `_mamba_block_aligned_split()` 会按 block 边界裁剪 chunk 结束位置：
 
 ```python
-aligned_end = num_computed_tokens_after_sched // block_size * block_size
-num_new_tokens = max(aligned_end - num_computed_tokens, 0)
+aligned_end = end // block_size * block_size
+if aligned_end > start or block_size <= max_prefill_tokens:
+    end = aligned_end
 ```
 
 
@@ -884,7 +999,9 @@ running 阶段：跳过当前 request，继续看后面的 running；
 waiting 阶段：break，停止 waiting 调度。
 ```
 
-此外，它还包含 Marconi cache admission 优化：如果存在足够长的未缓存 common prefix，可以把 chunk 切到 common prefix 长度，优先缓存公共前缀。
+此外，它还包含 shared-prefix junction 处理：如果存在共享前缀边界
+（`request.shared_prefix_boundary`），可以把 chunk 切到该边界，优先缓存公共前缀；
+如果后端支持 prefill checkpoint，还会按 checkpoint 对齐位置提前停止。
 
 ---
 
@@ -897,11 +1014,14 @@ def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
 ```
 
 
-如果当前 step 需要 throttle，并且不是 prefill capacity bound，且 running 中存在 decode 请求：
+如果启用了跨 DP 的 `PrefillHold`，由它决定是否 hold；否则使用传入的 `throttle_prefills`：
 
 ```python
+hold = self.prefill_hold
 defer_prefills = (
-    throttle_prefills and not self.prefill_capacity_bound
+    hold.hold
+    if hold is not None
+    else throttle_prefills and not self.prefill_capacity_bound
 ) and any(not r.is_prefill_chunk for r in self.running)
 ```
 
@@ -918,15 +1038,16 @@ if defer_prefills and request.is_prefill_chunk:
 waiting 阶段，如果要提交新的本地 prefill：
 
 ```python
-elif defer_prefills and num_computed_tokens < request.num_tokens - 1:
+elif (
+    defer_prefills
+    and effective_computed_tokens < request.num_tokens - 1
+):
     break
 ```
 
 
-这里的 `num_computed_tokens` 是 waiting 分支在 prefix / external KV 命中处理
-之后得到的局部变量，不是简单地检查请求是否完全未计算。这样已经计算到
-prompt 尾部、只需处理最后一个 token 的请求仍可继续，而真正的新 prefill
-会被延后。
+这里的 `effective_computed_tokens` 是 waiting 分支在 prefix / external KV 命中处理
+之后得到的局部变量（可能还要减去 SWA replay window），不是简单地检查请求是否完全未计算。这样已经计算到 prompt 尾部、只需处理最后一个 token 的请求仍可继续，而真正的新 prefill 会被延后。
 
 但 async KV load 是例外：
 
@@ -942,6 +1063,8 @@ async KV load 可以启动，因为它不提交本地 prefill compute；
 把 prefill chunk 或新 prefill 延后到更合适的 step。
 ```
 
+当本 step 放行了 prefill 时，Scheduler 会更新 `prefill_capacity_bound`，记录 waiting 队列是否已被排空，供下一次 hold 决策使用。
+
 ---
 
 ## 23. Pause state 如何影响 running / waiting
@@ -951,29 +1074,39 @@ Scheduler 有三种 pause 状态：
 | 状态 | 调度行为 |
 |---|---|
 | `UNPAUSED` | 正常调度 running 和 waiting |
-| `PAUSED_NEW` | running 可以继续推进，但 waiting 不会进入 running |
+| `PAUSED_NEW` | running 可以继续推进；waiting 只放行持有 KV blocks 的请求（如 async KV load），普通 waiting 不进入 running |
 | `PAUSED_ALL` | 所有请求都暂停，本轮 `token_budget = 0` |
 
 `PAUSED_ALL` 在 `schedule()` 开头处理：
 
 ```python
 if self._pause_state == PauseState.PAUSED_ALL:
+    # Do not schedule any requests when paused.
     token_budget = 0
 ```
 
 
-waiting 阶段要求：
+waiting 阶段的入口条件：
 
 ```python
-if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
+if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
+```
+
+
+进入 waiting 循环后，队列选择也受 pause state 影响：
+
+```python
+request_queue = self.kv_holding_waiting
+if not request_queue and self._pause_state == PauseState.UNPAUSED:
+    request_queue = self._next_waiting_queue(take_async_kv)
 ```
 
 
 因此：
 
 ```text
-PAUSED_NEW：不会把 token_budget 清零，running 仍可继续；但 waiting 阶段不执行。
-PAUSED_ALL：token_budget 清零，running / waiting 都不会调度。
+PAUSED_NEW：不会把 token_budget 清零，running 仍可继续；waiting 只排空 kv_holding_waiting。
+PAUSED_ALL：token_budget 清零，waiting 阶段整体跳过。
 ```
 
 ---
@@ -997,12 +1130,14 @@ KV Connector 的调度插入点主要有三个：
 
 ```python
 if self.connector is not None:
+    if self.kv_checksum is not None:
+        self.kv_checksum.on_scheduled(scheduler_output, self.requests)
     meta = self._build_kv_connector_meta(self.connector, scheduler_output)
     scheduler_output.kv_connector_metadata = meta
 ```
 
 
-注释说明这个函数有多个目的：
+`_build_kv_connector_meta()` 直接调用 `connector.build_connector_meta()`。源码注释说明这个函数有多个目的：
 
 ```python
 # 1. Plan the KV cache store
@@ -1029,6 +1164,10 @@ SchedulerOutput 构造后：
 
 ```python
 if self.ec_connector is not None:
+    for req_id, input_ids in scheduled_encoder_inputs.items():
+        request = self.requests[req_id]
+        for input_id in input_ids:
+            self.ec_connector.commit_local_encode(request, input_id)
     ec_meta: ECConnectorMetadata = self.ec_connector.build_connector_meta(
         scheduler_output
     )
@@ -1061,16 +1200,28 @@ ec_connector_metadata：
 构造 `SchedulerOutput` 时，附加能力相关字段包括：
 
 ```python
-SchedulerOutput(
+scheduler_output = SchedulerOutput(
+    scheduled_new_reqs=new_reqs_data,
+    scheduled_cached_reqs=cached_reqs_data,
+    num_scheduled_tokens=num_scheduled_tokens,
+    total_num_scheduled_tokens=total_num_scheduled_tokens,
     scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
     scheduled_encoder_inputs=scheduled_encoder_inputs,
-    num_common_prefix_blocks=num_common_prefix_blocks,
+    iteration_details=iteration_details,
     preempted_req_ids=self.reset_preempted_req_ids,
     finished_req_ids=self.finished_req_ids,
     free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
-    new_block_ids_to_zero=new_block_ids_to_zero,
+    encoder_cache_events=self.encoder_cache_manager.take_events() or None,
+    encoder_cache_epoch=self._encoder_cache_epoch,
+    encoder_input_updates=self._get_encoder_input_updates(...),
+    new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
+    has_sync_kv_loads=has_sync_kv_loads,
+    has_pending_kv_transfers=bool(self._kv_transfer_req_ids),
     kv_cache_block_copies=pending_kv_cache_block_copies,
+    mamba_prefill_checkpoints=pending_mamba_prefill_checkpoints,
+    kv_connector_block_state=kv_connector_block_state,
     num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
+    skip_drafts=not drafts_needed,
 )
 ```
 
@@ -1082,20 +1233,24 @@ SchedulerOutput(
 | `scheduled_spec_decode_tokens` | 本轮要验证的 draft/spec tokens |
 | `scheduled_encoder_inputs` | 本轮要本地处理的 encoder inputs |
 | `num_scheduled_tokens` / `total_num_scheduled_tokens` | 每个请求及全 batch 的实际计算 token 数 |
-| `num_common_prefix_blocks` | running 请求公共 prefix blocks，可用于 cascade attention |
-| `scheduled_encoder_input_stats` | 本轮 encoder input 的统计信息 |
+| `encoder_input_updates` | 请求级多模态 CPU payload 更新，`None` 表示释放 |
 | `preempted_req_ids` | 本轮需要重置的被抢占请求 id |
 | `finished_req_ids` | 上一轮到本轮之间完成的请求 id |
 | `free_encoder_mm_hashes` | 本轮释放的 encoder cache item |
+| `encoder_cache_events` / `encoder_cache_epoch` | encoder cache 事件及其 epoch，用于在 output 回收后发布 |
 | `new_block_ids_to_zero` | 需要清零的新 KV blocks |
 | `kv_cache_block_copies` | 本轮需要随执行完成的 KV block copy 计划 |
-| `partial_tail_offloads` | producer partial-tail 对外部 KV hand-off 的信息 |
+| `mamba_prefill_checkpoints` | 本轮导出的 Mamba prefill checkpoint |
+| `has_sync_kv_loads` | 本轮是否有同步外部 KV load |
+| `has_pending_kv_transfers` | 是否仍有 async KV load / send 在途，Worker 需要轮询 |
 | `num_spec_tokens_to_schedule` | 后续 draft/spec token 调度数量 |
-| `num_invalid_spec_tokens` | structured output 过滤掉的无效 spec token 统计 |
+| `skip_drafts` | 本轮是否可以让 drafter 跳过 proposing |
 | `kv_connector_metadata` | KV Connector load/save metadata |
 | `ec_connector_metadata` | Encoder Cache Connector metadata |
-| `ec_manager_metadata` | Encoder cache manager 的执行元数据 |
-| `has_structured_output_requests` / `pending_structured_output_tokens` | async grammar bitmask 是否需要生成及 token 是否仍在途 |
+| `aux_output_connector_metadata` | 执行期辅助输出 connector metadata |
+| `has_structured_output_requests` / `has_structured_output_spec_decode` / `pending_structured_output_tokens` | async grammar bitmask 是否需要生成、是否含 spec decode、token 是否仍在途 |
+
+其中 `kv_connector_metadata`、`ec_connector_metadata`、`aux_output_connector_metadata` 不在构造参数里，而是在 `SchedulerOutput` 构造完成后依次由对应 connector 的 `build_connector_meta()` 填入。
 
 这些字段共同保证：
 
@@ -1123,12 +1278,12 @@ waiting req-a:
 ```text
 1. waiting 阶段计算 num_new_tokens；
 2. request.has_encoder_inputs 为 True；
-3. 调用 _try_schedule_encoder_inputs()；
+3. 调用 _plan_encoder_inputs() → _try_schedule_encoder_inputs()；
 4. get_mm_features_in_window() 找到本轮覆盖的 image feature；
 5. encoder cache 未命中；
 6. encoder budget 足够，加入 encoder_inputs_to_schedule；
 7. scheduled_encoder_inputs[req-a] = [image_index]；
-8. encoder_cache_manager.allocate(req-a, image_index)；
+8. _allocate_encoder_inputs() 调 encoder_cache_manager.allocate(req-a, image_index)；
 9. req-a 正常进入 running。
 ```
 
@@ -1161,18 +1316,18 @@ request.status = WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR。
 
 ```text
 _enqueue_waiting_request(req-b)
-  → 因为是 blocked waiting status
-  → 放入 skipped_waiting
+  → 因为是 blocked waiting status，加入 deferred_waiting
+  → 按是否持有 KV blocks 放入等待队列
 ```
 
 某轮 waiting 调度时：
 
 ```text
-1. 从 skipped_waiting 选中 req-b；
-2. _try_promote_blocked_waiting_request(req-b)；
-3. structured_output_req.grammar 仍为空；
+1. 从等待队列 peek 到 req-b；
+2. _handle_blocked_waiting_request(req-b)；
+3. structured_output_request.grammar 仍为 None；
 4. return False；
-5. req-b 被放回 step_skipped_waiting；
+5. skip_request() 把 req-b 放回本轮 skipped 队列；
 6. 本轮不进入 running。
 ```
 
@@ -1245,9 +1400,9 @@ and lora-3 not in scheduled_loras
 
 ```text
 1. req-d 从原 waiting 队列 pop；
-2. 放入 step_skipped_waiting；
+2. 加入 deferred_waiting 与本轮 skipped 队列；
 3. 本轮不进入 running；
-4. 下一轮再尝试。
+4. step 结束后 prepend 回原队列，下一轮再尝试。
 ```
 
 注意：
@@ -1261,7 +1416,7 @@ req-d 不是 blocked status；
 
 ## 31. 容易疑惑的点
 
-### 30.1 encoder input 会消耗 token_budget 吗？
+### 31.1 encoder input 会消耗 token_budget 吗？
 
 不直接消耗 decoder `token_budget`。
 
@@ -1273,7 +1428,7 @@ encoder_compute_budget
 
 但 encoder 资源不足会裁剪 `num_new_tokens`，因此会间接影响 decoder token 调度。
 
-### 30.2 structured output 会影响 prefill 吗？
+### 31.2 structured output 会影响 prefill 吗？
 
 grammar bitmask 主要影响 decode 阶段。
 
@@ -1285,25 +1440,25 @@ WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
 
 这会影响它能否进入 running。
 
-### 30.3 spec decode 为什么会影响 KV block 分配？
+### 31.3 spec decode 为什么会影响 KV block 分配？
 
 因为 spec / lookahead tokens 也需要 KV slots。
 
 即使 draft tokens 后续可能被拒绝，Scheduler 也要先为它们预留可写位置。
 
-### 30.4 LoRA 限制为什么只跳过 waiting？
+### 31.4 LoRA 限制为什么只跳过 waiting？
 
-running 请求已经在执行流中，本轮先统计 scheduled running 里的 LoRA。
+running 请求已经在执行流中，本轮先统计所有 running 请求里的 LoRA。
 
 waiting 请求如果会引入新的 LoRA 且超过 `max_loras`，就被本轮跳过，避免同一批次中 LoRA 种类过多。
 
-### 30.5 Mamba 对齐为什么会让请求本轮不能调度？
+### 31.5 Mamba 对齐为什么会让请求本轮不能调度？
 
 如果当前 token budget 或剩余 token 不能形成合法 block-aligned chunk，`_mamba_block_aligned_split()` 可能把 `num_new_tokens` 裁成 0。
 
 running 阶段会跳过该请求；waiting 阶段会停止 waiting 调度。
 
-### 30.6 async KV load 算不算 prefill？
+### 31.6 async KV load 算不算 prefill？
 
 它属于 prefill 相关的资源准备，但本轮不做本地 forward。
 
@@ -1324,10 +1479,14 @@ Scheduler 的回答是：
 ```text
 它们都嵌入在同一轮 schedule() 的 running / waiting 调度流程中。
 
-encoder input 通过 _try_schedule_encoder_inputs() 影响 num_new_tokens 和 encoder budget；
-structured output 通过 blocked status、grammar bitmask 和 accept_tokens 影响请求状态和输出合法性；
-spec decode 通过 num_tokens_with_spec、lookahead blocks、scheduled_spec_decode_tokens 和回退逻辑影响调度；
-LoRA、Mamba、DP prefill balancing、pause state 则分别在 waiting 接纳、token 裁剪和调度入口处限制请求是否能跑。
+encoder input 通过 _plan_encoder_inputs() / _try_schedule_encoder_inputs()
+影响 num_new_tokens 和 encoder budget；
+structured output 通过 blocked status、grammar bitmask 和 accept_tokens
+影响请求状态和输出合法性；
+spec decode 通过 num_tokens_with_spec、lookahead blocks、
+scheduled_spec_decode_tokens 和回退逻辑影响调度；
+LoRA、Mamba、DP prefill balancing、pause state 则分别在 waiting 接纳、
+token 裁剪和调度入口处限制请求是否能跑。
 
 最后，SchedulerOutput 会把这些能力需要的 metadata 一起交给 Worker。
 ```
@@ -1343,37 +1502,40 @@ schedule()
   │    └─ PAUSED_ALL: token_budget = 0
   │
   ├─ running 阶段
-  │    ├─ async / PP cadence
+  │    ├─ PP+async cadence / _needs_no_more_steps
   │    ├─ DP prefill balancing: defer prefill chunk
   │    ├─ spec decode: num_tokens_with_spec / placeholders
-  │    ├─ encoder input: _try_schedule_encoder_inputs()
   │    ├─ Mamba: _mamba_block_aligned_split()
+  │    ├─ encoder input: _plan_encoder_inputs()
+  │    ├─ prefill lookahead: _reserve_prefill_lookahead()
   │    ├─ KV block allocation / preemption
   │    ├─ scheduled_spec_decode_tokens
   │    └─ scheduled_encoder_inputs
   │
   ├─ waiting 阶段
-  │    ├─ blocked status promotion
+  │    ├─ blocked status promotion（_handle_blocked_waiting_request）
   │    │    ├─ WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
   │    │    ├─ WAITING_FOR_REMOTE_KVS
   │    │    └─ WAITING_FOR_STREAMING_REQ
+  │    ├─ deliverable stale output guard
   │    ├─ LoRA max_loras limit
   │    ├─ prefix / external KV cache
   │    ├─ async KV load
-  │    ├─ encoder input: _try_schedule_encoder_inputs()
   │    ├─ Mamba: _mamba_block_aligned_split()
+  │    ├─ encoder input: _plan_encoder_inputs()
   │    └─ KV block allocation
   │
   ├─ SchedulerOutput
   │    ├─ scheduled_encoder_inputs
   │    ├─ scheduled_spec_decode_tokens
-  │    ├─ num_spec_tokens_to_schedule
+  │    ├─ num_spec_tokens_to_schedule / skip_drafts
   │    ├─ kv_connector_metadata
-  │    └─ ec_connector_metadata
+  │    ├─ ec_connector_metadata
+  │    └─ aux_output_connector_metadata
   │
   └─ update_from_output()
        ├─ spec token accepted / rejected
-       ├─ grammar.accept_tokens()
+       ├─ structured_output_manager.accept_tokens()
        ├─ KV connector finished_recving / finished_sending
        └─ encoder cache release / free
 ```
@@ -1388,11 +1550,14 @@ encoder input：
       encoder_inputs_to_schedule,
       num_new_tokens,
       encoder_compute_budget,
-      external_load_encoder_input = _try_schedule_encoder_inputs(...)
+      external_load_encoder_input,
+      duplicate_encoder_inputs,
+      evictions = _plan_encoder_inputs(...)
 
 structured output blocked：
   WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
-    → grammar ready ? WAITING : skipped_waiting
+    → grammar ready ? WAITING : 本轮 skip
+    → grammar 是 Exception ? 记录 grammar_compile_error_reqs
 
 structured output bitmask：
   req.use_structured_output and not req.is_prefill_chunk
@@ -1410,7 +1575,7 @@ spec decode lookahead：
 LoRA waiting 限制：
   if len(scheduled_loras) == max_loras
      and request.lora_request.lora_int_id not in scheduled_loras:
-      move to step_skipped_waiting
+      skip_request(request_queue)
 
 Mamba 对齐：
   if need_mamba_block_aligned_split:
@@ -1418,12 +1583,13 @@ Mamba 对齐：
 
 DP prefill balancing：
   defer_prefills = (
-      throttle_prefills and not prefill_capacity_bound
+      hold.hold if hold is not None
+      else throttle_prefills and not prefill_capacity_bound
   ) and any(not r.is_prefill_chunk for r in running)
 
 pause state：
-  PAUSED_ALL → token_budget = 0
-  PAUSED_NEW → skip waiting stage
+  PAUSED_ALL → token_budget = 0，waiting 阶段跳过
+  PAUSED_NEW → waiting 只排空 kv_holding_waiting
 
 connector metadata：
   scheduler_output.kv_connector_metadata = connector.build_connector_meta(...)

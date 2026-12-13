@@ -2,19 +2,20 @@
 
 源码位置：
 
-- `code/vllm/vllm/v1/attention/selector.py`
-- `code/vllm/vllm/v1/attention/backend.py`
-- `code/vllm/vllm/v1/attention/backends/registry.py`
-- `code/vllm/vllm/v1/attention/backends/flash_attn.py`
-- `code/vllm/vllm/v1/attention/backends/flashinfer.py`
-- `code/vllm/vllm/v1/attention/backends/triton_attn.py`
-- `code/vllm/vllm/v1/attention/backends/turboquant_attn.py`
-- `code/vllm/vllm/v1/attention/backends/utils.py`
-- `code/vllm/vllm/v1/kv_cache_interface.py`
-- `code/vllm/vllm/model_executor/layers/attention/attention.py`
-- `code/vllm/vllm/model_executor/layers/quantization/kv_cache.py`
-- `code/vllm/vllm/platforms/cuda.py`
-- `code/vllm/vllm/platforms/interface.py`
+- `vllm/v1/attention/selector.py`
+- `vllm/v1/attention/backend.py`
+- `vllm/v1/attention/backends/registry.py`
+- `vllm/v1/attention/backends/flash_attn.py`
+- `vllm/v1/attention/backends/flashinfer.py`
+- `vllm/v1/attention/backends/triton_attn.py`
+- `vllm/v1/attention/backends/turboquant_attn.py`
+- `vllm/v1/attention/backends/utils.py`
+- `vllm/v1/kv_cache_interface.py`
+- `vllm/v1/kv_cache_layout.py`
+- `vllm/model_executor/layers/attention/attention.py`
+- `vllm/model_executor/layers/quantization/kv_cache.py`
+- `vllm/platforms/cuda.py`
+- `vllm/platforms/interface.py`
 
 本问题关注：KV cache dtype、KV scale、per-token-head scale、NVFP4 / TurboQuant 这类特殊 KV cache layout、MLA / sparse MLA、head size、block size、backend 能力声明如何共同决定 attention backend 选择；以及选中 backend 后，量化 KV cache 如何在 forward 中写入、读取和传递 scale。
 
@@ -53,7 +54,7 @@ FP8 KV cache：
   需要 backend 支持 fp8 cache dtype 和 k/v scale。
 
 per-token-head KV scale：
-  需要 backend 明确 supports_per_head_quant_scales()。
+  需要 backend 显式 supports_per_head_quant_scales()。
 
 NVFP4 KV cache：
   基本走 FlashInfer + TRTLLM / Blackwell 相关路径。
@@ -73,6 +74,7 @@ attention backend 选择发生在 Attention layer 初始化阶段。
 ```text
 Attention.__init__()
   → 解析 cache_config.cache_dtype
+  → 询问 quant_config.get_kv_cache_dtype(prefix)
   → 处理 quant_config.kv_cache_scheme
   → 处理 kv_cache_dtype_skip_layers
   → get_attn_backend(...)
@@ -86,11 +88,10 @@ Attention.__init__()
 
 对应源码：
 
-- `code/vllm/vllm/model_executor/layers/attention/attention.py:240`
-- `code/vllm/vllm/model_executor/layers/attention/attention.py:318`
-- `code/vllm/vllm/v1/attention/selector.py:54`
-- `code/vllm/vllm/platforms/cuda.py:372`
-- `code/vllm/vllm/v1/attention/backend.py:308`
+- `vllm/model_executor/layers/attention/attention.py` 的 `Attention.__init__()`
+- `vllm/v1/attention/selector.py` 的 `get_attn_backend()` / `_cached_get_attn_backend()`
+- `vllm/platforms/cuda.py` 的 `CudaPlatformBase.get_attn_backend_cls()`
+- `vllm/v1/attention/backend.py` 的 `AttentionBackend.validate_configuration()`
 
 量化相关字段主要进入这里：
 
@@ -102,6 +103,7 @@ use_sparse
 head_size
 block_size
 attn_type
+has_sliding_window
 ```
 
 ---
@@ -116,15 +118,21 @@ attn_type
 cache_config.cache_dtype
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:240`
-
 如果没有 cache_config，则默认为：
 
 ```text
 auto
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:243`
+之后如果 `quant_config` 不为空且仍为 `auto`，会调用：
+
+```python
+quant_config.get_kv_cache_dtype(prefix)
+```
+
+用 checkpoint 声明的 dtype 覆盖。
+
+位置：`vllm/model_executor/layers/attention/attention.py` 的 `Attention.__init__()`
 
 ### 3.2 checkpoint 的 kv_cache_scheme 可以把 auto 改成 fp8
 
@@ -140,7 +148,15 @@ kv_cache_scheme
 fp8
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:252`
+并把 `cache_config.cache_dtype` 同步为 `fp8`。
+
+位置：`vllm/model_executor/layers/attention/attention.py` 的 `Attention.__init__()`
+
+同时 `kv_cache_scheme["strategy"] == "attn_head"` 会打开：
+
+```text
+use_per_head_quant_scales = True
+```
 
 这说明：
 
@@ -159,15 +175,13 @@ cache_config.kv_cache_dtype_skip_layers
 
 Attention 会按 layer index 或 sliding_window 类型跳过量化 KV cache。
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:267`
-
 跳过后：
 
 ```text
 kv_cache_dtype = "auto"
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:282`
+位置：`vllm/model_executor/layers/attention/attention.py` 的 `Attention.__init__()`
 
 这意味着：
 
@@ -181,21 +195,24 @@ kv_cache_dtype = "auto"
 
 ## 4. get_attn_backend() 的输入是什么
 
-`get_attn_backend()` 定义在：`code/vllm/vllm/v1/attention/selector.py:54`
+`get_attn_backend()` 定义在：`vllm/v1/attention/selector.py`
 
-它接收：
+签名：
 
 ```python
-head_size
-dtype
-kv_cache_dtype
-use_mla
-has_sink
-use_sparse
-use_mm_prefix
-use_per_head_quant_scales
-attn_type
-num_heads
+get_attn_backend(
+    head_size,
+    dtype,
+    kv_cache_dtype,
+    use_mla=False,
+    has_sink=False,
+    use_sparse=False,
+    use_mm_prefix=False,
+    use_per_head_quant_scales=False,
+    attn_type=None,
+    num_heads=None,
+    has_sliding_window=False,
+)
 ```
 
 然后构造：
@@ -204,7 +221,20 @@ num_heads
 AttentionSelectorConfig
 ```
 
-位置：`code/vllm/vllm/v1/attention/selector.py:21`
+位置：`vllm/v1/attention/selector.py`
+
+除了上面这些参数，它还会从全局配置补入：
+
+```text
+block_size：仅当用户显式指定 --block-size 时非空
+use_non_causal：来自 attention_config.use_non_causal
+use_batch_invariant：来自 VLLM_BATCH_INVARIANT
+use_kv_connector：来自 kv_transfer_config.is_kv_transfer_instance
+use_pcp / use_dcp：来自 parallel_config
+use_rswa：来自 model_config.rswa_window
+use_hisparse：来自 attention_config.hisparse_config
+use_adaptive_verification：来自 speculative_config
+```
 
 这个 config 里和量化最相关的是：
 
@@ -232,6 +262,8 @@ selector 不直接看 quantization="awq" / "gptq"；
 它主要看 Attention 实际需要的 KV cache dtype 和 attention 形态。
 ```
 
+另外 `attention_config.backend_per_kind` 可以按 `KVCacheSpecKind` 覆盖某个 KV group 的 backend；selector 用 `get_attn_spec_kind()` 把 `use_mla` / `has_sliding_window` / `attn_type` 映射成 kind。
+
 ---
 
 ## 5. backend 能力声明在哪里
@@ -242,17 +274,18 @@ selector 不直接看 quantization="awq" / "gptq"；
 AttentionBackend
 ```
 
-位置：`code/vllm/vllm/v1/attention/backend.py:55`
+位置：`vllm/v1/attention/backend.py`
 
 它提供一组能力声明：
 
 ```text
 supported_dtypes
 supported_kv_cache_dtypes
+supported_kv_cache_layouts()
 get_supported_kernel_block_sizes()
-get_kv_cache_shape()
-get_kv_cache_stride_order()
+get_supported_kernel_block_sizes_for_layers()
 supports_head_size()
+supports_head_size_v()
 supports_dtype()
 supports_kv_cache_dtype()
 supports_block_size()
@@ -260,9 +293,17 @@ supports_per_head_quant_scales()
 supports_compute_capability()
 supports_attn_type()
 supports_combination()
-get_required_kv_cache_layout()
+supports_sliding_window()
+supports_rswa()
+supports_non_causal()
+supports_batch_invariance()
+supports_kv_connector()
+supports_hisparse()
+supports_pcp()
+supports_dcp()
 is_mla()
 is_sparse()
+customize_spec()
 ```
 
 其中和量化最相关的是：
@@ -271,9 +312,11 @@ is_sparse()
 supported_kv_cache_dtypes
 supports_kv_cache_dtype()
 supports_per_head_quant_scales()
-get_kv_cache_shape()
-get_required_kv_cache_layout()
+supported_kv_cache_layouts()
+customize_spec()
 ```
+
+`customize_spec()` 是量化布局的落点：backend 在这里修改 `AttentionSpec` 的 `state_content_bytes` / `num_head_slots`，从而决定 per-token-head、NVFP4、TurboQuant 等格式的 page 内容。
 
 ---
 
@@ -281,7 +324,7 @@ get_required_kv_cache_layout()
 
 `AttentionBackend.validate_configuration()` 是 backend selection 的统一过滤器。
 
-位置：`code/vllm/vllm/v1/attention/backend.py:308`
+位置：`vllm/v1/attention/backend.py` 的 `AttentionBackend.validate_configuration()`
 
 它会检查：
 
@@ -297,8 +340,10 @@ get_required_kv_cache_layout()
 9. per-head quant scales 是否支持；
 10. compute capability 是否支持；
 11. attention type 是否支持；
-12. non-causal / batch invariance / KV connector 是否支持；
-13. backend 自定义 supports_combination() 是否拒绝该组合。
+12. sliding window / R-SWA / non-causal 是否支持；
+13. batch invariance / KV connector / HiSparse / PCP / DCP 是否支持；
+14. adaptive verification 所需的 device-cpu query lens 能力是否支持；
+15. backend 自定义 supports_combination() 是否拒绝该组合。
 ```
 
 量化相关失败原因通常是：
@@ -322,7 +367,7 @@ CUDA 平台入口是：
 CudaPlatformBase.get_attn_backend_cls(...)
 ```
 
-位置：`code/vllm/vllm/platforms/cuda.py:372`
+位置：`vllm/platforms/cuda.py`
 
 流程是：
 
@@ -330,18 +375,18 @@ CudaPlatformBase.get_attn_backend_cls(...)
 1. 如果用户显式指定 backend，先只校验它；
 2. 如果指定 backend 不合法，直接报错；
 3. 如果未指定，则调用 get_valid_backends()；
-4. get_valid_backends() 按优先级枚举候选 backend；
+4. get_valid_backends() 调用 _get_backend_priorities() 枚举候选；
 5. 对每个 backend 调 validate_configuration()；
 6. 选择合法 backend 中优先级最高的那个。
 ```
 
-对应源码：`code/vllm/vllm/platforms/cuda.py:381` 到 `code/vllm/vllm/platforms/cuda.py:463`
+对应源码：`vllm/platforms/cuda.py` 的 `CudaPlatformBase.get_valid_backends()` / `CudaPlatformBase.get_attn_backend_cls()`
 
 ### 7.1 非 MLA 普通 attention 的优先级
 
-在 CUDA 上，非 MLA 情况下 `_get_backend_priorities()` 大致是：
+在 CUDA 上，`_get_backend_priorities()` 对非 MLA 情况返回：
 
-Blackwell / compute capability major 10：
+Blackwell / compute capability major 10 且 causal：
 
 ```text
 FLASHINFER
@@ -351,7 +396,9 @@ FLEX_ATTENTION
 TURBOQUANT
 ```
 
-其他 CUDA GPU：
+开启 mm_prefix 时，TRITON_FLASHINFER 会插到最前面。
+
+其他情况（非 major 10，或 major 10 但 non-causal）：
 
 ```text
 FLASH_ATTN
@@ -361,11 +408,15 @@ FLEX_ATTENTION
 TURBOQUANT
 ```
 
-位置：`code/vllm/vllm/platforms/cuda.py:137`
+major 9 且开启 mm_prefix 时，TRITON_FLASH_ATTN 会插到最前面。
+
+位置：`vllm/platforms/cuda.py` 的 `_get_backend_priorities()`
 
 ### 7.2 MLA 的优先级
 
-如果 `use_mla=True`，候选变成 MLA backend：
+如果 `use_mla=True`，候选变成 MLA backend。
+
+major 10：
 
 ```text
 FLASHINFER_MLA
@@ -374,27 +425,60 @@ CUTLASS_MLA
 FLASH_ATTN_MLA
 FLASHMLA
 TRITON_MLA
-FLASHINFER_MLA_SPARSE / FLASHMLA_SPARSE
++ sparse 子列表
 ```
 
-位置：`code/vllm/vllm/platforms/cuda.py:92`
-
-### 7.3 量化 KV cache 会改变 MLA sparse 优先级
-
-在 Blackwell + MLA sparse 场景，如果：
-
-```text
-kv_cache_dtype 是量化 KV cache
-```
-
-CUDA 平台会更偏向：
+其中 sparse 子列表在量化 KV cache 下是：
 
 ```text
 FLASHINFER_MLA_SPARSE
 FLASHMLA_SPARSE
 ```
 
-位置：`code/vllm/vllm/platforms/cuda.py:97`
+BF16 KV cache 且 `num_heads <= 16` 时是：
+
+```text
+FLASH_ATTN_MLA_SPARSE_FA4
+FLASHINFER_MLA_SPARSE
+FLASHMLA_SPARSE
+```
+
+否则是：
+
+```text
+FLASHMLA_SPARSE
+FLASHINFER_MLA_SPARSE
+```
+
+major 12：
+
+```text
+TRITON_MLA
+FLASHINFER_MLA_SPARSE_SM120
+```
+
+其他 CUDA GPU：
+
+```text
+FLASH_ATTN_MLA
+FLASHMLA
+FLASHINFER_MLA
+TRITON_MLA
++ sparse 尾部
+```
+
+`head_size == 512` 时，FLASHINFER_MLA_SPARSE_SM90 会放到 sparse 尾部最前。
+
+位置：`vllm/platforms/cuda.py` 的 `_get_backend_priorities()`
+
+### 7.3 量化 KV cache 会改变 MLA sparse 优先级
+
+在 major 10 + MLA sparse 场景：
+
+```text
+kv_cache_dtype 是量化 KV cache
+  → FLASHINFER_MLA_SPARSE / FLASHMLA_SPARSE 排在最前
+```
 
 这说明 KV cache 量化不只是“某个 backend 支不支持”，还会影响候选优先级。
 
@@ -402,7 +486,7 @@ FLASHMLA_SPARSE
 
 ## 8. KV cache quant mode 如何表示
 
-KV cache 量化模式定义在：`code/vllm/vllm/v1/kv_cache_interface.py:33`
+KV cache 量化模式定义在：`vllm/v1/kv_cache_interface.py` 的 `KVQuantMode`
 
 核心枚举：
 
@@ -411,21 +495,38 @@ KVQuantMode.NONE
 KVQuantMode.FP8_PER_TENSOR
 KVQuantMode.INT8_PER_TOKEN_HEAD
 KVQuantMode.FP8_PER_TOKEN_HEAD
+KVQuantMode.INT4_PER_TOKEN_HEAD
 KVQuantMode.NVFP4
+KVQuantMode.TURBOQUANT_K8V4
+KVQuantMode.TURBOQUANT_4BIT_NC
+KVQuantMode.TURBOQUANT_K3V4_NC
+KVQuantMode.TURBOQUANT_3BIT_NC
+KVQuantMode.NVFP4_DS_MLA
+KVQuantMode.ULTRAQUANT_4BIT
+KVQuantMode.OCTAVE_K3V4
+KVQuantMode.OCTAVE_K3V3
+KVQuantMode.OCTAVE_K3V3_COMPACT
+KVQuantMode.CUSTOM
 ```
 
 `get_kv_quant_mode()` 把字符串映射成枚举。
 
-位置：`code/vllm/vllm/v1/kv_cache_interface.py:60`
+位置：`vllm/v1/kv_cache_interface.py` 的 `get_kv_quant_mode()`
 
 规则是：
 
 ```text
-int8_per_token_head → INT8_PER_TOKEN_HEAD
-fp8_per_token_head  → FP8_PER_TOKEN_HEAD
-nvfp4               → NVFP4
-fp8*                → FP8_PER_TENSOR
-其他                → NONE
+注册了 handler              → handler.quant_mode()
+int4_per_token_head         → INT4_PER_TOKEN_HEAD
+int8_per_token_head         → INT8_PER_TOKEN_HEAD
+fp8_per_token_head          → FP8_PER_TOKEN_HEAD
+nvfp4_ds_mla                → NVFP4_DS_MLA
+其他 nvfp4 前缀             → NVFP4
+turboquant_ 前缀            → 按枚举名映射
+octave_ 前缀                → 按枚举名映射
+ultraquant_4bit             → ULTRAQUANT_4BIT
+fp8 前缀                    → FP8_PER_TENSOR
+其他                        → NONE
 ```
 
 这个 mode 会进入：
@@ -441,17 +542,19 @@ page size 计算
 
 ## 9. KV cache spec 与 page size 如何受量化影响
 
-`AttentionSpec` 定义在：`code/vllm/vllm/v1/kv_cache_interface.py:159`
+`AttentionSpec` 定义在：`vllm/v1/kv_cache_interface.py`
 
 它包含：
 
 ```text
 num_kv_heads
-head_size
+head_size / head_size_v
 dtype
 kv_quant_mode
+num_head_slots
+state_content_bytes
 page_size_padded
-indexes_kv_by_block_stride
+tokens_per_state
 ```
 
 ### 9.1 普通 KV cache page size
@@ -459,14 +562,22 @@ indexes_kv_by_block_stride
 普通 full attention 的真实 page size 是：
 
 ```text
-2 * block_size * num_kv_heads * head_size * dtype_size
+num_heads * num_states * state_content_size_bytes
 ```
 
-位置：`code/vllm/vllm/v1/kv_cache_interface.py:195`
+其中：
 
-这里的 `2` 表示 K 和 V。
+```text
+num_heads：默认 num_kv_heads
+num_states：block_size / tokens_per_state，普通 attention 即 block_size
+state_content_size_bytes：(head_size + head_size_v) * dtype_size
+```
 
-### 9.2 per-token-head scale 会额外占内存
+位置：`vllm/v1/kv_cache_interface.py` 的 `KVCacheSpec.unpadded_page_size_bytes` / `AttentionSpec.state_content_size_bytes`
+
+一个 page 同时容纳 K 和 V，但不再依赖固定 leading `2` 维度。
+
+### 9.2 per-token-head scale 会影响 page 内容
 
 如果：
 
@@ -474,19 +585,21 @@ indexes_kv_by_block_stride
 kv_quant_mode.is_per_token_head
 ```
 
-`page_size_bytes` 会额外加上：
+backend 在 `customize_spec()` 里覆盖 `state_content_bytes`。
+
+以 Triton 为例：
 
 ```text
-2 * block_size * num_kv_heads * sizeof(float32)
+content = (head_size_k + head_size_v) * dtype_size + 2 * sizeof(float32)
 ```
 
-位置：`code/vllm/vllm/v1/kv_cache_interface.py:173`
+位置：`vllm/v1/attention/backends/triton_attn.py` 的 `TritonAttentionBackend.customize_spec()`
 
 原因是：
 
 ```text
-per-token-head scale 虽然由 backend 管理，
-但内存要从原始 KV cache allocation 里预算出来。
+per-token-head scale 虽然由 backend 在写 cache 时计算，
+但存储位置就在 page 的每个 head slot 内，需要预算进 page size。
 ```
 
 ### 9.3 NVFP4 有特殊 packed 维度
@@ -497,69 +610,86 @@ per-token-head scale 虽然由 backend 管理，
 kv_quant_mode.is_nvfp4
 ```
 
-真实 page size 使用：
+`FlashInferBackend.customize_spec()` 会设置：
 
 ```text
-nvfp4_kv_cache_full_dim(head_size)
+num_head_slots = 2 * num_kv_heads
+state_content_bytes = nvfp4_kv_cache_full_dim(head_size)
 ```
 
-位置：`code/vllm/vllm/v1/kv_cache_interface.py:185`
+位置：`vllm/v1/attention/backends/flashinfer.py` 的 `FlashInferBackend.customize_spec()`
 
-也就是说 NVFP4 不是简单把 head_size 除以 2，而是有：
+`nvfp4_kv_cache_full_dim()` 定义在 `vllm/utils/torch_utils.py`：
+
+```text
+head_size // 2 + head_size // 16
+```
+
+也就是说 NVFP4 不是简单把 head_size 除以 2，而是：
 
 ```text
 packed fp4 data + fp8 block scales
 ```
 
-的布局要求。
+K 和 V 各占一个 head slot，由 `NVFP4AttentionSpec` 再拆成 data / scale 分量。
 
 ---
 
-## 10. KV cache layout：NHD / HND 如何影响 backend
+## 10. KV cache layout：KVCacheLayout 如何影响 backend
 
-KV cache layout 工具在：`code/vllm/vllm/v1/attention/backends/utils.py`
+KV cache layout 定义在：`vllm/v1/kv_cache_layout.py` 的 `KVCacheLayout`
 
-支持的布局是：
-
-```text
-NHD
-HND
-```
-
-位置：`code/vllm/vllm/v1/attention/backends/utils.py:42`
-
-`get_kv_cache_layout()` 的优先级是：
+逻辑形状统一是 `[L, B, H, N, C]`，枚举值是物理 stride 顺序：
 
 ```text
-1. backend selector 通过 set_kv_cache_layout() 设置的 override；
-2. 用户环境变量 VLLM_KV_CACHE_LAYOUT；
-3. KV connector 要求的 layout。
+LBHNC
+LBNHC
+LHBNC
+BLHNC
+BLNHC
+BHLNC
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/utils.py:82`
+位置：`vllm/v1/kv_cache_layout.py` 的 `KVCacheLayout`
 
-某些 backend 会强制要求 layout：
-
-```python
-backend.get_required_kv_cache_layout()
-```
-
-selector 中处理：`code/vllm/vllm/v1/attention/selector.py:133`
-
-例如：
+兼容旧名字：
 
 ```text
-FlashInfer 某些路径要求 HND；
-FlashInfer MLA / Tokenspeed MLA 等也可能要求 HND；
-CPU backend 要求 HND。
+NHD → LBNHC
+HND → LBHNC
+```
+
+位置：`vllm/config/cache.py` 的 `_LAYOUT_COMPAT_ALIASES`
+
+layout 由 `resolve_kv_cache_layout()` 在 engine core 统一解析：
+
+```text
+1. cache_config 上已有 layout 时直接使用；
+2. 收集每个 worker 的 backend supported_kv_cache_layouts()，取交集；
+3. 以最多 worker 排在第一位的 layout 为优先；
+4. 混合 HNC 形状时只保留 block-compact layout；
+5. 显式 VLLM_KV_CACHE_LAYOUT 必须在候选集合内；
+6. 否则采用 KV connector 的偏好（若在候选集合内）；
+7. 最后取候选第一项。
+```
+
+位置：`vllm/v1/attention/backends/utils.py` 的 `resolve_kv_cache_layout()` / `get_supported_kv_cache_layouts()` / `get_kv_connector_cache_layout()`
+
+某些 backend 通过 `supported_kv_cache_layouts()` 限制可选集合，例如：
+
+```text
+FlashInfer：
+  major 10 返回 LBHNC / BLHNC；
+  其他情况返回 get_flashinfer_kv_cache_layouts()，因为 FlashInfer 只认 NHD / HND 页。
+
+CPU_ATTN：
+  只支持 LBHNC。
 ```
 
 对应源码：
 
-- `code/vllm/vllm/v1/attention/backends/flashinfer.py:448`
-- `code/vllm/vllm/v1/attention/backends/mla/flashinfer_mla.py:104`
-- `code/vllm/vllm/v1/attention/backends/mla/tokenspeed_mla.py:128`
-- `code/vllm/vllm/v1/attention/backends/cpu_attn.py:96`
+- `vllm/v1/attention/backends/flashinfer.py` 的 `FlashInferBackend.supported_kv_cache_layouts()`
+- `vllm/v1/attention/backends/cpu_attn.py` 的 `CPUAttentionBackend.supported_kv_cache_layouts()`
 
 这说明量化格式如果只能被某个 backend 支持，也会间接要求某种 KV cache layout。
 
@@ -567,7 +697,7 @@ CPU backend 要求 HND。
 
 ## 11. FlashAttention backend 与量化 KV cache
 
-源码：`code/vllm/vllm/v1/attention/backends/flash_attn.py`
+源码：`vllm/v1/attention/backends/flash_attn.py`
 
 ### 11.1 基础支持
 
@@ -577,24 +707,35 @@ CPU backend 要求 HND。
 auto
 float16
 bfloat16
+fp8
+fp8_e4m3
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/flash_attn.py:70`
+位置：`vllm/v1/attention/backends/flash_attn.py` 的 `FlashAttentionBackend.supported_kv_cache_dtypes`
 
 ### 11.2 FP8 KV cache 支持有限
 
-`supports_kv_cache_dtype()` 中：
+`supports_kv_cache_dtype()` 会：
 
 ```text
-fp8 / fp8_e4m3：
-  XPU 可以支持；
-  CUDA 上要求 FlashAttention v3 且 device capability family 90。
+fp8_e5m2：
+  直接拒绝。
 
-其他：
-  auto / float16 / bfloat16。
+XPU：
+  接受 FP8。
+
+其他量化 dtype：
+  调用 flash_attn_supports_kv_cache_dtype()。
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/flash_attn.py:183`
+`flash_attn_supports_kv_cache_dtype()` 的要求是：
+
+```text
+FP8 KV cache 必须使用 FA3，且设备 capability family 为 90；
+或 FA4，且 family 为 90 / 100（family 90 还要求 head_size 在支持列表内）。
+```
+
+位置：`vllm/v1/attention/backends/fa_utils.py` 的 `flash_attn_supports_kv_cache_dtype()`
 
 这意味着：
 
@@ -613,7 +754,7 @@ supports_per_head_quant_scales()
 
 要求 FlashAttention version >= 3。
 
-位置：`code/vllm/vllm/v1/attention/backends/flash_attn.py:127`
+位置：`vllm/v1/attention/backends/flash_attn.py` 的 `FlashAttentionBackend.supports_per_head_quant_scales()`
 
 ### 11.4 KV cache update 不在 forward 内部
 
@@ -621,19 +762,20 @@ FlashAttentionBackend 声明：
 
 ```python
 forward_includes_kv_cache_update = False
+supports_kv_cache_update_bypass = True
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/flash_attn.py:96`
+位置：`vllm/v1/attention/backends/flash_attn.py` 的 `FlashAttentionBackend`
 
 所以 Attention layer 会在 forward 前 / 中显式处理 KV cache 写入。
 
-FlashAttention forward 中会调用：
+FlashAttention 的 `do_kv_cache_update()` 中会调用：
 
 ```text
 reshape_and_cache_flash(..., kv_cache_dtype, layer._k_scale, layer._v_scale)
 ```
 
-相关位置：`code/vllm/vllm/v1/attention/backends/flash_attn.py:951`
+位置：`vllm/v1/attention/backends/flash_attn.py` 的 `FlashAttentionImpl.do_kv_cache_update()`
 
 也就是说 FP8 KV cache 的写入需要带上：
 
@@ -648,7 +790,7 @@ slot_mapping
 
 ## 12. TritonAttention backend 与量化 KV cache
 
-源码：`code/vllm/vllm/v1/attention/backends/triton_attn.py`
+源码：`vllm/v1/attention/backends/triton_attn.py`
 
 ### 12.1 支持的 KV cache dtype
 
@@ -661,23 +803,25 @@ bfloat16
 fp8
 fp8_e4m3
 fp8_e5m2
+int4_per_token_head
 int8_per_token_head
 fp8_per_token_head
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/triton_attn.py:254`
+位置：`vllm/v1/attention/backends/triton_attn.py` 的 `TritonAttentionBackend.supported_kv_cache_dtypes`
 
 这说明 Triton 是普通 attention 中覆盖 KV cache 量化类型比较广的 backend。
 
 ### 12.2 per-token-head scale 路径
 
-Triton 会判断：
+Triton 在初始化时记录：
 
 ```python
-kv_cache_uses_per_token_head_scales(cache_dtype_str)
+self._kv_quant_mode = get_kv_quant_mode(kv_cache_dtype)
+self._is_per_token_head_quant = self._kv_quant_mode.is_per_token_head
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/triton_attn.py:303`
+位置：`vllm/v1/attention/backends/triton_attn.py` 的 `TritonAttentionImpl.__init__()`
 
 在 impl 中维护：
 
@@ -685,9 +829,8 @@ kv_cache_uses_per_token_head_scales(cache_dtype_str)
 _k_scale_cache
 _v_scale_cache
 _is_per_token_head_quant
+_kv_quant_mode
 ```
-
-位置：`code/vllm/vllm/v1/attention/backends/triton_attn.py:377`
 
 如果是 per-token-head quant，会调用：
 
@@ -695,7 +838,7 @@ _is_per_token_head_quant
 triton_reshape_and_cache_flash_per_token_head_quant(...)
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/triton_attn.py:743`
+位置：`vllm/v1/attention/backends/triton_attn.py` 的 `TritonAttentionImpl.do_kv_cache_update()`
 
 这条路径与普通 FP8 per-tensor scale 不同：
 
@@ -704,7 +847,7 @@ per-tensor scale：
   使用 layer._k_scale / layer._v_scale。
 
 per-token-head scale：
-  scale 写入 backend 管理的 k_scale_cache / v_scale_cache。
+  scale 内联在 KV page 的每个 head slot 内，由写 cache kernel 计算并写入。
 ```
 
 ### 12.3 普通量化 KV cache update
@@ -715,7 +858,7 @@ per-token-head scale：
 triton_reshape_and_cache_flash(..., kv_cache_dtype, layer._k_scale, layer._v_scale)
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/triton_attn.py:758`
+位置：`vllm/v1/attention/backends/triton_attn.py` 的 `TritonAttentionImpl.do_kv_cache_update()`
 
 因此 Triton 的职责包括：
 
@@ -729,7 +872,7 @@ triton_reshape_and_cache_flash(..., kv_cache_dtype, layer._k_scale, layer._v_sca
 
 ## 13. FlashInfer backend 与量化 KV cache
 
-源码：`code/vllm/vllm/v1/attention/backends/flashinfer.py`
+源码：`vllm/v1/attention/backends/flashinfer.py`
 
 ### 13.1 支持范围
 
@@ -737,15 +880,12 @@ FlashInfer backend 支持多种量化 KV cache，包括：
 
 ```text
 fp8 / fp8_e4m3 / fp8_e5m2
-nvfp4
+nvfp4 / nvfp4_4over6
 ```
 
 并且内部会把 vLLM 的字符串 dtype 转成 FlashInfer 需要的 dtype。
 
-相关位置：
-
-- `code/vllm/vllm/v1/attention/backends/flashinfer.py:327`
-- `code/vllm/vllm/v1/attention/backends/flashinfer.py:410`
+相关位置：`vllm/v1/attention/backends/flashinfer.py` 的 `FlashInferBackend.supported_kv_cache_dtypes`
 
 ### 13.2 FP8 KV cache 与 TRTLLM 路径
 
@@ -756,19 +896,13 @@ trtllm_batch_context_with_kv_cache
 trtllm_batch_decode_with_kv_cache
 ```
 
-位置：
-
-- `code/vllm/vllm/v1/attention/backends/flashinfer.py:18`
-- `code/vllm/vllm/v1/attention/backends/flashinfer.py:1740`
-- `code/vllm/vllm/v1/attention/backends/flashinfer.py:1878`
-
 FP8 prefill 中，如果需要把 FP8 KV cache 转给 TRTLLM path，会使用：
 
 ```text
 trtllm_prefill_attn_kvfp8_dequant(..., k_scale, v_scale)
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/flashinfer.py:161`
+位置：`vllm/v1/attention/backends/flashinfer.py` 的 `trtllm_prefill_attn_kvfp8_dequant()`
 
 内部会执行：
 
@@ -777,14 +911,12 @@ fp8_k * k_scale
 fp8_v * v_scale
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/flashinfer.py:135`
-
 ### 13.3 NVFP4 KV cache
 
 FlashInfer 对 NVFP4 有特殊逻辑：
 
 ```text
-kv_cache_dtype == "nvfp4"
+kv_cache_dtype 以 nvfp4 开头
 ```
 
 会设置：
@@ -793,21 +925,22 @@ kv_cache_dtype == "nvfp4"
 is_kvcache_nvfp4 = True
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/flashinfer.py:645`
+位置：`vllm/v1/attention/backends/flashinfer.py` 的 `FlashInferImpl.__init__()`
 
 NVFP4 要求：
 
 ```text
 trtllm-gen FP4 FMHA kernels
-sm100f / Blackwell 相关能力
+Blackwell / device capability family 100
 FP4 data + FP8 block scales
 ```
 
-相关位置：
+`FlashInferBackend.supports_kv_cache_dtype()` 对 nvfp4 的要求是：
 
-- `code/vllm/vllm/v1/attention/backends/flashinfer.py:647`
-- `code/vllm/vllm/v1/attention/backends/flashinfer.py:1580`
-- `code/vllm/vllm/v1/attention/backends/flashinfer.py:1698`
+```text
+FA2 路径上只接受 "nvfp4"；
+否则要求 family 100 且 prefill / decode 都支持 TRTLLM attention。
+```
 
 NVFP4 和普通 FP8 最大区别是：
 
@@ -831,20 +964,13 @@ layer._k_scale
 layer._v_scale
 ```
 
-相关位置：
-
-- `code/vllm/vllm/v1/attention/backends/flashinfer.py:1473`
-- `code/vllm/vllm/v1/attention/backends/flashinfer.py:1651`
-- `code/vllm/vllm/v1/attention/backends/flashinfer.py:1802`
-- `code/vllm/vllm/v1/attention/backends/flashinfer.py:1927`
-
 这说明 backend 并不是只看 cache dtype，它还必须拿到 Attention layer 上已经准备好的 scale。
 
 ---
 
 ## 14. TurboQuant backend 与专用 KV cache layout
 
-源码：`code/vllm/vllm/v1/attention/backends/turboquant_attn.py`
+源码：`vllm/v1/attention/backends/turboquant_attn.py`
 
 TurboQuant 是最明显的“量化格式决定 backend”的例子。
 
@@ -859,7 +985,7 @@ turboquant_k3v4_nc
 turboquant_3bit_nc
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/turboquant_attn.py:100`
+位置：`vllm/v1/attention/backends/turboquant_attn.py` 的 `TurboQuantAttentionBackend.supported_kv_cache_dtypes`
 
 并且：
 
@@ -869,33 +995,29 @@ supports_kv_cache_dtype(cls, kv_cache_dtype)
 
 只接受 `turboquant_` 开头的 dtype。
 
-位置：`code/vllm/vllm/v1/attention/backends/turboquant_attn.py:164`
+位置：`vllm/v1/attention/backends/turboquant_attn.py` 的 `TurboQuantAttentionBackend.supports_kv_cache_dtype()`
 
-### 14.2 专用 cache shape
+### 14.2 专用 cache 内容
 
-TurboQuant 的 KV cache shape 是：
+TurboQuant 通过 `customize_spec()` 设置：
 
 ```text
-(num_blocks, block_size, num_kv_heads, slot_size_aligned)
+state_content_bytes = tq.slot_size_aligned
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/turboquant_attn.py:132`
+位置：`vllm/v1/attention/backends/turboquant_attn.py` 的 `TurboQuantAttentionBackend.customize_spec()`
 
 它没有普通 backend 的 leading `2` 维度。
 
-普通 KV cache 常见形态是：
-
-```text
-(num_blocks, 2, block_size, num_kv_heads, head_size)
-```
+普通 KV cache 按逻辑形状 `[L, B, H, N, C]` 组织，每个 head 的 `C` 同时包含 K 与 V 的内容。
 
 TurboQuant 则是把 K 和 V 打包在同一个 slot 里：
 
 ```text
-[key_packed | value_packed | padding]
+[key_packed | value_fp16 | padding]
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/turboquant_attn.py:139`
+位置：`vllm/v1/attention/backends/turboquant_attn.py` 的模块 docstring
 
 ### 14.3 执行模型
 
@@ -909,7 +1031,7 @@ Decode：
   从 compressed cache 计算 attention scores，解包 FP16 values，softmax 后加权求和。
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/turboquant_attn.py:5`
+位置：`vllm/v1/attention/backends/turboquant_attn.py` 的模块 docstring
 
 因此 TurboQuant 不是普通 backend 上加一个 dtype，而是：
 
@@ -927,11 +1049,11 @@ Attention layer 的 forward 入口在：
 Attention.forward(...)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:774`
+位置：`vllm/model_executor/layers/attention/attention.py` 的 `Attention.forward()`
 
 ### 15.1 scale 初始化
 
-Attention 初始化时会注册：
+Attention 初始化时会通过 `set_default_quant_scales()` 注册：
 
 ```text
 _q_scale
@@ -940,7 +1062,7 @@ _v_scale
 _prob_scale
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:98`
+位置：`vllm/model_executor/layers/attention/attention.py` 的 `set_default_quant_scales()`
 
 如果 quant_method 需要从 checkpoint 加载 KV scale，会通过：
 
@@ -957,7 +1079,7 @@ v_scale
 prob_scale
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/kv_cache.py:57`
+位置：`vllm/model_executor/layers/quantization/kv_cache.py` 的 `BaseKVCacheMethod.create_weights()`
 
 加载后再在：
 
@@ -967,35 +1089,38 @@ BaseKVCacheMethod.process_weights_after_loading()
 
 中写回 `_q_scale / _k_scale / _v_scale / _prob_scale`。
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/kv_cache.py:74`
+位置：`vllm/model_executor/layers/quantization/kv_cache.py` 的 `BaseKVCacheMethod.process_weights_after_loading()`
 
-### 15.2 runtime 计算 scale
+### 15.2 runtime query quantization
 
-如果 `calculate_kv_scales` 开启，Attention 可以通过：
+当前代码没有按 layer 一次性计算 KV scale 的辅助路径。
 
-```python
-calc_kv_scales(query, key, value)
-```
-
-计算：
+Attention 只会在条件满足时构造 `QuantFP8` 对 query 做量化：
 
 ```text
-_q_scale = abs(query).max() / q_range
-_k_scale = abs(key).max() / k_range
-_v_scale = abs(value).max() / v_range
+impl.supports_quant_query_input
+且 kv_cache_dtype 以 fp8 / nvfp4 开头
+且不是 per_token_head 结尾
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:546`
+位置：`vllm/model_executor/layers/attention/attention.py` 的 `Attention.__init__()`
+
+forward 中使用：
+
+```python
+query, _ = self.query_quant(query, self._q_scale)
+```
 
 ### 15.3 backend forward 消费 scale
 
-最终 backend impl 的 forward 签名大致是：
+backend impl 的 forward 签名是：
 
 ```python
-forward(layer, query, key, value, kv_cache, attn_metadata, output, ...)
+forward(layer, query, key, value, kv_cache, attn_metadata, output,
+        output_scale=None, output_block_scale=None)
 ```
 
-抽象定义：`code/vllm/vllm/v1/attention/backend.py:838`
+抽象定义：`vllm/v1/attention/backend.py` 的 `AttentionImpl.forward()`
 
 这里直接把 `layer` 传给 backend，因此 backend 可以访问：
 
@@ -1020,7 +1145,7 @@ layer._v_scale_float
 forward_includes_kv_cache_update
 ```
 
-位置：`code/vllm/vllm/v1/attention/backend.py:66`
+位置：`vllm/v1/attention/backend.py` 的 `AttentionBackend`
 
 它表示：
 
@@ -1028,15 +1153,26 @@ forward_includes_kv_cache_update
 backend.forward() 是否自己负责 KV cache update。
 ```
 
+基类默认是 `True`。
+
 例如：
 
 ```text
 FlashAttentionBackend.forward_includes_kv_cache_update = False
 TritonAttentionBackend.forward_includes_kv_cache_update = False
+FlashInferBackend.forward_includes_kv_cache_update = False
 TurboQuantAttentionBackend.forward_includes_kv_cache_update = False
 ```
 
-当它为 False 时，Attention layer / backend impl 需要在合适位置显式调用 cache update kernel。
+当它为 False 时，Attention layer 会通过：
+
+```text
+unified_kv_cache_update()
+```
+
+调用 backend 的 `do_kv_cache_update()` 显式写 cache。
+
+另外 `supports_kv_cache_update_bypass` 表示 forward 是否允许在 fused op 已写 cache 后省略 key/value。
 
 这对量化很关键，因为写 KV cache 时必须知道：
 
@@ -1080,13 +1216,13 @@ FP8 KV cache：
   slot 中存 fp8 K/V，读写时带 k/v scale。
 
 per-token-head KV cache：
-  slot 中除量化 K/V 外，还需要为每个 token/head 管理 scale。
+  slot 中除量化 K/V 外，还为每个 token/head 内联 fp32 scale。
 
 NVFP4 KV cache：
   slot 中包含 packed fp4 data + fp8 block scales。
 
 TurboQuant：
-  slot 是 key_packed + value_packed 的 combined layout。
+  slot 是 key_packed + value_fp16 的 combined layout。
 ```
 
 所以：
@@ -1124,8 +1260,8 @@ suffix_kv_lens
 
 位置：
 
-- `code/vllm/vllm/v1/attention/backends/flash_attn.py:254`
-- `code/vllm/vllm/v1/attention/backends/triton_attn.py:84`
+- `vllm/v1/attention/backends/flash_attn.py` 的 `FlashAttentionMetadata`
+- `vllm/v1/attention/backends/triton_attn.py` 的 `TritonAttentionMetadata`
 
 量化本身不改变 cascade 的语义，但它会影响：
 
@@ -1148,13 +1284,9 @@ MLA 抽象定义在：
 
 ```text
 MLAAttentionImpl
-SparseMLAAttentionImpl
 ```
 
-位置：
-
-- `code/vllm/vllm/v1/attention/backend.py:895`
-- `code/vllm/vllm/v1/attention/backend.py:986`
+位置：`vllm/v1/attention/backend.py` 的 `MLAAttentionImpl`
 
 MLA 的 KV cache update 使用：
 
@@ -1162,7 +1294,7 @@ MLA 的 KV cache update 使用：
 ops.concat_and_cache_mla(..., kv_cache_dtype=kv_cache_dtype, scale=k_scale)
 ```
 
-位置：`code/vllm/vllm/v1/attention/backend.py:976`
+位置：`vllm/v1/attention/backend.py` 的 `MLAAttentionImpl.do_kv_cache_update()`
 
 这里注意：
 
@@ -1183,11 +1315,9 @@ kv_c_normed + k_pe
 
 CUDA 的 `_get_backend_priorities()` 在 `use_mla=True` 时会进入 MLA backend 列表。
 
-位置：`code/vllm/vllm/platforms/cuda.py:92`
+位置：`vllm/platforms/cuda.py` 的 `_get_backend_priorities()`
 
-如果是 Blackwell sparse MLA 且 KV cache 量化，会优先 FlashInfer sparse MLA。
-
-位置：`code/vllm/vllm/platforms/cuda.py:97`
+如果是 major 10 sparse MLA 且 KV cache 量化，会优先 FlashInfer sparse MLA。
 
 这说明：
 
@@ -1202,15 +1332,14 @@ MLA + 量化 KV cache 是一个单独的 backend 选择问题，
 
 用户可以通过 attention backend 配置指定 backend。
 
-`get_attn_backend()` 会把：
+`get_attn_backend()` 读取：
 
 ```text
 vllm_config.attention_config.backend
+vllm_config.attention_config.backend_per_kind
 ```
 
-传给 platform。
-
-位置：`code/vllm/vllm/v1/attention/selector.py:106`
+位置：`vllm/v1/attention/selector.py` 的 `get_attn_backend()`
 
 CUDA 平台逻辑是：
 
@@ -1221,7 +1350,7 @@ CUDA 平台逻辑是：
   不会自动 fallback。
 ```
 
-位置：`code/vllm/vllm/platforms/cuda.py:381`
+位置：`vllm/platforms/cuda.py` 的 `CudaPlatformBase.get_attn_backend_cls()`
 
 因此如果用户强制：
 
@@ -1236,27 +1365,35 @@ CUDA 平台逻辑是：
 
 ## 21. backend registry 的作用
 
-attention backend 枚举在：`code/vllm/vllm/v1/attention/backends/registry.py:34`
+attention backend 枚举在：`vllm/v1/attention/backends/registry.py` 的 `AttentionBackendEnum`
 
-它列出了：
+它列出了所有 backend，每个枚举值是默认 class path。节选：
 
 ```text
 FLASH_ATTN
+FLASH_ATTN_DIFFKV
 TRITON_ATTN
+TRITON_ATTN_DIFFKV
+TRITON_FLASH_ATTN
 FLASHINFER
-FLEX_ATTENTION
-TURBOQUANT
+FLASHINFER_TS
 FLASHINFER_MLA
+TOKENSPEED_MLA
 TRITON_MLA
 CUTLASS_MLA
 FLASHMLA
 FLASHMLA_SPARSE
 FLASHINFER_MLA_SPARSE
+FLASH_ATTN_MLA
+FLASH_ATTN_MLA_SPARSE
+FLEX_ATTENTION
+TURBOQUANT
+ULTRAQUANT
+ROCM_OCTAVE
 CPU_ATTN
+CPU_MLA
 CUSTOM
 ```
-
-每个枚举值对应一个 class path。
 
 例如：
 
@@ -1267,15 +1404,13 @@ TRITON_ATTN → vllm.v1.attention.backends.triton_attn.TritonAttentionBackend
 TURBOQUANT → vllm.v1.attention.backends.turboquant_attn.TurboQuantAttentionBackend
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/registry.py:44`
-
 它还支持：
 
 ```python
 register_backend(...)
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/registry.py:220`
+位置：`vllm/v1/attention/backends/registry.py` 的 `register_backend()` / `AttentionBackendEnum.register()`
 
 这意味着第三方 backend 也可以加入同一套 selection / validation 机制，只要实现 `AttentionBackend` 抽象。
 
@@ -1283,32 +1418,32 @@ register_backend(...)
 
 ## 22. 和 KV cache 初始化的关系
 
-backend 不只决定 forward kernel，还决定 KV cache shape。
+backend 不只决定 forward kernel，还通过 `customize_spec()` 决定 KV cache 的 page 内容。
 
 抽象接口：
 
 ```python
-get_kv_cache_shape(num_blocks, block_size, num_kv_heads, head_size, cache_dtype_str)
+customize_spec(spec) -> AttentionSpec
 ```
 
-位置：`code/vllm/vllm/v1/attention/backend.py:88`
+位置：`vllm/v1/attention/backend.py` 的 `AttentionBackend.customize_spec()`
 
-不同 backend 的 KV cache shape 可能不同：
+不同 backend 的 KV cache 内容可能不同：
 
 ```text
 FlashAttention / Triton / FlashInfer：
-  通常是 K/V 分离维度 + block/page/head/head_size。
+  通常是 K/V 分离的 head slot；Triton 的 per-token-head 会在 slot 内加 scale。
 
 TurboQuant：
   K+V packed 到同一个 slot，没有 leading 2 维度。
 
 NVFP4：
-  最后一维不是普通 head_size，而是 packed data + block scales 所需 full dim。
+  每个 KV head 拆成 data 和 scale 两个 slot，最后一维是 packed dim。
 ```
 
 因此 backend selection 必须先于 KV cache 物理分配。
 
-如果 backend 要求 HND layout，selector 会设置全局 KV cache layout override；随后 KV cache allocation 按这个 layout 创建。
+如果 backend 要求某种 layout，`resolve_kv_cache_layout()` 会把最终结果写入 `CacheConfig.kv_cache_layout`；随后 `allocate_kv_cache()` 按这个 layout 创建视图。
 
 ---
 
@@ -1320,7 +1455,7 @@ NVFP4：
 use_kv_connector
 ```
 
-位置：`code/vllm/vllm/v1/attention/selector.py:34`
+位置：`vllm/v1/attention/selector.py` 的 `AttentionSelectorConfig`
 
 它来自：
 
@@ -1328,7 +1463,7 @@ use_kv_connector
 vllm_config.kv_transfer_config.is_kv_transfer_instance
 ```
 
-位置：`code/vllm/vllm/v1/attention/selector.py:85`
+位置：`vllm/v1/attention/selector.py` 的 `get_attn_backend()`
 
 backend 会通过：
 
@@ -1338,7 +1473,7 @@ supports_kv_connector()
 
 声明是否支持 KV connector。
 
-位置：`code/vllm/vllm/v1/attention/backend.py:276`
+位置：`vllm/v1/attention/backend.py` 的 `AttentionBackend.supports_kv_connector()`
 
 这和量化的关系是：
 
@@ -1352,7 +1487,7 @@ KV connector 需要理解 KV cache 的物理 layout；
 
 ## 24. 量化影响 backend 的几类典型场景
 
-### 24.1 fp8 KV cache 导致 FlashAttention 被过滤
+### 24.1 fp8_e5m2 KV cache 导致 FlashAttention 被过滤
 
 如果配置：
 
@@ -1360,9 +1495,9 @@ KV connector 需要理解 KV cache 的物理 layout；
 kv_cache_dtype = fp8_e5m2
 ```
 
-FlashAttention 的 `supports_kv_cache_dtype()` 不接受它。
+FlashAttention 的 `supports_kv_cache_dtype()` 直接拒绝。
 
-位置：`code/vllm/vllm/v1/attention/backends/flash_attn.py:183`
+位置：`vllm/v1/attention/backends/fa_utils.py` 的 `flash_attn_supports_kv_cache_dtype()`
 
 因此 selector 会尝试 FlashInfer / Triton。
 
@@ -1386,7 +1521,7 @@ supports_per_head_quant_scales() == False
 per-head quant scales not supported
 ```
 
-位置：`code/vllm/vllm/v1/attention/backend.py:350`
+位置：`vllm/v1/attention/backend.py` 的 `AttentionBackend.validate_configuration()`
 
 ### 24.3 TurboQuant dtype 只匹配 TurboQuant backend
 
@@ -1398,7 +1533,7 @@ kv_cache_dtype = turboquant_k3v4_nc
 
 普通 FlashAttention / Triton / FlashInfer 不支持，TurboQuant backend 支持。
 
-位置：`code/vllm/vllm/v1/attention/backends/turboquant_attn.py:164`
+位置：`vllm/v1/attention/backends/turboquant_attn.py` 的 `TurboQuantAttentionBackend.supports_kv_cache_dtype()`
 
 ### 24.4 NVFP4 需要 FlashInfer / TRTLLM 特殊路径
 
@@ -1408,9 +1543,9 @@ kv_cache_dtype = turboquant_k3v4_nc
 kv_cache_dtype = nvfp4
 ```
 
-FlashInfer 会进入 `is_kvcache_nvfp4` 路径，并要求相关 TRTLLM / Blackwell 能力。
+FlashInfer 会进入 `is_kvcache_nvfp4` 路径，并要求 family 100 的 TRTLLM attention 能力（或 FA2 路径上的 `nvfp4`）。
 
-位置：`code/vllm/vllm/v1/attention/backends/flashinfer.py:645`
+位置：`vllm/v1/attention/backends/flashinfer.py` 的 `FlashInferBackend.supports_kv_cache_dtype()`
 
 ### 24.5 用户指定 block size 可能排除更高优先级 backend
 
@@ -1420,9 +1555,11 @@ FlashInfer 会进入 `is_kvcache_nvfp4` 路径，并要求相关 TRTLLM / Blackw
 supports_block_size(block_size)
 ```
 
+例如 Triton 要求 block_size 是 16 的倍数。
+
 CUDA 平台会在高优先级 backend 因 block_size 不支持被排除时 warning。
 
-位置：`code/vllm/vllm/platforms/cuda.py:438`
+位置：`vllm/platforms/cuda.py` 的 `CudaPlatformBase.get_attn_backend_cls()`
 
 量化 KV cache 常常对 block size / page size 更敏感，因此这个限制更容易触发。
 
@@ -1513,7 +1650,7 @@ block size
 MLA / sparse / sink 等组合能力
 ```
 
-例如 FlashAttention 的 FP8 KV cache 支持在 CUDA 上要求 FA3 + capability family 90。
+例如 FlashAttention 的 FP8 KV cache 支持在 CUDA 上要求 FA3/FA4 和 capability family 90/100。
 
 ### 26.4 per-token-head scale 为什么不是普通 k/v scale？
 
@@ -1590,8 +1727,8 @@ cache_config.cache_dtype
   → Attention.kv_cache_dtype
   → get_attn_backend(kv_cache_dtype, use_mla, use_sparse, ...)
   → backend.supports_kv_cache_dtype()
-  → backend.get_kv_cache_shape()
-  → backend forward / cache update 使用 k_scale、v_scale、slot_mapping
+  → backend.customize_spec()
+  → backend forward / do_kv_cache_update 使用 k_scale、v_scale、slot_mapping
 ```
 
 再压缩成一句话：
@@ -1610,7 +1747,7 @@ KV cache 量化决定 attention backend 能不能选、KV cache 怎么分配、c
 1. kv_cache_dtype 进入 AttentionSelectorConfig；
 2. backend 通过 supported_kv_cache_dtypes / supports_kv_cache_dtype 声明支持范围；
 3. per-token-head scale 需要 backend 显式 supports_per_head_quant_scales；
-4. FP8 / NVFP4 / TurboQuant 会改变 KV cache shape、page size 或 layout；
+4. FP8 / NVFP4 / TurboQuant 会改变 KV cache 的 page 内容或 layout；
 5. FlashAttention / FlashInfer / Triton / TurboQuant 对量化 KV cache 的支持范围不同；
 6. MLA / sparse MLA 会走另一组 backend，并且量化 KV cache 会改变优先级；
 7. Attention layer 上的 _k_scale / _v_scale / _q_scale 是 backend 执行量化 cache 读写的关键输入；

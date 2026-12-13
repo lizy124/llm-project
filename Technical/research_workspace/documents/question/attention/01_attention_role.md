@@ -2,17 +2,19 @@
 
 源码位置：
 
-- `code/vllm/vllm/v1/attention/backend.py`
-- `code/vllm/vllm/v1/attention/selector.py`
-- `code/vllm/vllm/v1/attention/backends/`
-- `code/vllm/vllm/model_executor/layers/attention/attention.py`
-- `code/vllm/vllm/model_executor/layers/attention/mla_attention.py`
-- `code/vllm/vllm/model_executor/layers/attention/kv_transfer_utils.py`
-- `code/vllm/vllm/model_executor/layers/attention_layer_base.py`
-- `code/vllm/vllm/forward_context.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/v1/worker/gpu_input_batch.py`
-- `code/vllm/vllm/v1/kv_cache_interface.py`
+- `vllm/v1/attention/backend.py`
+- `vllm/v1/attention/selector.py`
+- `vllm/v1/attention/backends/`
+- `vllm/model_executor/layers/attention/attention.py`
+- `vllm/model_executor/layers/attention/mla_attention.py`
+- `vllm/model_executor/layers/attention/kv_transfer_utils.py`
+- `vllm/model_executor/layers/attention_layer_base.py`
+- `vllm/forward_context.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/attn_utils.py`
+- `vllm/v1/worker/gpu/input_batch.py`
+- `vllm/v1/worker/gpu/block_table.py`
+- `vllm/v1/kv_cache_interface.py`
 
 本文用于梳理 Attention 子系统在 vLLM V1 中的职责边界：它处在 ModelRunner 和底层 kernel 之间，既不是 Scheduler，也不是单纯的 FlashAttention kernel，而是一组负责 **backend 选择、KV cache layout 约定、attention metadata 构造、attention layer forward、paged KV cache 读写、CUDA graph / compile 适配、KV connector hook** 的执行子系统。
 
@@ -71,13 +73,13 @@ Attention 子系统是 vLLM V1 执行层中连接 **ModelRunner batch 状态**�
 
 ```text
 1. 根据模型结构、平台能力、dtype、KV cache dtype、block size、MLA / sliding window / KV connector 等条件选择 attention backend；
-2. 由 Attention layer 报告每层需要的 KVCacheSpec；
-3. 由 backend 定义 KV cache tensor shape / stride / layout；
+2. 由 Attention layer 报告每层需要的 KV cache 配置；
+3. 由 backend 声明可消费的 KV cache layout 和 kernel block size；
 4. 在 ModelRunner 侧按 KV cache group / attention group 创建 metadata builders；
-5. 把 query_start_loc、seq_lens、block_table、slot_mapping、positions、cascade prefix 等公共信息构造成 backend metadata；
+5. 把 query_start_loc、seq_lens、block_table、slot_mapping、positions 等公共信息构造成 backend metadata；
 6. 在模型 forward 时通过 ForwardContext 把 attention metadata 和 slot mapping 暴露给每个 attention layer；
 7. 在 Attention.forward() 中 reshape Q/K/V，必要时更新 KV cache，再调用 backend impl forward；
-8. 支持 prefill、decode、mixed batch、spec decode、sliding window、cascade attention、MLA、encoder-only / cross attention 等不同 attention 语义；
+8. 支持 prefill、decode、mixed batch、spec decode、sliding window、MLA、encoder-only / cross attention 等不同 attention 语义；
 9. 在 attention layer 边界触发 KV connector 的 wait_for_layer_load() / save_kv_layer()；
 10. 配合 CUDA graph / torch.compile，把 attention 调用包装成统一 op 或直接调用 backend。
 ```
@@ -121,15 +123,16 @@ EngineCore.step()
 进入 ModelRunner 后，attention 相关链路是：
 
 ```text
-GPUModelRunner._update_states()
-  → GPUModelRunner._prepare_inputs()
-  → GPUModelRunner._compute_cascade_attn_prefix_lens()
-  → GPUModelRunner._determine_batch_execution_and_padding()
-  → GPUModelRunner._get_slot_mappings()
-  → GPUModelRunner._build_attention_metadata()
-  → GPUModelRunner._preprocess()
+GPUModelRunner.execute_model()
+  → GPUModelRunner.prepare_inputs()
+  → GPUModelRunner.prepare_attn()
+  → GPUModelRunner.model_state.preprocess_state()
+  → GPUModelRunner.build_slot_mappings_by_layer()
+  → GPUModelRunner.model_state.prepare_attn()
+  → build_attn_metadata()
+  → GPUModelRunner.model_state.prepare_inputs()
   → set_forward_context(attn_metadata, slot_mapping, ...)
-  → GPUModelRunner._model_forward()
+  → GPUModelRunner.model(...)
   → model attention layer
   → Attention.forward()
   → unified_kv_cache_update()  # 某些 backend
@@ -139,11 +142,10 @@ GPUModelRunner._update_states()
 
 对应源码入口：
 
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4097`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4297`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4308`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4363`
-- `code/vllm/vllm/model_executor/layers/attention/attention.py:485`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/attn_utils.py`
+- `vllm/v1/worker/gpu/model_states/default.py`
+- `vllm/model_executor/layers/attention/attention.py`
 
 所以 Attention 子系统不是一个独立的外层服务，而是：
 
@@ -173,7 +175,7 @@ AttentionImplBase / AttentionImpl
 `Attention` 定义在：
 
 ```text
-code/vllm/vllm/model_executor/layers/attention/attention.py:221
+vllm/model_executor/layers/attention/attention.py
 ```
 
 源码注释直接说明它做三件事：
@@ -183,6 +185,7 @@ code/vllm/vllm/model_executor/layers/attention/attention.py:221
 Attention layer.
 
 This class takes query, key, and value tensors as input.
+The input tensors can either contain prompt tokens or generation tokens.
 The class does the following:
 
 1. Store the input key and value tensors in the KV cache.
@@ -190,8 +193,6 @@ The class does the following:
 3. Return the output tensor.
 """
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:221`
 
 它是模型结构的一部分，每个 transformer block 通常会持有一个 attention layer。
 
@@ -209,6 +210,7 @@ The class does the following:
 - kv_cache
 - layer_name
 - kv_sharing_target_layer_name
+- query_quant
 ```
 
 注意：`Attention` 自己不决定本轮 batch 有哪些请求，也不构造 `SchedulerOutput`。它只在模型 forward 到这一层时，使用当前 `ForwardContext` 中的 metadata 执行当前层 attention。
@@ -218,7 +220,7 @@ The class does the following:
 `AttentionBackend` 定义在：
 
 ```text
-code/vllm/vllm/v1/attention/backend.py:56
+vllm/v1/attention/backend.py
 ```
 
 它是抽象类，负责声明：
@@ -227,12 +229,10 @@ code/vllm/vllm/v1/attention/backend.py:56
 - backend 名字；
 - 使用哪个 AttentionImpl；
 - 使用哪个 AttentionMetadataBuilder；
-- KV cache tensor shape；
-- KV cache stride order / layout；
-- 支持哪些 dtype、KV cache dtype、head size、block size；
-- 是否支持 MLA、sink、sparse、mm prefix、non-causal、batch invariance、KV connector；
+- 支持哪些 dtype、KV cache dtype、head size、kernel block size；
+- 是否支持 MLA、sink、sparse、mm prefix、non-causal、sliding window、R-SWA、batch invariance、DCP / PCP；
 - 是否支持某种 AttentionType；
-- 是否要求特定 KV cache layout。
+- 能消费哪些 KV cache layout。
 ```
 
 关键抽象方法：
@@ -241,23 +241,23 @@ code/vllm/vllm/v1/attention/backend.py:56
 get_name()
 get_impl_cls()
 get_builder_cls()
-get_kv_cache_shape(...)
+get_supported_kernel_block_sizes(...)
 ```
-
-位置：`code/vllm/vllm/v1/attention/backend.py:73` 到 `code/vllm/vllm/v1/attention/backend.py:97`
 
 所以 backend 不是“某个 attention 算法名”的泛称，而是 vLLM 内部的执行后端契约：
 
 ```text
-backend = metadata builder + impl + KV cache layout + capability checks。
+backend = metadata builder + impl + KV cache layout 声明 + capability checks。
 ```
+
+注意：当前代码中 KV cache 的 shape 由 `KVCacheSpec`（如 `AttentionSpec`、`MLAAttentionSpec`）描述，再由全局 layout 决定物理视图；backend 通过 `customize_spec()` 和 `supported_kv_cache_layouts()` 参与。
 
 ### 3.3 AttentionMetadataBuilder：把公共 batch 信息翻译成 backend metadata
 
 `AttentionMetadataBuilder` 定义在：
 
 ```text
-code/vllm/vllm/v1/attention/backend.py:600
+vllm/v1/attention/backend.py
 ```
 
 它的核心方法是：
@@ -271,7 +271,7 @@ def build(
 ) -> M:
 ```
 
-位置：`code/vllm/vllm/v1/attention/backend.py:667`
+其中 `common_prefix_len` 已废弃，调用方固定传 0。
 
 它负责把 `CommonAttentionMetadata` 变成具体 backend 的 metadata。
 
@@ -289,7 +289,7 @@ ModelRunner 不应该直接知道每个 backend 的私有字段，所以它只�
 `AttentionImplBase` 定义在：
 
 ```text
-code/vllm/vllm/v1/attention/backend.py:769
+vllm/v1/attention/backend.py
 ```
 
 标准 attention impl 是：
@@ -297,8 +297,6 @@ code/vllm/vllm/v1/attention/backend.py:769
 ```python
 class AttentionImpl(AttentionImplBase[T], Generic[T]):
 ```
-
-位置：`code/vllm/vllm/v1/attention/backend.py:860`
 
 核心 forward 抽象是：
 
@@ -312,11 +310,10 @@ def forward(
     kv_cache,
     attn_metadata,
     output,
-    ...
+    output_scale=None,
+    output_block_scale=None,
 ) -> torch.Tensor:
 ```
-
-位置：`code/vllm/vllm/v1/attention/backend.py:887`
 
 MLA 则有单独抽象：
 
@@ -324,8 +321,6 @@ MLA 则有单独抽象：
 MLAAttentionImpl.forward_mha()
 MLAAttentionImpl.forward_mqa()
 ```
-
-位置：`code/vllm/vllm/v1/attention/backend.py:943`
 
 所以执行分层是：
 
@@ -346,23 +341,31 @@ Attention 子系统负责“用这些信息执行 attention”。
 
 ### 4.1 ModelRunner 负责准备公共输入
 
-`GPUModelRunner.execute_model()` 中，会先准备 slot mapping：
+`GPUModelRunner.execute_model()` 中，会先准备 block table 和 slot mapping：
 
 ```python
-slot_mappings_by_group, slot_mappings = self._get_slot_mappings(...)
+block_tables, slot_mappings = self.prepare_attn(input_batch)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4297`
+其中 `prepare_attn()` 调用：
+
+```text
+BlockTables.gather_block_tables()
+BlockTables.compute_slot_mappings()
+```
 
 然后构造 attention metadata：
 
 ```python
-attn_metadata, spec_decode_common_attn_metadata = (
-    self._build_attention_metadata(...)
+attn_metadata = self.model_state.prepare_attn(
+    input_batch,
+    batch_desc.cg_mode,
+    block_tables,
+    slot_mappings,
+    attn_groups,
+    self.kv_cache_config,
 )
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4308`
 
 最后用 forward context 包住模型 forward：
 
@@ -370,17 +373,16 @@ attn_metadata, spec_decode_common_attn_metadata = (
 set_forward_context(
     attn_metadata,
     self.vllm_config,
-    num_tokens=num_tokens_padded,
-    num_tokens_across_dp=num_tokens_across_dp,
-    cudagraph_runtime_mode=cudagraph_mode,
-    batch_descriptor=batch_desc,
-    ubatch_slices=ubatch_slices_padded,
-    slot_mapping=slot_mappings,
-    skip_compiled=has_encoder_input,
+    num_tokens=input_batch.num_tokens_after_padding,
+    cudagraph_runtime_mode=batch_desc.cg_mode,
+    num_tokens_across_dp=dp_sync_state and dp_sync_state.num_tokens_across_dp,
+    batch_descriptor=batch_descriptor,
+    ubatch_slices=ubatch_slices,
+    slot_mapping=slot_mappings_by_layer,
+    skip_compiled=skip_compiled,
+    is_padding=input_batch.is_padding,
 )
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4363`
 
 也就是说，ModelRunner 准备：
 
@@ -390,7 +392,6 @@ set_forward_context(
 - seq_lens；
 - block_table_tensor；
 - slot_mapping；
-- cascade prefix lengths；
 - cudagraph / ubatch / padding 信息；
 - backend-specific attention metadata。
 ```
@@ -403,8 +404,6 @@ set_forward_context(
 Attention metadata is set using a context manager in the model runner's execute_model method.
 It is accessed via forward context using get_forward_context().attn_metadata.
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:500`
 
 所以 attention layer 的运行时参数不是全靠函数显式传入，而是通过：
 
@@ -460,52 +459,38 @@ block_table_tensor: torch.Tensor
 slot_mapping: torch.Tensor
 ```
 
-位置：`code/vllm/vllm/v1/attention/backend.py:420`
-
 它们是逻辑 block 分配进入 attention backend 的桥。
 
 ### 5.3 Attention layer 报告自己需要什么 KV cache
 
-每个 `Attention` layer 可以通过：
+每个 attention layer 通过 `AttentionLayerBase.get_kv_cache_config()` 报告 KV cache 配置：
 
 ```python
-def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
+def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:616`
-
-报告它需要的 KV cache spec。
-
-普通 full attention 返回：
+标准 full attention 返回：
 
 ```text
-FullAttentionSpec
+FullAttentionManager.layer_config(AttentionSpec(...))
 ```
 
 sliding window 返回：
 
 ```text
-SlidingWindowSpec
+SlidingWindowManager.layer_config(AttentionSpec(...), sliding_window=...)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:629`
+encoder-only / encoder attention 返回 `None`，表示不需要自回归 KV cache。
 
-ModelRunner 会收集这些 spec：
-
-```python
-def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:7623`
-
-当前实现还会跳过不需要自回归 KV cache 的 encoder-only / encoder attention 层，并对 `AttentionSpec` 写入 backend 是否支持按 runtime block stride 索引 KV 的 `indexes_kv_by_block_stride` 标记。
+ModelRunner 在 `get_kv_cache_layer_configs()` 中收集这些配置，并跳过 KV-sharing 的消费者层。
 
 然后 EngineCore / KV cache manager 才能知道每层 KV cache 需要多少显存、如何分组。
 
 因此边界是：
 
 ```text
-Attention layer 声明“我需要什么形状的 KV cache”；
+Attention layer 声明“我需要什么 KV cache”；
 KVCacheManager 管“blocks 怎么分配”；
 ModelRunner 管“这些 blocks 怎么变成 slot mapping”；
 Attention backend 管“如何按这些 metadata 读写 KV cache”。
@@ -521,7 +506,7 @@ backend selection 的入口是：
 def get_attn_backend(...)
 ```
 
-位置：`code/vllm/vllm/v1/attention/selector.py:54`
+源码位置：`vllm/v1/attention/selector.py`
 
 它会构造 `AttentionSelectorConfig`：
 
@@ -536,12 +521,16 @@ use_sparse
 use_mm_prefix
 use_per_head_quant_scales
 attn_type
+has_sliding_window
 use_non_causal
 use_batch_invariant
 use_kv_connector
+use_pcp
+use_adaptive_verification
+use_dcp
+use_rswa
+use_hisparse
 ```
-
-位置：`code/vllm/vllm/v1/attention/selector.py:21`
 
 然后调用平台层：
 
@@ -553,21 +542,21 @@ attention_cls = current_platform.get_attn_backend_cls(
 )
 ```
 
-位置：`code/vllm/vllm/v1/attention/selector.py:121`
-
 这说明 backend 选择不仅取决于模型，还取决于：
 
 ```text
 - 当前平台；
-- 用户指定的 backend；
+- 用户指定的 backend（或 attention_config.backend_per_kind 覆盖）；
 - dtype / KV cache dtype；
 - head_size；
 - block_size（只有用户显式指定 block size 时进入 selector config，否则为 None）；
 - 是否 MLA；
 - 是否 sparse；
 - 是否 mm prefix；
+- 是否 sliding window；
 - 是否 non-causal；
 - 是否启用 KV connector；
+- 是否 PCP / DCP / R-SWA / HiSparse；
 - attention type。
 ```
 
@@ -580,13 +569,12 @@ self.attn_backend = get_attn_backend(
     kv_cache_dtype,
     use_mla=False,
     has_sink=self.has_sink,
-    use_mm_prefix=self.use_mm_prefix,
+    use_mm_prefix=...,
     use_per_head_quant_scales=use_per_head_quant_scales,
     attn_type=attn_type,
+    has_sliding_window=sliding_window is not None,
 )
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:349`
 
 backend 选好后，Attention layer 立刻创建 impl：
 
@@ -594,8 +582,6 @@ backend 选好后，Attention layer 立刻创建 impl：
 impl_cls = self.attn_backend.get_impl_cls()
 self.impl = impl_cls(...)
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:417`
 
 所以 backend selection 发生在模型 attention layer 初始化阶段，而 metadata builder 创建发生在 ModelRunner 初始化 KV cache 阶段。
 
@@ -611,29 +597,38 @@ self.impl = impl_cls(...)
 supported_dtypes
 supported_kv_cache_dtypes
 forward_includes_kv_cache_update
+supports_kv_cache_update_bypass
 get_supported_kernel_block_sizes()
+get_preferred_block_size()
+customize_spec()
+supported_kv_cache_layouts()
 supports_head_size()
+supports_head_size_v()
 supports_dtype()
 supports_kv_cache_dtype()
 supports_block_size()
-indexes_kv_by_block_stride()
 is_mla()
 supports_sink()
 supports_alibi_sqrt()
 supports_mm_prefix()
 is_sparse()
 supports_per_head_quant_scales()
+supports_sliding_window()
+supports_rswa()
 supports_non_causal()
 supports_batch_invariance()
 supports_kv_connector()
+supports_hisparse()
+supports_device_cpu_query_lens_mismatch()
+supports_pcp()
+supports_dcp()
+supports_non_causal_dcp()
 supports_attn_type()
 supports_compute_capability()
 supports_combination()
 validate_configuration()
-get_required_kv_cache_layout()
+is_ssm()
 ```
-
-位置：`code/vllm/vllm/v1/attention/backend.py:56` 到 `code/vllm/vllm/v1/attention/backend.py:379`
 
 它们的作用是：
 
@@ -648,26 +643,12 @@ get_required_kv_cache_layout()
 - KV cache dtype 不支持 → 不能选该 backend；
 - attn_type 不是 decoder 而 backend 不支持 → 不能选；
 - 启用了 KV connector 但 backend 覆盖声明不支持 → 不能选；
-- backend 要求特定 KV cache layout → selector 会设置 layout。
+- backend 与全局 KV cache layout 无交集 → 不能选。
+```
 
 注意：`supports_kv_connector()` 在 `AttentionBackend` 默认返回 `True`；只有 backend 显式覆盖为 `False` 时，启用 KV connector 才会排除该 backend。
-```
 
-`get_attn_backend()` 中还会处理 required layout：
-
-```python
-required_layout = backend.get_required_kv_cache_layout()
-if required_layout is not None:
-    set_kv_cache_layout(required_layout)
-```
-
-位置：`code/vllm/vllm/v1/attention/selector.py:132`
-
-这说明：
-
-```text
-backend selection 会反向影响 KV cache layout。
-```
+`validate_configuration()` 返回不合法原因列表，自动选择时用于打印“哪些 backend 被排除、为什么被排除”。
 
 ---
 
@@ -679,50 +660,37 @@ KV cache 初始化入口在 ModelRunner：
 def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, ...)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:7467`
-
 其中 attention 相关步骤是：
 
 ```text
-1. may_add_encoder_only_layers_to_kv_cache_config()
-2. maybe_add_kv_sharing_layers_to_kv_cache_groups()
-3. initialize_attn_backend(kv_cache_config)
-4. initialize_mamba_ssu_backend(kv_cache_config)
-5. prepare_kernel_block_sizes(kv_cache_config, self.attn_groups)
-6. initialize_metadata_builders(kv_cache_config, kernel_block_sizes)
-7. initialize_kv_cache_tensors(kv_cache_config, kernel_block_sizes)
+1. init_attn_backend(kv_cache_config, ...)
+2. model_state.get_additional_cg_support()
+3. resolve_cudagraph_mode_and_sizes(...)
+4. ModelCudaGraphManager(...)
+5. init_kv_cache(...)
+   → allocate_kv_cache(...)
+   → bind_kv_caches(...)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:7481` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:7503`
-
-### 8.1 initialize_attn_backend() 创建 attention groups
+### 8.1 init_attn_backend() 创建 attention groups
 
 入口：
 
 ```python
-def initialize_attn_backend(...)
+def init_attn_backend(...)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:6854`
+源码位置：`vllm/v1/worker/gpu/attn_utils.py`
 
 它会遍历 KV cache groups，按这些维度去重：
 
 ```text
-- attention backend class；
-- KV cache spec；
+- attention backend class（使用 full_cls_name()）；
+- KVCacheSpec；
 - num_heads_q。
 ```
 
-对应 key：
-
-```python
-class AttentionGroupKey(NamedTuple):
-    attn_backend: type[AttentionBackend]
-    kv_cache_spec: KVCacheSpec
-    num_heads_q: int
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:6864`
+之所以用 `full_cls_name()` 而不是直接比较 backend 类，是为了避免动态包装后的 backend 类对象不稳定导致误分组。
 
 为什么要分 attention group？
 
@@ -731,53 +699,48 @@ class AttentionGroupKey(NamedTuple):
 这些层可以共享一份 attention metadata builder 和 metadata。
 ```
 
-### 8.2 initialize_metadata_builders() 创建 builders
+### 8.2 AttentionGroup.create_metadata_builders() 创建 builders
 
-入口：
+源码位置：`vllm/v1/worker/utils.py`
 
-```python
-def initialize_metadata_builders(self, kv_cache_config, kernel_block_sizes)
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:6961`
-
-它会对每个 KV cache group、每个 attention group 调：
+它会对每个 KV cache group、每个 attention group 调用：
 
 ```python
 attn_group.create_metadata_builders(...)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:6969`
+内部根据：
+
+```text
+builder_cls = backend.get_builder_cls()
+builder = builder_cls(kv_cache_spec, layer_names, vllm_config, device)
+```
 
 如果启用了 ubatching，会为每个 ubatch 创建 builder：
 
 ```text
-num_metadata_builders = num_ubatches
+num_metadata_builders = get_num_ubatches(vllm_config.parallel_config)
 ```
 
 否则只创建 1 个。
 
 ### 8.3 Attention backend 影响 CUDA graph mode
 
-`initialize_attn_backend()` 里会先检查所有 backend 的 cudagraph 支持：
+`init_attn_backend()` 最后会汇总所有 builder 的 CUDA graph 支持，返回 `AttentionCGSupportInfo`：
 
-```python
-self._check_and_update_cudagraph_mode(...)
+```text
+get_attn_cg_support(attn_groups, vllm_config)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:6949`
+`GPUModelRunner.initialize_kv_cache()` 再把该信息交给：
 
-它会看每个 backend builder 的：
-
-```python
-builder_cls.get_cudagraph_support(...)
+```text
+compilation_config.resolve_cudagraph_mode_and_sizes(...)
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:7016`
 
 所以 Attention 子系统会先在初始化阶段约束这个模型可用的 CUDA graph 模式和 capture sizes。
 
-每轮真正选择 FULL / PIECEWISE / NONE，则发生在 `_determine_batch_execution_and_padding()`：它会结合当前 batch 是否 uniform decode、是否有 encoder input、是否有 cascade attention、padding / ubatch / DP 等 runtime 条件做最终 dispatch。
+每轮真正选择 FULL / PIECEWISE / NONE，则发生在 batch execution 决策阶段：它会结合当前 batch 是否 uniform decode、是否有 encoder input、padding / ubatch / DP 等 runtime 条件做最终 dispatch。
 
 ---
 
@@ -786,7 +749,7 @@ builder_cls.get_cudagraph_support(...)
 `CommonAttentionMetadata` 定义在：
 
 ```text
-code/vllm/vllm/v1/attention/backend.py:395
+vllm/v1/attention/backend.py
 ```
 
 它是“跨 layer / backend 的公共 batch 描述”。
@@ -806,18 +769,19 @@ slot_mapping
 causal
 logits_indices_padded
 num_logits_indices
+max_logits_per_req
 encoder_seq_lens
 encoder_seq_lens_cpu
 dcp_local_seq_lens
-dcp_local_seq_lens_cpu
+dcp_local_seq_lens_cpu_upper_bound
 positions
 is_prefilling
 seq_lens_cpu_upper_bound
+req_idx
 mm_req_doc_ranges
 rswa_prefix_lens
+mamba_prefill_checkpoints
 ```
-
-位置：`code/vllm/vllm/v1/attention/backend.py:395` 到 `code/vllm/vllm/v1/attention/backend.py:465`
 
 它表达的是：
 
@@ -843,17 +807,17 @@ backend metadata = 某个 kernel 可直接消费的私有参数。
 
 ---
 
-## 10. _build_attention_metadata() 如何把公共信息交给 backend
+## 10. build_attn_metadata() 如何把公共信息交给 backend
 
-`GPUModelRunner._build_attention_metadata()` 是 ModelRunner 和 AttentionBackend 的桥。
+`ModelState.prepare_attn()` 最终调用 `build_attn_metadata()`，它是 ModelRunner 和 AttentionBackend 的桥。
 
 入口：
 
 ```python
-def _build_attention_metadata(...)
+def build_attn_metadata(...)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2254`
+源码位置：`vllm/v1/worker/gpu/attn_utils.py`
 
 它的核心步骤是：
 
@@ -866,45 +830,49 @@ def _build_attention_metadata(...)
 6. 处理 DCP、mm prefix、R-SWA prefix lens、logits_indices、kv sharing fast prefill；
 7. 对每个 KV cache group / attention group 调 builder.build()；
 8. 把生成的 metadata 绑定到 group 内每个 layer_name；
-9. 如果有 ubatching，则生成 list[dict[layer_name, metadata]]；
-10. 如果有 spec decode，则返回 drafter 需要的 common metadata。
+9. ubatching 场景按 ubatch 使用对应 builder。
 ```
 
-其中构造 `CommonAttentionMetadata` 的位置是：
+构造 `CommonAttentionMetadata` 的核心是：
 
 ```python
-cm_base = CommonAttentionMetadata(
-    query_start_loc=...,
-    seq_lens=...,
-    block_table_tensor=...,
-    slot_mapping=...,
-    positions=...,
-    is_prefilling=...,
+common_attn_metadata = CommonAttentionMetadata(
+    query_start_loc=query_start_loc_gpu,
+    query_start_loc_cpu=query_start_loc_cpu,
+    seq_lens=seq_lens,
+    max_seq_len=max_seq_len,
+    num_reqs=num_reqs,
+    num_actual_tokens=num_tokens,
+    max_query_len=max_query_len,
+    block_table_tensor=block_table,
+    slot_mapping=slot_mapping,
+    causal=group_causal,
+    ...
 )
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2394`
 
 调用 builder 的位置是：
 
 ```python
-attn_metadata_i = builder.build(
-    common_prefix_len=cascade_attn_prefix_len,
-    common_attn_metadata=common_attn_metadata,
-    **extra_attn_metadata_args,
-)
+metadata = attn_group.build_metadata(common_attn_metadata, ubatch_idx, **kwargs)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2503`
+`AttentionGroup.build_metadata()` 内部再调用：
+
+```python
+self.get_metadata_builder(ubatch_idx).build(
+    common_prefix_len,
+    self._with_kernel_block_table(common_attn_metadata, ubatch_idx),
+    **kwargs,
+)
+```
 
 最终把同一 attention group 的 metadata 赋给每个 layer：
 
 ```python
 for layer_name in attn_group.layer_names:
-    attn_metadata_dict[layer_name] = attn_metadata_i
+    attn_metadata[layer_name] = metadata
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2518`
 
 所以：
 
@@ -919,7 +887,7 @@ Attention metadata 的最终形态是 layer_name → backend-specific metadata�
 `ForwardContext` 定义在：
 
 ```text
-code/vllm/vllm/forward_context.py:131
+vllm/forward_context.py
 ```
 
 它保存：
@@ -939,15 +907,11 @@ moe_layer_index
 additional_kwargs
 ```
 
-位置：`code/vllm/vllm/forward_context.py:131` 到 `code/vllm/vllm/forward_context.py:188`
-
 `set_forward_context()` 是一个 context manager：
 
 ```python
 def set_forward_context(attn_metadata, vllm_config, ...):
 ```
-
-位置：`code/vllm/vllm/forward_context.py:259`
 
 它的注释说明：
 
@@ -955,8 +919,6 @@ def set_forward_context(attn_metadata, vllm_config, ...):
 stores the current forward context, can be attention metadata, etc.
 Here we can inject common logic for every model forward pass.
 ```
-
-位置：`code/vllm/vllm/forward_context.py:272`
 
 为什么需要 ForwardContext？
 
@@ -983,8 +945,6 @@ ForwardContext 是 Attention 子系统在模型 forward 内部取到 runtime met
 def forward(self, query, key, value, output_shape=None, output_dtype=None) -> torch.Tensor:
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:485`
-
 它的核心步骤是：
 
 ```text
@@ -1008,8 +968,6 @@ if value is not None:
     value = value.view(-1, self.num_kv_heads, self.head_size_v)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:533`
-
 KV cache update 分支：
 
 ```python
@@ -1023,8 +981,6 @@ if (not self.attn_backend.forward_includes_kv_cache_update
         kv_cache_dummy_dep = torch.ops.vllm.unified_kv_cache_update(...)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:540` 到 `code/vllm/vllm/model_executor/layers/attention/attention.py:570`
-
 如果当前层是 cross-layer KV sharing 的消费者层，`kv_sharing_target_layer_name is not None`，则会跳过本层自己的 KV cache update，因为它复用 target layer 的 KV cache。
 
 attention 调用同样分 direct-call 和 custom-op 两条路径：
@@ -1033,10 +989,8 @@ attention 调用同样分 direct-call 和 custom-op 两条路径：
 if self.use_direct_call:
     unified_attention_with_output(query, key, value, output, self.layer_name, ...)
 else:
-    torch.ops.vllm.unified_attention_with_output(query, key, value, output, self.layer_name, ...)
+    torch.ops.vllm.unified_attention_with_output(query, key, value, output, encoded, ...)
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:551` 到 `code/vllm/vllm/model_executor/layers/attention/attention.py:578`
 
 所以 `Attention.forward()` 不是直接写一段 softmax 逻辑，而是：
 
@@ -1051,7 +1005,7 @@ else:
 `unified_attention_with_output()` 定义在：
 
 ```text
-code/vllm/vllm/model_executor/layers/attention/attention.py:813
+vllm/model_executor/layers/attention/attention.py
 ```
 
 它被两个装饰器包住：
@@ -1060,8 +1014,6 @@ code/vllm/vllm/model_executor/layers/attention/attention.py:813
 @eager_break_during_capture
 @maybe_transfer_kv_layer
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:811`
 
 函数内部会：
 
@@ -1075,11 +1027,10 @@ self.impl.forward(
     kv_cache,
     attn_metadata,
     output=output,
-    ...
+    output_scale=output_scale,
+    output_block_scale=output_block_scale,
 )
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:828`
 
 `get_attention_context()` 会从 ForwardContext 中取：
 
@@ -1089,8 +1040,6 @@ self.impl.forward(
 - 当前 layer 的 kv_cache tensor；
 - 当前 layer 的 slot_mapping。
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:726`
 
 这就是 attention backend impl 获取 runtime 信息的关键路径：
 
@@ -1113,8 +1062,6 @@ attention 的一个关键副作用是写 KV cache。
 forward_includes_kv_cache_update: bool = True
 ```
 
-位置：`code/vllm/vllm/v1/attention/backend.py:67`
-
 它表示：
 
 ```text
@@ -1129,8 +1076,6 @@ forward_includes_kv_cache_update: bool = True
 unified_kv_cache_update(key, value, self.layer_name)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:548`
-
 `unified_kv_cache_update()` 内部会取当前 layer 的 kv_cache 和 slot_mapping：
 
 ```python
@@ -1144,8 +1089,6 @@ attn_layer.impl.do_kv_cache_update(
 )
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:779`
-
 为什么要有 `kv_cache_dummy_dep`？
 
 源码注释解释：
@@ -1153,8 +1096,6 @@ attn_layer.impl.do_kv_cache_update(
 ```text
 Returns a dummy that is passed to unified_attention to signal a side effect and the data dependency between them to ensure torch.compile preserves ordering.
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:775`
 
 也就是说：
 
@@ -1177,7 +1118,7 @@ KV connector hook 发生在 attention layer 边界。
 装饰器在：
 
 ```text
-code/vllm/vllm/model_executor/layers/attention/kv_transfer_utils.py:15
+vllm/model_executor/layers/attention/kv_transfer_utils.py
 ```
 
 逻辑是：
@@ -1187,8 +1128,6 @@ connector.wait_for_layer_load(layer_name)
 result = func(*args, **kwargs)
 connector.save_kv_layer(layer_name, kv_cache, attn_metadata)
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/attention/kv_transfer_utils.py:50` 到 `code/vllm/vllm/model_executor/layers/attention/kv_transfer_utils.py:57`
 
 为什么挂在 attention layer，而不是 ModelRunner 外层？
 
@@ -1217,8 +1156,6 @@ Attention 子系统会影响 CUDA graph / compile。
 _cudagraph_support: AttentionCGSupport = AttentionCGSupport.NEVER
 ```
 
-位置：`code/vllm/vllm/v1/attention/backend.py:603`
-
 支持等级包括：
 
 ```text
@@ -1228,11 +1165,7 @@ UNIFORM_SINGLE_TOKEN_DECODE
 NEVER
 ```
 
-位置：`code/vllm/vllm/v1/attention/backend.py:583`
-
 ModelRunner 初始化 attention backend 时会取所有 backend 的最小支持级别，决定最终 cudagraph mode。
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:6995`
 
 ### 16.2 Attention op 对 torch.compile 是 opaque custom op 或 direct call
 
@@ -1242,16 +1175,12 @@ ModelRunner 初始化 attention backend 时会取所有 backend 的最小支持�
 self.use_direct_call = not current_platform.opaque_attention_op()
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:438`
-
 源码注释说明：
 
 ```text
 For cuda-alike and cpu platforms, we control how torch.compile works by registering the attention as one giant opaque custom op.
 For other platforms, we directly call them and let torch.compile handle them.
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:434`
 
 这意味着：
 
@@ -1262,8 +1191,6 @@ Attention 子系统是 torch.compile 图边界设计的重要部分。
 ### 16.3 KV cache update 顺序也要照顾 compile
 
 `unified_kv_cache_update()` 返回 dummy dependency，就是为了让 compile 保持 KV update 与 attention 的顺序。
-
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:775`
 
 所以 attention 角色里必须包含：
 
@@ -1278,7 +1205,7 @@ Attention 子系统是 torch.compile 图边界设计的重要部分。
 `AttentionType` 定义在：
 
 ```text
-code/vllm/vllm/v1/attention/backend.py:33
+vllm/v1/attention/backend.py
 ```
 
 包括：
@@ -1296,8 +1223,6 @@ AttentionBackend 默认只支持 decoder：
 def supports_attn_type(cls, attn_type: str) -> bool:
     return attn_type == AttentionType.DECODER
 ```
-
-位置：`code/vllm/vllm/v1/attention/backend.py:281`
 
 这说明：
 
@@ -1324,14 +1249,12 @@ head_size
 head_size_v
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:334`
-
 它们影响：
 
 ```text
 - Q heads 数量；
 - K/V heads 数量；
-- KV cache shape；
+- KV cache spec；
 - backend forward 参数；
 - Tensor Parallel 切分。
 ```
@@ -1349,8 +1272,6 @@ def is_mla(cls) -> bool:
     return False
 ```
 
-位置：`code/vllm/vllm/v1/attention/backend.py:238`
-
 MLA backend 会覆盖该能力，并走 `MLAAttentionImpl` 相关接口。
 
 ### 18.3 PagedAttention
@@ -1361,7 +1282,7 @@ PagedAttention 是 KV cache 管理和访问方式，不是某个单独 layer 类
 
 ```text
 KVCacheManager / BlockPool 分配 blocks；
-InputBatch 维护 block_table；
+BlockTables 维护 block table；
 ModelRunner 构造 slot_mapping；
 AttentionMetadata 携带 block_table_tensor / slot_mapping；
 backend kernel 按 paged KV cache 访问。
@@ -1374,7 +1295,7 @@ backend kernel 按 paged KV cache 访问。
 它们通常落在：
 
 ```text
-code/vllm/vllm/v1/attention/backends/
+vllm/v1/attention/backends/
 ```
 
 并通过 `AttentionBackend` 抽象接入。
@@ -1391,7 +1312,7 @@ Scheduler 负责：
 - prefill / decode / chunked prefill 调度；
 - KV block 分配；
 - prefix cache 命中；
-- num_common_prefix_blocks；
+- running 请求持有的 KV block；
 - SchedulerOutput。
 ```
 
@@ -1420,8 +1341,8 @@ ModelRunner 负责：
 - 消费 SchedulerOutput；
 - 维护 InputBatch；
 - 准备 input_ids / positions；
-- 计算 slot mappings；
-- 调用 _build_attention_metadata()；
+- 计算 block table / slot mappings；
+- 调用 model_state.prepare_attn() / build_attn_metadata()；
 - 设置 ForwardContext；
 - 调用模型 forward。
 ```
@@ -1431,7 +1352,7 @@ Attention 子系统负责：
 ```text
 - 定义 backend；
 - 定义 metadata builder；
-- 定义 KV cache shape；
+- 声明 KV cache spec / layout；
 - 构造 backend-specific metadata；
 - 在 attention layer 中读 ForwardContext；
 - 调用 backend impl；
@@ -1479,16 +1400,18 @@ Attention 子系统负责：
 ```text
 1. Scheduler 分配 KV blocks，生成 SchedulerOutput。
 
-2. ModelRunner._update_states()
-   → 把 block ids 写进 InputBatch 的 block table。
+2. GPUModelRunner.execute_model()
+   → 把调度结果同步到请求状态。
 
-3. ModelRunner._prepare_inputs()
+3. GPUModelRunner.prepare_inputs()
    → 准备 input_ids / positions / query_start_loc / seq_lens。
 
-4. ModelRunner._get_slot_mappings()
-   → 从 block table 得到每个 token 的 KV slot。
+4. GPUModelRunner.prepare_attn()
+   → BlockTables.gather_block_tables()；
+   → BlockTables.compute_slot_mappings()。
 
-5. ModelRunner._build_attention_metadata()
+5. ModelState.prepare_attn()
+   → build_attn_metadata()；
    → 构造 CommonAttentionMetadata；
    → 调 backend builder.build()；
    → 得到 layer_name → attn_metadata。
@@ -1532,19 +1455,18 @@ attention backend 从不直接问 Scheduler “这个 request 有哪些 block”
 
 ```text
 1. SchedulerOutput.kv_connector_metadata 进入 ModelRunner。
-2. ModelRunner.maybe_get_kv_connector_output() 绑定 connector metadata。
-3. start_load_kv(forward_context) 发起外部 KV load。
-4. Attention layer 调 unified_attention_with_output()。
-5. maybe_transfer_kv_layer 装饰器先执行 wait_for_layer_load(layer_name)。
-6. attention forward 读取已经 load 完的 KV。
-7. attention forward 后执行 save_kv_layer(layer_name, kv_cache, attn_metadata)。
-8. KV connector context 退出时执行 wait_for_save() 并收集 KVConnectorOutput；此时外层 ForwardContext 仍然有效。
+2. kv_connector.pre_forward() 绑定 connector metadata 并发起外部 KV load。
+3. Attention layer 调 unified_attention_with_output()。
+4. maybe_transfer_kv_layer 装饰器先执行 wait_for_layer_load(layer_name)。
+5. attention forward 读取已经 load 完的 KV。
+6. attention forward 后执行 save_kv_layer(layer_name, kv_cache, attn_metadata)。
+7. kv_connector.finish_forward() 执行 wait_for_save() 并收集 KVConnectorOutput；此时外层 ForwardContext 仍然有效。
 ```
 
 这说明：
 
 ```text
-KV connector 的真实数据传输点不是 Scheduler；ModelRunner connector context 负责启动异步 load / 收集完成状态，attention layer 边界负责逐层 wait_for_layer_load() 和 save_kv_layer()。
+KV connector 的真实数据传输点不是 Scheduler；ModelRunner connector 负责启动异步 load / 收集完成状态，attention layer 边界负责逐层 wait_for_layer_load() 和 save_kv_layer()。
 ```
 
 ---
@@ -1649,31 +1571,33 @@ Scheduler 决定本轮哪些请求跑、跑多少 token，并通过 KVCacheManag
   │    ├─ self.impl = attn_backend.get_impl_cls()(...)
   │    └─ compilation_config.static_forward_context[layer_name] = self
   │
-  ├─ ModelRunner.get_kv_cache_spec()
-  │    └─ Attention / MLAAttention.get_kv_cache_spec()
-  │         ├─ Attention：FullAttentionSpec / SlidingWindowSpec / TQFullAttentionSpec
-  │         └─ MLAAttention：MLA spec
+  ├─ ModelRunner.get_kv_cache_layer_configs()
+  │    └─ Attention / MLAAttention.get_kv_cache_config()
+  │         ├─ Attention：FullAttentionManager / SlidingWindowManager
+  │         └─ MLAAttention：FullAttentionManager / SlidingWindowManager + MLAAttentionSpec
   │
   └─ ModelRunner.initialize_kv_cache()
-       ├─ initialize_attn_backend()
-       │    └─ attention groups by backend / spec / num_heads_q
-       ├─ prepare_kernel_block_sizes()
-       ├─ initialize_metadata_builders()
-       └─ initialize_kv_cache_tensors()
+       ├─ init_attn_backend()
+       │    ├─ attention groups by backend / spec / num_heads_q
+       │    └─ create_metadata_builders()
+       ├─ resolve_cudagraph_mode_and_sizes()
+       ├─ ModelCudaGraphManager()
+       └─ init_kv_cache()
+            ├─ allocate_kv_cache()
+            └─ bind_kv_caches()
 
 执行阶段
   ├─ SchedulerOutput
   ├─ GPUModelRunner.execute_model()
-  │    ├─ _update_states()
-  │    ├─ _prepare_inputs()
-  │    ├─ _compute_cascade_attn_prefix_lens()
-  │    ├─ _determine_batch_execution_and_padding()
-  │    ├─ _get_slot_mappings()
-  │    ├─ _build_attention_metadata()
+  │    ├─ prepare_inputs()
+  │    ├─ prepare_attn()
+  │    ├─ model_state.preprocess_state()
+  │    ├─ build_slot_mappings_by_layer()
+  │    ├─ model_state.prepare_attn()
   │    │    ├─ CommonAttentionMetadata
   │    │    ├─ builder.build(...)
   │    │    └─ layer_name → backend-specific metadata
-  │    ├─ _preprocess()
+  │    ├─ model_state.prepare_inputs()
   │    └─ set_forward_context(attn_metadata, slot_mapping, ...)
   │
   └─ model forward
@@ -1699,7 +1623,7 @@ Attention
   模型里的 attention layer 外壳，持有 backend、impl、kv_cache、layer_name。
 
 AttentionBackend
-  backend 抽象，定义 impl、metadata builder、KV cache shape、layout 和 capability checks。
+  backend 抽象，定义 impl、metadata builder、KV cache layout 声明和 capability checks。
 
 AttentionMetadataBuilder
   把 CommonAttentionMetadata 转成 backend-specific metadata。
@@ -1754,10 +1678,10 @@ block_table_tensor
   详细解释 Attention.forward() 到 backend impl forward 的调用链。
 
 07_kv_cache_layout_and_backend.md
-  详细解释 KV cache shape / stride / kernel block size / backend layout。
+  详细解释 KV cache shape / layout / kernel block size / backend layout。
 
 08_cascade_attention.md
-  详细解释 num_common_prefix_blocks 和 cascade attention。
+  详细解释 prefix cache 命中与历史 prefix KV 复用的现状。
 
 09_attention_and_kv_connector_hooks.md
   详细解释 wait_for_layer_load() / save_kv_layer() hook。

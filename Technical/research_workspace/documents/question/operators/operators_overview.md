@@ -2,19 +2,27 @@
 
 源码位置：
 
-- `D:\lzy\project\kv_pool\code\vllm\vllm\_custom_ops.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\_C\`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\attention\`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\attention\backends\`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\attention\ops\`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\layers\`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\layers\quantization\`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\layers\fused_moe\`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\distributed\`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\platforms\`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\compilation\`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\profiler\`
-- `D:\lzy\project\kv_pool\code\vllm\csrc\`
+- `vllm/_custom_ops.py`
+- `vllm/_aiter_ops.py`
+- `vllm/_cpu_ops.py`
+- `vllm/_xpu_ops.py`
+- `vllm/kernels/`
+- `vllm/ir/`
+- `vllm/model_executor/kernels/`
+- `vllm/cute_utils/`
+- `vllm/tilelang_utils/`
+- `vllm/triton_utils/`
+- `vllm/v1/attention/`
+- `vllm/v1/attention/backends/`
+- `vllm/v1/attention/ops/`
+- `vllm/model_executor/layers/`
+- `vllm/model_executor/layers/quantization/`
+- `vllm/model_executor/layers/fused_moe/`
+- `vllm/distributed/`
+- `vllm/platforms/`
+- `vllm/compilation/`
+- `vllm/profiler/`
+- `csrc/`
 
 本文按“先定边界，再走调用链路，再按算子族拆解，最后总结 backend、编译、并行和 debug”的方式，梳理 vLLM V1 的 operators / kernels 体系。
 
@@ -23,7 +31,7 @@
 ```text
 1. vLLM 里哪些东西算 operator / kernel？
 2. 算子层和 Scheduler、ModelRunner、model layer、backend 的边界是什么？
-3. Python 层如何调用 CUDA extension / Triton / FlashAttention / FlashInfer / torch fallback？
+3. Python 层如何调用 CUDA extension / IR provider / Triton / FlashAttention / FlashInfer / torch fallback？
 4. attention、KV cache、quantization、MoE、norm、activation、RoPE、sampling 分别有哪些算子族？
 5. backend selection、CUDA Graph、torch compile、parallelism 如何影响实际执行路径？
 6. 出现 fallback、NaN、shape mismatch、capture 失败或性能异常时怎么定位？
@@ -116,7 +124,7 @@ API / Engine
 Layer 是模型结构层面的抽象，例如：
 
 ```text
-Attention layer
+Attention layer / MLAAttention layer
 Linear layer
 RMSNorm / LayerNorm
 RoPE
@@ -134,7 +142,9 @@ Operator wrapper 是 Python 层的调用入口，负责把 layer 的调用转成
 典型入口：
 
 ```text
+vllm/ir/ops/
 vllm/_custom_ops.py
+vllm/kernels/
 vllm/v1/attention/ops/
 vllm/model_executor/layers/*
 vllm/v1/sample/ops/
@@ -147,6 +157,7 @@ vllm/v1/sample/ops/
 输出 tensor 分配；
 dtype / shape 分支；
 平台判断；
+IR provider 选择；
 调用 torch.ops；
 调用 Triton kernel；
 调用第三方 backend；
@@ -163,7 +174,7 @@ FlashInfer
 FlashMLA
 Triton attention
 CUTLASS MLA
-Marlin
+Marlin / Machete
 scaled mm
 ROCm aiter
 XPU custom op
@@ -171,6 +182,14 @@ torch native fallback
 ```
 
 backend 负责“这段计算怎么在当前硬件上跑”。
+
+非 attention 算子也有 backend 维度：
+
+```text
+- KernelConfig.linear_backend / linear_backend_per_quant；
+- KernelConfig.moe_backend；
+- KernelConfig.ir_op_priority + current_platform.get_default_ir_op_priority()。
+```
 
 ### 3.4 Kernel
 
@@ -182,6 +201,7 @@ Triton JIT kernel
 FlashAttention kernel
 FlashInfer sampling kernel
 CUTLASS GEMM kernel
+CuTe DSL / TileLang kernel
 NCCL collective kernel
 torch aten kernel
 ```
@@ -195,17 +215,18 @@ torch aten kernel
 ```text
 Operators / Kernels
 ├── Python native op bridge
+│   ├── vllm/ir/ops + provider（vllm_c / aiter / oink / native）
 │   ├── _custom_ops.py
-│   ├── torch.ops._C / torch.ops.vllm
+│   ├── torch.ops._C / torch.ops.vllm / torch.ops._C_cache_ops
 │   ├── custom CUDA extension
 │   ├── fake impl / compile support
 │   └── torch / Triton fallback wrappers
 ├── Attention kernels
-│   ├── PagedAttention
+│   ├── PagedAttention / paged KV access
 │   ├── FlashAttention / FlashInfer
-│   ├── FlashMLA / CUTLASS MLA
+│   ├── FlashMLA / CUTLASS MLA / Triton MLA
 │   ├── Triton attention
-│   ├── prefill / decode / cascade / sliding window
+│   ├── prefill / decode / cascade / sliding window / RSWA
 │   └── attention metadata / slot mapping / block table
 ├── KV cache kernels
 │   ├── KV cache write
@@ -216,8 +237,8 @@ Operators / Kernels
 ├── Quantization kernels
 │   ├── GPTQ / AWQ
 │   ├── FP8 / INT8 / MXFP4 / NVFP4
-│   ├── Marlin / CUTLASS / scaled mm
-│   ├── quantized linear methods
+│   ├── Marlin / CUTLASS / scaled mm / Machete
+│   ├── quantized linear methods（vllm/model_executor/kernels/linear）
 │   └── quantized MoE / KV cache 组合
 ├── Fused MoE kernels
 │   ├── router top-k / grouped top-k
@@ -337,17 +358,21 @@ operator backend 决定“这段计算由哪个 kernel 跑”。
 
 ```text
 GPUModelRunner.execute_model()
-  → _determine_batch_execution_and_padding()
-  → _build_attention_metadata()
-  → _preprocess()
+  → add_requests() / update_requests() / finish_requests()
+  → gather_batch_req_state()
+  → dispatch_cg_and_sync_dp()
+  → prepare_inputs()
+  → prepare_attn()
   → set_forward_context(...)
-  → _model_forward()
+  → model forward
   → attention / linear / norm / MoE / RoPE kernels
   → hidden states / logits
-  → sample_tokens()
+  → sample_tokens() → sample()
   → sampler / logprobs / rejection sampler kernels
   → ModelRunnerOutput
 ```
+
+源码位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner`，以及 `vllm/v1/worker/gpu/dp_utils.py` 中的 `dispatch_cg_and_sync_dp`。
 
 配套阅读：
 
@@ -391,8 +416,8 @@ Kernel：最终硬件执行单元。
 
 ```text
 model layer
-  → Python wrapper
-  → vllm._custom_ops / torch.ops / Triton function
+  → Python wrapper（ir.ops / _custom_ops）
+  → torch.ops / extension binding / Triton function
   → registered native op
   → CUDA / ROCm / XPU / CPU kernel
 ```
@@ -407,6 +432,17 @@ model layer
 提供 fallback；
 配合 torch.compile fake impl / schema。
 ```
+
+`vllm.ir.ops` 是另一条主路径：
+
+```text
+layer
+  → vllm.ir.ops.rms_norm / rotary_embedding / ...
+  → provider 实现（vllm_c / aiter / oink / native）
+  → torch.ops._C.*
+```
+
+provider 优先级由 `IrOpPriorityConfig` 控制，平台默认值由 `current_platform.get_default_ir_op_priority()` 给出。
 
 这篇是理解“源码里看不到 kernel 实现”的入口：Python 只看到 wrapper，真正的 kernel 可能在 `csrc/`、Triton 文件或第三方库中。
 
@@ -450,11 +486,13 @@ cascade / prefix / sliding window：进一步改变 metadata 和 kernel 形态�
 attention backend 还会影响：
 
 ```text
-KV cache layout；
+KV cache layout / spec；
 CUDA Graph 支持；
 CP / DCP 是否可用；
 FlashAttention / FlashInfer / Triton / FlashMLA / CUTLASS MLA 的选择。
 ```
+
+KV cache 的物理形状由 `vllm/v1/kv_cache_interface.py` 中的 `AttentionSpec` / `KVCacheSpec` 描述，backend 通过 `customize_spec()` 调整，而不是由 backend 统一声明一个 shape 方法决定。
 
 ---
 
@@ -506,6 +544,7 @@ LoadConfig / QuantConfig
   → create_weights(...)
   → weight_loader 分片加载 qweight / scales / zero points
   → quant_method.apply(...)
+  → KernelConfig.linear_backend 选择 LinearKernel
   → backend-specific matmul kernel
 ```
 
@@ -569,6 +608,8 @@ quantized expert kernel；
 small expert batch 下 kernel launch overhead。
 ```
 
+MoE backend 由 `KernelConfig.moe_backend` 选择，实现在 `vllm/model_executor/layers/fused_moe/experts/` 与 `modular_kernel.py` 中组织。
+
 ---
 
 ## 13. 07：Norm / activation / RoPE kernels
@@ -600,13 +641,24 @@ Transformer block
   → next block
 ```
 
+这些 op 已经通过 `vllm.ir.ops` + provider 分发：
+
+```text
+vllm.ir.ops.rms_norm
+vllm.ir.ops.fused_add_rms_norm
+vllm.ir.ops.rotary_embedding
+vllm.ir.ops.rotary_embedding_query_only
+vllm.ir.ops.gelu_and_mul_sparse
+```
+
 排查重点：
 
 ```text
 dtype 是否支持；
 hidden size 是否满足 kernel；
 input 是否 contiguous；
-是否 fallback 到 torch op；
+是否 fallback 到 native / torch op；
+provider 优先级是否选到了期望实现；
 是否被 CUDA Graph capture；
 M-RoPE / multimodal positions 是否正确。
 ```
@@ -677,20 +729,30 @@ attention backend 走：
 get_attn_backend()
   → AttentionSelectorConfig
   → current_platform.get_attn_backend_cls(...)
-  → candidate priority list
+  → get_valid_backends() / candidate priority list
   → validate_configuration(...)
   → selected AttentionBackend class
 ```
 
-sampling backend 在 `TopKTopPSampler` 内按平台和 logprobs mode 分派。
+sampling backend 在 `Sampler` 与 `apply_top_k_top_p` 内按平台和 logprobs mode 分派（FlashInfer、XPU、CPU、torch 实现）。
 
-quantization backend 通过：
+quantization / linear / MoE backend 通过：
 
 ```text
 quantization string
   → QuantizationConfig
   → layer quant_method
+  → KernelConfig.linear_backend / linear_backend_per_quant
+  → KernelConfig.moe_backend
   → backend-specific apply()
+```
+
+norm / RoPE 等基础 op 通过：
+
+```text
+vllm.ir.ops.<op>
+  → IrOpPriorityConfig（用户配置 + platform 默认）
+  → provider 实现
 ```
 
 fallback 不一定是错误。它可能只是兼容路径，但如果 CUDA 上大量 fallback 到 torch op，就通常意味着性能问题。
@@ -705,9 +767,10 @@ fallback 不一定是错误。它可能只是兼容路径，但如果 CUDA 上�
 
 ```text
 CompilationConfig
-  → attention backend capability
+  → attention backend capability（AttentionCGSupport）
   → cudagraph capture sizes / compile sizes
-  → CudagraphDispatcher keys
+  → cudagraph_manager + BatchExecutionDescriptor
+  → dispatch_cg_and_sync_dp(...)
   → runtime batch padding
   → set_forward_context(...)
   → model forward with selected operators
@@ -827,18 +890,18 @@ VLLM_COMPUTE_NANS_IN_LOGITS。
 
 ```text
 1. Scheduler 产出 SchedulerOutput。
-2. ModelRunner 根据 scheduled tokens 更新 input batch。
+2. ModelRunner 更新 request 状态：add_requests / update_requests / finish_requests。
 3. KV manager / Scheduler 提供 block 分配结果。
-4. ModelRunner 构造 slot mapping、block table、attention metadata。
-5. CudagraphDispatcher 决定 runtime mode 和 padded batch descriptor。
-6. set_forward_context 写入 attention metadata、cudagraph mode、batch descriptor。
+4. ModelRunner 构造 slot mapping、block table、attention metadata（prepare_inputs / prepare_attn）。
+5. dispatch_cg_and_sync_dp 决定 runtime mode 和 padded batch descriptor。
+6. set_forward_context 写入 attention metadata、slot_mapping、cudagraph mode、batch descriptor。
 7. embedding / RoPE / norm / attention / linear / MoE 等 layer 依次执行。
 8. 每个 layer 内部调用对应 operator wrapper 和 backend kernel。
 9. attention kernel 读写 KV cache。
 10. TP / EP / PP / DP / CP 在需要的位置插入 communication op。
 11. 最后 rank 计算 logits。
-12. sample_tokens 应用 grammar、penalty、top-k/top-p、logprobs 或 rejection sampler。
-13. bookkeeping 把 GPU tensor 转成 ModelRunnerOutput 需要的结构。
+12. sample_tokens / sample 应用 grammar、penalty、top-k/top-p、logprobs 或 rejection sampler。
+13. postprocess_sampled 把 GPU tensor 转成 ModelRunnerOutput 需要的结构。
 14. Scheduler.update_from_output 消费 sampled tokens 和状态。
 ```
 
@@ -864,7 +927,7 @@ metadata / mapping / buffers
 dtype：fp16 / bf16 / fp8 / int8 / int4；
 shape：head size / hidden size / block size / vocab size / batch tokens；
 模型结构：dense / MoE / MLA / MQA / GQA / sliding window；
-配置：attention backend、quantization、cudagraph mode、compile mode；
+配置：attention backend、quantization、linear_backend、moe_backend、ir_op_priority、cudagraph mode、compile mode；
 并行：TP / PP / DP / EP / CP；
 依赖：FlashAttention、FlashInfer、Triton、CUTLASS、aiter；
 运行时功能：LoRA、spec decode、structured output、logprobs、KV connector。
@@ -893,7 +956,7 @@ attention backend 日志；
 AttentionSelectorConfig；
 head_size / dtype / kv_cache_dtype / block_size；
 slot mapping / block table；
-KV cache layout；
+KV cache layout / AttentionSpec；
 cudagraph runtime mode；
 profiler 中 flash_attn / flashinfer / triton / paged attention kernel。
 ```
@@ -905,6 +968,7 @@ profiler 中 flash_attn / flashinfer / triton / paged attention kernel。
 ```text
 QuantizationConfig；
 linear quant_method；
+KernelConfig.linear_backend / linear_backend_per_quant；
 qweight / scale / zero point shape；
 TP shard offset；
 packed_dim / packed_factor；
@@ -921,6 +985,7 @@ router top-k；
 expert token count；
 EP all2all dispatch / combine；
 fused_moe kernel；
+KernelConfig.moe_backend；
 expert quantization；
 shared expert；
 load imbalance。
@@ -1023,8 +1088,8 @@ CP attention merge。
 ```text
 1. Scheduler 决定“跑什么 token”，ModelRunner 决定“怎么组织 tensor”，算子决定“怎么在硬件上跑”。
 2. 算子不是单个模块，而是 attention、KV cache、linear、MoE、norm、sampling、communication 的底层执行集合。
-3. Python wrapper 只是入口，真正执行可能是 CUDA extension、Triton、FlashAttention、FlashInfer、CUTLASS、NCCL 或 torch fallback。
-4. backend selection 由平台、dtype、shape、依赖、配置和并行方式共同决定。
+3. Python wrapper 只是入口，真正执行可能是 CUDA extension、IR provider、Triton、FlashAttention、FlashInfer、CUTLASS、CuTe DSL、TileLang、NCCL 或 torch fallback。
+4. backend selection 由平台、dtype、shape、依赖、配置（attention backend / linear_backend / moe_backend / ir_op_priority）和并行方式共同决定。
 5. CUDA Graph / torch compile 要求 shape、buffer、执行路径稳定，因此会影响算子选择和 padding。
 6. 多卡并行会把全局算子拆成 rank-local compute + collective communication。
 7. 排查问题时先确认实际 backend，再对齐 shape / dtype / layout / metadata / parallel group / cudagraph mode。
@@ -1055,6 +1120,7 @@ CUDA extension
 Triton kernel
 FlashAttention / FlashInfer / FlashMLA
 CUTLASS / Marlin / scaled mm
+CuTe DSL / TileLang
 ROCm aiter / XPU op
 NCCL collective
 torch fallback

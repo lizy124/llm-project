@@ -2,15 +2,18 @@
 
 源码位置：
 
-- `code/vllm/vllm/v1/engine/core.py`
-- `code/vllm/vllm/v1/request.py`
-- `code/vllm/vllm/v1/core/sched/scheduler.py`
-- `code/vllm/vllm/v1/core/sched/output.py`
-- `code/vllm/vllm/v1/structured_output/__init__.py`
-- `code/vllm/vllm/v1/structured_output/request.py`
-- `code/vllm/vllm/v1/structured_output/utils.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/v1/sample/rejection_sampler.py`
+- `vllm/v1/engine/core.py`
+- `vllm/v1/request.py`
+- `vllm/v1/core/sched/scheduler.py`
+- `vllm/v1/core/sched/async_scheduler.py`
+- `vllm/v1/core/sched/output.py`
+- `vllm/v1/structured_output/__init__.py`
+- `vllm/v1/structured_output/request.py`
+- `vllm/v1/structured_output/utils.py`
+- `vllm/v1/structured_output/backend_types.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/structured_outputs.py`
+- `vllm/v1/worker/gpu/spec_decode/rejection_sampler.py`
 
 本问题关注：structured output / grammar 约束如何影响 spec decode 的 draft tokens、target logits、bonus logits、accepted tokens，以及 async scheduling 下为什么需要先拿到真实 draft tokens 再计算 grammar bitmask。
 
@@ -26,14 +29,14 @@ Structured output 让 spec decode 不能只按概率接受 draft tokens，还必
 1. 请求进入系统时：
    编译 grammar，并让请求在 grammar ready 前不可调度。
 
-2. draft tokens 写回 Scheduler 时：
-   用 grammar.validate_tokens() 裁剪不合法 draft。
+2. draft tokens 写回 Scheduler 侧 request 时：
+   用 grammar.validate_tokens() 去掉 grammar 不接受的 draft 后缀。
 
 3. target logits 采样前：
    生成并应用 grammar bitmask，约束 target / bonus logits。
 
 4. 输出回收后：
-   用 grammar.accept_tokens() 推进 grammar 状态。
+   用 StructuredOutputManager.accept_tokens() 推进 grammar 状态。
 ```
 
 所以可以记成：
@@ -54,7 +57,7 @@ EngineCore.preprocess_add_request()
 
 spec decode draft 产生后：
   → Scheduler.update_draft_token_ids()
-      → grammar.validate_tokens(draft_tokens)
+      → StructuredOutputManager.trim_spec_tokens()
       → Request.spec_token_ids
 
 Scheduler.schedule()
@@ -63,15 +66,13 @@ Scheduler.schedule()
       → StructuredOutputManager.grammar_bitmask(..., scheduled_spec_decode_tokens)
       → GrammarOutput
 
-GPUModelRunner.sample_tokens(grammar_output)
-  → apply_grammar_bitmask(...)
-  → _sample()
-      → Sampler / RejectionSampler
+GPUModelRunner.sample()
+  → StructuredOutputsWorker.apply_grammar_bitmask(...)
+  → Sampler / RejectionSampler
 
 Scheduler.update_from_output()
   → Request.append_output_token_ids(...)
-  → trim_reasoning_for_advance(...)
-  → grammar.accept_tokens(grammar_content_tokens)
+  → StructuredOutputManager.accept_tokens(request, new_token_ids)
 ```
 
 ---
@@ -84,18 +85,23 @@ Scheduler.update_from_output()
 self.structured_output_request = StructuredOutputRequest.from_sampling_params(
     sampling_params
 )
+if self.structured_output_request is not None:
+    self.structured_output_request.reasoning_ended = reasoning_ended
+    self.structured_output_request.reasoning_parser_kwargs = (
+        reasoning_parser_kwargs
+    )
 ```
-
-位置：`request.py:87` 到 `request.py:89`
 
 如果是 generation 请求，并且存在 structured output：
 
 ```python
-if self.structured_output_request is not None:
-    self.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+self.status = RequestStatus.WAITING
+...
+if sampling_params is not None:
+    ...
+    if self.structured_output_request is not None:
+        self.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
 ```
-
-位置：`request.py:106` 到 `request.py:114`
 
 这表示：
 
@@ -112,8 +118,6 @@ def use_structured_output(self) -> bool:
     return self.structured_output_request is not None
 ```
 
-位置：`request.py:257` 到 `request.py:259`
-
 ---
 
 ## 4. grammar 在哪里初始化
@@ -121,13 +125,18 @@ def use_structured_output(self) -> bool:
 `EngineCore.preprocess_add_request()` 会在输入处理线程里初始化 grammar：
 
 ```python
-req = Request.from_engine_core_request(request, self.request_block_hasher)
+req = Request.from_engine_core_request(
+    request, self.request_block_hasher, frontend_hashes
+)
 if req.use_structured_output:
+    # Note on thread safety: no race condition.
+    # `grammar_init` is only invoked in input processing thread. For
+    # `structured_output_manager`, each request is independent and
+    # grammar compilation is async. Scheduler always checks grammar
+    # compilation status before scheduling request.
     self.structured_output_manager.grammar_init(req)
 return req, request.current_wave
 ```
-
-位置：`engine/core.py:864` 到 `engine/core.py:886`
 
 注释说明：
 
@@ -137,91 +146,109 @@ grammar compilation 可以异步；
 Scheduler 调度前会检查 grammar compilation 状态。
 ```
 
-位置：`engine/core.py:878` 到 `engine/core.py:885`
-
 ---
 
 ## 5. StructuredOutputManager.grammar_init() 做什么
 
-入口：`structured_output/__init__.py:115`
-
 如果 request 没有 structured output，直接返回：
 
 ```python
-if request.structured_output_request is None:
-    return
+def grammar_init(self, request: "Request") -> None:
+    if request.structured_output_request is None:
+        return
 ```
 
-位置：`structured_output/__init__.py:115` 到 `structured_output/__init__.py:117`
+第一次需要某个 backend 时，会按 `structured_outputs._backend` 初始化：
 
-第一次需要 structured output 时，会初始化 backend：
-
-```text
-xgrammar
-guidance
-outlines
-lm-format-enforcer
+```python
+def _get_backend(self, backend_name: str) -> StructuredOutputBackend:
+    if backend_name == "xgrammar":
+        backend = XgrammarBackend(...)
+    elif backend_name == "guidance":
+        backend = GuidanceBackend(...)
+    elif backend_name == "outlines":
+        backend = OutlinesBackend(...)
+    else:
+        raise ValueError(f"Unsupported structured output backend: {backend_name}")
 ```
-
-位置：`structured_output/__init__.py:125` 到 `structured_output/__init__.py:165`
 
 然后编译 grammar：
 
 ```python
+grammar: Future[StructuredOutputGrammar] | StructuredOutputGrammar
 if self._use_async_grammar_compilation:
-    grammar = self.executor.submit(self._create_grammar, request)
+    grammar = self.executor.submit(self._create_grammar, request, backend)
 else:
-    grammar = self._create_grammar(request)
+    try:
+        grammar = self._create_grammar(request, backend)
+    except Exception as e:
+        grammar = Future()
+        grammar.set_exception(e)
 request.structured_output_request.grammar = grammar
 ```
-
-位置：`structured_output/__init__.py:167` 到 `structured_output/__init__.py:171`
 
 因此 `grammar` 可能是：
 
 ```text
 Future[StructuredOutputGrammar]
 或已经编译好的 StructuredOutputGrammar
+或携带异常的 Future
 ```
+
+`_use_async_grammar_compilation` 在 `external_launcher` 后端下为 False，注释给出的原因是各 TP rank 的 `WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR → WAITING` 状态切换必须同步。
 
 ---
 
 ## 6. Scheduler 如何等待 grammar ready
 
-`StructuredOutputRequest.grammar` 属性会检查 Future 是否完成。
-
-定义在：`structured_output/request.py:48`
+`StructuredOutputRequest` 用一个统一的完成检查把 Future 落地：
 
 ```python
-if isinstance(self._grammar, Future):
-    try:
-        self._grammar = self._grammar.result(timeout=0.0001)
-        self.status = RequestStatus.WAITING
-    except TimeoutError:
-        return False
-return True
+def _check_grammar_completion(self) -> bool:
+    if isinstance(self._grammar, Future):
+        if not self._grammar.done():
+            return False
+        try:
+            self._grammar = self._grammar.result()
+        except Exception as e:
+            self._grammar = e
+    return True
+
+@property
+def is_grammar_ready(self) -> bool:
+    return self._check_grammar_completion()
+
+@property
+def grammar(self) -> StructuredOutputGrammar | Exception | None:
+    if not self._check_grammar_completion():
+        return None
+    return cast(StructuredOutputGrammar | Exception | None, self._grammar)
 ```
 
-位置：`structured_output/request.py:48` 到 `structured_output/request.py:69`
-
-Scheduler 尝试把 blocked waiting request 提升回可调度状态时：
+Scheduler 判断 blocked waiting request 能否推进时：
 
 ```python
 if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
-    structured_output_req = request.structured_output_request
-    if not (structured_output_req and structured_output_req.grammar):
+    struct_output_req = request.structured_output_request
+    if not struct_output_req or struct_output_req.grammar is None:
         return False
-    request.status = RequestStatus.WAITING
-    return True
 ```
 
-位置：`scheduler.py:2543` 到 `scheduler.py:2548`
+`_can_start_waiting()` 里同样检查：
+
+```python
+if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
+    struct_output_req = request.structured_output_request
+    grammar = struct_output_req.grammar if struct_output_req else None
+    return grammar is not None and not isinstance(grammar, Exception)
+```
 
 也就是说：
 
 ```text
 grammar 未 ready：请求继续 blocked；
-grammar ready：请求回到 WAITING，后续才能被 Scheduler 调度。
+grammar ready：请求回到 WAITING，后续才能被 Scheduler 调度；
+grammar 编译抛异常：请求不会被当成 ready。
 ```
 
 ---
@@ -232,28 +259,60 @@ Spec decode 的 draft tokens 是提前猜出来的。
 
 如果请求有 grammar 约束，vLLM 会在 draft tokens 写回 Scheduler 侧 request 时先校验它们。
 
-入口：`scheduler.py:2005`
+入口是 `Scheduler.update_draft_token_ids()`：
 
 ```python
 def update_draft_token_ids(self, draft_token_ids: DraftTokenIds) -> None:
+    for req_id, spec_token_ids in zip(
+        draft_token_ids.req_ids,
+        draft_token_ids.draft_token_ids,
+    ):
+        request = self.requests.get(req_id)
+        if request is None or request.is_finished():
+            continue
+
+        if request.is_prefill_chunk:
+            # Ignore draft tokens for prefill chunks.
+            if request.spec_token_ids:
+                request.spec_token_ids = []
+            continue
+
+        # Add newly generated spec token ids to the request.
+        request.spec_token_ids = self.structured_output_manager.trim_spec_tokens(
+            request, spec_token_ids
+        )
 ```
 
-核心逻辑：
+`StructuredOutputManager.trim_spec_tokens()` 的判断顺序：
 
 ```python
-if self.structured_output_manager.should_advance(request):
-    metadata = request.structured_output_request
-    spec_token_ids = metadata.grammar.validate_tokens(spec_token_ids)
-request.spec_token_ids = spec_token_ids
-```
+def trim_spec_tokens(self, request: "Request", spec_tokens: list[int]) -> list[int]:
+    """Trim structured-output padding and grammar-invalid suffixes."""
+    if not request.use_structured_output:
+        # Synchronous unstructured decoding uses -1 values as scheduler-side
+        # markers for speculative slots, so preserve their length.
+        return spec_tokens
 
-位置：`scheduler.py:2021` 到 `scheduler.py:2025`
+    spec_tokens = strip_speculative_padding(spec_tokens)
+
+    grammar_start, _ = self._get_constraint_bounds(request, spec_tokens)
+    if grammar_start >= len(spec_tokens):
+        return spec_tokens
+    ...
+    if grammar.is_terminated():
+        return spec_tokens[:grammar_start]
+    prefix = spec_tokens[:grammar_start]
+    len_validated = len(grammar.validate_tokens(spec_tokens[grammar_start:]))
+    return prefix + spec_tokens[grammar_start : grammar_start + len_validated + 1]
+```
 
 含义：
 
 ```text
-如果 draft token 序列从当前 grammar 状态出发不合法，
-grammar.validate_tokens() 会裁剪到合法前缀。
+1. 无 structured output 时原样返回（保留 -1 占位长度）；
+2. 有 structured output 时先用 strip_speculative_padding() 去掉 -1 padding；
+3. grammar 已终止则只保留 grammar 约束范围之前的前缀；
+4. 否则把 grammar 校验通过的长度 +1 个 token 作为本轮 draft。
 ```
 
 这一步发生在：
@@ -273,12 +332,11 @@ Worker / drafter 产生 draft tokens
 
 ```python
 if request.is_prefill_chunk:
+    # Ignore draft tokens for prefill chunks.
     if request.spec_token_ids:
         request.spec_token_ids = []
     continue
 ```
-
-位置：`scheduler.py:2015` 到 `scheduler.py:2019`
 
 原因是：
 
@@ -292,69 +350,96 @@ spec decode draft token 是 decode 阶段的候选输出；
 
 ---
 
-## 9. should_advance() 决定什么时候推进 grammar
+## 9. reasoning 边界：grammar 从哪个 token 开始生效
 
-`StructuredOutputManager.should_advance()` 定义在：`structured_output/__init__.py:371`
-
-普通 structured output：
+新代码用 `_get_constraint_bounds()` 统一描述“从哪个位置开始喂 grammar、从哪个位置开始加 mask”：
 
 ```python
-if not request.use_structured_output:
-    return False
-...
-reasoner = self._get_reasoner(request)
-if reasoner is None:
-    return True
+class ConstraintBounds(NamedTuple):
+    """Where tokens start being fed to the grammar and being masked."""
+
+    grammar_start: int
+    constraint_start: int
 ```
 
-位置：`structured_output/__init__.py:371` 到 `structured_output/__init__.py:384`
-
-如果涉及 reasoning parser，则要看是否允许在 reasoning 阶段约束：
+判定顺序（简化）：
 
 ```python
 if self.enable_in_reasoning:
-    return True
+    return _CONSTRAINED_FROM_START
+
+structured_req = request.structured_output_request
+if structured_req.reasoning_ended:
+    return _CONSTRAINED_FROM_START
+
+reasoner = self._get_reasoner(request)
+if reasoner is None:
+    return _CONSTRAINED_FROM_START
+
+num_spec_tokens = len(spec_tokens)
+if num_spec_tokens <= 0:
+    return _NO_SPEC_TOKENS
+
+end = reasoner.find_reasoning_end(spec_tokens)
+if end is not None:
+    constraint_start = end.offset + 1
+    if end.implicit:
+        return ConstraintBounds(end.offset, constraint_start)
+    return ConstraintBounds(constraint_start, constraint_start)
 ```
 
-位置：`structured_output/__init__.py:386` 到 `structured_output/__init__.py:388`
-
-如果 reasoning 尚未结束，一般不推进 grammar；但 structural tag 有 spec decode 特例：
-
-```python
-if (
-    self.vllm_config.speculative_config is not None
-    and structured_req.structured_output_key[0]
-    == StructuredOutputOptions.STRUCTURAL_TAG
-):
-    return True
-```
-
-位置：`structured_output/__init__.py:394` 到 `structured_output/__init__.py:426`
-
-注释说明：
+其中：
 
 ```text
-Structural tags model phased output，
-speculative decoding must run grammar.validate_tokens
-on draft tokens produced immediately after that transition；
-同时会记录 reasoning_end_token_index，供后续
-trim_reasoning_for_advance() 丢弃 reasoning marker 之前的 token。
+grammar_start：从这里开始把 token 喂给 grammar FSM；
+constraint_start：从这里开始填真正的 grammar bitmask；
+两者相差 1 表示“reasoning 结束 token 本身是内容 token”，
+它要被 grammar 消费，但它的采样位置不受 grammar 约束。
 ```
 
-位置：`structured_output/__init__.py:405` 到 `structured_output/__init__.py:424`
+如果 reasoning 结束位置落在跨 step 的边界上，代码会逐个 token 回看：
+
+```python
+input_ids = TokenIdsView(
+    request._all_token_ids, () if spec_tokens_committed else spec_tokens
+)
+constraint_start = num_spec_tokens + 1
+for i in range(num_spec_tokens, 0, -1):
+    if reasoner.is_reasoning_end_streaming(input_ids, (spec_tokens[i - 1],)):
+        constraint_start = i
+    input_ids.pop()
+return ConstraintBounds(constraint_start, constraint_start)
+```
+
+所以：
+
+```text
+grammar 约束不是“整段输出都约束”或“整段都不约束”，
+而是从 reasoning 结束位置开始约束；
+structural tag 这类分阶段输出依赖这个边界。
+```
+
+`_masked_reasoning_ends()` 还处理一类特殊情况：某些 token（例如 tool-call 起始）既会结束 reasoning，又是第一个内容 token，但 grammar 不允许它作为开头；这些 token 在 reasoning 阶段就保持被 mask。
 
 ---
 
 ## 10. SchedulerOutput 中的 structured output 标记
 
-`SchedulerOutput` 有两个字段：
+`SchedulerOutput` 有三个相关字段：
 
 ```python
+# Whether any of the scheduled requests use structured output.
+# Set only in async scheduling case.
 has_structured_output_requests: bool = False
+
+# Whether any scheduled request uses structured output with speculative
+# decoding. Set only in async scheduling case.
+has_structured_output_spec_decode: bool = False
+
+# Whether the scheduled requests have all the output tokens they
+# need to perform grammar bitmask computation.
 pending_structured_output_tokens: bool = False
 ```
-
-位置：`output.py:223` 到 `output.py:229`
 
 含义：
 
@@ -362,19 +447,15 @@ pending_structured_output_tokens: bool = False
 has_structured_output_requests：
   本轮 scheduled requests 中是否有需要 structured output 的请求。
 
+has_structured_output_spec_decode：
+  本轮是否有“structured output + spec decode”的请求，
+  EngineCore 据此决定是否需要在算 bitmask 前取真实 draft token ids。
+
 pending_structured_output_tokens：
   本轮 scheduled requests 是否还缺少计算 grammar bitmask 所需的 output tokens。
 ```
 
-另一个 spec decode 相关字段：
-
-```python
-num_invalid_spec_tokens: dict[str, int] | None = None
-```
-
-位置：`output.py:231` 到 `output.py:232`
-
-用于记录 structured output 裁掉的无效 draft tokens 数，后面调整 spec decode acceptance 统计。
+spec decode 的 acceptance 统计使用 `ModelRunnerOutput.num_drafted_tokens_per_req` / `num_verified_tokens_per_req`；`SchedulerOutput` 上没有单独的 invalid spec token 计数字段。
 
 ---
 
@@ -391,8 +472,6 @@ scheduler_output.has_structured_output_requests |= (
 )
 ```
 
-位置：`scheduler.py:1233` 到 `scheduler.py:1238`
-
 含义：
 
 ```text
@@ -402,124 +481,128 @@ scheduler_output.has_structured_output_requests |= (
 
 这和 draft 校验逻辑一致：grammar 约束主要作用于 decode 输出阶段。
 
+另外，async scheduling 下 `AsyncScheduler._update_after_schedule()` 会继续补两个标记：
+
+```python
+if (
+    scheduler_output.has_structured_output_requests
+    and request.use_structured_output
+):
+    pending_structured_output_tokens |= request.num_output_placeholders > 0
+    structured_output_spec_decode |= cur_num_spec_tokens > 0
+```
+
+前者说明“本请求还有在途输出 token，bitmask 需要的 token 未齐”；后者说明“本轮确实带 draft tokens”。
+
 ---
 
 ## 12. Scheduler 如何生成 GrammarOutput
 
-入口：`scheduler.py:1527`
+入口是 `Scheduler.get_grammar_bitmask()`：
 
 ```python
 def get_grammar_bitmask(
     self, scheduler_output: SchedulerOutput
 ) -> GrammarOutput | None:
+    # Collect list of scheduled request ids that use structured output.
+    # The corresponding rows of the bitmask will be in this order.
+    if not scheduler_output.has_structured_output_requests:
+        return None
+
+    structured_output_request_ids = [
+        req_id
+        for req_id in scheduler_output.num_scheduled_tokens
+        if (req := self.requests.get(req_id))
+        and (req.use_structured_output and not req.is_prefill_chunk)
+    ]
+    if not structured_output_request_ids:
+        return None
+
+    bitmask = self.structured_output_manager.grammar_bitmask(
+        self.requests,
+        structured_output_request_ids,
+        scheduler_output.scheduled_spec_decode_tokens,
+    )
+    return GrammarOutput(structured_output_request_ids, bitmask)
 ```
-
-如果本轮没有 structured output 请求：
-
-```python
-if not scheduler_output.has_structured_output_requests:
-    return None
-```
-
-位置：`scheduler.py:1527` 到 `scheduler.py:1533`
-
-然后收集 scheduled requests 中需要 structured output 且不在 prefill chunk 的请求：
-
-```python
-structured_output_request_ids = [
-    req_id
-    for req_id in scheduler_output.num_scheduled_tokens
-    if (req := self.requests.get(req_id))
-    and (req.use_structured_output and not req.is_prefill_chunk)
-]
-```
-
-位置：`scheduler.py:1535` 到 `scheduler.py:1540`
-
-再调用 manager：
-
-```python
-bitmask = self.structured_output_manager.grammar_bitmask(
-    self.requests,
-    structured_output_request_ids,
-    scheduler_output.scheduled_spec_decode_tokens,
-)
-return GrammarOutput(structured_output_request_ids, bitmask)
-```
-
-位置：`scheduler.py:1544` 到 `scheduler.py:1549`
 
 ---
 
 ## 13. GrammarOutput 是什么
 
-定义在：`output.py:267`
+定义在 `vllm/v1/core/sched/output.py`：
 
 ```python
-@dataclass
+@dataclass(slots=True)
 class GrammarOutput:
     # ids of structured output requests.
     structured_output_request_ids: list[str]
     # Bitmask ordered as structured_output_request_ids.
-    grammar_bitmask: npt.NDArray[np.int32]
+    grammar_bitmask: "npt.NDArray[np.int32]"
 ```
-
-位置：`output.py:267` 到 `output.py:272`
 
 它是 Scheduler 传给 Worker / ModelRunner 的 grammar 约束结果。
 
 注意：
 
 ```text
-grammar_bitmask 只包含 structured output requests 的 rows；
-不是完整 batch 顺序。
+grammar_bitmask 按 structured_output_request_ids 的顺序，每行是某个请求的某个位置；
+它不直接等于完整 batch 的 logits 行顺序。
 ```
 
-所以 Worker 侧还要在 `apply_grammar_bitmask()` 中按 `input_batch.req_ids` 重新对齐。
+所以 Worker 侧还要按 `input_batch.req_ids` 和每个请求的 `mask_stride` 重新映射。
 
 ---
 
 ## 14. StructuredOutputManager.grammar_bitmask() 的核心逻辑
 
-入口：`structured_output/__init__.py:204`
+入口签名：
 
 ```python
 def grammar_bitmask(
     self,
-    requests: dict[str, Request],
+    requests: dict[str, "Request"],
     structured_output_request_ids: list[str],
     scheduled_spec_decode_tokens: dict[str, list[int]],
-) -> npt.NDArray[np.int32] | None:
+) -> "npt.NDArray[np.int32] | None":
+    # Prepare the structured output bitmask for this batch.
+    if not structured_output_request_ids:
+        return None
 ```
 
-位置：`structured_output/__init__.py:204` 到 `structured_output/__init__.py:209`
-
-如果没有 structured output requests：
+它会先确定每个请求独占多少行：
 
 ```python
-if not structured_output_request_ids:
-    return None
+# Covers both speculative decoding and diffusion LLMs (canvas_length).
+max_num_spec_tokens = self.vllm_config.num_speculative_tokens
+is_diffusion = self.vllm_config.model_config.is_diffusion
+mask_stride = max_num_spec_tokens + (0 if is_diffusion else 1)
 ```
 
-位置：`structured_output/__init__.py:210` 到 `structured_output/__init__.py:212`
-
-它会预分配 bitmask：
+并一次性预分配 bitmask：
 
 ```python
-self._grammar_bitmask = self.backend.allocate_token_bitmask(
-    max_batch_size * (1 + max_num_spec_tokens)
-)
-```
+if self._grammar_bitmask is None:
+    max_batch_size = self.vllm_config.scheduler_config.max_num_seqs
+    vocab_size = self.vllm_config.model_config.get_vocab_size()
 
-位置：`structured_output/__init__.py:214` 到 `structured_output/__init__.py:226`
+    # Allocate a bitmask for each token needing to be checked:
+    # one for each speculative position, and one more for the
+    # bonus token / non-speculative token.
+    self._grammar_bitmask = allocate_token_bitmask(
+        max_batch_size * (1 + max_num_spec_tokens), vocab_size
+    )
+```
 
 为什么是 `1 + max_num_spec_tokens`？
 
 ```text
 每个请求最多需要：
   num_spec_tokens 个 draft verification 位置
-  + 1 个 bonus / normal sampling 位置
+  + 1 个 bonus / normal sampling 位置（diffusion 不需要 bonus row）
 ```
+
+注意 `mask_stride` 是固定宽度：每个请求拥有整整 `mask_stride` 行，即使本轮它只有少量 draft tokens。这样 Worker 不需要按“累计 offset”计算位置。
 
 ---
 
@@ -554,45 +637,53 @@ bonus 位置：如果所有 draft 都接受后的下一个 grammar 状态
 
 ## 16. grammar_bitmask() 如何临时推进 grammar
 
-核心循环：
+串行分支的核心循环：
 
 ```python
-req_tokens = scheduled_spec_decode_tokens.get(req_id, ())
-for i, token in enumerate(req_tokens):
-    self._fill_bitmasks(((grammar, cumulative_index, apply_bitmask),))
-    advance_grammar = apply_bitmask
+base_index = grammar_idx * mask_stride
+...
+req_tokens = scheduled_spec_decode_tokens.get(req_id, list())
+unpadded_tokens = strip_speculative_padding(req_tokens)
+grammar_start, constraint_start = self._get_constraint_bounds(
+    request, unpadded_tokens
+)
+masked_ids = self._masked_reasoning_ends(request) if constraint_start else ()
+tokens_to_mask = (
+    chain(req_tokens, (-1,))
+    if not (is_diffusion and req_tokens)
+    else req_tokens
+)
+
+state_advancements = 0
+padding_or_grammar_invalid = False
+for i, token in enumerate(tokens_to_mask):
+    if padding_or_grammar_invalid:
+        self._fill_bitmasks(((grammar, base_index + i, False, ()),))
+        continue
+
+    apply_bitmask = i >= constraint_start
+    row_masked = masked_ids if i < constraint_start else ()
+    self._fill_bitmasks(
+        ((grammar, base_index + i, apply_bitmask, row_masked),)
+    )
     if token == -1:
-        apply_bitmask = False
-        advance_grammar = False
-    elif detect_reasoning_end and not apply_bitmask:
-        ...
-        if reasoner.is_reasoning_end_streaming(simulated, [token]):
-            apply_bitmask = True
-            advance_grammar = False
-            post_reasoning_end_in_window = True
-    if advance_grammar and not grammar.is_terminated():
-        accepted = grammar.accept_tokens(req_id, [token])
-        if accepted:
+        padding_or_grammar_invalid = True
+    elif i >= grammar_start:
+        if not grammar.is_terminated() and grammar.accept_tokens(req_id, [token]):
             state_advancements += 1
-        elif not post_reasoning_end_in_window:
-            raise AssertionError(...)
-    cumulative_index += 1
-if not (self.vllm_config.model_config.is_diffusion and req_tokens):
-    bonus_apply = self.should_fill_bitmask(request) or apply_bitmask
-    self._fill_bitmasks(((grammar, cumulative_index, bonus_apply),))
-    cumulative_index += 1
+        else:
+            padding_or_grammar_invalid = True
+
 if state_advancements > 0:
     grammar.rollback(state_advancements)
 ```
 
-位置：`structured_output/__init__.py:275` 到 `structured_output/__init__.py:340`
-
 它的含义是：
 
 ```text
-1. 先为当前位置填 bitmask；
-2. 如果当前位置对应一个 scheduled draft token，且当前应推进 grammar，就临时 accept 这个 token；
-3. 如果 reasoning 在 spec window 中结束，后续位置开始填 grammar mask，但 marker 本身不推进 grammar；
+1. 先为当前位置填 bitmask（grammar 约束范围之前填 full mask / 屏蔽 reasoning-end token）；
+2. 遇到 -1（padding 或 grammar 判定无效）后，后续行一律填 full mask，不再推进；
+3. 对 grammar 约束范围内的 token，临时 accept 以推进到下一个 grammar 状态；
 4. 非 diffusion 情况下额外填 bonus / normal sampling 位置；
 5. 最后 rollback，恢复 grammar 的真实状态。
 ```
@@ -604,30 +695,21 @@ if state_advancements > 0:
 但不会永久改变 request 的 grammar 状态。
 ```
 
-真正永久推进发生在 Scheduler.update_from_output() 后。
+真正永久推进发生在 Scheduler 回收输出时。
 
 ---
 
 ## 17. bonus row 为什么单独追加
 
-新版本不再通过 `itertools.chain(req_tokens, (-1,))` 把 bonus row 混进 token 迭代，而是在 draft token 循环后单独处理：
-
-```python
-if not (self.vllm_config.model_config.is_diffusion and req_tokens):
-    bonus_apply = self.should_fill_bitmask(request) or apply_bitmask
-    self._fill_bitmasks(((grammar, cumulative_index, bonus_apply),))
-    cumulative_index += 1
-```
-
-位置：`structured_output/__init__.py:323` 到 `structured_output/__init__.py:338`
-
-含义：
+通过 `chain(req_tokens, (-1,))`（diffusion 且本轮有 draft 时除外）把 bonus row 混在 token 迭代里，随后：
 
 ```text
 - draft rows：按 scheduled spec tokens 逐个填 mask，并按需要临时推进 grammar；
-- bonus / normal row：非 diffusion 情况下额外填一行，但不把任何占位 token 当成真实 token 推进 grammar；
-- 如果 reasoning 在 spec window 中结束，bonus_apply 也会继承 apply_bitmask=True，从结束后的状态开始约束 bonus row。
+- 末尾的 -1 row：表示 bonus / normal sampling 位置，
+  只为它填 mask，不让它作为真实 token 推进 grammar。
 ```
+
+如果 reasoning 在 spec window 中结束，bonus 位置会自然落在 `i >= constraint_start` 之后，从结束后的状态开始约束。
 
 所以非 diffusion structured request 的 bitmask rows 数仍是：
 
@@ -635,58 +717,57 @@ if not (self.vllm_config.model_config.is_diffusion and req_tokens):
 len(scheduled_spec_decode_tokens[req_id]) + 1
 ```
 
+而整个请求在 bitmask 中占用固定 `mask_stride` 行，未用到的尾部行不会参与 Worker 侧的映射。
+
 ---
 
-## 18. fill_bitmask 和 should_fill_bitmask
-
-`_fill_bitmasks()` 会判断是否真的填 grammar mask：
+## 18. _fill_bitmasks 如何决定是否真的填 grammar mask
 
 ```python
-if apply_bitmask and not grammar.is_terminated():
-    grammar.fill_bitmask(self._grammar_bitmask, index)
-else:
-    self._grammar_bitmask[index].fill_(self._full_mask)
+def _fill_bitmasks(
+    self,
+    batch: Iterable[tuple[StructuredOutputGrammar, int, bool, tuple[int, ...]]],
+) -> None:
+    """Fill one bitmask row per entry.
+
+    A row the grammar does not constrain allows every token except
+    `masked_ids`, the implicit reasoning ends masked while reasoning.
+    """
+    for grammar, index, apply_bitmask, masked_ids in batch:
+        if apply_bitmask and not grammar.is_terminated():
+            grammar.fill_bitmask(self._grammar_bitmask, index)
+        else:
+            self._grammar_bitmask[index].fill_(self._full_mask)
+            if masked_ids:
+                row = self._grammar_bitmask[index].numpy().view(np.uint32)
+                for token_id in masked_ids:
+                    row[token_id >> 5] &= ~np.uint32(1 << (token_id & 31))
 ```
 
-位置：`structured_output/__init__.py:186` 到 `structured_output/__init__.py:197`
-
-`should_fill_bitmask()` 处理 reasoning 相关逻辑：
-
-```python
-reasoner = self._get_reasoner(request)
-if reasoner is not None:
-    if self.enable_in_reasoning:
-        return True
-    ...
-    return request.structured_output_request.reasoning_ended
-return True
-```
-
-位置：`structured_output/__init__.py:351` 到 `structured_output/__init__.py:369`
-
-如果不应该应用 bitmask，会填 full mask：
+即：
 
 ```text
-相当于不限制 token。
+apply_bitmask=True 且 grammar 未终止：填真实 grammar mask；
+否则：填 full mask（不限制），再单独屏蔽 masked_ids。
 ```
+
+`_full_mask` 是 `torch.tensor(-1, dtype=torch.int32)`，等价于“允许所有 token”。
 
 ---
 
-## 19. GrammarOutput 如何传到 sample_tokens
+## 19. GrammarOutput 如何传到 sample
 
-同步 step 中：
+同步 `EngineCore.step()` 中：
 
 ```python
-scheduler_output = self.scheduler.schedule(...)
+scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
 future = self.model_executor.execute_model(scheduler_output, non_block=True)
 grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
-...
-model_output = future.result()
-if model_output is None:
-    model_output = self.model_executor.sample_tokens(grammar_output)
+with self.log_error_detail(scheduler_output):
+    model_output = self._wait_for_output(future)
+    if model_output is None:
+        model_output = self.model_executor.sample_tokens(grammar_output)
 ```
-
-位置：`engine/core.py:488` 到 `engine/core.py:508`
 
 也就是说：
 
@@ -700,21 +781,24 @@ sample_tokens(grammar_output) 在采样前应用 mask。
 
 ## 20. ModelRunner 如何应用 grammar bitmask
 
-`sample_tokens()` 中：
+`GPUModelRunner.sample()` 中，logits 算完后立刻应用：
 
 ```python
-if grammar_output is not None:
-    apply_grammar_bitmask(
-        scheduler_output, grammar_output, self.input_batch, logits
+if grammar_output is not None and logits.shape[0] > 0:
+    # Apply grammar bitmask to the logits in-place.
+    assert self.structured_outputs_worker is not None
+    self.structured_outputs_worker.apply_grammar_bitmask(
+        logits,
+        input_batch,
+        grammar_output.structured_output_request_ids,
+        grammar_output.grammar_bitmask,
     )
 ```
-
-位置：`gpu_model_runner.py:4514` 到 `gpu_model_runner.py:4518`
 
 注意：
 
 ```text
-grammar bitmask 在 _sample() 前应用。
+grammar bitmask 在采样前应用，并且是原地修改 logits。
 ```
 
 因此它会影响：
@@ -727,109 +811,58 @@ RejectionSampler 中 target logits 对 draft tokens 的验证与 recovered token
 
 ---
 
-## 21. apply_grammar_bitmask() 为什么要重新排序
+## 21. apply_grammar_bitmask() 为什么要重新映射
 
 `GrammarOutput.grammar_bitmask` 的顺序是：
 
 ```text
-structured_output_request_ids 顺序
+structured_output_request_ids 顺序 × mask_stride
 ```
 
-但 Worker 的 batch 顺序是：
+但 Worker 的 logits 行顺序是：
 
 ```text
-input_batch.req_ids 顺序
+input_batch.cu_num_logits 决定的每请求行数
 ```
 
-两者不保证一致。
+两者不保证一致，而且 spec decode 下每个请求的行数还可能被 adaptive verification 裁剪。`StructuredOutputsWorker.apply_grammar_bitmask()` 因此先建立映射：
 
-`apply_grammar_bitmask()` 注释说明：
+```python
+req_id_to_idx = {req_id: i for i, req_id in enumerate(input_batch.req_ids)}
+mapping = [
+    req_id_to_idx[req_id] * self.mask_stride + position
+    for req_id in grammar_req_ids
+    for position in range(self.mask_stride)
+]
+num_masks = grammar_bitmask.shape[0]
+assert num_masks == len(mapping)
+logits_indices = self.logits_indices.copy_to_uva(mapping)
+bitmask = self.grammar_bitmask.copy_to_uva(grammar_bitmask)
+```
+
+为什么用 `req_id_idx * mask_stride + position`？
 
 ```text
-The order of the requests in the bitmask is not guaranteed to be the
-same as the order of the requests in the gpu runner's batch.
-We need to sort the bitmask to match the order of the requests used here.
+bitmask 按“请求块”组织，每块固定 mask_stride 行；
+logits 顶点使用 cu_num_logits 定位每个请求的起始行；
+kernel 内部再用 position_idx < num_req_logits 过滤超出行数的位置。
 ```
-
-位置：`utils.py:103` 到 `utils.py:107`
 
 ---
 
-## 22. apply_grammar_bitmask() 如何处理 spec offset
+## 22. apply_grammar_bitmask() 如何展开每个请求
 
-核心逻辑：
-
-```python
-struct_out_req_batch_indices: dict[str, int] = {}
-cumulative_offset = 0
-spec_tokens = scheduler_output.scheduled_spec_decode_tokens
-struct_out_req_ids = set(grammar_output.structured_output_request_ids)
-for batch_index, req_id in enumerate(input_batch.req_ids):
-    logit_index = batch_index + cumulative_offset
-    cumulative_offset += len(spec_tokens.get(req_id, ()))
-    if req_id in struct_out_req_ids:
-        struct_out_req_batch_indices[req_id] = logit_index
-```
-
-位置：`utils.py:110` 到 `utils.py:121`
-
-为什么 `logit_index = batch_index + cumulative_offset`？
-
-在 spec decode 下，logits rows 不是一请求一行，而是：
-
-```text
-每个请求：1 + num_spec_tokens 行
-```
-
-如果前面某些请求有 draft tokens，后面请求的 logits row 会向后偏移。
-
-例如：
-
-```text
-batch reqs = [r0, r1, r2]
-r0 有 2 个 spec tokens
-r1 有 0 个 spec tokens
-r2 有 1 个 spec token
-
-logits rows:
-r0: row 0,1,2
-r1: row 3
-r2: row 4,5
-```
-
-所以 `r2` 的起始 row 不是 batch index 2，而是 4。
-
----
-
-## 23. apply_grammar_bitmask() 如何展开每个 structured 请求
-
-创建完整 logits 形状的 sorted bitmask：
+kernel 中：
 
 ```python
-sorted_bitmask = np.full(
-    shape=(logits.shape[0], grammar_bitmask.shape[1]),
-    fill_value=-1,
-    dtype=grammar_bitmask.dtype,
-)
+mapping_idx = tl.load(logits_indices_ptr + bitmask_idx)
+req_idx = mapping_idx // MASK_STRIDE
+position_idx = mapping_idx % MASK_STRIDE
+logits_idx = tl.load(cu_num_logits_ptr + req_idx)
+num_req_logits = tl.load(cu_num_logits_ptr + req_idx + 1) - logits_idx
+logits_idx += position_idx
+position_is_active = position_idx < num_req_logits
 ```
-
-位置：`utils.py:122` 到 `utils.py:131`
-
-然后按 `structured_output_request_ids` 重排：
-
-```python
-cumulative_index = 0
-for req_id in grammar_output.structured_output_request_ids:
-    num_spec_tokens = len(spec_tokens.get(req_id, ()))
-    if (logit_idx := struct_out_req_batch_indices.get(req_id)) is not None:
-        for i in range(1 + num_spec_tokens):
-            bitmask_index = logit_idx + i
-            sorted_bitmask[bitmask_index] = grammar_bitmask[cumulative_index + i]
-            out_indices.append(bitmask_index)
-    cumulative_index += 1 + num_spec_tokens
-```
-
-位置：`utils.py:132` 到 `utils.py:140`
 
 含义：
 
@@ -839,40 +872,52 @@ for req_id in grammar_output.structured_output_request_ids:
   放到 logits tensor 对应 rows 上。
 ```
 
----
+例如：
 
-## 24. apply_grammar_bitmask() 如何调用 xgrammar
+```text
+batch reqs = [r0, r1, r2]
+r0 有 2 个 spec tokens
+r1 有 0 个 spec tokens
+r2 有 1 个 spec token
 
-先把 numpy bitmask 转为 device tensor：
-
-```python
-sorted_bitmask_tensor = torch.full(..., pin_memory=PIN_MEMORY)
-sorted_bitmask = sorted_bitmask_tensor.numpy()
-...
-grammar_bitmask = sorted_bitmask_tensor.to(logits.device, non_blocking=True)
+cu_num_logits = [0, 3, 4, 6]
+r0 的 bitmask 块占 row 0..(mask_stride-1)，实际只用前 3 行
+r1 的 bitmask 块只用第 1 行
+r2 的 bitmask 块只用前 2 行
 ```
 
-位置：`utils.py:125` 到 `utils.py:143`
+所以这里不需要“累计 offset”式的动态行数计算。
 
-如果不是所有 logits rows 都需要 mask，就传 indices：
+---
+
+## 23. apply_grammar_bitmask() 如何真正写 logits
 
 ```python
-skip_out_indices = len(out_indices) == logits.shape[0]
-...
-index_tensor = async_tensor_h2d(
-    out_indices, dtype=torch.int32, device=logits.device
+vocab_size = logits.shape[-1]
+grid = lambda meta: (num_masks, triton.cdiv(vocab_size, meta["BLOCK_SIZE"]))
+_apply_grammar_bitmask_kernel[grid](
+    logits,
+    logits.stride(0),
+    logits_indices,
+    input_batch.cu_num_logits,
+    bitmask,
+    bitmask.stride(0),
+    vocab_size,
+    MASK_STRIDE=self.mask_stride,
 )
 ```
 
-位置：`utils.py:145` 到 `utils.py:160`
-
-GPU 情况下：
+kernel 里把 bitmask 解包后原地写 `-inf`：
 
 ```python
-xgr.apply_token_bitmask_inplace(logits, grammar_bitmask, indices=index_tensor)
+bitmask = ((packed_bitmask[:, None] >> (tl.arange(0, 32)[None, :])) & 1) == 0
+...
+tl.store(
+    logits_ptr + logits_idx * logits_stride + block_offset,
+    -float("inf"),
+    mask=position_is_active & bitmask & (block_offset < vocab_size),
+)
 ```
-
-位置：`utils.py:150` 到 `utils.py:160`
 
 这一步会原地修改 logits：
 
@@ -880,15 +925,17 @@ xgr.apply_token_bitmask_inplace(logits, grammar_bitmask, indices=index_tensor)
 不允许的 token logits 被 mask 掉。
 ```
 
+`position_is_active` 保证 adaptive verification 裁掉的位置不会被写。
+
 ---
 
-## 25. grammar bitmask 会约束哪些 logits row
+## 24. grammar bitmask 会约束哪些 logits row
 
 在 spec decode 下，`logits` 来自：
 
 ```text
-hidden_states[SpecDecodeMetadata.logits_indices]
-  → compute_logits()
+hidden_states[input_batch.logits_indices]
+  → compute_sample_logits()
 ```
 
 它包含：
@@ -916,23 +963,21 @@ bonus rows
 
 ---
 
-## 26. RejectionSampler 中 grammar mask 的作用
+## 25. RejectionSampler 中 grammar mask 的作用
 
-`apply_grammar_bitmask()` 在 `_sample()` 前执行。
+`apply_grammar_bitmask()` 在 `_sample()` / rejection sampling 前执行。
 
-所以进入 `RejectionSampler` 的 `logits` 已经被 mask。
+所以进入 `RejectionSampler.__call__()` 的 `logits` 已经被 mask。
 
-`RejectionSampler.forward()` 会：
+`RejectionSampler` 会：
 
 ```text
-1. 从 masked logits 中取 bonus_logits；
-2. 用普通 Sampler 从 bonus_logits 采样 bonus token；
-3. 从 masked logits 中取 target_logits；
-4. 用 target_logits 验证 draft tokens；
+1. 用 Sampler 对同一批 logits 应用采样参数（temperature / penalties / bias 等）；
+2. 从 masked logits 中得到 draft 验证分布与 bonus logits；
+3. 用普通 Sampler 从 bonus logits 采样 bonus token；
+4. 用 target 分布验证 draft tokens；
 5. 拒绝后从 target / residual distribution 采样 recovered token。
 ```
-
-相关入口：`rejection_sampler.py:88`
 
 这意味着 structured output 会影响：
 
@@ -949,33 +994,33 @@ bonus token：
 
 ---
 
-## 27. 为什么 draft token 既要 validate，又要 bitmask
+## 26. 为什么 draft token 既要 validate，又要 bitmask
 
 这两个步骤解决的问题不同。
 
-### 27.1 validate_tokens
+### 26.1 trim_spec_tokens / validate_tokens
 
 发生在 draft token 写回 Scheduler 时：
 
 ```text
 Worker 预测 draft tokens
   → Scheduler.update_draft_token_ids()
-  → grammar.validate_tokens()
+  → StructuredOutputManager.trim_spec_tokens()
 ```
 
 作用：
 
 ```text
-提前裁剪不可能合法的 draft token 前缀，避免下一轮调度无效 draft。
+提前去掉 grammar 不可能接受的 draft 后缀，避免下一轮调度无效 draft。
 ```
 
-### 27.2 grammar bitmask
+### 26.2 grammar bitmask
 
 发生在采样前：
 
 ```text
 Scheduler.get_grammar_bitmask()
-  → ModelRunner.apply_grammar_bitmask()
+  → StructuredOutputsWorker.apply_grammar_bitmask()
   → Sampler / RejectionSampler
 ```
 
@@ -994,7 +1039,7 @@ bitmask 管 target logits 最终能采什么。
 
 ---
 
-## 28. async scheduling 下为什么有 pending_structured_output_tokens
+## 27. async scheduling 下为什么有 pending_structured_output_tokens
 
 在 async batch queue 路径中，Scheduler 可能先调度下一步，但 grammar bitmask 需要上一轮真实输出 / draft 信息才能正确计算。
 
@@ -1002,13 +1047,25 @@ EngineCore 逻辑：
 
 ```python
 if not scheduler_output.pending_structured_output_tokens:
-    grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
-    future = self.model_executor.sample_tokens(grammar_output, non_block=True)
+    if scheduler_output.has_structured_output_spec_decode:
+        draft_token_ids = self.model_executor.take_draft_token_ids()
+        if draft_token_ids is not None:
+            self.scheduler.update_draft_token_ids_in_output(
+                draft_token_ids, scheduler_output
+            )
+    # We aren't waiting for any tokens, get any grammar output
+    # and sample immediately.
+    grammar_output = self.scheduler.get_grammar_bitmask(
+        scheduler_output
+    )
+    future = self.model_executor.sample_tokens(
+        grammar_output, non_block=True
+    )
 else:
-    deferred_scheduler_output = scheduler_output
+    # We need to defer sampling until we have processed the model
+    # outputs from the prior steps.
+    self.deferred_step = (scheduler_output, exec_future)
 ```
-
-位置：`engine/core.py:568` 到 `engine/core.py:580`
 
 含义：
 
@@ -1019,47 +1076,37 @@ else:
 
 ---
 
-## 29. async deferred sampling 中如何修正 draft tokens
+## 28. async deferred sampling 中如何修正 draft tokens
 
-当存在 deferred scheduler output：
+当存在 deferred scheduler output 且它带 structured output + spec decode：
 
 ```python
-if deferred_scheduler_output:
-    if self.check_for_draft_tokens:
-        draft_token_ids = self.model_executor.take_draft_token_ids()
-        if draft_token_ids is not None:
-            self.scheduler.update_draft_token_ids_in_output(
-                draft_token_ids, deferred_scheduler_output
-            )
-    grammar_output = self.scheduler.get_grammar_bitmask(
-        deferred_scheduler_output
-    )
-    future = self.model_executor.sample_tokens(grammar_output, non_block=True)
+if deferred_scheduler_output.has_structured_output_spec_decode:
+    draft_token_ids = self.model_executor.take_draft_token_ids()
+    if draft_token_ids is not None:
+        # Update the draft token ids in the scheduler output while
+        # preserving the worker-provided draft slots.
+        self.scheduler.update_draft_token_ids_in_output(
+            draft_token_ids, deferred_scheduler_output
+        )
+# We now have the tokens needed to compute the bitmask for the
+# deferred request. Get the bitmask and call sample tokens.
+grammar_output = self.scheduler.get_grammar_bitmask(
+    deferred_scheduler_output
+)
+future = self.model_executor.sample_tokens(grammar_output, non_block=True)
 ```
-
-位置：`engine/core.py:621` 到 `engine/core.py:638`
-
-注释说明：
-
-```text
-When draft tokens are used with structured output,
-validate them before computing the grammar bitmask for the deferred request.
-```
-
-位置：`engine/core.py:621` 到 `engine/core.py:629`
 
 也就是说：
 
 ```text
 async 场景下，不能直接用占位 draft tokens 生成 grammar bitmask；
-必须先拿到真实 draft tokens，并过滤无效 token。
+必须先拿到真实 draft tokens。
 ```
 
 ---
 
-## 30. update_draft_token_ids_in_output() 做什么
-
-入口：`scheduler.py:2027`
+## 29. update_draft_token_ids_in_output() 做什么
 
 它不是写 `Request.spec_token_ids`，而是直接修正已经生成的：
 
@@ -1075,34 +1122,35 @@ if not placeholder_spec_tokens:
     continue
 
 orig_num_spec_tokens = len(placeholder_spec_tokens)
+# Trim drafts to scheduled number of spec tokens
+# (needed for chunked prefill case for example).
 del spec_token_ids[orig_num_spec_tokens:]
-
-if self.structured_output_manager.should_advance(request):
-    metadata = request.structured_output_request
-    spec_token_ids = metadata.grammar.validate_tokens(spec_token_ids)
-
-num_invalid_tokens = orig_num_spec_tokens - len(spec_token_ids)
-if num_invalid_tokens:
-    spec_token_ids.extend([-1] * num_invalid_tokens)
-    num_invalid_spec_tokens[req_id] = num_invalid_tokens
+# Preserve draft slots; rejection sampling handles grammar violations.
+# Pad to original number of spec tokens.
+spec_token_ids.extend([-1] * (orig_num_spec_tokens - len(spec_token_ids)))
 
 sched_spec_tokens[req_id] = spec_token_ids
-scheduler_output.num_invalid_spec_tokens = num_invalid_spec_tokens
 ```
-
-位置：`scheduler.py:2027` 到 `scheduler.py:2063`
 
 它做了三件事：
 
 ```text
 1. 把真实 draft tokens 裁到本轮 scheduled spec token 数；
-2. 用 grammar.validate_tokens() 过滤不合法 draft；
-3. 用 -1 padding 回原长度，保持本轮 logits / tensor layout 不变。
+2. 用 -1 padding 回原长度，保持本轮 logits / tensor layout 不变；
+3. 把结果写回 SchedulerOutput，供 grammar_bitmask 使用。
 ```
+
+注意这里不调用 grammar.validate_tokens：注释明确写着
+
+```text
+Preserve draft slots; rejection sampling handles grammar violations.
+```
+
+也就是说 async 路径把 grammar 违规交给 rejection sampling 与 bitmask 处理，而不是缩短 slot 数。
 
 ---
 
-## 31. 为什么无效 draft 要 padding 为 -1
+## 30. 为什么无效 draft 要 padding 为 -1
 
 在 async deferred 场景中，`SchedulerOutput` 已经决定了本轮：
 
@@ -1112,109 +1160,89 @@ scheduled_spec_decode_tokens 的原始长度
 input / logits layout
 ```
 
-如果 grammar 校验后直接缩短 list，会破坏后续 layout 对齐。
+如果直接缩短 list，会破坏后续 layout 对齐。
 
-所以代码：
+所以代码用 -1 占位：
 
 ```python
-num_invalid_tokens = orig_num_spec_tokens - len(spec_token_ids)
-if num_invalid_tokens:
-    spec_token_ids.extend([-1] * num_invalid_tokens)
-    num_invalid_spec_tokens[req_id] = num_invalid_tokens
+spec_token_ids.extend([-1] * (orig_num_spec_tokens - len(spec_token_ids)))
 ```
-
-位置：`scheduler.py:2056` 到 `scheduler.py:2059`
 
 含义：
 
 ```text
 无效 draft token 不再作为合法 token 使用，
 但占位长度保留，
-让 grammar bitmask / logits row / acceptance stats 都能对齐。
+让 grammar bitmask / logits row / 采样行数都能对齐。
 ```
 
-`num_invalid_spec_tokens` 后续用于 spec decode stats：
-
-```python
-spec_decoding_stats = self.make_spec_decoding_stats(
-    spec_decoding_stats,
-    num_draft_tokens=num_draft_tokens,
-    num_accepted_tokens=num_accepted,
-    num_invalid_spec_tokens=scheduler_output.num_invalid_spec_tokens,
-    request_id=req_id,
-)
-```
-
-位置：`scheduler.py:1662` 到 `scheduler.py:1668`
+`grammar_bitmask()` 里遇到 -1 会停止推进 grammar，并把后续行填 full mask；`trim_spec_tokens()` 会先用 `strip_speculative_padding()` 把 -1 及其之后全部去掉再校验。
 
 ---
 
-## 32. grammar 状态何时真正推进
+## 31. grammar 状态何时真正推进
 
 生成 bitmask 时会临时 `accept_tokens()` 然后 `rollback()`。
 
-真正推进发生在 Scheduler 回收输出之后。
-
-在 `Scheduler.update_from_output()` 中：
+真正推进发生在 Scheduler 回收输出之后。`update_from_output()` 中：
 
 ```python
-if new_token_ids:
-    new_token_ids, stopped = self._update_request_with_output(
-        request, new_token_ids
+if new_token_ids and not self.structured_output_manager.accept_tokens(
+    request, new_token_ids
+):
+    logger.error(
+        "Unexpected: grammar rejected tokens %s for request %s. "
+        "Terminating request.",
+        new_token_ids,
+        req_id,
     )
+    request.status = RequestStatus.FINISHED_ERROR
+    request.resumable = False
+    stopped = True
 ```
 
-位置：`scheduler.py:1683` 到 `scheduler.py:1687`
-
-随后：
+`StructuredOutputManager.accept_tokens()` 内部先算约束起点，再只把内容 token 交给 grammar：
 
 ```python
-if new_token_ids and self.structured_output_manager.should_advance(request):
-    struct_output_request = request.structured_output_request
-    assert struct_output_request is not None
-    grammar = struct_output_request.grammar
-    assert grammar is not None
-    advance_token_ids = (
-        self.structured_output_manager.trim_reasoning_for_advance(
-            request, new_token_ids
-        )
+def accept_tokens(self, request: "Request", new_token_ids: list[int]) -> bool:
+    """Advance grammar with accepted tokens. Returns False on rejection."""
+    if not request.use_structured_output or not new_token_ids:
+        return True
+    ...
+    grammar_start, _ = self._get_constraint_bounds(
+        request, new_token_ids, spec_tokens_committed=True
     )
-    if advance_token_ids and not grammar.accept_tokens(
-        req_id, advance_token_ids
-    ):
-        logger.error(...)
-        request.status = RequestStatus.FINISHED_ERROR
-        request.resumable = False
-        stopped = True
+    # Early return only when no reasoning-end token is present.
+    # Otherwise, latch structured_req.reasoning_ended.
+    if grammar_start > len(new_token_ids):
+        return True
+    structured_req.reasoning_ended = True
+    return grammar.accept_tokens(request.request_id, new_token_ids[grammar_start:])
 ```
-
-位置：`scheduler.py:1693` 到 `scheduler.py:1717`
 
 这一步才是：
 
 ```text
-accepted / recovered / bonus tokens 被正式提交后，先丢弃仍属于 reasoning 内容的前缀，再用剩余 grammar content 推进 grammar FSM。
+accepted / recovered / bonus tokens 被正式提交后，先跳过仍属于 reasoning 内容的前缀，再用剩余 grammar content 推进 grammar FSM。
 ```
 
 ---
 
-## 33. grammar.accept_tokens() 拒绝输出时会怎样
+## 32. grammar.accept_tokens() 拒绝输出时会怎样
 
-如果 trim 后的 grammar 内容 token 仍被 grammar 拒绝：
+如果内容 token 仍被 grammar 拒绝：
 
 ```python
 logger.error(
     "Unexpected: grammar rejected tokens %s for request %s. "
     "Terminating request.",
-    advance_token_ids,
+    new_token_ids,
     req_id,
 )
 request.status = RequestStatus.FINISHED_ERROR
 request.resumable = False
 stopped = True
 ```
-
-位置：`scheduler.py:1706` 到 `scheduler.py:1717`
 
 这属于异常情况。
 
@@ -1228,7 +1256,7 @@ validate_tokens + grammar_bitmask 应该保证 sampled tokens 合法。
 
 ---
 
-## 34. structured output 与 accepted / rejected draft 的关系
+## 33. structured output 与 accepted / rejected draft 的关系
 
 RejectionSampler 输出的是：
 
@@ -1244,9 +1272,7 @@ Scheduler 回收时：
 new_token_ids = generated_token_ids
 ```
 
-位置：`scheduler.py:1676` 到 `scheduler.py:1687`
-
-然后 grammar 用 `new_token_ids` 中去掉 reasoning 前缀后的 grammar content 推进：
+然后 grammar 用 `new_token_ids` 中跳过 reasoning 前缀后的内容推进：
 
 ```text
 accepted draft tokens：
@@ -1270,19 +1296,14 @@ rejected draft token：
 
 ---
 
-## 35. grammar bitmask 和 RejectionSampler 的顺序
+## 34. grammar bitmask 和 RejectionSampler 的顺序
 
 顺序是：
 
 ```text
 apply_grammar_bitmask(logits)
-  → RejectionSampler.forward(..., logits, ...)
+  → RejectionSampler.__call__(logits, ...)
 ```
-
-位置：
-
-- `gpu_model_runner.py:4514` 到 `gpu_model_runner.py:4519`
-- `gpu_model_runner.py:3623` 到 `gpu_model_runner.py:3652`
 
 因此 `RejectionSampler` 看到的是已经被 grammar 约束的 logits。
 
@@ -1301,7 +1322,7 @@ recovered token：
 
 ---
 
-## 36. 一个完整例子
+## 35. 一个完整例子
 
 假设当前 grammar 状态下允许输出 JSON：
 
@@ -1316,15 +1337,15 @@ drafter 预测：
 ["{", "\"", "bad"]
 ```
 
-### 36.1 draft 写回 Scheduler
+### 35.1 draft 写回 Scheduler
 
 `update_draft_token_ids()` 调用：
 
 ```text
-grammar.validate_tokens(["{", "\"", "bad"])
+trim_spec_tokens(["{", "\"", "bad"])
 ```
 
-如果第三个 token 不合法，得到：
+假设 grammar 只接受前两个，得到：
 
 ```text
 ["{", "\""]
@@ -1336,7 +1357,7 @@ grammar.validate_tokens(["{", "\"", "bad"])
 Request.spec_token_ids = ["{", "\""]
 ```
 
-### 36.2 生成 bitmask
+### 35.2 生成 bitmask
 
 Scheduler 调度这两个 draft 后：
 
@@ -1344,7 +1365,7 @@ Scheduler 调度这两个 draft 后：
 scheduled_spec_decode_tokens = ["{", "\""]
 ```
 
-`grammar_bitmask()` 会生成三行 mask：
+`grammar_bitmask()` 会生成三行有效 mask（请求块宽度仍是 mask_stride）：
 
 ```text
 row 0：当前状态允许什么，用来验证 "{"
@@ -1355,7 +1376,7 @@ row 2：accept 两个 draft 后允许什么，用来采 bonus
 rollback 2 步
 ```
 
-### 36.3 采样和回收
+### 35.3 采样和回收
 
 如果 target 接受两个 draft 并采样 bonus：
 
@@ -1367,14 +1388,14 @@ Scheduler 最终：
 
 ```text
 request.append_output_token_ids(...)
-grammar.accept_tokens(trim_reasoning_for_advance(new_token_ids))
+structured_output_manager.accept_tokens(request, new_token_ids)
 ```
 
 grammar 真实状态推进三步。
 
 ---
 
-## 37. 为什么 grammar_bitmask 要 rollback
+## 36. 为什么 grammar_bitmask 要 rollback
 
 `grammar_bitmask()` 需要知道：
 
@@ -1394,75 +1415,69 @@ recovered token / bonus token 对不上 grammar；
 Scheduler.update_from_output() 再 accept 时重复推进。
 ```
 
-所以源码在每个 request 处理后：
+所以源码在填完一个请求的所有行之后：
 
 ```python
 if state_advancements > 0:
     grammar.rollback(state_advancements)
 ```
 
-位置：`structured_output/__init__.py:339` 到 `structured_output/__init__.py:340`
+---
+
+## 37. 为什么 apply_grammar_bitmask 只写部分行
+
+如果 batch 中不是所有请求都有 structured output，或者部分 logits row 不需要 mask（例如 adaptive verification 裁掉了某些 draft 位置），就不应该对所有 rows 应用 grammar bitmask。
+
+代码用两层过滤：
+
+```text
+1. StructuredOutputsWorker.apply_grammar_bitmask() 只为 grammar_req_ids 建映射，
+   其它请求的 logits 行完全不进 kernel；
+2. kernel 内 position_is_active = position_idx < num_req_logits，
+   跳过超出该请求实际 logits 行数的位置。
+```
+
+这避免非 structured output 请求被错误约束，也避免被裁掉的 draft 行被写入。
 
 ---
 
-## 38. 为什么 apply_grammar_bitmask 要使用 out_indices
+## 38. invalid spec tokens 如何影响统计
 
-如果 batch 中不是所有请求都有 structured output，或者部分 logits row 不需要 mask，那么不应该对所有 rows 应用 grammar bitmask。
-
-代码：
+spec decode 的统计来自 Worker 上报的计数，而不是 `SchedulerOutput` 上的 invalid 计数：
 
 ```python
-out_indices = []
+num_draft_tokens = num_drafted_tokens_per_req[req_index]
+num_verified = num_verified_tokens_per_req[req_index]
 ...
-out_indices.append(bitmask_index)
-...
-skip_out_indices = len(out_indices) == logits.shape[0]
+spec_decoding_stats = self.make_spec_decoding_stats(
+    spec_decoding_stats,
+    num_draft_tokens=num_draft_tokens,
+    num_accepted_tokens=num_accepted,
+    num_verified_tokens=num_verified,
+)
 ```
 
-位置：`utils.py:122` 到 `utils.py:148`
-
-如果 `out_indices` 覆盖全部 logits rows，就不传 indices；否则只 mask 指定 rows：
+而 Worker 侧的 `num_drafted` 是按“真实存在的 draft 槽”统计的：
 
 ```python
-xgr.apply_token_bitmask_inplace(logits, grammar_bitmask, indices=index_tensor)
+# -1 marks a draft slot without a draft token.
+num_drafted = (draft_tokens != -1).sum(dim=-1)
+num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
+num_in_forward = input_batch.cu_num_logits.diff() - num_bonus_tokens
+num_verified = torch.minimum(num_in_forward, num_drafted)
 ```
-
-位置：`utils.py:150` 到 `utils.py:174`
-
-这避免非 structured output 请求被错误约束。
-
----
-
-## 39. invalid spec tokens 如何影响统计
-
-在 async deferred path 中，无效 draft 会记录到：
-
-```python
-scheduler_output.num_invalid_spec_tokens = num_invalid_spec_tokens
-```
-
-位置：`scheduler.py:2061` 到 `scheduler.py:2063`
-
-`Scheduler.update_from_output()` 统计 spec decode stats 时传入：
-
-```python
-num_invalid_spec_tokens=scheduler_output.num_invalid_spec_tokens
-```
-
-位置：`scheduler.py:1662` 到 `scheduler.py:1668`
 
 这样 acceptance rate 统计可以区分：
 
 ```text
-target model 拒绝的 draft；
-grammar 提前判定无效的 draft。
+本轮真正提出的 draft 数（num_drafted）；
+本轮真正送去验证的 draft 数（num_verified）；
+target 接受的 draft 数（num_accepted）。
 ```
-
-否则 grammar 裁掉的 token 可能会被错误算成 target rejection，影响 spec decode metrics。
 
 ---
 
-## 40. structured output 和 ordinary decode 的区别
+## 39. structured output 和 ordinary decode 的区别
 
 普通 decode：
 
@@ -1470,7 +1485,7 @@ grammar 提前判定无效的 draft。
 每个 structured request 只有一个 logits row；
 grammar_bitmask 只需一行；
 Sampler 采样一个 token；
-Scheduler.accept_tokens([token]) 推进 grammar。
+accept_tokens 推进一个 token。
 ```
 
 spec decode：
@@ -1479,54 +1494,56 @@ spec decode：
 每个 structured request 有 len(draft_tokens) + 1 个 logits rows；
 grammar_bitmask 需要模拟 draft 接受路径生成多行；
 RejectionSampler 可能输出多个 token；
-Scheduler 对 trim 后的 grammar content 一次推进多个 token。
+Scheduler 一次推进多个 token 的 grammar 状态。
 ```
 
 这就是 spec decode 与 structured output 交互的核心复杂度。
 
 ---
 
-## 41. 容易混淆的点
+## 40. 容易混淆的点
 
-### 41.1 validate_tokens 会永久推进 grammar 吗？
+### 40.1 validate_tokens 会永久推进 grammar 吗？
 
 不会。
 
 它只校验 / 裁剪 draft token 序列，避免不合法 draft 进入调度。
 
-### 41.2 grammar_bitmask() 里的 accept_tokens 会永久推进 grammar 吗？
+### 40.2 grammar_bitmask() 里的 accept_tokens 会永久推进 grammar 吗？
 
 不会。
 
 `grammar_bitmask()` 会临时推进，然后 `rollback(state_advancements)`。
 
-### 41.3 真正推进 grammar 的地方在哪里？
+### 40.3 真正推进 grammar 的地方在哪里？
 
 在 `Scheduler.update_from_output()` 中，对最终 `new_token_ids` 调用：
 
 ```text
-grammar.accept_tokens(req_id, trim_reasoning_for_advance(new_token_ids))
+StructuredOutputManager.accept_tokens(request, new_token_ids)
 ```
 
-### 41.4 rejected draft 会推进 grammar 吗？
+它内部只把 reasoning 结束位置之后的 token 交给 `grammar.accept_tokens()`。
+
+### 40.4 rejected draft 会推进 grammar 吗？
 
 不会。
 
 Rejected draft 不在 `new_token_ids` 中。
 
-### 41.5 bonus token 会被 grammar 约束吗？
+### 40.5 bonus token 会被 grammar 约束吗？
 
 会。
 
-`grammar_bitmask()` 在 draft rows 之后单独为 bonus position 生成 bitmask，`apply_grammar_bitmask()` 会应用到 bonus logits row。
+`grammar_bitmask()` 在 draft rows 之后为 bonus position 生成 bitmask，`apply_grammar_bitmask()` 会应用到 bonus logits row。
 
-### 41.6 为什么 async 下要 update_draft_token_ids_in_output()？
+### 40.6 为什么 async 下要 update_draft_token_ids_in_output()？
 
-因为 deferred scheduler output 可能已经包含占位 draft tokens，但 grammar bitmask 必须基于真实 draft tokens 生成。
+因为 deferred scheduler output 可能已经包含占位 draft tokens（-1），但 grammar bitmask 必须基于真实 draft token ids 生成。
 
 ---
 
-## 42. 总结
+## 41. 总结
 
 Spec decode 与 structured output 的完整交互可以概括为：
 
@@ -1535,22 +1552,22 @@ grammar ready gate：
   请求必须等 grammar 编译完成后才能调度。
 
 draft validation：
-  draft tokens 写回 Scheduler 时先被 grammar.validate_tokens() 裁剪。
+  draft tokens 写回 Scheduler 时先被 trim_spec_tokens() 去掉 padding 与 grammar-invalid 后缀。
 
 multi-position bitmask：
-  每个 structured request 生成 len(draft_tokens) + 1 行 grammar bitmask。
+  每个 structured request 按固定 mask_stride 生成 len(draft_tokens) + 1 行有效 grammar bitmask。
 
 logits masking：
-  apply_grammar_bitmask() 根据 spec offset 把 bitmask 对齐到 target / bonus logits rows。
+  apply_grammar_bitmask() 按 (request, position) 映射把 bitmask 对齐到 target / bonus logits rows。
 
 sampling：
   RejectionSampler 在 masked logits 上接受 / 拒绝 draft，并采 recovered / bonus。
 
 state commit：
-  Scheduler 只用最终 new_token_ids 中的 grammar content 推进 grammar.accept_tokens()。
+  Scheduler 只用最终 new_token_ids 中的 grammar content 推进 accept_tokens()。
 
 async repair：
-  deferred sampling 前先用真实 draft tokens 修正 SchedulerOutput，并用 -1 padding 无效 draft。
+  deferred sampling 前先用真实 draft tokens 修正 SchedulerOutput，并用 -1 占位无效 draft。
 ```
 
 如果只记一句话：

@@ -132,6 +132,7 @@ def __init__(
     client_addresses: dict[str, Any] | None = None,
     client_count: int = 1,
     client_index: int = 0,
+    profiler: TorchProfilerWrapper | None = None,
 ) -> None:
 ```
 
@@ -166,6 +167,7 @@ maybe_register_config_serialize_by_value()
 ```python
 self.vllm_config = vllm_config
 self.model_config = vllm_config.model_config
+self.scheduler_config = vllm_config.scheduler_config
 self.observability_config = vllm_config.observability_config
 ```
 
@@ -216,9 +218,10 @@ InputProcessor：EngineInput → EngineCoreRequest
 # Converts EngineCoreOutputs --> RequestOutput.
 self.output_processor = OutputProcessor(
     renderer.tokenizer,
-    log_stats=self.log_stats,
+    collect_stats=self.collect_stats,
     stream_interval=self.vllm_config.scheduler_config.stream_interval,
     tracing_enabled=tracing_endpoint is not None,
+    admission_stats=self.admission_stats,
 )
 ```
 
@@ -241,10 +244,11 @@ OutputProcessor：EngineCoreOutputs → RequestOutput
 self.engine_core = EngineCoreClient.make_async_mp_client(
     vllm_config=vllm_config,
     executor_class=executor_class,
-    log_stats=self.log_stats,
+    collect_stats=self.collect_stats,
     client_addresses=client_addresses,
     client_count=client_count,
     client_index=client_index,
+    renderer=renderer,
 )
 ```
 
@@ -265,15 +269,19 @@ AsyncLLM.engine_core 字段名虽然叫 engine_core，
 如果开启 stats，`AsyncLLM` 会创建 `StatLoggerManager`：
 
 ```python
-self.logger_manager = StatLoggerManager(
+self._new_logger_manager = partial(
+    StatLoggerManager,
     vllm_config=vllm_config,
-    engine_idxs=self.engine_core.engine_ranks_managed,
     custom_stat_loggers=custom_stat_loggers,
     enable_default_loggers=log_stats,
     client_count=client_count,
     aggregate_engine_logging=aggregate_engine_logging,
 )
-self.logger_manager.log_engine_initialized()
+if self.log_stats:
+    self.logger_manager = self._new_logger_manager(
+        engine_idxs=self.engine_core.engine_ranks_managed
+    )
+    self.logger_manager.log_engine_initialized()
 ```
 
 位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.logger_manager`。
@@ -307,10 +315,13 @@ except RuntimeError:
 
 ### 3.9 profiler
 
-如果配置了 torch profiler，并且没有忽略 frontend，`AsyncLLM` 会创建前端 CPU profiler：
+如果配置了 torch profiler，并且允许 frontend profiling，`AsyncLLM` 会创建前端 CPU profiler：
 
 ```python
-self.profiler = torch.profiler.profile(...)
+self.profiler = create_frontend_profiler(
+    vllm_config.profiler_config,
+    worker_name=self._frontend_profiler_worker_name,
+)
 ```
 
 位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.profiler`。
@@ -321,10 +332,11 @@ self.profiler = torch.profiler.profile(...)
 
 ```text
 AsyncLLM.__init__()
-  → 保存 vllm_config / model_config / observability_config
+  → 保存 vllm_config / model_config / scheduler_config / observability_config
   → 初始化 tracing / stats 配置
   → renderer_from_config()
   → InputProcessor(vllm_config, renderer)
+  → 可选创建 SharedAdmissionStats
   → OutputProcessor(tokenizer, ...)
   → EngineCoreClient.make_async_mp_client(...)
   → 创建 logger_manager
@@ -438,7 +450,7 @@ is_pooling = isinstance(params, PoolingParams)
 
 ```python
 if self.vllm_config.cache_config.kv_sharing_fast_prefill and not is_pooling and params.prompt_logprobs:
-    raise ValueError(...)
+    raise VLLMValidationError(...)
 ```
 
 位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.vllm_config`。
@@ -457,7 +469,7 @@ if isinstance(prompt, AsyncGenerator):
 
 位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM._add_streaming_input_request`。
 
-普通请求则继续走 `InputProcessor.process_inputs()`。
+普通请求则继续走 `InputProcessor`：已渲染的 `EngineInput` 走 `process_inputs()`，raw prompt 走 `process_inputs_async()`。
 
 ### 5.4 普通输入转 EngineCoreRequest
 
@@ -471,7 +483,9 @@ if isinstance(prompt, EngineCoreRequest):
 
 位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM`。
 
-否则走输入处理：
+否则走输入处理。
+
+已渲染的 `EngineInput`（带 `type` 字段的 dict）不需要阻塞预处理，直接调用同步方法：
 
 ```python
 request = self.input_processor.process_inputs(
@@ -485,10 +499,23 @@ request = self.input_processor.process_inputs(
     trace_headers=trace_headers,
     priority=priority,
     data_parallel_rank=data_parallel_rank,
+    session_id=session_id,
+    kv_hints=kv_hints,
 )
 ```
 
-位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.input_processor`。
+raw prompt 需要 tokenization / 多模态处理，不能阻塞 event loop，因此走异步包装：
+
+```python
+request = await self.input_processor.process_inputs_async(
+    request_id,
+    prompt,
+    params,
+    ...
+)
+```
+
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.add_request`。
 
 这里完成：
 
@@ -582,13 +609,28 @@ if is_pooling or params.n == 1:
 如果 `n > 1`，会创建 `ParentRequest` 并 fan out 成多个 child request：
 
 ```python
+parent_params = params
 parent_request = ParentRequest(request)
+child_requests: list[EngineCoreRequest] = []
 for idx in range(parent_params.n):
     request_id, child_params = parent_request.get_child_info(idx)
     child_request = request if idx == parent_params.n - 1 else copy(request)
     child_request.request_id = request_id
     child_request.sampling_params = child_params
-    await self._add_request(child_request, prompt_text, parent_request, idx, queue)
+    child_requests.append(child_request)
+
+self.check_admission(parent_params.n, parent_request.request_id)
+try:
+    for idx, child_request in enumerate(child_requests):
+        self.output_processor.add_request(
+            child_request, prompt_text, parent_request, idx, queue
+        )
+
+    for child_request in child_requests:
+        await self.engine_core.add_request_async(child_request)
+except BaseException:
+    await self.abort(parent_request.request_id, internal=True)
+    raise
 ```
 
 位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM._add_request`。
@@ -602,13 +644,14 @@ AsyncLLM.add_request()
   → 检查 engine 是否 alive
   → 判断 pooling / generation
   → streaming input 特殊路径
-  → InputProcessor.process_inputs()
+  → InputProcessor.process_inputs() / process_inputs_async()
   → EngineCoreRequest
   → 补充 reasoning 字段
   → InputProcessor.assign_request_id()
   → _run_output_handler()
   → RequestOutputCollector
-  → _add_request()
+  → n == 1 / pooling：_add_request()
+  → n > 1：check_admission()，先全部登记 OutputProcessor，再逐个 add_request_async()
       → OutputProcessor.add_request(..., queue)
       → EngineCoreClient.add_request_async(request)
   → 返回 RequestOutputCollector
@@ -629,14 +672,19 @@ async def _add_request(
     index: int,
     queue: RequestOutputCollector,
 ):
-    # Add the request to OutputProcessor (this process).
+    if parent_req is None and not self.output_processor.has_request(
+        request.request_id
+    ):
+        self.check_admission(request_id=request.request_id)
+
+    # Register locally before the first await so concurrent tasks see this request.
     self.output_processor.add_request(request, prompt, parent_req, index, queue)
 
     # Add the EngineCoreRequest to EngineCore (separate process).
     await self.engine_core.add_request_async(request)
 ```
 
-位置：`vllm/v1/engine/async_llm.py` 中的 `EngineCore._add_request`。
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM._add_request`。
 
 这里有一个非常重要的边界：
 
@@ -738,7 +786,18 @@ except EngineDeadError:
     raise
 ```
 
-位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM`。
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.generate`。
+
+如果是请求校验失败或 admission 拒绝，会 abort 请求后原样抛出：
+
+```python
+except (VLLMClientError, GracefulHTTPError, GenerationError) as e:
+    if q is not None:
+        # E.g. a paused engine rejected one child: reclaim its n>1 siblings.
+        await self.abort(q.request_id, internal=True)
+    ...
+    raise
+```
 
 如果是输入流错误，会 abort 并抛出原始 cause：
 
@@ -914,7 +973,7 @@ self.input_processor.assign_request_id(final_req)
 internal_req_id = final_req.request_id
 ```
 
-位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.input_processor`。
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM._add_streaming_input_request`。
 
 这个 final request 既用于校验，也用于 input stream 关闭后的 finished signal。
 
@@ -934,7 +993,7 @@ async for input_chunk in input_stream:
     )
 ```
 
-位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.input_processor`。
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM._add_streaming_input_request`。
 
 注意这里：
 
@@ -956,14 +1015,18 @@ await self._add_request(req, prompt_text, None, 0, queue)
 
 ```python
 finally:
-    ...
+    queue._input_stream_task = None
     if not cancelled:
-        await self._add_request(final_req, None, None, 0, queue)
+        if any_added:
+            if self.output_processor.has_request(internal_req_id):
+                await self._add_request(final_req, None, None, 0, queue)
+        elif not errored:
+            queue.put(STREAM_FINISHED)
 ```
 
-位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM._add_request`。
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM._add_streaming_input_request`。
 
-这表示输入流结束后，会发送一个带 dummy token 的 final request / 结束信号 request，告诉 EngineCore 输入已经结束。这个 dummy token 不作为真实输入 chunk 追加。
+这表示输入流结束后，如果会话仍在，会发送一个带 dummy token 的 final request / 结束信号 request，告诉 EngineCore 输入已经结束。这个 dummy token 不作为真实输入 chunk 追加。如果流里一个 chunk 都没产生，则直接向 collector 放入 `STREAM_FINISHED` sentinel。
 
 ### 9.5 streaming input 链路
 
@@ -1017,7 +1080,7 @@ if self.output_handler is not None:
 ```python
 engine_core = self.engine_core
 output_processor = self.output_processor
-log_stats = self.log_stats
+collect_stats = self.collect_stats
 ...
 renderer = self.renderer
 chunk_size = envs.VLLM_V1_OUTPUT_PROC_CHUNK_SIZE
@@ -1057,6 +1120,13 @@ engine_core_outputs = outputs.outputs
 for start in range(0, num_outputs, chunk_size):
     end = start + chunk_size
     outputs_slice = engine_core_outputs[start:end]
+    if mm_processor_cache is not None:
+        missing_hashes = [
+            mm_hash
+            for eco in outputs_slice
+            for mm_hash in eco.mm_cache_miss_hashes or ()
+        ]
+        renderer.queue_mm_cache_invalidations(missing_hashes)
 ```
 
 位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM`。
@@ -1076,7 +1146,12 @@ if end < num_outputs:
 
 ```python
 processed_outputs = output_processor.process_outputs(
-    outputs_slice, outputs.timestamp, iteration_stats
+    outputs_slice,
+    outputs.timestamp,
+    iteration_stats,
+    weight_version=outputs.weight_version,
+    packed_logprobs=outputs.packed_logprobs,
+    first_output_idx=start,
 )
 ```
 
@@ -1139,11 +1214,21 @@ logger_ref[0].record(
 
 ### 10.8 output_handler 异常传播
 
-如果 output_handler 抛异常：
+如果 output_handler 被取消，会先把 `EngineDeadError` 传播给在途请求：
+
+```python
+except asyncio.CancelledError:
+    output_processor.propagate_error(EngineDeadError())
+    raise
+```
+
+其它异常会记录日志并传播给相关请求：
 
 ```python
 except Exception as e:
-    logger.exception("AsyncLLM output_handler failed.")
+    if not isinstance(e, EngineDeadError):
+        logger.exception("AsyncLLM output_handler failed.")
+    ...
     output_processor.propagate_error(e)
 ```
 
@@ -1425,7 +1510,6 @@ async def pause_generation(
     self,
     *,
     mode: PauseMode = "abort",
-    wait_for_inflight_requests: bool | None = None,
     clear_cache: bool = True,
 ) -> None:
 ```
@@ -1437,7 +1521,7 @@ async def pause_generation(
 ```text
 暂停 generation 以便模型权重更新。
 mode 处理 in-flight requests：abort / wait / keep。
-新 generation / encoding 请求在 resume 前不会被调度。
+abort / wait 模式下，从 pause 开始到 resume 之前，新 generation / encoding 请求会被拒绝；keep 模式接受并排队。
 ```
 
 位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM`。
@@ -1445,7 +1529,7 @@ mode 处理 in-flight requests：abort / wait / keep。
 如果需要清 cache，会先清 renderer 的多模态 cache：
 
 ```python
-if clear_cache:
+if clear_cache and mode != "keep":
     await self.renderer.clear_mm_cache_async()
 ```
 
@@ -1454,7 +1538,9 @@ if clear_cache:
 然后通知 EngineCore：
 
 ```python
-await self.engine_core.pause_scheduler_async(mode=mode, clear_cache=clear_cache)
+await self.engine_core.pause_generation_async(
+    mode=mode, clear_cache=clear_cache
+)
 ```
 
 位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.engine_core`。
@@ -1488,10 +1574,12 @@ async def is_paused(self) -> bool:
 ### 13.4 sleep()
 
 ```python
-async def sleep(self, level: int = 1, mode: PauseMode = "abort") -> None:
+async def sleep(
+    self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
+) -> None:
     if level >= 1:
         await self.renderer.clear_mm_cache_async()
-    await self.engine_core.sleep_async(level, mode)
+    await self.engine_core.sleep_async(level, mode, reset_connector)
 ```
 
 位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.sleep`。
@@ -1506,8 +1594,8 @@ level 1+：还会让 EngineCore / executor 管理 GPU memory。
 ### 13.5 wake_up()
 
 ```python
-async def wake_up(self, tags: list[str] | None = None) -> None:
-    await self.engine_core.wake_up_async(tags)
+async def wake_up(self, tags: list[str] | None = None) -> bool:
+    return await self.engine_core.wake_up_async(tags)
 ```
 
 位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.wake_up`。
@@ -1531,11 +1619,26 @@ AsyncLLM 暴露异步外层 API；
 ### 14.1 profile
 
 ```python
-async def start_profile(self, profile_prefix: str | None = None) -> None:
-    coros = [self.engine_core.profile_async(True, profile_prefix)]
-    if self.profiler is not None:
-        coros.append(asyncio.to_thread(self.profiler.start))
-    await asyncio.gather(*coros)
+async def start_profile(
+    self,
+    profile_prefix: str | None = None,
+    *,
+    delay_iterations: int | None = None,
+    max_iterations: int | None = None,
+    profiler_kwargs: dict[str, Any] | None = None,
+) -> None:
+    async with self._profile_lock:
+        ...
+        await self.engine_core.profile_async(
+            True,
+            profile_prefix,
+            delay_iterations,
+            max_iterations,
+            profiler_kwargs=profiler_kwargs,
+        )
+        if self.profiler is not None:
+            ...
+            await asyncio.to_thread(self.profiler.start)
 ```
 
 位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.start_profile`。
@@ -1563,6 +1666,7 @@ AsyncLLM frontend CPU profiler。
 
 ```python
 async def reset_mm_cache(self) -> None:
+    self.renderer._join_mm_warmup()
     await self.renderer.clear_mm_cache_async()
     await self.engine_core.reset_mm_cache_async()
 ```
@@ -1611,6 +1715,8 @@ list_loras_async
 pin_lora_async
 ```
 
+以及 sleep 之外的 `release_kv_cache_memory()`：丢弃 KV cache 占用的 GPU 物理内存，需要先完成 pause。
+
 位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM`。
 
 ### 14.5 collective_rpc
@@ -1638,7 +1744,7 @@ def __del__(self):
 
 位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.__del__`。
 
-`shutdown()` 做三件事：
+`shutdown()` 依次做四件事：
 
 ```python
 shutdown_prometheus()
@@ -1654,7 +1760,7 @@ if handler is not None:
     cancel_task_threadsafe(handler)
 ```
 
-位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM`。
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.shutdown`。
 
 所以 shutdown 链路是：
 

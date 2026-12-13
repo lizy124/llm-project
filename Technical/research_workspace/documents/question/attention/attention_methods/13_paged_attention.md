@@ -2,22 +2,25 @@
 
 源码位置：
 
-- `vllm/vllm/v1/core/kv_cache_manager.py`
-- `vllm/vllm/v1/core/sched/scheduler.py`
-- `vllm/vllm/v1/core/block_pool.py`
-- `vllm/vllm/v1/core/kv_cache_coordinator.py`
-- `vllm/vllm/v1/core/single_type_kv_cache_manager.py`
-- `vllm/vllm/v1/kv_cache_interface.py`
-- `vllm/vllm/v1/worker/gpu_model_runner.py`
-- `vllm/vllm/v1/worker/gpu/block_table.py`
-- `vllm/vllm/v1/attention/backend.py`
-- `vllm/vllm/v1/attention/backends/flash_attn.py`
-- `vllm/vllm/v1/attention/ops/paged_attn.py`
-- `vllm/vllm/model_executor/layers/attention/attention.py`
+- `vllm/v1/core/kv_cache_manager.py`
+- `vllm/v1/core/sched/scheduler.py`
+- `vllm/v1/core/block_pool.py`
+- `vllm/v1/core/kv_cache_coordinator.py`
+- `vllm/v1/core/single_type_kv_cache_manager.py`
+- `vllm/v1/core/kv_cache_utils.py`
+- `vllm/v1/kv_cache_interface.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/attn_utils.py`
+- `vllm/v1/worker/gpu/block_table.py`
+- `vllm/v1/worker/utils.py`
+- `vllm/v1/attention/backend.py`
+- `vllm/v1/attention/backends/flash_attn.py`
+- `vllm/v1/attention/ops/paged_attn.py`
+- `vllm/model_executor/layers/attention/attention.py`
 
 本文用于梳理 PagedAttention 的核心思想：KV cache 分块、block table、slot mapping、非连续 KV 存储，以及 attention backend 如何读取 paged KV cache。
 
-注意：`code/vllm/docs/design/paged_attention.md` 明确标注为历史文档，不再描述当前 vLLM 代码。本文只把它作为概念背景；当前实现以 V1 的 KV cache manager、block table、attention backend 和各 backend kernel 路径为准。
+注意：`docs/design/paged_attention.md` 明确标注为历史文档，不再描述当前 vLLM 代码。本文只把它作为概念背景；当前实现以 V1 的 KV cache manager、block table、attention backend 和各 backend kernel 路径为准。
 
 ---
 
@@ -103,7 +106,7 @@ PagedAttention 的名字来自操作系统分页内存的类比。
 | physical frame | physical KV block |
 | page offset | block offset |
 | physical address | KV cache slot |
-| frame ref count | KVCacheBlock.ref_cnt / prefix block 共享 |
+| frame ref count | `KVCacheBlock.ref_cnt` / prefix block 共享 |
 
 对应关系可以写成：
 
@@ -132,25 +135,34 @@ kernel 自己根据 block table 去 KV cache 中加载 K/V。
 
 `KVCacheSpec` 是每类 KV cache 的规格基类。
 
-位置：`vllm/vllm/v1/kv_cache_interface.py:100`
+位置：`vllm/v1/kv_cache_interface.py` 中的 `KVCacheSpec`
 
 其中最关键的是：
 
 ```text
 block_size：一个 KV block 容纳多少 token；
-page_size_bytes：这个 block 对应多少字节显存；
-storage_block_size：某些 MLA / 压缩 KV cache 的物理存储粒度。
+page_size_bytes：这个 block 对应多少字节显存（page_size_padded 优先）；
+unpadded_page_size_bytes：未 padding 的原始字节数；
+real_page_size_bytes：unpadded_page_size_bytes 的别名；
+block_stride_alignment：物理 block 之间要求的字节对齐；
+tokens_per_state：一个存储状态覆盖多少 token（DSv4 稀疏 MLA 会压缩多个 token）。
 ```
 
-对于普通 full attention，`FullAttentionSpec.real_page_size_bytes` 大致由这些因素决定：
+`KVCacheSpec` 本身通过 `num_heads * num_states * state_content_size_bytes` 计算页大小，具体子类（`AttentionSpec` / `MLAAttentionSpec` / `MambaSpec` 等）再给出 `state_content_size_bytes`。
+
+对于普通 full attention，`AttentionSpec.state_content_size_bytes` 是：
+
+```text
+(head_size + head_size_v) * dtype_size
+```
+
+因此完整页大小相当于：
 
 ```text
 block_size * num_kv_heads * (head_size + head_size_v) * dtype_size
 ```
 
 这里的 `head_size + head_size_v` 对应 K 和 V 的存储维度。
-
-位置：`vllm/vllm/v1/kv_cache_interface.py:228`
 
 ### 5.2 KVCacheConfig：描述整个模型有哪些 KV cache group
 
@@ -162,7 +174,7 @@ block_size * num_kv_heads * (head_size + head_size_v) * dtype_size
 - kv_cache_groups：哪些 layer 共享一组 block table / cache spec。
 ```
 
-位置：`vllm/vllm/v1/kv_cache_interface.py:957`
+位置：`vllm/v1/kv_cache_interface.py` 中的 `KVCacheConfig`
 
 对普通 decoder-only 模型，通常只有一个 KV cache group。对 hybrid 模型、MLA、Mamba、cross-attention 等，可能会有多个 group。
 
@@ -170,21 +182,23 @@ block_size * num_kv_heads * (head_size + head_size_v) * dtype_size
 
 `BlockPool` 内部维护所有 `KVCacheBlock`。
 
-位置：`vllm/vllm/v1/core/block_pool.py:144`
+位置：`vllm/v1/core/kv_cache_utils.py` 中的 `KVCacheBlock`
 
 每个 block 至少承担三类状态：
 
 ```text
 1. block_id：物理 KV block 编号；
 2. ref_cnt：有多少请求或缓存状态引用它；
-3. block_hash：如果进入 prefix cache，用 hash 表支持命中查询。
+3. block_hash / block_hash_num_tokens：如果进入 prefix cache，用 hash 表支持命中查询。
 ```
+
+另外还有 `prev_free_block / next_free_block` 组成 free queue 的双向链表，以及 `is_null` 标记 null block。
 
 ### 5.4 KVCacheBlocks：KVCacheManager 对 Scheduler 暴露的分配结果
 
 `KVCacheBlocks` 是 `KVCacheManager` 和 `Scheduler` 之间的接口对象。
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:25`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheBlocks`
 
 它的结构是：
 
@@ -219,12 +233,13 @@ Request tokens
   → Scheduler.schedule()
   → KVCacheManager.get_computed_blocks() 查 prefix cache
   → KVCacheManager.allocate_slots() 分配 / 复用 KV blocks
-  → SchedulerOutput 携带 block ids / num_computed_tokens / num_common_prefix_blocks
-  → GPUModelRunner._update_states() 同步到 InputBatch
-  → InputBatch.block_table 写入 request → block ids
-  → GPUModelRunner._prepare_inputs() 计算 positions / seq_lens / slot mapping
-  → GPUModelRunner._get_slot_mappings() 取出 gid / layer 两种 slot mapping
-  → GPUModelRunner._build_attention_metadata() 生成 CommonAttentionMetadata / backend metadata
+  → SchedulerOutput 携带 block ids / num_computed_tokens
+  → GPUModelRunner 更新 Worker 侧请求状态（apply_staged_writes）
+  → BlockTables.append_block_ids() 写入 request → block ids
+  → GPUModelRunner.prepare_attn()
+      → BlockTables.gather_block_tables() 生成 forward 用 block table
+      → BlockTables.compute_slot_mappings() 生成 token → KV slot
+  → build_attn_metadata() 生成 CommonAttentionMetadata / backend metadata
   → set_forward_context(...)
   → Attention.forward()
   → attention backend 写入当前 K/V，并按 block table 读取历史 K/V
@@ -242,15 +257,15 @@ Scheduler 负责“分配哪些 blocks”，ModelRunner 负责“把 blocks 翻�
 
 ### 7.1 prefix cache 命中先查 computed blocks
 
-Scheduler 在调度 waiting 请求时，会先尝试 prefix cache：
+Scheduler 在调度 waiting / running 请求时，会先尝试 prefix cache：
 
 ```python
-new_computed_blocks, num_new_local_computed_tokens = (
-    self.kv_cache_manager.get_computed_blocks(request)
+new_computed_blocks, num_new_local_computed_tokens, ... = (
+    self.kv_cache_manager.get_computed_blocks(request, max_cache_hit_length)
 )
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:711`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.schedule()`
 
 `get_computed_blocks()` 的职责是：
 
@@ -259,24 +274,28 @@ new_computed_blocks, num_new_local_computed_tokens = (
 返回命中的 KVCacheBlocks 和对应 computed token 数。
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:202`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.get_computed_blocks()`
 
 有个重要细节：如果 prompt 全部命中，也通常要至少重算最后一个 token 来拿 logits，所以最大命中长度会限制到 `prompt_length - 1`。
 
+另外 `get_computed_blocks_for_connector()` 负责把本地命中与 KV connector 的外部命中做 reconcile。
+
 ### 7.2 allocate_slots() 是分配主入口
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:244`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()`
 
 它处理的不是简单的“给 N 个新 token 分配 N 个 slot”，而是这一段布局：
 
 ```text
------------------------------------------------------------------
-| < comp > | < new_comp > | < ext_comp > | < new > | < lookahead > |
------------------------------------------------------------------
-                                  |      < to be allocated >       |
------------------------------------------------------------------
-                      |        < to be cached roughly >            |
------------------------------------------------------------------
+----------------------------------------------------------------------
+| < comp > | < new_comp > | < ext_comp >  | < new >  | < lookahead > |
+----------------------------------------------------------------------
+                                          |   < to be computed >     |
+----------------------------------------------------------------------
+                          |            < to be allocated >           |
+----------------------------------------------------------------------
+                          | < to be cached (roughly) >               |
+----------------------------------------------------------------------
 ```
 
 含义是：
@@ -299,15 +318,13 @@ lookahead：spec decode / EAGLE 等需要预留的未来 token。
 3. 为本轮真正要计算的 new tokens / lookahead tokens 分配 blocks。
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:328`
-
 其中 `remove_skipped_blocks()` 会先释放 sliding window / local attention 场景下 attention 已经不会看的 blocks。
 
 ### 7.4 BlockPool 负责真正拿 free blocks
 
-位置：`vllm/vllm/v1/core/block_pool.py:542`
+位置：`vllm/v1/core/block_pool.py` 中的 `BlockPool.get_new_blocks()`
 
-`BlockPool.get_new_blocks()` 从 free queue 里取 block，并递增 ref count。
+`get_new_blocks()` 从 free queue 里取 block，并递增 ref count。
 
 如果开启 prefix caching，取到的 free block 可能还带着旧 hash，此时需要先从 prefix cache hash 表中驱逐。
 
@@ -315,7 +332,7 @@ lookahead：spec decode / EAGLE 等需要预留的未来 token。
 
 Scheduler 调度 running 请求时，如果 `allocate_slots()` 返回 `None`，说明 KV blocks 不够。
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:523`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.schedule()`
 
 这时 Scheduler 会选择一个 running request 抢占：
 
@@ -323,13 +340,13 @@ Scheduler 调度 running 请求时，如果 `allocate_slots()` 返回 `None`，�
 allocate_slots() 失败
   → 选择优先级最低或队尾请求
   → _preempt_request()
-  → 释放该请求 KV blocks
-  → request.status = PREEMPTED
+  → _free_request_blocks() 释放该请求 KV blocks
+  → request.status = RequestStatus.PREEMPTED
   → request.num_computed_tokens = 0
   → 后续重新进入 waiting / resumed 流程
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:1107`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `_preempt_request()` 与 `_free_request_blocks()`
 
 所以 PagedAttention 和 preemption 的关系是：
 
@@ -346,7 +363,7 @@ allocate_slots() 失败
 
 `BlockPool.cache_full_blocks()` 会把已经填满、且可以作为 prefix 的 blocks 加入 hash 表。
 
-位置：`vllm/vllm/v1/core/block_pool.py:226`
+位置：`vllm/v1/core/block_pool.py` 中的 `BlockPool.cache_full_blocks()`
 
 核心映射是：
 
@@ -354,13 +371,13 @@ allocate_slots() 失败
 BlockHashWithGroupId → KVCacheBlock 或 {block_id: KVCacheBlock}
 ```
 
-位置：`vllm/vllm/v1/core/block_pool.py:34`
+位置：`vllm/v1/core/block_pool.py` 中的 `BlockHashToBlockMap`
 
 ### 8.2 命中时 touch block
 
 `BlockPool.touch()` 会增加 block 的 `ref_cnt`。
 
-位置：`vllm/vllm/v1/core/block_pool.py:597`
+位置：`vllm/v1/core/block_pool.py` 中的 `BlockPool.touch()`
 
 如果命中的 block 当前在 free queue 里，它会被移出 free queue，避免被分配给其他请求覆盖。
 
@@ -375,7 +392,7 @@ prefix cache 命中不是复制 KV，
 
 `BlockPool.free_blocks()` 会减少 ref count。
 
-位置：`vllm/vllm/v1/core/block_pool.py:614`
+位置：`vllm/v1/core/block_pool.py` 中的 `BlockPool.free_blocks()`
 
 当 ref count 变成 0：
 
@@ -390,7 +407,7 @@ prefix cache 命中不是复制 KV，
 
 `BlockHashToBlockMap` 注释里有个关键设计点：当前不会对相同 hash 的 blocks 做去重。
 
-位置：`vllm/vllm/v1/core/block_pool.py:48`
+位置：`vllm/v1/core/block_pool.py` 中的 `BlockHashToBlockMap`
 
 原因是：
 
@@ -408,7 +425,7 @@ Scheduler 只负责资源账本；真正 forward 前，Worker 需要把 block id
 
 当前 GPU 路径的 block table 实现在：
 
-`vllm/vllm/v1/worker/gpu/block_table.py:17`
+`vllm/v1/worker/gpu/block_table.py`
 
 ### 9.1 BlockTables 维护多组 block table
 
@@ -417,45 +434,36 @@ Scheduler 只负责资源账本；真正 forward 前，Worker 需要把 block id
 ```text
 block_tables[group_id]：StagedWriteTensor，CPU staged write + GPU tensor；
 input_block_tables[group_id]：forward 实际使用的 block table；
-slot_mappings[group_id]：每个 scheduled token 对应的 KV slot。
+slot_mappings：每个 group 一张 [num_tokens] 的 KV slot 表。
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/block_table.py:47`
+位置：`vllm/v1/worker/gpu/block_table.py` 中的 `BlockTables.__init__()`
 
 ### 9.2 append_block_ids() 写入请求行
 
-位置：`vllm/vllm/v1/worker/gpu/block_table.py:107`
+位置：`vllm/v1/worker/gpu/block_table.py` 中的 `BlockTables.append_block_ids()`
 
 它把 Scheduler 分配好的 block ids 写入某个 request index 对应的行。
 
-如果 KV cache 的 framework block size 和 kernel block size 不同，还会把一个 framework block 展开成多个 kernel block：
+`stage_write()` 只写 CPU 侧 staging，`apply_staged_writes()` 再把它们提交到 GPU；多 group 时走 `FusedStagedWriter`，一次 kernel 写完全部 group。
 
-```text
-framework block id = b
-blocks_per_kv_block = 2
-kernel block ids = [b * 2, b * 2 + 1]
-```
+如果 KV cache 的 framework block size 和 kernel block size 不同，block table 列数按 framework block 计，kernel 侧再按 `block_sizes` 展开。
 
-### 9.3 commit / gather 是为了 forward 使用
+### 9.3 gather / apply 是为了 forward 使用
 
-`GPUModelRunner._prepare_inputs()` 一开始就会调用：
+`GPUModelRunner.prepare_attn()` 会调用：
 
 ```python
-self.input_batch.block_table.commit_block_table(num_reqs)
+block_tables = self.block_tables.gather_block_tables(
+    input_batch.idx_mapping,
+    num_reqs_padded=input_batch.num_reqs_after_padding,
+    num_computed_tokens=self.req_states.num_computed_tokens.gpu,
+)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:1949`
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.prepare_attn()`
 
-目的不是立刻 attention，而是提前把 CPU staged writes 提交到 GPU，和后续 CPU 侧 input 准备重叠。
-
-后面 `_build_attention_metadata()` 中 `_get_block_table()` 会拿到每个 group 的 device block table：
-
-```python
-blk_table = self.input_batch.block_table[kv_cache_gid]
-blk_table_tensor = blk_table.get_device_tensor(num_reqs_padded)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2302`
+`gather_block_tables()` 会按 batch 的 `idx_mapping` 把对应行 gather 到 forward 用的表；对 sliding window group，还会把窗口之前的 block 换成 null block，避免 kernel 读到已被释放并复用的旧 KV。
 
 ### 9.4 block table 的形状
 
@@ -473,7 +481,7 @@ request 1: [4, 8, 0, 0, 0, ...]
 request 2: [5, 6, 3, 1, 0, ...]
 ```
 
-在当前 `BlockPool` 初始化中，第一个 block 会被取作 `null_block` 并标记为占位，用于 sliding/local 等场景；但不要把普通 block table 中出现的 0 一律解释为无效 block，具体语义取决于该位置是否确实填入了 null block。
+在 `BlockPool` 初始化中，第一个 block 会被取作 `null_block` 并标记 `is_null = True`，用于 sliding/local 等场景；但不要把普通 block table 中出现的 0 一律解释为无效 block，具体语义取决于该位置是否确实填入了 null block。
 
 ---
 
@@ -483,21 +491,22 @@ block table 是“请求 → blocks”的映射；slot mapping 是“本轮 toke
 
 ### 10.1 slot mapping 的计算入口
 
-`_prepare_inputs()` 在算完 positions / seq_lens 后调用：
+`GPUModelRunner.prepare_attn()` 在算完 query_start_loc / positions 后调用：
 
 ```python
-self.input_batch.block_table.compute_slot_mapping(
-    num_reqs,
-    self.query_start_loc.gpu[: num_reqs + 1],
-    self.positions[:total_num_scheduled_tokens],
+slot_mappings = self.block_tables.compute_slot_mappings(
+    input_batch.idx_mapping,
+    input_batch.query_start_loc,
+    input_batch.positions,
+    num_tokens_padded=input_batch.num_tokens_after_padding,
 )
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2167`
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.prepare_attn()`
 
 底层 kernel 在：
 
-`vllm/vllm/v1/worker/gpu/block_table.py:240`
+`vllm/v1/worker/gpu/block_table.py` 中的 `_compute_slot_mappings_kernel`
 
 ### 10.2 slot mapping 的公式
 
@@ -509,8 +518,6 @@ block_offsets = positions % block_size
 block_numbers = block_table[req_idx][block_indices]
 slot_ids      = block_numbers * block_size + block_offsets
 ```
-
-对应实现位置：`vllm/vllm/v1/worker/gpu/block_table.py:283`
 
 举例：
 
@@ -529,21 +536,17 @@ slot_id = 2 * 16 + 2 = 34
 
 ### 10.3 padding slot 使用 -1
 
-为了 CUDA graph / padding，未使用 token 区间会填 `PAD_SLOT_ID`，通常是 `-1`。
+为了 CUDA graph / padding，未使用 token 区间会填 `PAD_SLOT_ID`，即 `-1`。
 
-位置：`vllm/vllm/v1/worker/gpu/block_table.py:261`
+`PAD_SLOT_ID` 定义在 `vllm/v1/attention/backends/utils.py`。
 
-`GPUModelRunner._get_slot_mappings()` 也会对 padded 区域填 `-1`。
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4061`
+`BlockTables.get_dummy_slot_mappings()` 也会把整个 `slot_mappings` 填成 `PAD_SLOT_ID`。
 
 ### 10.4 context parallel 下 slot 可能不是本 rank 本地
 
-当 `CP_SIZE > 1` 时，slot mapping kernel 会判断某个 token 的 KV 是否属于当前 CP rank。
+当 `CP_SIZE > 1` 时，slot mapping kernel 会根据 `cp_rank` / `CP_INTERLEAVE` 判断某个 token 的 KV 是否属于当前 CP rank。
 
-如果不是本 rank，就写成 `PAD_ID`。
-
-位置：`vllm/vllm/v1/worker/gpu/block_table.py:292`
+如果不是本 rank，就写成 `PAD_SLOT_ID`。
 
 所以更严格地说：
 
@@ -555,16 +558,18 @@ slot mapping = token position 到“当前 rank 本地 KV cache slot”的映射
 
 ## 11. ModelRunner 如何把 block table / slot mapping 放进 attention metadata
 
-### 11.1 _get_slot_mappings() 生成两种视图
+### 11.1 slot mapping 生成两种视图
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4013`
+`build_slot_mappings_by_layer()` 负责把 group 级 slot mapping 展开成 layer 级：
+
+位置：`vllm/v1/worker/gpu/attn_utils.py` 中的 `build_slot_mappings_by_layer()`
 
 它返回：
 
 ```text
-slot_mappings_by_gid：
-  kv_cache_group_id → slot_mapping
-  给 _build_attention_metadata() 使用。
+slot_mappings（group 级）：
+  [num_kv_cache_groups, num_tokens]
+  给 build_attn_metadata() 使用。
 
 slot_mappings_by_layer：
   layer_name → slot_mapping
@@ -578,26 +583,30 @@ attention metadata 构造按 KV cache group 组织；
 模型 forward 内部按 layer name 取 attention 层上下文。
 ```
 
-### 11.2 _build_attention_metadata() 先构造 CommonAttentionMetadata
+### 11.2 build_attn_metadata() 先构造 CommonAttentionMetadata
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2254`
+位置：`vllm/v1/worker/gpu/attn_utils.py` 中的 `build_attn_metadata()`
 
 核心公共字段包括：
 
 ```python
 CommonAttentionMetadata(
     query_start_loc=...,
+    query_start_loc_cpu=...,
     seq_lens=...,
     max_query_len=...,
     max_seq_len=...,
+    num_reqs=...,
+    num_actual_tokens=...,
     block_table_tensor=...,
     slot_mapping=...,
+    causal=...,
     positions=...,
     is_prefilling=...,
 )
 ```
 
-对应定义在：`vllm/vllm/v1/attention/backend.py:361`
+对应定义在：`vllm/v1/attention/backend.py` 中的 `CommonAttentionMetadata`
 
 这些字段分别解决：
 
@@ -616,13 +625,13 @@ is_prefilling：请求是否仍在 prefill 阶段。
 
 `AttentionMetadataBuilder` 是抽象基类。
 
-位置：`vllm/vllm/v1/attention/backend.py:600`
+位置：`vllm/v1/attention/backend.py` 中的 `AttentionMetadataBuilder`
 
 每种 attention backend 会把 `CommonAttentionMetadata` 转成自己的 metadata。
 
 例如 FlashAttention builder 会生成 `FlashAttentionMetadata`：
 
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:228`
+位置：`vllm/v1/attention/backends/flash_attn.py` 中的 `FlashAttentionMetadata`
 
 它保留了：
 
@@ -633,15 +642,14 @@ block_table
 slot_mapping
 max_query_len
 max_seq_len
-cascade attention 相关字段
+DCP 相关字段
 scheduler_metadata
+mm_prefix / R-SWA 相关字段
 ```
 
 ### 11.4 多 KV cache group 下只替换 block table / slot mapping
 
-`_build_attention_metadata()` 会按 KV cache group 循环。
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2524`
+`build_attn_metadata()` 会按 KV cache group 循环。
 
 通常不同 group 共享大部分 batch 形状信息，只是：
 
@@ -656,7 +664,9 @@ kv_cache_spec / builder 可能不同。
 
 FlashAttention builder 就支持：
 
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:713`
+```text
+FlashAttentionMetadataBuilder.supports_update_block_table = True
+```
 
 ---
 
@@ -671,11 +681,11 @@ set_forward_context(
     attn_metadata,
     self.vllm_config,
     ...,
-    slot_mapping=slot_mappings,
+    slot_mapping=slot_mappings_by_layer,
 )
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4363`
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.execute_model()`
 
 这意味着模型层的 `Attention.forward()` 不需要显式传入 block table / slot mapping，它们都在 forward context 里。
 
@@ -688,8 +698,6 @@ KV cache 存储在 Attention class 内部，通过 self.kv_cache 访问；
 attention metadata 通过 forward context 访问。
 ```
 
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:485`
-
 实际执行时，统一入口会从 forward context 中按 `layer_name` 取：
 
 ```text
@@ -699,7 +707,7 @@ kv_cache
 layer_slot_mapping
 ```
 
-位置：`vllm/vllm/model_executor/layers/attention/attention.py:726`
+对应辅助函数：`vllm/model_executor/layers/attention/attention.py` 中的 `get_attention_context()`
 
 ### 12.3 KV cache update 也依赖 slot mapping
 
@@ -709,11 +717,11 @@ layer_slot_mapping
 forward_includes_kv_cache_update = False
 ```
 
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:83`
+位置：`vllm/v1/attention/backends/flash_attn.py` 中的 `FlashAttentionBackend.forward_includes_kv_cache_update`
 
 因此 `Attention.forward()` 会先调用统一 KV cache update，把当前 token 的 K/V scatter 到 paged cache 中。
 
-入口：`vllm/vllm/model_executor/layers/attention/attention.py:769`
+入口：`vllm/model_executor/layers/attention/attention.py` 中的 `unified_kv_cache_update` / `torch.ops.vllm.unified_kv_cache_update`
 
 FlashAttention 的具体实现：
 
@@ -730,7 +738,7 @@ reshape_and_cache_flash(
 )
 ```
 
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:1067`
+位置：`vllm/v1/attention/backends/flash_attn.py` 中的 `FlashAttentionImpl.do_kv_cache_update()`
 
 所以写入路径是：
 
@@ -755,12 +763,10 @@ seqused_k    = attn_metadata.seq_lens
 block_table  = attn_metadata.block_table
 ```
 
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:898`
-
 然后调用：
 
 ```python
-flash_attn_varlen_func(
+_FA4_DENSE_ATTENTION_KERNEL(
     q=query[:num_actual_tokens],
     k=key_cache,
     v=value_cache,
@@ -770,7 +776,9 @@ flash_attn_varlen_func(
 )
 ```
 
-位置：`vllm/vllm/v1/attention/backends/flash_attn.py:1010`
+`_FA4_DENSE_ATTENTION_KERNEL` 最终转到 `flash_attn_varlen_func()`。
+
+位置：`vllm/v1/attention/backends/flash_attn.py` 中的 `FlashAttentionImpl.forward()`
 
 注意这里传给 FlashAttention 的 `k/v` 不是本轮 key/value，而是 paged KV cache。
 
@@ -793,7 +801,7 @@ seq_lens
 max_seq_len
 ```
 
-位置：`vllm/vllm/v1/attention/ops/chunked_prefill_paged_decode.py:266`
+位置：`vllm/v1/attention/ops/chunked_prefill_paged_decode.py` 中的 `chunked_prefill_paged_decode()`
 
 当进入 paged attention kernel 时，会传：
 
@@ -803,7 +811,7 @@ seq_lens_ptr=seq_lens,
 block_table_stride=processed_block_table.stride(0),
 ```
 
-位置：`vllm/vllm/v1/attention/ops/chunked_prefill_paged_decode.py:442`
+对应 `kernel_paged_attention_2d`。
 
 ### 13.3 paged_attn.py 是简化 helper，不是所有 backend 的统一入口
 
@@ -819,10 +827,11 @@ ops.reshape_and_cache(
     kv_cache_dtype,
     k_scale,
     v_scale,
+    interleaved_v,
 )
 ```
 
-位置：`vllm/vllm/v1/attention/ops/paged_attn.py:31`
+位置：`vllm/v1/attention/ops/paged_attn.py` 中的 `PagedAttention.write_to_paged_cache()`
 
 它体现了 PagedAttention 的核心：
 
@@ -849,10 +858,8 @@ max_query_len > 1
 ModelRunner 会为这些 token 计算连续 positions：
 
 ```python
-positions_np = num_computed_tokens_cpu[req_indices] + query_pos
+positions = num_computed_tokens + query_pos
 ```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:1962`
 
 然后 slot mapping 会把这些 positions 分散写入多个 physical blocks。
 
@@ -905,7 +912,7 @@ chunked prefill 本质上是：
 block table 则持续记录已经分配的全部 blocks。
 ```
 
-如果本 chunk 还没到 prompt 末尾，`discard_request_mask` 会让采样结果被丢弃。
+如果本 chunk 还没到 prompt 末尾，采样结果会被丢弃。
 
 这和 PagedAttention 的关系是：
 
@@ -933,7 +940,7 @@ PagedAttention 下，batch 变化只需要更新几类小结构：
 
 ```text
 1. Scheduler 侧请求持有哪些 KVCacheBlock；
-2. Worker 侧 InputBatch.block_table 的 row；
+2. Worker 侧 BlockTables.block_tables 的 row；
 3. 本轮 token 的 slot_mapping；
 4. attention metadata 的 query_start_loc / seq_lens。
 ```
@@ -965,15 +972,13 @@ block_ids
 num_computed_tokens
 ```
 
-### 16.2 prefix cache 对 _prepare_inputs() 的影响
+### 16.2 prefix cache 对 prepare_attn() 的影响
 
 `num_computed_tokens` 变大后，positions 会从命中 prefix 后继续：
 
 ```text
 positions = num_computed_tokens + query_pos
 ```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:1962`
 
 也就是：
 
@@ -983,31 +988,19 @@ positions = num_computed_tokens + query_pos
 attention 读取时仍能通过 block table 看见 prefix blocks。
 ```
 
-### 16.3 common prefix blocks 和 cascade attention
+### 16.3 公共 prefix blocks 与 cascade attention 的现状
 
-Scheduler 每轮还会计算 running requests 的公共 prefix block 数：
+历史版本里，Scheduler 会统计 running requests 的公共 prefix block 数，并通过 `num_common_prefix_blocks` 传给 ModelRunner，用于 cascade attention 优化。
 
-```python
-num_common_prefix_blocks = (
-    self.kv_cache_manager.get_num_common_prefix_blocks(any_request_id)
-)
-```
-
-位置：`vllm/vllm/v1/core/sched/scheduler.py:1001`
-
-它会进入 `SchedulerOutput.num_common_prefix_blocks`。
-
-位置：`vllm/vllm/v1/core/sched/scheduler.py:1063`
-
-ModelRunner 用它计算 cascade attention prefix length：
+当前代码里这条链路已经移除：
 
 ```text
-common_prefix_len = num_common_prefix_blocks * block_size
+SchedulerOutput 中不再有 num_common_prefix_blocks；
+AttentionMetadataBuilder.build() 的 common_prefix_len 参数已弃用，恒为 0；
+FlashAttention 的 cascade_attention() / use_cascade_attention() 已不存在。
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2583`
-
-这是一种利用 batch 内公共 prefix 的优化，和 prefix cache 一样依赖“多个请求共享 blocks”这个基础能力。
+因此现在讨论 prefix 复用，只看 prefix cache 的 block 共享本身，不再有 cascade 这层额外优化。
 
 ---
 
@@ -1022,11 +1015,9 @@ Scheduler 选择一个 request
   → _free_request_blocks(request)
   → KVCacheManager.free(request)
   → coordinator / BlockPool 降低 ref_cnt 或放回 free queue
-  → request.status = PREEMPTED
+  → request.status = RequestStatus.PREEMPTED
   → request.num_computed_tokens = 0
 ```
-
-位置：`vllm/vllm/v1/core/sched/scheduler.py:1107`
 
 如果被释放的 blocks 仍有 prefix cache hash，可能不会立刻清除内容，而是变成可驱逐缓存。
 
@@ -1044,7 +1035,7 @@ Scheduler 选择一个 request
 
 `allocate_slots()` 支持 `num_external_computed_tokens` 和 `delay_cache_blocks`。
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:244`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()`
 
 这说明 PagedAttention 不只服务本地 prefix cache，也服务远端 KV：
 
@@ -1056,13 +1047,9 @@ Scheduler 选择一个 request
   → attention backend 按普通 paged KV 读取
 ```
 
-当本轮没有 token forward，但仍需要推进 KV transfer 时，ModelRunner 会走：
+`reserved_blocks` 用于给异步 KV-connector load 做门控，避免它抢走 in-flight 序列依赖的 blocks；`skip_zeroing_group_ids` 用于标记那些会被异步 load 写入、不能并行的 group。
 
-```text
-kv_connector_no_forward(...)
-```
-
-对应调用位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4099`
+当本轮没有 token forward，但仍需要推进 KV transfer 时，ModelRunner 会走 kv connector 的 no-forward 路径。
 
 因此 external KV 的最终落点仍然是：
 
@@ -1145,9 +1132,10 @@ CHUNKED_LOCAL_ATTENTION
 SINK_FULL_ATTENTION
 ENCODER_ONLY_ATTENTION
 CROSS_ATTENTION
+UNKNOWN
 ```
 
-位置：`vllm/vllm/v1/kv_cache_interface.py:82`
+位置：`vllm/v1/kv_cache_interface.py` 中的 `KVCacheSpecKind`
 
 因此实际运行中可能有多个 KV cache group：
 
@@ -1167,7 +1155,7 @@ ModelRunner 侧处理方式是：
 - forward context 再映射到 layer name。
 ```
 
-这就是 `_get_slot_mappings()` 同时返回 by-gid 和 by-layer 的原因。
+这就是 `build_slot_mappings_by_layer()` 存在的意义，也是 `attention_config.backend_per_kind` 能按 kind 覆盖 backend 的基础。
 
 ---
 
@@ -1231,13 +1219,13 @@ PagedAttention 更像一套统一 KV cache layout 和 metadata 协议，而不�
 
 | 阶段 | 主要位置 | 核心产物 | 作用 |
 |---|---|---|---|
-| KV 规格定义 | `kv_cache_interface.py` | `KVCacheSpec`、`KVCacheConfig` | 定义 block size、page size、KV cache group |
-| 物理 block 管理 | `block_pool.py` | `KVCacheBlock`、free queue、hash map | 分配 / 释放 / prefix cache / ref count |
+| KV 规格定义 | `kv_cache_interface.py` | `KVCacheSpec`、`AttentionSpec`、`KVCacheConfig` | 定义 block size、page size、KV cache group |
+| 物理 block 管理 | `block_pool.py`、`kv_cache_utils.py` | `KVCacheBlock`、free queue、hash map | 分配 / 释放 / prefix cache / ref count |
 | Scheduler 分配 | `kv_cache_manager.py`、`scheduler.py` | `KVCacheBlocks`、block ids、`num_computed_tokens` | 决定请求持有哪些 blocks |
-| Worker 状态同步 | `gpu_model_runner.py::_update_states()` | `InputBatch`、request state | 把 SchedulerOutput 落到 Worker 侧持久 batch |
+| Worker 状态同步 | `gpu/model_runner.py`、`gpu/states.py` | `InputBatch`、request state | 把 SchedulerOutput 落到 Worker 侧持久 batch |
 | block table 更新 | `worker/gpu/block_table.py` | `block_tables[group]` | request row → physical block ids |
 | slot mapping 计算 | `worker/gpu/block_table.py` | `slot_mappings[group]` | token position → physical KV slot |
-| attention metadata | `attention/backend.py`、各 backend builder | `CommonAttentionMetadata`、backend metadata | 给 attention kernel 描述 batch 和 KV layout |
+| attention metadata | `attention/backend.py`、`gpu/attn_utils.py`、各 backend builder | `CommonAttentionMetadata`、backend metadata | 给 attention kernel 描述 batch 和 KV layout |
 | KV 写入 | `attention.py`、`flash_attn.py`、`paged_attn.py` | reshape/cache op | 当前 K/V scatter 到 paged cache |
 | KV 读取 | `flash_attn.py`、paged decode ops | block table + seq_lens | kernel 按逻辑顺序读取历史 KV |
 
@@ -1270,9 +1258,9 @@ FlashAttention 等多种 backend
 
 ```text
 KVCacheManager 分配 blocks
-  → InputBatch.block_table 记录 request → blocks
-  → _prepare_inputs() 生成 positions / slot mapping
-  → _build_attention_metadata() 生成 block table + slot mapping metadata
+  → BlockTables 记录 request → blocks
+  → prepare_attn() 生成 block table / slot mapping
+  → build_attn_metadata() 生成 CommonAttentionMetadata + backend metadata
   → Attention.forward() 写入当前 KV
   → backend 按 block table 读取历史 KV
 ```

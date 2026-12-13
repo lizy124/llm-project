@@ -2,17 +2,17 @@
 
 源码位置：
 
-- `code/vllm/vllm/engine/arg_utils.py`
-- `code/vllm/vllm/config/model.py`
-- `code/vllm/vllm/config/quantization.py`
-- `code/vllm/vllm/config/vllm.py`
-- `code/vllm/vllm/config/cache.py`
-- `code/vllm/vllm/config/load.py`
-- `code/vllm/vllm/model_executor/model_loader/weight_utils.py`
-- `code/vllm/vllm/model_executor/model_loader/utils.py`
-- `code/vllm/vllm/model_executor/layers/quantization/__init__.py`
-- `code/vllm/vllm/model_executor/layers/quantization/base_config.py`
-- `code/vllm/vllm/platforms/interface.py`
+- `vllm/engine/arg_utils.py`
+- `vllm/config/model.py`
+- `vllm/config/quantization.py`
+- `vllm/config/vllm.py`
+- `vllm/config/cache.py`
+- `vllm/config/load.py`
+- `vllm/model_executor/model_loader/weight_utils.py`
+- `vllm/model_executor/model_loader/utils.py`
+- `vllm/model_executor/layers/quantization/__init__.py`
+- `vllm/model_executor/layers/quantization/base_config.py`
+- `vllm/platforms/interface.py`
 
 本问题只关注：用户传入的 `--quantization`、`--quantization-config`、checkpoint 自带 `quantization_config` / `compression_config`、`load_format`、`kv_cache_dtype` 如何在配置阶段被解析和校验，最终变成 `VllmConfig.quant_config`。至于 `quant_config` 如何作用到 Linear / MoE / Attention，在后续专题展开。
 
@@ -59,7 +59,6 @@ EngineArgs
   ├─ quantization_config
   ├─ load_format
   ├─ kv_cache_dtype
-  ├─ calculate_kv_scales
   └─ kv_cache_dtype_skip_layers
        ↓
 ModelConfig
@@ -69,7 +68,6 @@ ModelConfig
        ↓
 CacheConfig
   ├─ cache_dtype
-  ├─ calculate_kv_scales
   └─ kv_cache_dtype_skip_layers
        ↓
 LoadConfig
@@ -96,29 +94,20 @@ quantization
 quantization_config
 load_format
 kv_cache_dtype
-calculate_kv_scales
 kv_cache_dtype_skip_layers
 ```
 
-位置：
-
-- `code/vllm/vllm/engine/arg_utils.py:440`
-- `code/vllm/vllm/engine/arg_utils.py:540`
-- `code/vllm/vllm/engine/arg_utils.py:541`
-- `code/vllm/vllm/engine/arg_utils.py:680`
-- `code/vllm/vllm/engine/arg_utils.py:681`
+它们分别对应 `EngineArgs.quantization`、`EngineArgs.quantization_config`、`EngineArgs.load_format`、`EngineArgs.kv_cache_dtype`、`EngineArgs.kv_cache_dtype_skip_layers`。
 
 ### 3.1 先解析在线量化配置
 
-`EngineArgs.__post_init__()` 会调用：
+`EngineArgs.__post_init__()` 会调用 `resolve_quantization_config`：
 
 ```python
 self.quantization_config = resolve_quantization_config(
     self.quantization, self.quantization_config
 )
 ```
-
-位置：`code/vllm/vllm/engine/arg_utils.py:748`
 
 这一步只处理：
 
@@ -131,7 +120,7 @@ self.quantization_config = resolve_quantization_config(
 
 ### 3.2 再创建 ModelConfig / CacheConfig / LoadConfig
 
-创建 `ModelConfig` 时会传入：
+`EngineArgs.create_model_config()` 创建 `ModelConfig` 时会传入：
 
 ```text
 quantization
@@ -139,15 +128,11 @@ quantization_config
 allow_deprecated_quantization
 ```
 
-位置：`code/vllm/vllm/engine/arg_utils.py:1617`
-
 创建 `CacheConfig` 前，会先解析：
 
 ```python
 resolve_kv_cache_dtype_string(self.kv_cache_dtype, model_config)
 ```
-
-位置：`code/vllm/vllm/engine/arg_utils.py:1832`
 
 这一步把用户侧 `--kv-cache-dtype auto` 解析成更明确的 cache dtype。
 
@@ -155,7 +140,7 @@ resolve_kv_cache_dtype_string(self.kv_cache_dtype, model_config)
 
 ## 4. `resolve_quantization_config()` 做什么
 
-入口在：`code/vllm/vllm/config/quantization.py:147`
+入口在 `vllm/config/quantization.py` 的 `resolve_quantization_config()`。
 
 它处理的是用户侧在线量化配置。
 
@@ -167,31 +152,37 @@ resolve_kv_cache_dtype_string(self.kv_cache_dtype, model_config)
 QuantSpec：
   weight
   activation
+  hadamard_size
 
 QuantizationConfigArgs：
   linear
   moe
   ignore
+  targets
 ```
 
-位置：`code/vllm/vllm/config/quantization.py:63`
+`linear` 应用于 `LinearBase`，`moe` 应用于 `FusedMoEFactory` / `RoutedExperts`，`ignore` 用来跳过指定 layer，`targets` 提供按层名的在线量化覆盖（与 `linear` / `moe` 互斥）。
 
-`linear` 应用于 LinearBase，`moe` 应用于 FusedMoE / RoutedExperts，`ignore` 用来跳过指定 layer。
+`QuantSpec` 记录显式设置的字段（`fields_set`）：未设置和显式 `null` 语义不同，`activation: null` 表示“不做激活量化”。
 
 ### 4.2 在线量化 shorthand
 
-支持的 shorthand：
+`_ONLINE_SHORTHANDS` 支持的 shorthand：
 
 ```text
 fp8_per_tensor
 fp8_per_block
 fp8_per_channel
 mxfp8
+mxfp4
+mxfp4_hadamard32
 int8_per_channel_weight_only
-online
+nvfp4_per_token
+nvfp4_weight_only
+lut_b_moe
 ```
 
-位置：`code/vllm/vllm/config/quantization.py:112`
+另外 `online` 表示“完全依赖 quantization_config 提供规则”。
 
 例如：
 
@@ -214,18 +205,18 @@ QuantizationConfigArgs(
 
 ```text
 1. 如果 quantization 是传统 checkpoint 方法：
-   - 不允许再传用户侧 quantization_config；
-   - 返回 None。
+   - 没有 quantization_config 时返回 None；
+   - 有 quantization_config 时把它转成 QuantizationConfigArgs 返回（用于在 checkpoint 方法之上做在线叠加）。
 
 2. 如果 quantization 是在线量化 shorthand：
    - 先生成 base QuantizationConfigArgs。
 
 3. 如果同时传了 quantization_config：
-   - 用户显式字段覆盖 shorthand；
+   - 用户显式字段覆盖 shorthand（merge_quantization_config）；
    - 未显式字段继承 shorthand。
 
-4. 如果 quantization == "online"：
-   - 依赖 quantization_config 提供完整规则。
+4. 如果 quantization 是 mxfp4 / mxfp8 这类延迟 shorthand：
+   - 只有当模型被确认未量化时才合并 shorthand 默认值，避免误量化 checkpoint 跳过的层。
 ```
 
 这一步输出的是：
@@ -248,11 +239,7 @@ quantization_config: dict[str, Any] | QuantizationConfigArgs | None = None
 allow_deprecated_quantization: bool = False
 ```
 
-位置：`code/vllm/vllm/config/model.py:197`
-
-`quantization` 会先统一成小写。
-
-位置：`code/vllm/vllm/config/model.py:749`
+`quantization` 会由 `validate_quantization_before()` 统一成小写。
 
 ### 5.1 checkpoint 自带量化配置
 
@@ -261,8 +248,6 @@ allow_deprecated_quantization: bool = False
 ```python
 quant_cfg = self.model_arch_config.quantization_config
 ```
-
-位置：`code/vllm/vllm/config/model.py:975`
 
 如果 checkpoint 有：
 
@@ -282,8 +267,6 @@ self.quantization = quant_method
 
 如果用户传入的 `--quantization` 和 checkpoint 的 `quant_method` 不一致，会报错。
 
-位置：`code/vllm/vllm/config/model.py:1038`
-
 ### 5.2 override_quantization_method
 
 有些 checkpoint 的 `quant_method` 只是存储格式，vLLM 运行时可能要改成更合适的方法。
@@ -296,14 +279,12 @@ method.override_quantization_method(
 )
 ```
 
-位置：`code/vllm/vllm/config/model.py:1014`
-
-典型原因：
+优先顺序由 `overrides` 列表决定。典型原因：
 
 ```text
 GPTQ checkpoint 可能改用 gptq_marlin；
 AWQ checkpoint 可能改用 awq_marlin；
-ModelOpt / MXFP4 / DeepSeek V4 FP8 需要特殊识别；
+ModelOpt / MXFP4 / DeepSeek V4 FP8 / Inkling2 需要特殊识别；
 用户指定 humming 时要优先走 humming。
 ```
 
@@ -313,15 +294,11 @@ ModelOpt / MXFP4 / DeepSeek V4 FP8 需要特殊识别；
 
 ```text
 1. 是否在 QUANTIZATION_METHODS 中；
-2. 当前 platform 是否支持；
-3. 是否是 deprecated quantization。
+2. 当前 platform 是否支持（current_platform.verify_quantization）；
+3. 是否是 deprecated quantization（DEPRECATED_QUANTIZATION_METHODS）。
 ```
 
-位置：
-
-- `code/vllm/vllm/config/model.py:1050`
-- `code/vllm/vllm/config/model.py:1056`
-- `code/vllm/vllm/config/model.py:1058`
+其中平台校验在存在在线权重量化叠加时会延迟，交由具体 layer 选择后再校验。
 
 这一步完成后，`ModelConfig.quantization` 才是 vLLM 认可的方法名。
 
@@ -329,20 +306,20 @@ ModelOpt / MXFP4 / DeepSeek V4 FP8 需要特殊识别；
 
 ## 6. QuantizationMethods 注册表
 
-方法名列表在：`code/vllm/vllm/model_executor/layers/quantization/__init__.py:12`
+方法名列表在 `vllm/model_executor/layers/quantization/__init__.py` 的 `QuantizationMethods` / `QUANTIZATION_METHODS`。
 
 常见方法包括：
 
 ```text
 awq / auto_awq / awq_marlin
 auto_gptq / gptq / gptq_marlin
-fp8 / fbgemm_fp8 / fp_quant
+fp8 / w4afp8 / fbgemm_fp8
 compressed-tensors
-bitsandbytes
-modelopt / modelopt_fp4 / modelopt_mxfp8 / modelopt_mixed
-quark / torchao / inc
-mxfp4 / gpt_oss_mxfp4 / deepseek_v4_fp8
-online / fp8_per_tensor / fp8_per_block / fp8_per_channel / mxfp8
+modelopt / modelopt_fp4 / modelopt_mxfp8 / modelopt_int8 / modelopt_mixed
+quark / torchao / inc / experts_int8 / moe_wna16
+mxfp4 / gpt_oss_mxfp4 / deepseek_v4_fp8 / inkling2 / humming
+online / fp8_per_tensor / fp8_per_block / fp8_per_channel / mxfp8 / mxfp4
+int8_per_channel_weight_only / nvfp4_per_token / nvfp4_weight_only / lut_b_moe / mxfp4_hadamard32
 ```
 
 字符串到配置类的映射在：
@@ -351,18 +328,19 @@ online / fp8_per_tensor / fp8_per_block / fp8_per_channel / mxfp8
 get_quantization_config(quantization)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/__init__.py:108`
-
 例如：
 
 ```text
-"awq"                → AutoAWQConfig
-"gptq"               → AutoGPTQConfig
-"fp8"                → Fp8Config
-"compressed-tensors" → CompressedTensorsConfig
-"bitsandbytes"       → BitsAndBytesConfig
-"online"             → OnlineQuantizationConfig
+"awq" / "auto_awq" / "awq_marlin" → AutoAWQConfig
+"gptq" / "auto_gptq" / "gptq_marlin" → AutoGPTQConfig
+"fp8"                             → Fp8Config
+"compressed-tensors"              → CompressedTensorsConfig
+"mxfp8"                           → ModelOptMxFp8Config
+"mxfp4"                           → Mxfp4Config
+"online"                          → OnlineQuantizationConfig
 ```
+
+在线 shorthand（如 `fp8_per_tensor`）通过 `method_to_config.setdefault(...)` 注册为 `OnlineQuantizationConfig`。
 
 ---
 
@@ -374,19 +352,15 @@ get_quantization_config(quantization)
 quant_config: QuantizationConfig | None = None
 ```
 
-位置：`code/vllm/vllm/config/vllm.py:334`
-
-初始化时会调用：
+`VllmConfig.__post_init__()` 会调用：
 
 ```python
 VllmConfig._get_quantization_config(model_config, load_config)
 ```
 
-位置：`code/vllm/vllm/config/vllm.py:910`
-
 ### 7.1 _get_quantization_config 流程
 
-入口：`code/vllm/vllm/config/vllm.py:609`
+入口：`VllmConfig._get_quantization_config()`。
 
 它做：
 
@@ -403,12 +377,10 @@ VllmConfig._get_quantization_config(model_config, load_config)
 
 5. 校验 model_config.dtype in quant_config.get_supported_act_dtypes()。
 
-6. 调用 quant_config.maybe_update_config(model_name, hf_config)。
+6. 调用 quant_config.maybe_update_config(model_name, hf_config, revision)。
 
 7. 返回 quant_config。
 ```
-
-位置：`code/vllm/vllm/config/vllm.py:615` 到 `code/vllm/vllm/config/vllm.py:641`
 
 这一步之后，`VllmConfig.quant_config` 才真正可供模型初始化使用。
 
@@ -416,7 +388,7 @@ VllmConfig._get_quantization_config(model_config, load_config)
 
 ## 8. get_quant_config 如何读取配置
 
-`get_quant_config()` 定义在：`code/vllm/vllm/model_executor/model_loader/weight_utils.py:240`
+`get_quant_config()` 定义在 `vllm/model_executor/model_loader/weight_utils.py`。
 
 它先用方法名找到配置类：
 
@@ -436,15 +408,13 @@ model_config.hf_config.text_config.quantization_config
 model_config.hf_config.compression_config
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/weight_utils.py:247`
-
 如果存在且完整：
 
 ```python
-return quant_cls.from_config(hf_quant_config)
+return make_checkpoint_config(hf_quant_config)
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/weight_utils.py:275`
+`make_checkpoint_config()` 内部会调用 `quant_cls.from_config(hf_quant_config)`，并在有在线量化配置时叠加 `OnlineQuantizationConfig`。
 
 compressed-tensors 会额外补：
 
@@ -453,9 +423,7 @@ total_num_heads
 total_num_kv_heads
 ```
 
-用于 TP-aware attention scale 加载。
-
-位置：`code/vllm/vllm/model_executor/model_loader/weight_utils.py:257`
+用于 TP-aware attention scale 加载（条件是 `quant_method == "compressed-tensors"` 且存在 `config_groups`）。
 
 ### 8.2 hf_overrides
 
@@ -466,17 +434,15 @@ hf_overrides["quantization_config_file"]
 hf_overrides["quantization_config_dict_json"]
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/weight_utils.py:293`
+分别走 `quant_cls.from_config_file(...)` / `quant_cls.from_config_dict_json(...)`。
 
 ### 8.3 在线量化
 
-如果 `model_config.quantization_config` 不为空，会构造：
+如果 `model_config.quantization_config` 不为空，且 `quant_cls` 是 `OnlineQuantizationConfig`，会校验每个 spec 至少设置了 weight key，然后构造：
 
 ```python
-OnlineQuantizationConfig(args=model_config.quantization_config)
+quant_cls(args=model_config.quantization_config)
 ```
-
-位置：`code/vllm/vllm/model_executor/model_loader/weight_utils.py:322`
 
 注释说明：
 
@@ -484,17 +450,7 @@ OnlineQuantizationConfig(args=model_config.quantization_config)
 Online quantization doesn't read from checkpoint configs - it quantizes fp16/bf16 weights on the fly during loading.
 ```
 
-### 8.4 bitsandbytes 特殊路径
-
-如果方法是 `bitsandbytes`，可用空配置：
-
-```python
-return quant_cls.from_config({})
-```
-
-位置：`code/vllm/vllm/model_executor/model_loader/weight_utils.py:333`
-
-### 8.5 量化配置文件
+### 8.4 量化配置文件
 
 最后尝试在模型目录找量化方法声明的配置文件：
 
@@ -502,19 +458,19 @@ return quant_cls.from_config({})
 quant_cls.get_config_filenames()
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/weight_utils.py:360`
-
 例如 GPTQ 通常查找：
 
 ```text
 quantize_config.json
 ```
 
+如果 `get_config_filenames()` 为空，`fp8` 会提示改用 `fp8_per_tensor`，在线 shorthand 会直接构造 `OnlineQuantizationConfig`，否则返回 `quant_cls()` 默认实例。
+
 ---
 
 ## 9. QuantizationConfig 抽象负责什么
 
-抽象类在：`code/vllm/vllm/model_executor/layers/quantization/base_config.py:77`
+抽象类在 `vllm/model_executor/layers/quantization/base_config.py` 的 `QuantizationConfig`。
 
 它负责描述某个量化方法的配置和能力：
 
@@ -553,20 +509,26 @@ maybe_update_config(...)
 
 ## 10. load_format 和 quantization 的边界
 
-`LoadConfig.load_format` 在：`code/vllm/vllm/config/load.py:28`
+`LoadConfig.load_format` 在 `vllm/config/load.py` 的 `LoadConfig`。
 
 它控制“用什么 loader / 文件格式读权重”，例如：
 
 ```text
 auto
-pt
-safetensors
-npcache
-tensorizer
-runai_streamer
-bitsandbytes
-sharded_state
+hf
+dummy
+fastsafetensors
+instanttensor
+ipc_cache
 mistral
+modelexpress
+npcache
+pt
+runai_streamer
+runai_streamer_sharded
+safetensors
+sharded_state
+tensorizer
 ```
 
 它不是量化方法本身。
@@ -588,8 +550,9 @@ load_format=safetensors + quantization=gptq
   → DefaultModelLoader 读 safetensors；
   → AutoGPTQConfig 解释 qweight / scales / qzeros。
 
-load_format=bitsandbytes + quantization=bitsandbytes
-  → BitsAndBytes loader + BitsAndBytesConfig 共同参与。
+load_format=sharded_state + quantization=awq
+  → ShardedStateLoader 直接读本 rank 已切分好的 shard；
+  → AutoAWQConfig 解释 qweight / qzeros / scales。
 ```
 
 权重加载细节见：`03_weight_loading_and_param_mapping.md`。
@@ -604,8 +567,6 @@ load_format=bitsandbytes + quantization=bitsandbytes
 CacheConfig.cache_dtype
 ```
 
-位置：`code/vllm/vllm/config/cache.py:75`
-
 它控制的是 KV cache 存储格式，不等同于 `ModelConfig.quantization`。
 
 ```text
@@ -619,11 +580,10 @@ kv_cache_dtype：
 `CacheConfig` 还包含：
 
 ```text
-calculate_kv_scales
 kv_cache_dtype_skip_layers
 ```
 
-位置：`code/vllm/vllm/config/cache.py:110`
+用于跳过指定 layer 的 KV cache 量化。
 
 KV cache 量化的完整机制见：`07_kv_cache_quantization.md`。
 
@@ -688,24 +648,24 @@ config.json.quantization_config.quant_method = "awq"
 
 ```text
 用户参数是否进入：
-  vllm/vllm/engine/arg_utils.py:748
-  vllm/vllm/engine/arg_utils.py:1617
-  vllm/vllm/engine/arg_utils.py:1832
+  EngineArgs.__post_init__
+  EngineArgs.create_model_config
+  resolve_kv_cache_dtype_string
 
 方法名为什么变成某个值：
-  vllm/vllm/config/model.py:970
-  vllm/vllm/config/model.py:1014
-  vllm/vllm/config/model.py:1038
+  ModelConfig._verify_quantization
+  QuantizationConfig.override_quantization_method
+  quant_method 与 checkpoint 不一致的报错
 
 最终 QuantizationConfig 对象是什么：
-  vllm/vllm/config/vllm.py:609
-  vllm/vllm/model_executor/model_loader/weight_utils.py:240
-  vllm/vllm/model_executor/layers/quantization/__init__.py:108
+  VllmConfig._get_quantization_config
+  get_quant_config
+  get_quantization_config
 
 KV cache dtype 为什么是某个值：
-  vllm/vllm/config/cache.py:75
-  vllm/vllm/engine/arg_utils.py:1832
-  vllm/vllm/utils/torch_utils.py:373
+  CacheConfig.cache_dtype
+  CacheConfig._validate_cache_dtype
+  resolve_kv_cache_dtype_string
 ```
 
 ---

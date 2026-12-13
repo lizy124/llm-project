@@ -2,10 +2,12 @@
 
 源码位置：
 
-- `vllm/vllm/v1/core/kv_cache_manager.py`
-- `vllm/vllm/v1/core/block_pool.py`
-- `vllm/vllm/v1/core/sched/scheduler.py`
-- `vllm/vllm/v1/kv_cache_interface.py`
+- `vllm/v1/core/kv_cache_manager.py`
+- `vllm/v1/core/block_pool.py`
+- `vllm/v1/core/kv_cache_coordinator.py`
+- `vllm/v1/core/single_type_kv_cache_manager.py`
+- `vllm/v1/core/sched/scheduler.py`
+- `vllm/v1/kv_cache_interface.py`
 
 本问题关注：`KVCacheManager` 在 vLLM V1 里到底处于哪一层、负责什么、不负责什么；它如何配合 Scheduler 查询 prefix cache、分配 KV blocks、释放 block、记录 KV cache events；它和 `BlockPool`、KV cache coordinator、Worker / ModelRunner 侧物理 KV cache tensor 的职责边界是什么。
 
@@ -58,7 +60,7 @@
 4. 根据 request 进度维护请求到 KV blocks 的逻辑映射；
 5. 把本地 prefix cache 命中 block、外部 KV 命中 token、新计算 token、lookahead token 统一放进 block 布局；
 6. 在请求结束、抢占、reset 时释放或弹出 block；
-7. 在 prefix caching 开启时把完整 block 写入 prefix cache；
+7. 在 prefix caching 开启时把完整 block（以及可能的 partial entry）写入 prefix cache；
 8. 提供 block ids 给 SchedulerOutput / KV Connector / Worker；
 9. 通过 `take_new_block_ids()` 把新分配的 attention block ids 暴露给 Scheduler，供 Worker 在使用前清零；
 10. 提供 KV cache usage、prefix cache stats、KV cache events。
@@ -134,35 +136,37 @@ self.kv_cache_manager = KVCacheManager(
     max_model_len=self.max_model_len,
     max_in_flight_tokens=vllm_config.max_in_flight_tokens,
     enable_caching=self.cache_config.enable_prefix_caching,
-    use_eagle=self.use_eagle,
-    log_stats=self.log_stats,
+    num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
+    collect_stats=self.collect_stats,
     enable_kv_cache_events=self.enable_kv_cache_events,
     dcp_world_size=self.dcp_world_size,
-    pcp_world_size=self.pcp_world_size,
     scheduler_block_size=self.block_size,
     hash_block_size=hash_block_size,
     metrics_collector=self.kv_metrics_collector,
     watermark=self.scheduler_config.watermark,
+    enable_mamba_shared_prefix_checkpoint=(
+        self.cache_config.enable_mamba_shared_prefix_checkpoint
+    ),
 )
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:264`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.__init__()`
 
-紧接着，如果有 KV Connector，会把 GPU block pool 绑定给 connector：
+紧接着，如果有 KV Connector，会把 KVCacheManager 绑定给 connector：
 
 ```python
 if self.connector is not None:
-    self.connector.bind_gpu_block_pool(self.kv_cache_manager.block_pool)
+    self.connector.bind_kv_cache_manager(self.kv_cache_manager)
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:281`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.__init__()`
 
 这说明：
 
 ```text
 KVCacheManager 是 Scheduler 内部组件；
 BlockPool 是 KVCacheManager 内部暴露出来的底层 block 池；
-KV Connector 需要知道 block pool，才能在外部 KV transfer 场景中理解 block 资源。
+KV Connector 通过 bind_kv_cache_manager() 拿到 KVCacheManager，才能在外部 KV transfer 场景中读懂 block 资源。
 ```
 
 ---
@@ -184,7 +188,7 @@ class KVCacheManager:
     ) -> None:
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:114`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.__init__()`
 
 初始化时最关键的是创建 coordinator：
 
@@ -193,18 +197,17 @@ self.coordinator = get_kv_cache_coordinator(
     kv_cache_config=kv_cache_config,
     max_model_len=self.max_model_len,
     max_in_flight_tokens=max_in_flight_tokens,
-    use_eagle=self.use_eagle,
+    num_hash_lookahead_tokens=num_hash_lookahead_tokens,
     enable_caching=self.enable_caching,
     enable_kv_cache_events=enable_kv_cache_events,
     dcp_world_size=dcp_world_size,
-    pcp_world_size=pcp_world_size,
     scheduler_block_size=scheduler_block_size,
     hash_block_size=hash_block_size,
     metrics_collector=self.metrics_collector,
 )
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:148`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.__init__()` 与 `vllm/v1/core/kv_cache_coordinator.py` 中的 `get_kv_cache_coordinator()`
 
 然后保存：
 
@@ -214,7 +217,7 @@ self.block_pool = self.coordinator.block_pool
 self.kv_cache_config = kv_cache_config
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:161`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.__init__()`
 
 这里有三个重点：
 
@@ -252,7 +255,7 @@ self.coordinator.get_blocks(...)
 
 ```text
 KVCacheManager：Scheduler 面向 KV cache 的稳定接口。
-coordinator：根据 KVCacheConfig 处理具体 block 布局、group、hybrid、sliding window、Mamba、DCP / PCP 等差异。
+coordinator：根据 KVCacheConfig 处理具体 block 布局、group、hybrid、sliding window、Mamba、DCP 等差异。
 BlockPool：真正管理 KVCacheBlock 对象和 prefix cache hash map。
 ```
 
@@ -266,9 +269,11 @@ sliding window attention；
 hybrid attention；
 Mamba / attention 混合；
 多 KV cache group；
-DCP / PCP；
-EAGLE / spec decode lookahead；
-encoder-decoder cross-attention blocks。
+DCP sharding；
+num_hash_lookahead_tokens 前瞻哈希；
+partial hash hit / CoW；
+encoder-decoder cross-attention blocks；
+HiSparse host 池。
 ```
 
 这些差异不适合都塞进 Scheduler，所以 Scheduler 只调用 `KVCacheManager`。
@@ -293,7 +298,7 @@ class KVCacheBlocks:
     blocks: tuple[Sequence[KVCacheBlock], ...]
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:29`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheBlocks`
 
 注释已经说明它的定位：
 
@@ -330,10 +335,15 @@ Scheduler / Worker 更常用的是 block id，不是 Python 对象。
 `KVCacheBlocks` 提供：
 
 ```python
-def get_block_ids(self, allow_none: bool = False) -> tuple[list[int], ...] | None:
+def get_block_ids(
+    self,
+    allow_none: bool = False,
+    *,
+    group_ids: Sequence[int] | None = None,
+) -> tuple[list[int], ...] | None:
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:73`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheBlocks.get_block_ids()`
 
 它把：
 
@@ -359,7 +369,7 @@ self.empty_kv_cache_blocks = KVCacheBlocks(
 )
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:182`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.__init__()`
 
 原因是减少频繁创建空对象带来的 GC 开销。
 
@@ -369,43 +379,46 @@ self.empty_kv_cache_blocks = KVCacheBlocks(
 
 waiting 请求第一次调度时，Scheduler 会先查本地 prefix cache。
 
-Scheduler 调用位置：
+Scheduler 里的统一入口是 `_get_local_prefix_cache_hit()`：
 
 ```python
-new_computed_blocks, num_new_local_computed_tokens = (
-    self.kv_cache_manager.get_computed_blocks(request)
+blocks, num_local, shared_prefix_boundary, hit_diverged = (
+    self._get_local_prefix_cache_hit(request, max_cache_hit_length)
 )
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:762`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler._get_local_prefix_cache_hit()`
 
 `KVCacheManager.get_computed_blocks()` 定义：
 
 ```python
-def get_computed_blocks(self, request: Request) -> tuple[KVCacheBlocks, int]:
+def get_computed_blocks(
+    self, request: Request, max_cache_hit_length: int | None = None
+) -> tuple[KVCacheBlocks, int, int]:
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:207`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.get_computed_blocks()`
 
-它返回两个东西：
+它返回三个东西：
 
 ```text
 1. new_computed_blocks：本地 prefix cache 命中的 KV blocks；
-2. num_new_computed_tokens：本地 prefix cache 命中的 token 数。
+2. num_new_computed_tokens：本地 prefix cache 命中的 token 数；
+3. shared_prefix_boundary：Mamba / sliding window 等稀疏保留 group 尚未缓存到的共享前缀边界，没有则为 0。
 ```
 
 ### 7.1 什么时候不查 prefix cache
 
-如果 prefix caching 关闭，或者请求明确跳过读 prefix cache：
+如果 prefix caching 关闭，或者请求的 prefix cache 命中上限为 0：
 
 ```python
-if not self.enable_caching or request.skip_reading_prefix_cache:
-    return self.empty_kv_cache_blocks, 0
+if not self.prefix_cache_lookup_enabled(request):
+    return self.empty_kv_cache_blocks, 0, 0
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:223`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.prefix_cache_lookup_enabled()` 与 `KVCacheManager.get_computed_blocks()`
 
-`request.skip_reading_prefix_cache` 常见于一些不能直接复用 prefix cache 的请求，比如需要 prompt logprobs 或特定 pooling 场景。
+`prefix_cache_lookup_enabled()` 的判断是 `self.enable_caching and request.prefix_cache_hit_limit != 0`。`request.prefix_cache_hit_limit` 由 `Request.get_prefix_cache_hit_limit()` 决定：sampling / pooling 参数显式设置 `skip_reading_prefix_cache` 时为 0；generation 请求带 `prompt_logprobs` 时取 `prompt_logprob_start`（通常为 0）；其余情况为 None，表示不额外限制。
 
 ### 7.2 为什么 full hit 也要留最后一个 token
 
@@ -416,21 +429,25 @@ if not self.enable_caching or request.skip_reading_prefix_cache:
 # to obtain logits. Thus, set max_cache_hit_length to prompt_length - 1.
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:226`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.get_computed_blocks()`
 
 所以：
 
 ```python
-max_cache_hit_length = request.num_tokens - 1
+max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:232`
+位置：`vllm/v1/request.py` 中的 `Request.get_max_cache_hit_length()`
 
-意思是：
+意思是在下面三者中取最小：
 
 ```text
-即使整个 prompt 都在 prefix cache 里，decode 下一个 token 之前，也通常需要重新计算最后一个 token 来拿 logits。
+request.num_tokens - 1
+request.prefix_cache_hit_limit（有上限时）
+调用方传入的 bound（如 aux_output_connector.max_cache_hit()）
 ```
+
+即使整个 prompt 都在 prefix cache 里，decode 下一个 token 之前，也通常需要重新计算最后一个 token 来拿 logits。
 
 因此本地 prefix cache 命中最多到：
 
@@ -441,14 +458,14 @@ request.num_tokens - 1
 ### 7.3 真正查找 longest cache hit
 
 ```python
-computed_blocks, num_new_computed_tokens = (
+computed_blocks, num_new_computed_tokens, num_uncached = (
     self.coordinator.find_longest_cache_hit(
-        request.block_hashes, max_cache_hit_length
+        request.block_hashes, max_cache_hit_length, request.num_tokens
     )
 )
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:233`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.get_computed_blocks()` 与 `vllm/v1/core/kv_cache_coordinator.py` 中的 `KVCacheCoordinator.find_longest_cache_hit()`
 
 这里依赖：
 
@@ -463,10 +480,11 @@ request.block_hashes
 最终返回：
 
 ```python
-return self.create_kv_cache_blocks(computed_blocks), num_new_computed_tokens
+blocks = self.create_kv_cache_blocks(computed_blocks)
+return blocks, num_new_computed_tokens, shared_prefix_boundary
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:267`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.get_computed_blocks()`
 
 ---
 
@@ -490,10 +508,11 @@ def allocate_slots(
     full_sequence_must_fit: bool = False,
     reserved_blocks: int = 0,
     has_scheduled_reqs: bool = True,
+    skip_zeroing_group_ids: tuple[int, ...] = (),
 ) -> KVCacheBlocks | None:
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:269`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()`
 
 它的返回值：
 
@@ -542,7 +561,7 @@ self.kv_cache_manager.allocate_slots(
 )
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:572`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.schedule()`
 
 对于 waiting 请求，`num_new_tokens` 通常是：
 
@@ -564,9 +583,12 @@ new_computed_blocks：本地命中的 blocks。
 Scheduler waiting 阶段先查：
 
 ```python
-new_computed_blocks, num_new_local_computed_tokens = (
-    self.kv_cache_manager.get_computed_blocks(request)
-)
+(
+    new_computed_blocks,
+    num_new_local_computed_tokens,
+    request.shared_prefix_boundary,
+    hit_diverged,
+) = self._get_local_prefix_cache_hit(request, max_cache_hit_length)
 ```
 
 然后传进：
@@ -576,7 +598,7 @@ num_new_computed_tokens=num_new_local_computed_tokens,
 new_computed_blocks=new_computed_blocks,
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:945`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.schedule()`
 
 ### 9.4 num_external_computed_tokens
 
@@ -587,14 +609,16 @@ Scheduler 中：
 ```python
 ext_tokens, load_kv_async = (
     self.connector.get_num_new_matched_tokens(
-        request, num_new_local_computed_tokens
+        request, block_aligned_local
     )
 )
 ...
 num_external_computed_tokens = ext_tokens
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:775`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.schedule()`
+
+这里传给 connector 的是按 `self.block_size` 向下对齐后的本地命中长度 `block_aligned_local`，避免严格更长的远端命中与本地 sub-block 尾部（partial hit）发生 CoW 竞争。
 
 然后传入 `allocate_slots()`：
 
@@ -602,7 +626,7 @@ num_external_computed_tokens = ext_tokens
 num_external_computed_tokens=num_external_computed_tokens,
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:948`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.schedule()`
 
 含义是：
 
@@ -625,15 +649,22 @@ used by P/D when allocating blocks used in a KV transfer
 which will complete in a future step.
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:297`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()`
 
 Scheduler 在 async load 远端 KV 时传：
 
 ```python
-delay_cache_blocks=load_kv_async
+delay_cache_blocks=load_kv_async,
+skip_zeroing_group_ids=(
+    self.connector.get_loaded_kv_cache_group_ids(request)
+    if load_kv_async and self.connector is not None
+    else ()
+),
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:949`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.schedule()`
+
+`skip_zeroing_group_ids` 表示这些 group 的 external-token blocks 会由异步 load 写入，不能在 Worker 侧被同时清零。
 
 意思是：
 
@@ -661,7 +692,7 @@ num_lookahead_tokens：为后续 speculative tokens 预留的 KV slots。
 For decoder-only models, this should be 0.
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:300`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()` 参数注释
 
 ### 9.8 full_sequence_must_fit / reserved_blocks / watermark
 
@@ -691,7 +722,7 @@ watermark：waiting / preempted request 接纳时保留一定空闲 block 水位
 ----------------------------------------------------------------------
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:315`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()` docstring
 
 可以解释成：
 
@@ -730,7 +761,7 @@ The allocation has three stages:
 - Allocate new blocks for tokens to be computed (`new + lookahead`).
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:353`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()` docstring
 
 实际流程可以拆成：
 
@@ -746,7 +777,7 @@ total_computed_tokens = min(
 )
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:380`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()`
 
 这里区分：
 
@@ -762,15 +793,20 @@ total computed：本地 + 外部命中的 token。
 ```python
 if full_sequence_must_fit:
     full_num_tokens = min(request.num_tokens, self.max_model_len)
-    num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(...)
+    num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+        ..., apply_admission_cap=True, prefill_end=prefill_end,
+    )
     required_blocks = num_blocks_to_allocate + watermark_blocks
-    if required_blocks > self.block_pool.get_num_free_blocks():
+    full_sequence_shortfall = (
+        required_blocks - self.block_pool.get_num_free_blocks()
+    )
+    if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
         return None
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:397`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()`
 
-这一步是 admission gate，会按完整序列、watermark 和 coordinator 的 `apply_admission_cap=True` 检查容量，用于避免 chunked prefill 只看第一块就过度接纳请求。
+这一步是 admission gate，会按完整序列、watermark 和 coordinator 的 `apply_admission_cap=True` 检查容量，用于避免 chunked prefill 只看第一块就过度接纳请求。容量不足时还可以通过 `self.reclaim_blocks` 钩子（由 Scheduler 注入）尝试回收，回收失败才返回 `None`。
 
 ### 11.3 删除不再需要的 skipped blocks
 
@@ -782,7 +818,7 @@ self.coordinator.remove_skipped_blocks(
 )
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:429`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()`
 
 例如 sliding window attention 中，窗口外的旧 block 可以从请求 blocks 中替换成 null block 或释放引用。
 
@@ -806,10 +842,12 @@ num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
     + num_external_computed_tokens,
     num_local_computed_tokens=num_local_computed_tokens,
     num_tokens_main_model=num_tokens_main_model,
+    prefill_end=prefill_end,
+    num_prompt_tokens=request.num_prompt_tokens,
 )
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:435`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()` 与 `vllm/v1/core/kv_cache_coordinator.py` 中的 `KVCacheCoordinator.get_num_blocks_to_allocate()`
 
 这里会综合：
 
@@ -828,11 +866,14 @@ sliding window / hybrid 规则。
 ```python
 available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
 required_blocks = num_blocks_to_allocate + watermark_blocks
-if required_blocks > available_blocks:
-    return None
+deficit = required_blocks - available_blocks
+if full_sequence_shortfall > 0:
+    deficit = max(deficit, full_sequence_shortfall)
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:448`
+只要 `deficit > 0`，且 `self.reclaim_blocks is None` 或 `reclaim_blocks(...)` 回收失败，就返回 `None`。
+
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()`
 
 如果返回 `None`：
 
@@ -853,10 +894,12 @@ if (
         new_computed_blocks=new_computed_block_list,
         num_local_computed_tokens=num_local_computed_tokens,
         num_external_computed_tokens=num_external_computed_tokens,
+        num_tokens_main_model=num_tokens_main_model,
+        skip_zeroing_group_ids=skip_zeroing_group_ids,
     )
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:454`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()` 与 `vllm/v1/core/kv_cache_coordinator.py` 中的 `KVCacheCoordinator.allocate_new_computed_blocks()`
 
 这一步处理的是：
 
@@ -876,20 +919,20 @@ new_blocks = self.coordinator.allocate_new_blocks(
 )
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:467`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()`
 
 这是真正为本轮新增计算 token / lookahead / encoder tokens 分配 block 的地方。
 
 ### 11.8 是否立即 cache blocks
 
-如果 prefix caching 关闭，或者是异步 KV load 需要延迟 cache：
+如果是异步 KV load 需要延迟 cache：
 
 ```python
-if not self.enable_caching or delay_cache_blocks:
+if delay_cache_blocks:
     return self.create_kv_cache_blocks(new_blocks)
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:476`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()`
 
 否则会把已经可以安全缓存的 block 写入 prefix cache：
 
@@ -901,9 +944,9 @@ num_tokens_to_cache = min(
 self.coordinator.cache_blocks(request, num_tokens_to_cache)
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:484`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()` 与 `vllm/v1/core/kv_cache_coordinator.py` 中的 `KVCacheCoordinator.cache_blocks()`
 
-注意这里会 cap 到 `request.num_tokens`，避免把可能被拒绝的 draft tokens 提前 cache。
+注意这里会 cap 到 `request.num_tokens`，避免把可能被拒绝的 draft tokens 提前 cache。是否真正 cache 仍由 `enable_caching` 和各 group 的 `prefix_cacheable` 在 manager 内部决定。
 
 ---
 
@@ -921,7 +964,7 @@ new_blocks = self.kv_cache_manager.allocate_slots(
 )
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:572`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.schedule()`
 
 如果分配成功：
 
@@ -932,7 +975,7 @@ num_scheduled_tokens[request_id] = num_new_tokens
 token_budget -= num_new_tokens
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:622`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.schedule()`
 
 如果分配失败：
 
@@ -956,12 +999,15 @@ waiting 请求进入 running 前，调用链更复杂。
 ### 13.1 先查本地 prefix cache
 
 ```python
-new_computed_blocks, num_new_local_computed_tokens = (
-    self.kv_cache_manager.get_computed_blocks(request)
-)
+(
+    new_computed_blocks,
+    num_new_local_computed_tokens,
+    request.shared_prefix_boundary,
+    hit_diverged,
+) = self._get_local_prefix_cache_hit(request, max_cache_hit_length)
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:762`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.schedule()`
 
 ### 13.2 再查外部 KV Connector
 
@@ -970,12 +1016,12 @@ new_computed_blocks, num_new_local_computed_tokens = (
 ```python
 ext_tokens, load_kv_async = (
     self.connector.get_num_new_matched_tokens(
-        request, num_new_local_computed_tokens
+        request, block_aligned_local
     )
 )
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:775`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.schedule()`
 
 ### 13.3 合并 computed tokens
 
@@ -985,7 +1031,7 @@ num_computed_tokens = (
 )
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:797`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.schedule()`
 
 这里的含义是：
 
@@ -1000,12 +1046,13 @@ num_computed_tokens = (
 ```python
 new_blocks = self.kv_cache_manager.allocate_slots(
     request,
-    num_new_tokens,
+    num_tokens_past_hit,
     num_new_computed_tokens=num_new_local_computed_tokens,
     new_computed_blocks=new_computed_blocks,
     num_lookahead_tokens=effective_lookahead_tokens,
     num_external_computed_tokens=num_external_computed_tokens,
     delay_cache_blocks=load_kv_async,
+    skip_zeroing_group_ids=...,
     num_encoder_tokens=num_encoder_tokens,
     full_sequence_must_fit=self.scheduler_reserve_full_isl,
     reserved_blocks=reserved_blocks,
@@ -1013,7 +1060,9 @@ new_blocks = self.kv_cache_manager.allocate_slots(
 )
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:942`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.schedule()`
+
+其中 `num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)`：已被本轮回放（SWA bounded replay）覆盖的 token 不需要再分配新槽位。
 
 这是 waiting 请求从“还没进入模型执行流”到“拥有本地 KV block 布局”的关键一步。
 
@@ -1029,7 +1078,7 @@ self.connector.update_state_after_alloc(
 )
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:970`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.schedule()`
 
 这一步很关键：
 
@@ -1049,7 +1098,7 @@ def get_blocks(self, request_id: str) -> KVCacheBlocks:
     return self.create_kv_cache_blocks(self.coordinator.get_blocks(request_id))
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:618`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.get_blocks()`
 
 以及：
 
@@ -1058,7 +1107,7 @@ def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
     return self.get_blocks(request_id).get_block_ids()
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:622`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.get_block_ids()`
 
 Scheduler 会在 waiting 请求调度成功后记录：
 
@@ -1068,7 +1117,7 @@ req_to_new_blocks[request_id] = self.kv_cache_manager.get_blocks(
 )
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:1022`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.schedule()`
 
 这里特意使用 `get_blocks(request_id)` 取请求当前完整 block 布局，而不是只使用 `allocate_slots()` 返回的新 blocks；因为首次进入 running 的请求需要把 prefix hit、external hit 和本轮新分配 block 的完整布局一起发给 Worker。
 
@@ -1094,7 +1143,7 @@ def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
         self.coordinator.cache_blocks(request, num_computed_tokens)
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:646`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.cache_blocks()`
 
 它的作用是：
 
@@ -1108,7 +1157,7 @@ def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
 self.coordinator.cache_blocks(request, num_tokens_to_cache)
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:488`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()`
 
 异步外部 KV load 完成后，Scheduler 也会在恢复请求时调用相关 cache 流程。这个会在 `05_external_kv_load_flow.md` 里细讲。
 
@@ -1122,10 +1171,10 @@ self.coordinator.cache_blocks(request, num_tokens_to_cache)
 
 ```python
 def free(self, request: Request) -> None:
-    self.coordinator.free(request.request_id)
+    self.coordinator.free(request)
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:492`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.free()`
 
 但在异步调度、KV transfer、deferred free 场景下，Scheduler 可能不能立刻把 block 归还给 pool。
 
@@ -1133,10 +1182,10 @@ def free(self, request: Request) -> None:
 
 ```python
 def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
-    return self.coordinator.pop_blocks_for_free(request.request_id)
+    return self.coordinator.pop_blocks_for_free(request)
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:521`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.pop_blocks_for_free()`
 
 它的含义是：
 
@@ -1166,7 +1215,7 @@ def remove_skipped_blocks(
     )
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:502`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.remove_skipped_blocks()`
 
 它用于：
 
@@ -1193,7 +1242,7 @@ self.coordinator.remove_skipped_blocks(
 )
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:429`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()` 与 `KVCacheCoordinator.remove_skipped_blocks()`
 
 原因是：
 
@@ -1209,15 +1258,15 @@ self.coordinator.remove_skipped_blocks(
 
 ```python
 def reset_prefix_cache(self) -> bool:
-    if not self.block_pool.reset_prefix_cache():
+    if not self.coordinator.reset_prefix_cache():
         return False
-    if self.log_stats:
+    if self.collect_stats:
         assert self.prefix_cache_stats is not None
         self.prefix_cache_stats.reset = True
     return True
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:542`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.reset_prefix_cache()`
 
 它负责清空 prefix cache hash 状态。
 
@@ -1227,7 +1276,7 @@ def reset_prefix_cache(self) -> bool:
 只有在没有活跃 blocks 时才能安全 reset prefix cache。
 ```
 
-这由 `BlockPool.reset_prefix_cache()` 检查。
+这由 `KVCacheCoordinator.reset_prefix_cache()` 调用的 `BlockPool.reset_prefix_cache()` 检查。
 
 ### 18.2 evict_blocks
 
@@ -1236,7 +1285,7 @@ def evict_blocks(self, block_ids: set[int]) -> None:
     self.block_pool.evict_blocks(block_ids)
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:534`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.evict_blocks()`
 
 这个接口常用于外部 KV load 失败或 connector 报告 invalid blocks 时，从 prefix cache hash table 中移除对应 block。
 
@@ -1250,9 +1299,9 @@ def take_new_block_ids(self) -> list[int]:
     return ids
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:663`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.take_new_block_ids()`
 
-Scheduler 在构造 `SchedulerOutput` 前会调用它，把新分配、需要 zero 的 attention block ids 放入 `SchedulerOutput.new_block_ids_to_zero`。Worker / ModelRunner 在 `_update_states()` 里真正执行设备侧清零。
+Scheduler 每步都会通过 `_get_new_block_ids_to_zero()` 调用它：即使不需要清零也要把列表 drain 掉，避免 manager 侧列表无界增长；只有当 `self.needs_kv_cache_zeroing` 为真时才把结果放进 `SchedulerOutput.new_block_ids_to_zero`。Worker / ModelRunner 在 `update_requests()` 中通过 `self.kv_block_zeroer.zero_block_ids(...)` 执行设备侧清零。
 
 ### 18.4 take_kv_cache_block_copies
 
@@ -1262,9 +1311,9 @@ def take_kv_cache_block_copies(
 ) -> tuple[list[KVCacheBlockCopy], list[KVCacheBlock]]:
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:670`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.take_kv_cache_block_copies()`
 
-它会 drain coordinator 中 pending 的 CoW block copy，返回给 `SchedulerOutput.kv_cache_block_copies`，同时返回需要暂时 retain 的 source / destination blocks，避免 copy 执行前被释放。
+它会 drain 各 single-type manager 中 pending 的 CoW block copy，返回给 `SchedulerOutput.kv_cache_block_copies`，同时返回需要暂时 retain 的 source / destination blocks，避免 copy 执行前被释放。
 
 ### 18.5 take_events
 
@@ -1275,9 +1324,9 @@ def take_events(self) -> list[KVCacheEvent]:
     return events
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:592`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.take_events()`
 
-它把 block pool 的 KV cache events 取出，并为 `BlockStored` 事件补充 KV cache spec kind / sliding window metadata。
+它把 block pool 的 KV cache events 取出，并按 `self.kv_cache_event_metadata`（初始化时由 `get_kv_cache_kind(group.manager_config, group.distinct_specs)` 与 group 的 `sliding_window` 组成）为 `BlockStored` 事件补充 KV cache spec kind / sliding window metadata。
 
 这些 events 可用于观测：
 
@@ -1299,7 +1348,7 @@ def usage(self) -> float:
     return self.block_pool.get_usage()
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:186`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.usage`
 
 含义：
 
@@ -1311,26 +1360,29 @@ prefix cache stats：
 
 ```python
 def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
-    if not self.log_stats:
+    if not self.collect_stats:
         return None
     stats = self.prefix_cache_stats
     self.prefix_cache_stats = PrefixCacheStats()
     return stats
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:195`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.make_prefix_cache_stats()`
 
-`get_computed_blocks()` 中会记录 prefix cache 命中：
+prefix cache 命中记录走 `record_prefix_cache_stats()`，由 Scheduler 在请求被接纳时调用：
 
 ```python
-self.prefix_cache_stats.record(
-    num_tokens=request.num_tokens,
-    num_hits=num_new_computed_tokens,
-    preempted=request.num_preemptions > 0,
-)
+def record_prefix_cache_stats(self, request: Request, num_hits: int) -> None:
+    if not self.collect_stats or not self.prefix_cache_lookup_enabled(request):
+        return
+    self.prefix_cache_stats.record(
+        num_tokens=request.num_tokens,
+        num_hits=num_hits,
+        preempted=request.num_preemptions > 0,
+    )
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:261`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.record_prefix_cache_stats()`
 
 所以：
 
@@ -1342,7 +1394,7 @@ KVCacheManager 不只管理 block，也负责 prefix cache hit 统计和 KV cach
 
 ## 20. BlockPool 的位置：KVCacheManager 下面的资源池
 
-`BlockPool` 定义在：`vllm/vllm/v1/core/block_pool.py:143`
+`BlockPool` 定义在：`vllm/v1/core/block_pool.py` 中的 `BlockPool`
 
 源码注释：
 
@@ -1368,15 +1420,15 @@ class BlockPool:
 9. 生成 KV cache events。
 ```
 
-初始化时会创建所有 blocks：
+初始化时会创建所有 blocks，并把 pool 的弱引用挂到每个 block 上（供 deferred free 跨 pool 归还）：
 
 ```python
 self.blocks: list[KVCacheBlock] = [
-    KVCacheBlock(idx) for idx in range(num_gpu_blocks)
+    KVCacheBlock(idx, pool=self._weak_self) for idx in range(num_gpu_blocks)
 ]
 ```
 
-位置：`vllm/vllm/v1/core/block_pool.py:175`
+位置：`vllm/v1/core/block_pool.py` 中的 `BlockPool.__init__()`
 
 并创建 free queue：
 
@@ -1384,15 +1436,17 @@ self.blocks: list[KVCacheBlock] = [
 self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
 ```
 
-位置：`vllm/vllm/v1/core/block_pool.py:181`
+位置：`vllm/v1/core/block_pool.py` 中的 `BlockPool.__init__()`
 
-再创建 prefix cache map：
+再创建 prefix cache map（需要 blocks 列表才能把 block id 解析成 block）：
 
 ```python
-self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap()
+self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap(
+    self.blocks
+)
 ```
 
-位置：`vllm/vllm/v1/core/block_pool.py:184`
+位置：`vllm/v1/core/block_pool.py` 中的 `BlockPool.__init__()`
 
 可以这样理解：
 
@@ -1436,7 +1490,7 @@ Worker / ModelRunner 侧负责：
 
 ```text
 初始化 KV cache tensors；
-根据 SchedulerOutput 中的 block ids 更新 InputBatch.block_table；
+根据 SchedulerOutput 中的 block ids，通过 `BlockTables.append_block_ids()` 更新 GPU block table；
 构造 slot mapping；
 构造 attention metadata；
 在 forward 中让 attention backend 读写物理 KV cache。
@@ -1479,6 +1533,7 @@ KVCacheManager 不知道外部 KV 的传输协议；它只接收：
 
 ```text
 num_external_computed_tokens
+skip_zeroing_group_ids（哪些 group 的 blocks 由异步 load 写入，不能同时清零）
 ```
 
 以及通过 Scheduler 被要求：
@@ -1486,6 +1541,8 @@ num_external_computed_tokens
 ```text
 为这些 token 分配本地 slots。
 ```
+
+connector 侧通过 `bind_kv_cache_manager()` 拿到整个 `KVCacheManager`（而不是只拿 `block_pool`），因此既能读 block 布局，也能在 load 失败时调用 `evict_blocks()`。
 
 ---
 
@@ -1504,10 +1561,11 @@ prompt = 10000 tokens
 
 ```text
 1. Scheduler 取 waiting request。
-2. 调用 KVCacheManager.get_computed_blocks(request)。
+2. 调用 Scheduler._get_local_prefix_cache_hit()，内部走 KVCacheManager.get_computed_blocks(request)。
 3. 返回：
    num_new_local_computed_tokens = 3000
    new_computed_blocks = prefix cache 命中的 blocks
+   shared_prefix_boundary = 0
 4. Scheduler 计算：
    num_computed_tokens = 3000
    num_new_tokens = 10000 - 3000 = 7000
@@ -1814,7 +1872,7 @@ BlockPool
   底层 KVCacheBlock 资源池和 prefix cache hash map。
 
 coordinator
-  处理具体 KV cache group、sliding window、hybrid、Mamba、DCP / PCP 等布局细节。
+  处理具体 KV cache group、sliding window、hybrid、Mamba、DCP 等布局细节。
 
 SchedulerOutput
   把 block ids 和本轮调度计划传给 Worker / ModelRunner。

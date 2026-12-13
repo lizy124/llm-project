@@ -2,24 +2,25 @@
 
 源码位置：
 
-- `code/vllm/vllm/config/vllm.py`
-- `code/vllm/vllm/config/compilation.py`
-- `code/vllm/vllm/config/observability.py`
-- `code/vllm/vllm/compilation/`
-- `code/vllm/vllm/forward_context.py`
-- `code/vllm/vllm/v1/cudagraph_dispatcher.py`
-- `code/vllm/vllm/v1/worker/gpu_worker.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/v1/worker/gpu_ubatch_wrapper.py`
-- `code/vllm/vllm/v1/worker/dp_utils.py`
-- `code/vllm/vllm/v1/worker/ubatch_utils.py`
-- `code/vllm/vllm/v1/worker/gpu/attn_utils.py`
-- `code/vllm/vllm/v1/attention/backend.py`
-- `code/vllm/vllm/v1/attention/backends/`
-- `code/vllm/vllm/model_executor/models/`
-- `code/vllm/vllm/model_executor/layers/`
-- `code/vllm/docs/design/torch_compile.md`
-- `code/vllm/docs/design/cuda_graphs.md`
+- `vllm/config/vllm.py`
+- `vllm/config/compilation.py`
+- `vllm/config/observability.py`
+- `vllm/compilation/`
+- `vllm/forward_context.py`
+- `vllm/v1/worker/gpu_worker.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/cudagraph_utils.py`
+- `vllm/v1/worker/gpu/cudagraph_warmup.py`
+- `vllm/v1/worker/gpu/dp_utils.py`
+- `vllm/v1/worker/gpu/ubatch_utils.py`
+- `vllm/v1/worker/gpu/attn_utils.py`
+- `vllm/v1/worker/encoder_cudagraph.py`
+- `vllm/v1/attention/backend.py`
+- `vllm/v1/attention/backends/`
+- `vllm/model_executor/models/`
+- `vllm/model_executor/layers/`
+- `docs/design/torch_compile.md`
+- `docs/design/cuda_graphs.md`
 
 本文按“先定边界，再走初始化 capture，再走 runtime dispatch，最后拆 padding、attention metadata、fallback 和调试”的方式，梳理 vLLM V1 中 `torch.compile`、vLLM compile、CUDA graph capture / replay 如何嵌入 `GPUModelRunner.execute_model()` 主链路。
 
@@ -27,13 +28,11 @@
 
 ```text
 SchedulerOutput
-  → ModelRunner 准备输入
-  → 判断本轮是否可用 CUDA graph
-  → 必要时 padding 到固定 batch shape
+  → ModelRunner 准备输入、统计 batch 事实
+  → CudaGraphManager 判断本轮走哪条执行路径
+  → 必要时 padding 到固定 shape
   → 构造 capture / replay 兼容的 attention metadata
-  → set_forward_context(...)
-  → model forward
-      → eager / compiled / cudagraph replay
+  → FULL: 显式 replay；PIECEWISE / NONE: set_forward_context(...) + forward
   → logits / sampler / output
 ```
 
@@ -53,12 +52,12 @@ SchedulerOutput
 
 ```text
 1. Compilation 和 CUDA graph 在 vLLM 中分别解决什么问题？
-2. CompileConfig、cudagraph 配置和 runtime mode 如何决定执行路径？
+2. CompilationConfig、cudagraph 配置和 runtime mode 如何决定执行路径？
 3. Worker warmup / compile / CUDA graph capture 生命周期是什么？
 4. 动态 batch 如何通过 padding / shape bucket 变成可 replay 形态？
 5. ModelRunner 每轮如何选择 eager、compiled、cudagraph replay？
 6. Attention metadata 在 capture 和 replay 时有什么特殊路径？
-7. model forward 如何被 compile wrapper / graph runner 包装？
+7. model forward 如何被 compile wrapper / graph manager 包装？
 8. sampler / output 是否也被 capture，和 forward graph 的边界在哪里？
 9. TP / PP / DP / DBO / MoE 等并行如何影响 compilation / cudagraph？
 10. 哪些功能会导致 fallback 或禁用 cudagraph？
@@ -116,10 +115,10 @@ LLM serving 的 batch 是动态的，
 整理成：
 
 ```text
-BatchDescriptor + padded buffers + capture-compatible metadata + ForwardContext
+BatchExecutionDescriptor + padded buffers + capture-compatible metadata + ForwardContext
 ```
 
-再交给 compiled forward 或 CUDA graph wrapper 执行。
+再交给 compiled forward 或 CUDA graph replay 执行。
 
 一句话记忆：
 
@@ -136,38 +135,45 @@ compile 优化 forward 图本身，CUDA graph 复用固定 shape 的 GPU launch 
 初始化阶段的目标是把模型、KV cache、compile graph、CUDA graph 都准备好。
 
 ```text
-GPUWorker.init_device()
-  → 初始化 distributed / device / random seed
-  → 创建 GPUModelRunner
+Worker.init_device()
+  → 初始化 distributed / device / seed / memory snapshot
+  → _init_workspace_and_model_runner() 创建 GPUModelRunner
 
-GPUWorker.load_model()
+Worker.load_model()
   → GPUModelRunner.load_model()
-  → 加载模型权重
-  → 根据 CompilationConfig 包装 model / compile wrapper / full graph wrapper
+  → 加载模型权重、model_state / sampler / LoRA / drafter
+  → STOCK_TORCH_COMPILE 时 compile_model_with_stock_torch()
 
-GPUWorker.initialize_from_config()
+Worker.determine_available_memory()
+  → profile_run()
+  → 可选 profile_cudagraph_memory()
+
+Worker.initialize_from_config(kv_cache_config)
   → allocate KV cache
-  → compile_or_warm_up_model()
-      → profile_run / dummy run
-      → 触发 torch.compile / vLLM compile
-      → 初始化 attention backend workspace
+  → GPUModelRunner.initialize_kv_cache()
+      → 建 attention group（get_attn_cg_support）
+      → resolve_cudagraph_mode_and_sizes()
+      → 创建 ModelCudaGraphManager（_init_candidates 生成候选）
+
+Worker.compile_or_warm_up_model()
+  → _compile_or_warm_up_model()
+      → _dummy_run(...) 编译 / 预热
+      → kernel_warmup() / 可选 warmup_kernels()
       → capture_model()
-          → CudagraphDispatcher.get_capture_descs()
-          → _capture_cudagraphs()
-          → _warmup_and_capture()
-          → _dummy_run(..., mode=NONE) warmup
-          → _dummy_run(..., mode=FULL/PIECEWISE, is_graph_capturing=True)
-          → CUDAGraphWrapper capture
+          → encoder_runner.capture()（可选）
+          → cudagraph_manager.capture()
+              → create_forward_fn(desc)
+              → descs_to_warm() 选中的 descriptor 先 eager warmup（mode=NONE）
+              → PIECEWISE: forward_fn(PIECEWISE)
+              → FULL: torch.cuda.graph(...) + forward_fn(FULL)
 ```
 
 关键源码位置：
 
-- `code/vllm/vllm/v1/worker/gpu_worker.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:5142`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:6227`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:6584`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:6651`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:6686`
+- `vllm/v1/worker/gpu_worker.py`（`Worker.load_model` / `determine_available_memory` / `initialize_from_config` / `compile_or_warm_up_model`）
+- `vllm/v1/worker/gpu/model_runner.py`（`GPUModelRunner.load_model` / `initialize_kv_cache` / `profile_run` / `capture_model`）
+- `vllm/v1/worker/gpu/cudagraph_utils.py`（`ModelCudaGraphManager.capture` / `CudaGraphManager.capture`）
+- `vllm/v1/worker/gpu/cudagraph_warmup.py`（`descs_to_warm`）
 
 ### 2.2 运行阶段
 
@@ -176,48 +182,35 @@ GPUWorker.initialize_from_config()
 ```text
 SchedulerOutput
   → GPUModelRunner.execute_model()
-  → _update_states()
-  → _prepare_inputs()
-      → input_ids / positions / logits_indices / query_start_loc
-  → _compute_cascade_attn_prefix_lens()
-  → _determine_batch_execution_and_padding()
-      → 判断 uniform_decode
-      → 处理 LoRA / encoder output / cascade attention 限制
-      → sequence parallel padding
-      → CudagraphDispatcher.dispatch()
-      → DP rank 协调
-      → 得到 cudagraph_mode + BatchDescriptor
-  → _get_slot_mappings()
-      → padding token slot 填 -1
-  → _build_attention_metadata()
-      → FULL 时按 padded shape 构造 metadata
-  → _preprocess()
-      → input_ids / inputs_embeds / model_kwargs
-  → set_forward_context(...)
-      → cudagraph_runtime_mode
-      → batch_descriptor
-      → attn_metadata
-      → slot_mapping
-      → ubatch_slices
-      → skip_compiled
-  → _model_forward()
-      → self.model(...)
-      → CUDAGraphWrapper / compiled wrapper / attention backend 读取 ForwardContext
-      → eager / compiled / cudagraph replay
+  → update_pp_decode_requests / finish_requests / free_states / add_requests / update_requests
+  → gather_batch_req_state()
+      → 排序请求、统计 num_tokens / num_reqs / max_query_len
+      → get_uniform_decode_token_count()
+  → dispatch_cg_and_sync_dp()
+      → CudaGraphManager.dispatch()
+      → DP>1 时跨 rank 取最保守 mode 与最大 token 数
+      → 得到 BatchExecutionDescriptor
+  → prepare_inputs()
+      → num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
+      → is_padding 掩码
+  → prepare_attn()
+      → block tables / slot mappings（padding 行填 PAD_SLOT_ID）
+  → model_state.prepare_attn()
+      → attention metadata
+  → 执行分支：
+      FULL      → cudagraph_manager.run_fullgraph(batch_desc)
+      PIECEWISE → set_forward_context(...) + cudagraph_manager.run_pw_graph(...)
+      NONE      → set_forward_context(...) + model(**model_inputs)
   → hidden_states / IntermediateTensors
-  → compute_logits / pooling
-  → sample_tokens / output
+  → sample_tokens → compute_logits / pooling → sampler / output
 ```
 
 关键源码位置：
 
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3810`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3960`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4044`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4196`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4303`
-- `code/vllm/vllm/v1/cudagraph_dispatcher.py:235`
-- `code/vllm/vllm/compilation/cuda_graph.py:233`
+- `vllm/v1/worker/gpu/model_runner.py`（`GPUModelRunner.execute_model` / `gather_batch_req_state` / `prepare_inputs` / `prepare_attn`）
+- `vllm/v1/worker/gpu/dp_utils.py`（`dispatch_cg_and_sync_dp`）
+- `vllm/v1/worker/gpu/cudagraph_utils.py`（`CudaGraphManager.dispatch` / `run_fullgraph` / `run_pw_graph`）
+- `vllm/compilation/cuda_graph.py`（`CUDAGraphWrapper.__call__`）
 
 ---
 
@@ -225,19 +218,19 @@ SchedulerOutput
 
 ### 3.1 `CompilationMode`
 
-定义位置：`code/vllm/vllm/config/compilation.py:37`
+定义位置：`vllm/config/compilation.py`
 
 它描述 torch compile / vLLM compile 层怎么工作：
 
 ```text
 NONE：
-  不使用 torch.compile。
+  不使用 torch.compile，模型按 eager pytorch 执行。
 
 STOCK_TORCH_COMPILE：
-  使用 PyTorch 原生 nn.Module.compile / torch.compile 路径。
+  使用 PyTorch 原生 model.compile / torch.compile 路径。
 
 DYNAMO_TRACE_ONCE：
-  做一次 Dynamo trace，避免后续反复 recompile。
+  做一次 Dynamo trace 并去掉 guards，避免后续反复 recompile。
 
 VLLM_COMPILE：
   使用 vLLM 自定义 backend、piecewise compilation、custom pass、compile cache。
@@ -245,7 +238,7 @@ VLLM_COMPILE：
 
 ### 3.2 `CUDAGraphMode`
 
-定义位置：`code/vllm/vllm/config/compilation.py:53`
+定义位置：`vllm/config/compilation.py`
 
 它描述 CUDA graph 的 capture / replay 模式：
 
@@ -254,17 +247,19 @@ NONE：
   不使用 CUDA graph。
 
 PIECEWISE：
-  只 capture / replay compiled 后的 piecewise 子图。
+  只 capture / replay piecewise 子图。
 
 FULL：
   capture / replay 整个 model forward。
 
 FULL_DECODE_ONLY：
-  decode batch 尽量走 FULL，非 decode 场景不走 FULL。
+  值为 (FULL, NONE)，decode 走 FULL，非 decode 场景不走 graph。
 
 FULL_AND_PIECEWISE：
-  decode 能 FULL 就 FULL，mixed / prefill 尽量 PIECEWISE，否则 NONE。
+  值为 (FULL, PIECEWISE)，decode 走 FULL，其他 batch 走 PIECEWISE。
 ```
+
+它是 tuple-valued enum：`decode_mode()` / `mixed_mode()` 拆出两类 routine，`valid_runtime_modes()` 只允许 `NONE` / `PIECEWISE` / `FULL` 进入运行时。
 
 实际运行时每轮最终会落到：
 
@@ -272,11 +267,11 @@ FULL_AND_PIECEWISE：
 FULL / PIECEWISE / NONE
 ```
 
-配置里的组合模式会在 dispatch 时拆成具体 runtime mode。
+配置里的组合模式会在 `_init_candidates()` 和 `dispatch()` 时拆成具体 runtime mode。
 
 ### 3.3 `CompilationConfig`
 
-定义位置：`code/vllm/vllm/config/compilation.py:379`
+定义位置：`vllm/config/compilation.py`
 
 它控制：
 
@@ -284,13 +279,12 @@ FULL / PIECEWISE / NONE
 - compile mode；
 - compile backend；
 - compile sizes / ranges；
-- splitting ops；
+- splitting ops / inductor graph partition；
 - cudagraph mode；
-- cudagraph capture sizes；
-- max cudagraph capture size；
-- cudagraph warmup runs；
-- cudagraph copy inputs；
+- prefill token sizes / decode request sizes；
+- prefill / decode 的 token 预算；
 - LoRA cudagraph specialization；
+- breakable cudagraph 开关；
 - multimodal encoder compile / cudagraph；
 - debug dump / compile cache。
 ```
@@ -301,34 +295,59 @@ FULL / PIECEWISE / NONE
 CompilationConfig 是启动时“能不能 compile / 能不能 graph / capture 哪些 shape”的配置入口。
 ```
 
-### 3.4 `BatchDescriptor`
+### 3.4 `BatchExecutionDescriptor`
 
-定义位置：`code/vllm/vllm/forward_context.py:30`
+定义位置：`vllm/v1/worker/gpu/cudagraph_utils.py`
 
-它是 CUDA graph dispatch 的 key：
+它是 CUDA graph dispatch / capture 的 key：
 
 ```text
+cg_mode
 num_tokens
 num_reqs
-uniform
-has_lora
+uniform_token_count
+max_query_len
 num_active_loras
+num_ubatches
 ```
 
 含义：
 
 ```text
-num_tokens：通常是 padded 后 token 数；
-num_reqs：FULL graph 下 attention metadata 可能依赖请求数；
-uniform：是否 uniform decode；
-has_lora / num_active_loras：LoRA graph key 维度。
+num_tokens：padded 后 token 数；
+num_reqs：FULL graph 下 attention metadata 依赖请求数，PIECEWISE 可为 None；
+uniform_token_count：uniform decode 的 per-request token 数；
+max_query_len：varlen decode 的 query 上界；
+num_active_loras：LoRA graph key 维度；
+num_ubatches：DBO microbatch 数。
 ```
 
-`CUDAGraphWrapper` 不是按“当前请求 id”查 graph，而是按 `BatchDescriptor` 查已经 capture 的 graph。
+`CudaGraphManager` 不是按“当前请求 id”查 graph，而是按 `BatchExecutionDescriptor` 匹配已捕获的图（`_is_compatible()`）。
 
-### 3.5 `ForwardContext`
+### 3.5 `BatchDescriptor`
 
-定义位置：`code/vllm/vllm/forward_context.py:129`
+定义位置：`vllm/forward_context.py`
+
+它是 `CUDAGraphWrapper` 的 replay key，字段更少：
+
+```text
+num_tokens
+num_reqs（PIECEWISE 可为 None）
+uniform
+num_active_loras
+```
+
+区别：
+
+```text
+BatchExecutionDescriptor：runner 内部 dispatch / capture 用，信息更全；
+BatchDescriptor：写进 ForwardContext，只服务 PIECEWISE wrapper。
+FULL 模式不写 batch_descriptor，由 runner 直接 replay。
+```
+
+### 3.6 `ForwardContext`
+
+定义位置：`vllm/forward_context.py`
 
 它是 runtime 控制总线，保存：
 
@@ -339,23 +358,22 @@ dp_metadata
 cudagraph_runtime_mode
 batch_descriptor
 ubatch_slices
+is_padding
 skip_compiled
 ```
 
-`GPUModelRunner.execute_model()` 在 forward 前调用：
+`GPUModelRunner.execute_model()` 在 PIECEWISE / eager 分支调用：
 
 ```text
 set_forward_context(...)
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4303`
-
 然后：
 
 ```text
-CUDAGraphWrapper：读取 cudagraph_runtime_mode / batch_descriptor；
+CUDAGraphWrapper / BreakableCUDAGraphWrapper：读取 cudagraph_runtime_mode / batch_descriptor；
 compile wrapper：读取 skip_compiled；
-attention layer：读取 attn_metadata / slot_mapping；
+attention layer：读取 attn_metadata / slot_mapping / is_padding；
 MoE / DP / ubatch：读取 dp_metadata / ubatch_slices。
 ```
 
@@ -378,9 +396,9 @@ CUDAGraphMode.NONE 不等于没有 torch.compile。
 ```text
 - 原始 eager model.forward；
 - PyTorch stock torch.compile 后 callable；
-- vLLM VllmBackend 编译后的 runtime callable；
+- vLLM VllmBackend 编译后的 VllmSerializableFunction；
 - PiecewiseBackend 子图；
-- 带 static buffer copy 的 compiled callable。
+- breakable CUDA graph 包装的 forward。
 ```
 
 这由 `CompilationMode` 和 model wrapper 决定。
@@ -391,16 +409,16 @@ runtime mode 可能是：
 
 ```text
 FULL：
-  外层 full CUDAGraphWrapper 生效。
+  ModelCudaGraphManager 显式 replay。
 
 PIECEWISE：
-  内层 piecewise CUDAGraphWrapper 生效。
+  CUDAGraphWrapper / BreakableCUDAGraphWrapper 生效。
 
 NONE：
-  所有 cudagraph wrapper pass-through。
+  所有 graph 路径 pass-through。
 ```
 
-这由 `CudagraphDispatcher.dispatch()` 和 `ForwardContext` 决定。
+这由 `CudaGraphManager.dispatch()` 和 `ForwardContext` 决定。
 
 所以可能出现：
 
@@ -415,47 +433,42 @@ VLLM_COMPILE + FULL_AND_PIECEWISE：
   decode 走 full graph，mixed batch 走 piecewise graph，不满足条件走 compiled/eager fallback。
 ```
 
+唯一的硬冲突是 `STOCK_TORCH_COMPILE`：`VllmConfig._disable_cudagraphs_for_stock_torch_compile()` 会直接关掉 cudagraph。
+
 ---
 
 ## 5. Runtime dispatch 的主决策点
 
 运行时选择 eager / compiled / cudagraph replay 的核心入口是：
 
-`code/vllm/vllm/v1/worker/gpu_model_runner.py:3810`
-
 ```text
-GPUModelRunner._determine_batch_execution_and_padding()
+GPUModelRunner.execute_model() → dispatch_cg_and_sync_dp()
 ```
 
 它负责：
 
 ```text
-1. 判断本轮是否 uniform decode；
-2. 判断是否有 encoder output、cascade attention、LoRA 等限制；
-3. 先做 sequence parallelism padding；
-4. 调 CudagraphDispatcher.dispatch()；
-5. DP 场景下跨 rank 同步 mode 和 padding；
-6. 返回 cudagraph_mode、BatchDescriptor、should_ubatch、num_tokens_across_dp、cudagraph_stats。
+1. 判断本轮是否 uniform decode（gather_batch_req_state → uniform_tok_count）；
+2. 判断是否有 encoder input（skip_compiled）或 profile run（need_eager）；
+3. 调 CudaGraphManager.dispatch()；
+4. DP 场景下跨 rank 同步 mode 和 padding；
+5. 返回 BatchExecutionDescriptor 与 DPSyncState。
 ```
 
-`CudagraphDispatcher.dispatch()` 的入口是：
-
-`code/vllm/vllm/v1/cudagraph_dispatcher.py:235`
-
-它的选择顺序是：
+`CudaGraphManager.dispatch()` 的选择顺序是：
 
 ```text
-1. 如果配置或输入不允许 graph，返回 NONE；
-2. 把真实 num_tokens pad 到 capture size；
-3. 尝试命中 FULL key；
-4. 尝试命中 PIECEWISE key；
-5. 都不命中则返回 NONE。
+1. 图还没捕获（_graphs_captured=False）或 num_tokens==0 → 返回 NONE descriptor；
+2. 按 (num_tokens, effective_loras) 取 token-keyed 候选；
+3. uniform decode 先尝试同 query length 的最小 decode 图；
+4. 逐个候选做 _is_compatible() 判断；
+5. 都不匹配 → 返回 NONE descriptor。
 ```
 
 可以记成：
 
 ```text
-FULL 优先，PIECEWISE 兜底，NONE 保证正确性。
+FULL / PIECEWISE 优先，NONE 保证正确性。
 ```
 
 ---
@@ -478,17 +491,15 @@ vLLM 的做法是：
 
 ```text
 真实 num_tokens
-  → _pad_for_sequence_parallelism()
-  → CudagraphDispatcher._create_padded_batch_descriptor()
-  → pad 到某个 cudagraph_capture_size
+  → dispatch 得到 batch_desc（num_tokens 是已捕获的档位）
+  → prepare_inputs() 里 num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
   → 后续 input buffers / slot_mapping / attention metadata 按 padded shape 准备
 ```
 
 关键源码：
 
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3407`
-- `code/vllm/vllm/v1/cudagraph_dispatcher.py:72`
-- `code/vllm/vllm/v1/cudagraph_dispatcher.py:132`
+- `vllm/v1/worker/gpu/model_runner.py`（`prepare_inputs` / `prepare_attn`）
+- `vllm/v1/worker/gpu/cudagraph_utils.py`（`_init_candidates` / `dispatch` / `_is_compatible`）
 
 padding 不是简单多算几个 token，它必须保证：
 
@@ -503,8 +514,9 @@ padding 不是简单多算几个 token，它必须保证：
 最关键的保护是：
 
 ```text
-padding token 的 slot_mapping = -1；
-padding request 的 block_table = NULL_BLOCK_ID。
+padding token 的 slot_mapping = PAD_SLOT_ID（-1）；
+padding 行在 input_buffers.is_padding 里标记为 True；
+padding request 的 block_table 指向 NULL block。
 ```
 
 ---
@@ -513,11 +525,23 @@ padding request 的 block_table = NULL_BLOCK_ID。
 
 FULL CUDA graph 包含 attention，因此不只是 `input_ids` shape 固定，attention metadata 也必须能固定。
 
-`_build_attention_metadata()` 入口：
+运行时入口是 `GPUModelRunner.execute_model()` 里的：
 
-`code/vllm/vllm/v1/worker/gpu_model_runner.py:2208`
+```text
+attn_metadata = self.model_state.prepare_attn(
+    input_batch,
+    batch_desc.cg_mode,
+    block_tables,
+    slot_mappings,
+    attn_groups,
+    kv_cache_config,
+    for_capture=dummy_run and batch_desc.cg_mode == FULL,
+)
+```
 
-它构造的 `CommonAttentionMetadata` 会包含：
+capture 时则走 `prepare_inputs_to_capture()` → `model_state.prepare_attn(..., for_capture=full_cudagraph)`。
+
+构造的 `CommonAttentionMetadata` 会包含：
 
 ```text
 query_start_loc
@@ -534,24 +558,17 @@ dcp_local_seq_lens
 logits_indices_padded
 ```
 
-FULL graph 下：
+capture 路径的特殊之处：
 
 ```text
-pad_attn = cudagraph_mode == CUDAGraphMode.FULL
-```
+FULL：for_capture=True，
+      AttentionGroup.build_metadata_for_cudagraph_capture()
+      → builder.build_for_cudagraph_capture()
+      metadata 可以被 graph 复用。
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4196`
-
-如果 `pad_attn=True`，后续会按 padded token / request 形态构造：
-
-```text
-slot_mapping
-query_start_loc
-seq_lens
-block_table
-positions
-ubatch slices
-attention backend metadata
+PIECEWISE：for_capture=False，
+      attention 作为 breakpoint 在 capture 时按 eager 执行，
+      但 attention-like op 仍需要 metadata 才能跑。
 ```
 
 attention backend 还通过 `AttentionCGSupport` 声明自己支持什么程度的 full graph：
@@ -563,9 +580,9 @@ UNIFORM_SINGLE_TOKEN_DECODE
 NEVER
 ```
 
-定义位置：`code/vllm/vllm/v1/attention/backend.py:516`
+定义位置：`vllm/v1/attention/backend.py`。
 
-如果 backend 能力不足，配置阶段或 attention 初始化阶段会自动降级：
+如果 backend 能力不足，`resolve_cudagraph_mode_and_sizes()` 会在 attention 初始化阶段自动降级：
 
 ```text
 FULL → FULL_AND_PIECEWISE / FULL_DECODE_ONLY / PIECEWISE / NONE
@@ -577,18 +594,21 @@ FULL → FULL_AND_PIECEWISE / FULL_DECODE_ONLY / PIECEWISE / NONE
 
 CUDA graph 通常不是第一轮真实请求临时 capture，而是在 Worker 初始化 / warmup 阶段提前 capture 一组固定 shape。
 
-主入口：`code/vllm/vllm/v1/worker/gpu_model_runner.py:6584`
+主入口：`GPUModelRunner.capture_model()`
 
 ```text
 GPUModelRunner.capture_model()
-  → 如果 cudagraph_mode == NONE，跳过
-  → set_cudagraph_capturing_enabled(True)
-  → for runtime_mode, batch_descs in cudagraph_dispatcher.get_capture_descs():
-        _capture_cudagraphs(batch_descs, runtime_mode)
-  → set_cudagraph_capturing_enabled(False)
+  → 没有 encoder / decoder 图可捕获 → warning + 返回 0
+  → compilation_counter.num_gpu_runner_capture_triggers += 1
+  → freeze_gc_for_cudagraph_capture() + empty_cache()
+  → encoder_runner.capture()（可选）
+  → cudagraph_manager.capture(...)
+  → model_state.capture_inner_cudagraphs(...) / speculator.capture()（可选）
+  → lock_workspace()
+  → 记录耗时与 graph 显存
 ```
 
-`get_capture_descs()` 返回顺序：
+`CudaGraphManager.capture()` 的捕获顺序：
 
 ```text
 PIECEWISE first
@@ -600,28 +620,26 @@ FULL second
 目的：
 
 ```text
-先 capture 大图，让小图尽量复用 CUDA graph memory pool，降低额外显存占用。
+先 capture 大图，让小图尽量复用 CUDA graph memory pool，降低额外显存占用；
+FULL 图宽度不超过最宽 PIECEWISE 图时，还能直接复用已分配的缓冲。
 ```
 
 每个 descriptor 的 capture 又分两步：
 
 ```text
-_warmup_and_capture(desc, runtime_mode)
-  → 多次 _dummy_run(..., cudagraph_runtime_mode=NONE)
-  → 一次 _dummy_run(..., cudagraph_runtime_mode=runtime_mode, is_graph_capturing=True)
+create_forward_fn(desc)
+  → 若 desc 被 descs_to_warm() 选中：先 forward_fn(CUDAGraphMode.NONE) 做 eager warmup
+  → FULL / breakable：warmup 后重建 forward_fn（eager 已消费 metadata）
+  → 然后 PIECEWISE: forward_fn(PIECEWISE) 或 FULL: torch.cuda.graph(...) + forward_fn(FULL)
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:6651`
-
-warmup 用 `NONE`，是为了预热 kernel、workspace、attention backend；真正 capture 时才让 wrapper 根据 `ForwardContext` 进入 CUDA graph capture。
+warmup 用 `NONE`，是为了预热 kernel、workspace、attention backend；真正 capture 时才让 graph manager / wrapper 进入 CUDA graph capture。
 
 ---
 
-## 9. CUDAGraphWrapper 的边界
+## 9. Graph wrapper 的边界
 
-`CUDAGraphWrapper` 定义在：
-
-`code/vllm/vllm/compilation/cuda_graph.py:145`
+`CUDAGraphWrapper` 定义在 `vllm/compilation/cuda_graph.py`。
 
 它不负责准备 input buffers，也不负责判断本轮 batch 是否应该 graph。
 
@@ -635,20 +653,26 @@ We assume implementing them is done outside of the wrapper.
 因此边界是：
 
 ```text
-ModelRunner / dispatcher：
-  决定本轮 runtime mode 和 padded BatchDescriptor；
-  准备持久 input buffer、slot_mapping、attention metadata。
+ModelRunner / CudaGraphManager：
+  决定本轮 runtime mode 和 padded descriptor；
+  准备持久 input buffer、slot_mapping、attention metadata、输出缓冲。
 
-CUDAGraphWrapper：
+CUDAGraphWrapper / BreakableCUDAGraphWrapper：
   从 ForwardContext 读取 runtime mode 和 BatchDescriptor；
   mode 不匹配就 pass-through；
   key 未 capture 时 capture；
   key 已 capture 时 replay。
+
+ModelCudaGraphManager：
+  持有 FULL graph，运行时显式 replay 并切片持久输出。
 ```
 
-`__call__()` 的核心逻辑在：`code/vllm/vllm/compilation/cuda_graph.py:233`
+`__call__()` 的核心逻辑：
 
 ```text
+if not is_forward_context_available():
+  return runnable(...)
+
 ctx = get_forward_context()
 mode = ctx.cudagraph_runtime_mode
 batch_descriptor = ctx.batch_descriptor
@@ -656,9 +680,8 @@ batch_descriptor = ctx.batch_descriptor
 if mode == NONE or mode != self.runtime_mode:
   return runnable(...)
 
-entry = graphs[batch_descriptor]
+entry = concrete_cudagraph_entries[batch_descriptor]
 if entry.cudagraph is None:
-  validate_cudagraph_capturing_enabled()
   capture runnable into torch.cuda.graph
 else:
   entry.cudagraph.replay()
@@ -669,22 +692,21 @@ return entry.output
 
 ## 10. 和 model forward / logits / sampler 的边界
 
-CUDA graph 的主要边界是：
+CUDA graph 的主要边界是三条执行分支：
 
 ```text
-with set_forward_context(...):
-    hidden_states = self._model_forward(...)
+FULL:
+  model_output = cudagraph_manager.run_fullgraph(batch_desc)
+
+PIECEWISE / NONE:
+  with set_forward_context(...):
+      model_output = run_pw_graph(...) 或 model(**model_inputs)
 ```
 
-源码位置：
-
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4303`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3757`
-
-`_model_forward()` 本身很薄：
+`model(**model_inputs)` 的输入由 `prepare_inputs()` + `model_state.prepare_inputs()` 组装：
 
 ```text
-return self.model(input_ids, positions, intermediate_tensors, inputs_embeds, **model_kwargs)
+input_ids / positions / inputs_embeds / intermediate_tensors / model_kwargs
 ```
 
 CUDA graph / compile wrapper 主要包住的是：
@@ -737,16 +759,15 @@ FULL cudagraph
 - enforce_eager=True；
 - cudagraph_mode 被配置或自动降级为 NONE；
 - attention backend 不支持目标 full graph；
-- num_tokens 超过 max_cudagraph_capture_size；
-- BatchDescriptor key 未 capture；
+- num_tokens 超过最宽被捕获图；
+- BatchExecutionDescriptor 无匹配候选；
 - 本轮不是 uniform decode；
-- cascade attention 禁用 FULL；
-- encoder-decoder 首轮有 encoder input / output；
-- KV scale 计算；
-- LoRA active count 没有对应 graph key；
-- DP rank 协调后降级；
+- encoder-decoder 本轮调度了 encoder input（skip_compiled）；
+- profile run（need_eager）；
+- LoRA active count 没有对应 graph case；
+- DP rank 协调后取到更保守 mode；
 - multimodal encoder budget 不命中；
-- certain quantization / MoE / DeepEP / tracing 路径不兼容。
+- 某些量化 / MoE / DeepEP / breakable 路径不兼容。
 ```
 
 fallback 行为应该保证：
@@ -781,19 +802,23 @@ collective 顺序不死锁。
 
 ```text
 TP / SP：
-  num_tokens 可能要 pad 到 TP size 倍数。
+  token 数要满足 SP 对齐，metadata 的 local sizes 由 DPMetadata 计算。
 
 DP：
-  本地先 dispatch，再 all_reduce 同步，mode 取最保守值。
+  本地先 dispatch，再 cpu_all_reduce 同步，
+  cg_mode 取各 rank 最小值，token 数取最大值后重新 dispatch。
 
 PP：
-  不同 PP rank 输入输出不同，每个 rank capture 自己的 stage。
+  不同 PP rank 输入输出不同，每个 rank capture 自己的 stage；
+  非末 stage 的输出是 IntermediateTensors，由 ModelCudaGraphManager 持久化。
 
 DBO / ubatching：
-  一个 batch 被拆成多个 ubatch，每个 ubatch 有自己的 ForwardContext。
+  一个 batch 被拆成多个 ubatch，每个 ubatch 有自己的 ForwardContext；
+  只有 FULL graph 支持 microbatch 候选。
 
 MoE / EP：
-  token routing 和 All2All 通信形态影响 graph 兼容性。
+  token routing 和 All2All 通信形态影响 graph 兼容性；
+  DeepEP high-throughput + DP 会直接禁用 CUDA graph。
 ```
 
 因此并行场景下的核心问题不是“某个 rank 能不能 graph”，而是：
@@ -811,12 +836,12 @@ MoE / EP：
 ```text
 1. 最终 CompilationConfig 是什么？
 2. attention backend 是否自动降级 cudagraph_mode？
-3. CudagraphDispatcher 初始化了哪些 FULL / PIECEWISE keys？
+3. CudaGraphManager 生成了哪些候选 descriptor？
 4. capture_model() 是否真的 capture，耗时和显存是多少？
 5. execute_model() 每轮 dispatch 到 FULL / PIECEWISE / NONE 哪个？
-6. BatchDescriptor 是什么，padding 了多少？
-7. ForwardContext 传了什么 cudagraph_runtime_mode 和 batch_descriptor？
-8. CUDAGraphWrapper 是 replay、capture 还是 pass-through？
+6. BatchExecutionDescriptor 是什么，padding 了多少？
+7. 本轮是 FULL 显式 replay，还是 PIECEWISE / eager 走了 ForwardContext？
+8. graph wrapper 是 replay、capture 还是 pass-through？
 9. 输出异常时，padding token、slot_mapping、block_table、attention metadata 是否安全？
 ```
 
@@ -831,7 +856,7 @@ num_paddings
 runtime_mode
 ```
 
-生成位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3907`
+生成位置：`vllm/v1/worker/gpu/cudagraph_utils.py` 的 `make_cudagraph_stats()`，随 `ModelRunnerOutput.cudagraph_stats` 返回。
 
 这些指标可以回答：
 
@@ -848,31 +873,40 @@ runtime_mode
 
 ```text
 CompilationConfig
-  启动期配置：compile mode、cudagraph mode、capture sizes、compile sizes、warmup runs。
+  启动期配置：compile mode、cudagraph mode、prefill token sizes、decode request sizes、compile sizes。
 
 CompilationMode
   决定底层 runnable 是 eager、stock torch.compile、Dynamo trace once 还是 vLLM compile。
 
 CUDAGraphMode
-  决定 CUDA graph 运行模式：NONE / PIECEWISE / FULL / 组合模式。
+  决定 CUDA graph 运行模式：NONE / PIECEWISE / FULL / 组合模式；
+  decode_mode() / mixed_mode() 把它拆成具体 routine。
 
-CudagraphDispatcher
-  根据 capture sizes、LoRA cases、uniform decode 等生成合法 BatchDescriptor key，运行时 dispatch。
+CudaGraphManager
+  按 capture sizes、LoRA cases、uniform decode 等生成候选 descriptor，
+  捕获 FULL graph，运行时 dispatch 与 replay。
+
+ModelCudaGraphManager
+  CudaGraphManager 的模型特化：准备模型输入、持久化 hidden_states / IntermediateTensors。
+
+BatchExecutionDescriptor
+  runner 内部 capture / dispatch key，描述 padded token、request、uniform decode、LoRA case、ubatch 数。
 
 BatchDescriptor
-  CUDA graph capture/replay key，描述 padded token、request、uniform decode、LoRA case。
+  写进 ForwardContext 的 PIECEWISE replay key。
 
 ForwardContext
   runtime 控制总线，把 cudagraph mode、BatchDescriptor、attention metadata、slot mapping、DP metadata 传给模型内部。
 
-CUDAGraphWrapper
-  读取 ForwardContext，执行 pass-through / capture / replay。
+CUDAGraphWrapper / BreakableCUDAGraphWrapper
+  读取 ForwardContext，执行 PIECEWISE 的 pass-through / capture / replay。
 
 GPUModelRunner
   负责准备 persistent buffers、padding、slot mapping、attention metadata、preprocess、set_forward_context 和 forward 调用。
 
 AttentionMetadataBuilder
-  把 CommonAttentionMetadata 转成 backend-specific metadata，并声明 full cudagraph 支持能力。
+  把 CommonAttentionMetadata 转成 backend-specific metadata，
+  并声明 full cudagraph 支持能力。
 
 ModelRunnerOutput.cudagraph_stats
   把本轮 graph dispatch 统计带回 scheduler / metrics。
@@ -902,7 +936,7 @@ sampling_and_output：
   sampler 通常在 forward graph 边界之外，但 logits shape、async output 和 cudagraph_stats 会受影响。
 
 quantization / lora：
-  某些量化 kernel、动态 LoRA mapping 可能限制 cudagraph 或影响 BatchDescriptor key。
+  某些量化 kernel、动态 LoRA mapping 可能限制 cudagraph 或影响 descriptor key。
 ```
 
 ---
@@ -966,12 +1000,11 @@ Compilation / CUDA graph 是 vLLM 在执行层降低运行时开销的机制。
 
 ```text
 动态 SchedulerOutput
-  → ModelRunner 准备输入
-  → CudagraphDispatcher 归一成 BatchDescriptor
-  → padding 到 captured shape
+  → ModelRunner 收集 batch 事实
+  → CudaGraphManager 归一成 BatchExecutionDescriptor
+  → 按 descriptor padding
   → 构造 capture-compatible attention metadata
-  → ForwardContext 写入 runtime mode
-  → CUDAGraphWrapper / compiled wrapper 执行 replay 或 pass-through
+  → FULL 显式 replay / PIECEWISE 通过 ForwardContext 交给 wrapper
   → hidden_states
   → graph 外 logits / sampler / output
 ```

@@ -1489,7 +1489,7 @@ EngineCore.preprocess_add_request：
   EngineCoreRequest → Request
 
 Scheduler：
-  Request → waiting / running / skipped_waiting 状态机
+  Request → waiting / running 队列与 deferred_waiting 集合组成的状态机
 ```
 
 ---
@@ -1543,7 +1543,8 @@ if req.use_structured_output:
 InputProcessor 只校验 structured output 参数；
 Request 初始化创建 structured_output_request；
 EngineCore 初始化 grammar；
-Scheduler 在 grammar ready 前把请求放入 skipped_waiting。
+EngineCore 在 preprocess_add_request 中调用 grammar_init；
+Scheduler 在 grammar 编译完成前跳过该请求（进入 deferred_waiting），下一轮再尝试调度。
 ```
 
 ---
@@ -1651,8 +1652,9 @@ EngineCoreOutput.new_token_ids
 
 ```text
 waiting
-running
-skipped_waiting
+kv_holding_waiting
+async_kv_waiting
+deferred_waiting
 token_budget
 KV block allocation
 preemption
@@ -1795,7 +1797,7 @@ EngineCoreRequest
   └─ Scheduler.add_request()
        ├─ self.requests[request_id] = Request
        ├─ self.waiting
-       └─ self.skipped_waiting
+       └─ self.deferred_waiting
 ```
 
 所以关键对象边界是：
@@ -2214,7 +2216,7 @@ EngineCoreRequest 如何进入 EngineCore，再变成 Scheduler 内部 Request�
 `scheduler/01_request_states.md` 解释的是：
 
 ```text
-Request 进入 Scheduler 后如何处在 waiting / running / skipped_waiting 状态。
+Request 进入 Scheduler 后如何处在 waiting / kv_holding_waiting / async_kv_waiting / running 状态。
 ```
 
 本篇强调：

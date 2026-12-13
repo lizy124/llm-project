@@ -2,24 +2,28 @@
 
 源码位置：
 
-- `code/code/vllm/vllm/config/vllm.py`
-- `code/code/vllm/vllm/config/cache.py`
-- `code/code/vllm/vllm/platforms/interface.py`
-- `code/code/vllm/vllm/platforms/cuda.py`
-- `code/code/vllm/vllm/model_executor/layers/quantization/base_config.py`
-- `code/code/vllm/vllm/model_executor/layers/quantization/fp8.py`
-- `code/code/vllm/vllm/model_executor/layers/quantization/auto_awq.py`
-- `code/code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py`
-- `code/code/vllm/vllm/model_executor/layers/quantization/bitsandbytes.py`
-- `code/code/vllm/vllm/model_executor/layers/quantization/online/base.py`
-- `code/code/vllm/vllm/model_executor/layers/quantization/kv_cache.py`
-- `code/code/vllm/vllm/model_executor/kernels/linear/__init__.py`
-- `code/code/vllm/vllm/v1/kv_cache_interface.py`
-- `code/code/vllm/vllm/v1/attention/backend.py`
-- `code/code/vllm/vllm/v1/attention/backends/triton_attn.py`
-- `code/code/vllm/vllm/v1/metrics/loggers.py`
-- `code/code/vllm/vllm/v1/metrics/stats.py`
-- `code/code/vllm/vllm/v1/metrics/perf.py`
+- `vllm/config/vllm.py`
+- `vllm/config/quantization.py`
+- `vllm/config/cache.py`
+- `vllm/platforms/interface.py`
+- `vllm/platforms/cuda.py`
+- `vllm/model_executor/layers/quantization/base_config.py`
+- `vllm/model_executor/layers/quantization/fp8.py`
+- `vllm/model_executor/layers/quantization/auto_awq.py`
+- `vllm/model_executor/layers/quantization/auto_gptq.py`
+- `vllm/model_executor/layers/quantization/mxfp4.py`
+- `vllm/model_executor/layers/quantization/online/base.py`
+- `vllm/model_executor/layers/quantization/online/fp8.py`
+- `vllm/model_executor/layers/quantization/kv_cache.py`
+- `vllm/model_executor/kernels/linear/__init__.py`
+- `vllm/model_executor/kernels/linear/base.py`
+- `vllm/model_executor/kernels/linear/fp8/`
+- `vllm/v1/kv_cache_interface.py`
+- `vllm/v1/attention/backend.py`
+- `vllm/v1/attention/backends/triton_attn.py`
+- `vllm/v1/metrics/loggers.py`
+- `vllm/v1/metrics/stats.py`
+- `vllm/v1/metrics/perf.py`
 
 本问题关注：不同量化方式对显存、吞吐、延迟、精度和数值稳定性的影响；为什么量化不是“一定更快”；如何从 vLLM 源码里的 capability 校验、kernel 选择、fallback、KV cache page size、metrics 观测指标来建立取舍模型。
 
@@ -101,7 +105,7 @@ def get_min_capability(cls) -> int
 def get_quant_method(self, layer, prefix)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/base_config.py:77` 到 `code/vllm/vllm/model_executor/layers/quantization/base_config.py:170`
+位置：`vllm/model_executor/layers/quantization/base_config.py`
 
 这说明一个量化方法最少要回答三个问题：
 
@@ -116,18 +120,33 @@ def get_quant_method(self, layer, prefix)
 `VllmConfig._get_quantization_config()` 会：
 
 ```text
-1. 读取 checkpoint / 用户量化配置；
-2. 获取当前设备 capability；
+1. 调 get_quant_config() 读取具体 QuantizationConfig；
+2. 读取当前设备 capability；
 3. 检查 capability >= quant_config.get_min_capability()；
 4. 检查 model_config.dtype 在 get_supported_act_dtypes() 里；
-5. 调用 maybe_update_config()。
+5. 调用 quant_config.maybe_update_config()。
 ```
 
-位置：`code/vllm/vllm/config/vllm.py:608` 到 `code/vllm/vllm/config/vllm.py:642`
+位置：`vllm/config/vllm.py` 中的 `VllmConfig._get_quantization_config()`
 
 如果不满足，会直接报错，而不是运行时慢慢 fallback。
 
-### 3.3 Platform 还会校验量化方法名
+### 3.3 ModelConfig 先校验量化方法名
+
+`ModelConfig._verify_quantization()` 负责把 checkpoint 的 `quant_method`、用户 `--quantization` 和平台白名单对齐：
+
+```text
+1. 读取 HF config 里的 quantization_config；
+2. 按 overrides 顺序尝试 override_quantization_method()；
+3. 用户显式传了 --quantization 时必须和 checkpoint 推断结果一致；
+4. 检查最终方法是否在 QUANTIZATION_METHODS 中；
+5. 调 current_platform.verify_quantization() 做平台白名单校验；
+6. 检查 deprecated quantization 是否允许。
+```
+
+位置：`vllm/config/model.py` 中的 `ModelConfig._verify_quantization()`
+
+### 3.4 Platform 还会校验量化方法名
 
 平台抽象里有：
 
@@ -137,7 +156,7 @@ def verify_quantization(cls, quant: str) -> None:
         raise ValueError(...)
 ```
 
-位置：`code/vllm/vllm/platforms/interface.py:824` 到 `code/vllm/vllm/platforms/interface.py:831`
+位置：`vllm/platforms/interface.py` 中的 `Platform.verify_quantization()`
 
 所以：
 
@@ -157,7 +176,7 @@ GPTQ / AWQ / WNA16 等低 bit weight + A16 路径通常走：
 choose_mp_linear_kernel(MPLinearLayerConfig)
 ```
 
-位置：`code/vllm/vllm/model_executor/kernels/linear/__init__.py:640` 到 `code/vllm/vllm/model_executor/kernels/linear/__init__.py:710`
+位置：`vllm/model_executor/kernels/linear/__init__.py`
 
 这个函数会按顺序检查：
 
@@ -165,8 +184,8 @@ choose_mp_linear_kernel(MPLinearLayerConfig)
 1. 当前平台候选 kernel；
 2. --linear-backend 是否强制指定；
 3. VLLM_DISABLED_KERNELS 是否禁用；
-4. kernel 最低 compute capability；
-5. kernel.can_implement(config) 是否支持当前 shape / dtype / quant type。
+4. kernel.is_supported(compute_capability)；
+5. kernel.can_implement(config)。
 ```
 
 找不到就抛错。
@@ -179,7 +198,7 @@ FP8 路径调用：
 init_fp8_linear_kernel(...)
 ```
 
-位置：`code/vllm/vllm/model_executor/kernels/linear/__init__.py:531` 到 `code/vllm/vllm/model_executor/kernels/linear/__init__.py:601`
+位置：`vllm/model_executor/kernels/linear/__init__.py`
 
 它会根据 activation scale 是否 per-group 选择：
 
@@ -189,29 +208,47 @@ init_fp8_linear_kernel(...)
 FP8 block-scaled kernel
 ```
 
-CUDA 上候选包括：
+CUDA 上普通 FP8 候选包括：
 
 ```text
-MarlinFP8ScaledMMLinearKernel
-FlashInferFP8ScaledMMLinearKernel
-CutlassFP8ScaledMMLinearKernel
-Torch FP8 fallback
-DeepGemm / Cutlass / Triton block-scaled kernel
+FlashInferFp8LinearKernel
+CutlassFp8LinearKernel
+B12xTensorFp8LinearKernel
+PerTensorTorchFp8LinearKernel
+ChannelWiseTorchFp8LinearKernel
+MarlinFp8LinearKernel
+HummingFp8LinearKernel
 ```
 
-位置：`code/vllm/vllm/model_executor/kernels/linear/__init__.py:286` 到 `code/vllm/vllm/model_executor/kernels/linear/__init__.py:323`
+CUDA 上 block-scaled 候选包括：
+
+```text
+FlashInferFp8DeepGemmDynamicBlockLinearKernel
+DeepGemmFp8BlockLinearKernel
+FlashInferTrtllmFp8BlockLinearKernel
+CutlassFp8BlockLinearKernel
+B12xFp8BlockLinearKernel
+MarlinFp8LinearKernel
+HummingFp8LinearKernel
+TritonFp8BlockLinearKernel
+BlockWiseTorchFp8LinearKernel
+```
+
+位置：`vllm/model_executor/kernels/linear/__init__.py` 中的 `_POSSIBLE_FP8_KERNELS` 和 `_POSSIBLE_FP8_BLOCK_KERNELS`。
 
 ### 4.3 --linear-backend 是强约束
 
 `--linear-backend` 会过滤候选 kernel：
 
 ```text
-cutlass / flashinfer_cutlass / marlin / triton / deep_gemm / torch / aiter / machete / ...
+b12x / cutlass / flashinfer_cutlass / flashinfer_cutedsl / flashinfer_trtllm /
+flashinfer_cudnn / flashinfer_b12x / humming / marlin / triton / deep_gemm /
+torch / aiter / machete / fbgemm / conch / exllama / emulation / xpu / xpu_woq / ...
 ```
 
-位置：`code/vllm/vllm/model_executor/kernels/linear/__init__.py:183` 到 `code/vllm/vllm/model_executor/kernels/linear/__init__.py:272`
+位置：`vllm/model_executor/kernels/linear/__init__.py` 中的 `_LINEAR_BACKEND_KERNEL_MAP` 和 `_resolve_backend_kernels()`。
 
-如果用户强制了某个 backend，但该 backend 没有可用 kernel，会报错。
+如果用户强制了某个 backend，但该 backend 没有当前 layer 类型的 kernel，会记录 warning 并回退到自动选择，而不是直接失败（MXFP6 等少数路径除外）。
 
 这意味着：
 
@@ -238,20 +275,22 @@ INT4 / FP4 / MXFP4 / NVFP4：
   约 0.5 byte / weight，另有 scale / zero point / packing overhead。
 ```
 
-vLLM 的性能估算模块也用类似近似：
+vLLM 的性能估算模块用一张量化方法到 weight byte size 的表：
 
 ```python
 _QUANT_WEIGHT_BYTE_SIZE = {
     "fp8": 1,
+    "fbgemm_fp8": 1,
+    "modelopt_mxfp8": 1,
+    "mxfp4": 0.5,
     "awq": 0.5,
     "gptq": 0.5,
-    "bitsandbytes": 0.5,
     "compressed-tensors": 0.5,
     ...
 }
 ```
 
-位置：`code/vllm/vllm/v1/metrics/perf.py:44` 到 `code/vllm/vllm/v1/metrics/perf.py:75`
+位置：`vllm/v1/metrics/perf.py` 中的 `_QUANT_WEIGHT_BYTE_SIZE`。
 
 注意这里是估算：
 
@@ -263,33 +302,32 @@ _QUANT_WEIGHT_BYTE_SIZE = {
 
 KV cache 显存按 page 计算。
 
-普通 attention 的基础 page size：
+`KVCacheSpec` 的基础公式是：
 
 ```text
-2 * block_size * num_kv_heads * head_size * sizeof(dtype)
+page = num_heads * num_states * state_content_size_bytes
 ```
 
-位置：`code/vllm/vllm/v1/kv_cache_interface.py:183` 到 `code/vllm/vllm/v1/kv_cache_interface.py:201`
-
-`FullAttentionSpec` 会用：
+`AttentionSpec` 默认：
 
 ```text
-block_size * num_kv_heads * (head_size + head_size_v) * sizeof(dtype)
+num_states = block_size
+state_content_size_bytes = (head_size + head_size_v) * sizeof(dtype)
 ```
 
-位置：`code/vllm/vllm/v1/kv_cache_interface.py:308` 到 `code/vllm/vllm/v1/kv_cache_interface.py:328`
+位置：`vllm/v1/kv_cache_interface.py` 中的 `KVCacheSpec.unpadded_page_size_bytes` 和 `AttentionSpec.state_content_size_bytes`。
 
 因此 KV cache dtype 从 BF16/FP16 变成 FP8，理论上每页可以接近减半。
 
 ### 5.3 KV cache 量化也有额外开销
 
-per-token-head 量化会额外预算 scale：
+per-token-head 量化会把每个 head 的 scale 内联到内容里：
 
 ```python
-real_page_size += 2 * block_size * num_kv_heads * sizeof(float32)
+content = (hs_k + hs_v) * dtype_size + 2 * sizeof(float32)
 ```
 
-位置：`code/vllm/vllm/v1/kv_cache_interface.py:169` 到 `code/vllm/vllm/v1/kv_cache_interface.py:177`
+位置：`vllm/v1/attention/backends/triton_attn.py` 中的 `TritonAttentionBackend.customize_spec()`。
 
 NVFP4 page 里包含：
 
@@ -297,15 +335,9 @@ NVFP4 page 里包含：
 packed fp4 data + fp8 block scales
 ```
 
-位置：`code/vllm/vllm/v1/kv_cache_interface.py:185` 到 `code/vllm/vllm/v1/kv_cache_interface.py:194`
+位置：`vllm/v1/kv_cache_interface.py` 中的 `KVQuantMode.NVFP4` 注释。
 
-TurboQuant 使用自定义 slot size：
-
-```python
-return block_size * num_kv_heads * tq_slot_size
-```
-
-位置：`code/vllm/vllm/v1/kv_cache_interface.py:340` 到 `code/vllm/vllm/v1/kv_cache_interface.py:355`
+TurboQuant / UltraQuant 等格式通过 override `state_content_bytes` 使用自己的 slot size，例如 `TurboQuant` 的 `slot_size_aligned` 和 `UltraQuant` 的 `slot_size`。
 
 所以 KV cache 量化的显存收益不是只看 dtype bit 数，还要看：
 
@@ -314,7 +346,7 @@ scale 粒度；
 padding；
 backend layout；
 head_size_v；
-是否是 TurboQuant / NVFP4 专用格式。
+是否是 TurboQuant / UltraQuant / NVFP4 / DS-MLA 专用格式。
 ```
 
 ### 5.4 CacheConfig 还影响 KV cache 容量
@@ -327,9 +359,12 @@ kv_cache_memory_bytes
 num_gpu_blocks
 kv_cache_size_tokens
 kv_cache_max_concurrency
+cache_dtype
+kv_cache_dtype_skip_layers
+skip_page_size_padded
 ```
 
-位置：`code/vllm/vllm/config/cache.py:67` 到 `code/vllm/vllm/config/cache.py:185`
+位置：`vllm/config/cache.py` 中的 `CacheConfig`。
 
 这说明：
 
@@ -382,29 +417,31 @@ AWQ 配置当前主路径支持 4bit：
 TYPE_MAP = {4: scalar_types.uint4}
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:170` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:209`
+位置：`vllm/model_executor/layers/quantization/auto_awq.py` 中的 `AutoAWQConfig.TYPE_MAP`。
 
 ### 7.1 AWQ 优先选 Marlin，但有条件
 
 `AutoAWQConfig.get_quant_method()` 中：
 
 ```text
-CUDA + Marlin 支持 + 非 batch invariant
+CPU / XPU
   → AutoAWQMarlinLinearMethod
 
-否则
+CUDA + Marlin 支持 + 非 batch invariant
+  → 若 layer shape 支持 AutoAWQMarlinLinearMethod，则用它
+  → 否则 warning 并 fallback 到 AutoAWQLinearMethod
+
+其他
   → AutoAWQLinearMethod
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:284` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:332`
+位置：`vllm/model_executor/layers/quantization/auto_awq.py` 中的 `AutoAWQConfig.get_quant_method()`。
 
 如果某层 shape 不支持 Marlin，会 warning 并 fallback：
 
 ```text
-Falling back to unoptimized AWQ kernels.
+Layer '%s' is not supported by AutoAWQMarlin. Falling back to unoptimized AWQ kernels.
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:317` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:327`
 
 ### 7.2 普通 AWQ 对 token 数有启发式分支
 
@@ -419,7 +456,7 @@ else:
     out = ops.awq_gemm(...)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:915` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:939`
+位置：`vllm/model_executor/layers/quantization/auto_awq.py` 中的 `AutoAWQLinearMethod.apply()`。
 
 这说明：
 
@@ -444,7 +481,7 @@ output_size_per_partition % pack_factor == 0
 
 不满足会提示可能是 TP 太大。
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:837` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:856`
+位置：`vllm/model_executor/layers/quantization/auto_awq.py` 中的 `BaseAWQLinearMethod.create_weights()`。
 
 ---
 
@@ -457,7 +494,7 @@ GPTQ 支持的核心类型：
 (8, True) → uint8b128
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:97` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:163`
+位置：`vllm/model_executor/layers/quantization/auto_gptq.py` 中的 `AutoGPTQConfig.TYPE_MAP`。
 
 这里 `True` 表示 symmetric。
 
@@ -474,7 +511,7 @@ dynamic
 modules_in_block_to_quantize
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:106` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:216`
+位置：`vllm/model_executor/layers/quantization/auto_gptq.py` 中的 `AutoGPTQConfig`。
 
 取舍是：
 
@@ -503,7 +540,7 @@ dynamic = {
 }
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:123` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:146`
+位置：`vllm/model_executor/layers/quantization/auto_gptq.py` 中的 `AutoGPTQConfig.__init__()` 注释。
 
 这是一种典型精度取舍手段：
 
@@ -526,7 +563,7 @@ weight_block_size
 store_dtype
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/fp8.py:99` 到 `code/vllm/vllm/model_executor/layers/quantization/fp8.py:177`
+位置：`vllm/model_executor/layers/quantization/fp8.py` 中的 `Fp8Config`。
 
 ### 9.1 FP8 activation scheme
 
@@ -546,7 +583,7 @@ block-wise weight scale
 3. 只支持 dynamic activation scheme。
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/fp8.py:119` 到 `code/vllm/vllm/model_executor/layers/quantization/fp8.py:136`
+位置：`vllm/model_executor/layers/quantization/fp8.py` 中的 `Fp8Config.__init__()`。
 
 取舍是：
 
@@ -567,14 +604,14 @@ block-wise scale：
 
 ```python
 if self.act_q_static:
-    activation_quant_key = kFp8StaticTensorSym
-elif cutlass_fp8_supported():
-    activation_quant_key = kFp8DynamicTokenSym
+    self.activation_quant_key = kFp8StaticTensorSym
+elif cutlass_fp8_supported() or current_platform.is_xpu():
+    self.activation_quant_key = kFp8DynamicTokenSym
 else:
-    activation_quant_key = kFp8DynamicTensorSym
+    self.activation_quant_key = kFp8DynamicTensorSym
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/fp8.py:313` 到 `code/vllm/vllm/model_executor/layers/quantization/fp8.py:321`
+位置：`vllm/model_executor/layers/quantization/fp8.py` 中的 `Fp8LinearMethod.__init__()`。
 
 这说明：
 
@@ -583,15 +620,16 @@ else:
 否则退到 per-tensor dynamic scale。
 ```
 
-### 9.3 FP8 可能在线量化
+### 9.3 FP8 不再支持 checkpoint 在线量化
 
-如果 checkpoint 不是 serialized FP8：
+`Fp8Config.__init__()` 在 `is_checkpoint_fp8_serialized=False` 时直接报错：
 
 ```text
-Fp8PerTensorOnlineLinearMethod
+The `fp8` quantization method no longer supports online quantization.
+Please use `--quantization fp8_per_tensor` instead.
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/fp8.py:179` 到 `code/vllm/vllm/model_executor/layers/quantization/fp8.py:200`
+在线 FP8 现在由 `--quantization fp8_per_tensor` / `fp8_per_block` / `fp8_per_channel` 等 online shorthand 触发，对应 `vllm/model_executor/layers/quantization/online/fp8.py` 中的 `Fp8PerTensorOnlineLinearMethod` 等实现。
 
 这类路径的取舍是：
 
@@ -615,7 +653,7 @@ batch invariant mode：
   per-tensor/channel 会 dequant 到 BF16 再 linear。
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/fp8.py:446` 到 `code/vllm/vllm/model_executor/layers/quantization/fp8.py:489`
+位置：`vllm/model_executor/layers/quantization/fp8.py` 中的 `Fp8LinearMethod.apply()`。
 
 这会影响性能：
 
@@ -626,41 +664,39 @@ batch invariant mode：
 
 ---
 
-## 10. bitsandbytes 的取舍
+## 10. MXFP4 / NVFP4 的取舍
 
-BNB 配置包括：
-
-```text
-load_in_8bit
-load_in_4bit
-bnb_4bit_compute_dtype
-bnb_4bit_quant_storage
-bnb_4bit_quant_type
-bnb_4bit_use_double_quant
-llm_int8_skip_modules
-llm_int8_threshold
-```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/bitsandbytes.py:49` 到 `code/vllm/vllm/model_executor/layers/quantization/bitsandbytes.py:158`
-
-它支持 activation dtype：
+MXFP4 配置：
 
 ```text
-float32 / float16 / bfloat16
+Mxfp4Config
+  get_min_capability() = 80
+  get_supported_act_dtypes() = [torch.bfloat16]
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/bitsandbytes.py:99` 到 `code/vllm/vllm/model_executor/layers/quantization/bitsandbytes.py:105`
+位置：`vllm/model_executor/layers/quantization/mxfp4.py` 中的 `Mxfp4Config`。
+
+NVFP4 在线路径：
+
+```text
+Nvfp4WeightOnlyOnlineLinearMethod
+  要求 input_size_per_partition 能被 NVFP4 block size 整除
+  通过 init_nvfp4_linear_kernel(use_a16=True, ...) 选 W4A16 kernel
+```
+
+位置：`vllm/model_executor/layers/quantization/online/nvfp4.py` 中的 `Nvfp4WeightOnlyOnlineLinearMethod.create_weights()`。
 
 取舍是：
 
 ```text
 优点：
-  生态成熟；4bit/8bit 入口简单；支持自己的 quant state。
+  4bit 权重显存收益大；
+  在支持 NVFP4 / MXFP4 的新硬件上可以命中专门 kernel。
 
 代价：
-  依赖 bitsandbytes kernel 和状态管理；
-  不一定和 vLLM fused MoE / TP / compile 路径一样高效；
-  4bit MoE 等路径可能需要 dequant 后再进入 fused experts。
+  对 dtype 和 shape 对齐有要求；
+  没有优化 kernel 时会回退到 emulation 后端并打 warning；
+  kernel 支持矩阵比 FP8 更窄。
 ```
 
 ---
@@ -674,40 +710,42 @@ quantize fp16/bf16 weights during model loading,
 without requiring a pre-quantized checkpoint。
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/online/base.py:74` 到 `code/vllm/vllm/model_executor/layers/quantization/online/base.py:116`
+位置：`vllm/model_executor/layers/quantization/online/base.py` 中的 `OnlineQuantizationConfig`。
 
 它的 dispatch 表支持：
 
 ```text
 Linear：
-  fp8 per tensor / fp8 per block / fp8 per channel / mxfp8
+  fp8 per tensor / fp8 per block / fp8 per channel / mxfp8 / mxfp4 / nvfp4 W4A16
+  以及 lm_head 专用的 int4 per group 32 asym / int8 per channel / int8 per group 32
 
 MoE：
-  fp8 per tensor / fp8 per block / fp8 per channel / mxfp8 / int8 per channel
+  fp8 per tensor / fp8 per block / fp8 per channel / mxfp8 / mxfp4 /
+  int8 per channel / int4 per group 32 / nvfp4 / lut_b
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/online/base.py:55` 到 `code/vllm/vllm/model_executor/layers/quantization/online/base.py:71`
+位置：`vllm/model_executor/layers/quantization/online/base.py` 中的 `_ONLINE_LINEAR_METHODS` 和 `_ONLINE_MOE_METHODS`。
 
 取舍是：
 
 ```text
 优点：
   用户不用准备量化 checkpoint；
-  可以按 linear / moe / ignore 配置快速试验。
+  可以按 linear / moe / targets / ignore 配置快速试验。
 
 代价：
   加载阶段多一步量化；
   精度没有离线校准方法那么可控；
-  activation override 目前还没有完全接入。
+  activation override 只对声明支持的 method 生效，其他 method 会报错。
 ```
 
-源码中如果用户显式传 activation override，会直接拒绝：
+`OnlineQuantizationConfig` 要求至少配置 `linear`、`moe` 或 `targets` 之一，否则报：
 
 ```text
-activation override ... is not yet supported
+OnlineQuantizationConfig requires at least one of
+quantization_config.linear, quantization_config.moe,
+or quantization_config.targets to be set.
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/online/base.py:118` 到 `code/vllm/vllm/model_executor/layers/quantization/online/base.py:143`
 
 ---
 
@@ -715,13 +753,17 @@ activation override ... is not yet supported
 
 ### 12.1 KV cache 量化主要优化长上下文和大 batch
 
-`CacheConfig.cache_dtype` 控制 KV cache 存储 dtype：
+`CacheConfig.cache_dtype` 控制 KV cache 存储 dtype，当前 `CacheDType` 包含：
 
 ```text
-auto / float16 / bfloat16 / fp8 / fp8_e4m3 / fp8_e5m2 / int8_per_token_head / fp8_per_token_head / nvfp4 / turboquant_*
+auto / float16 / bfloat16
+fp8 / fp8_e4m3 / fp8_e5m2 / fp8_inc / fp8_ds_mla
+int4_per_token_head / int8_per_token_head / fp8_per_token_head
+nvfp4 / nvfp4_4over6 / nvfp4_ds_mla / mxfp4_mla
+turboquant_* / octave_* / ultraquant_4bit
 ```
 
-位置：`code/vllm/vllm/config/cache.py:75` 到 `code/vllm/vllm/config/cache.py:117`
+位置：`vllm/config/cache.py` 中的 `CacheDType`。
 
 适合场景：
 
@@ -744,7 +786,7 @@ auto / float16 / bfloat16 / fp8 / fp8_e4m3 / fp8_e5m2 / int8_per_token_head / fp
 如果 q/prob scale 缺失：也会 warning。
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/kv_cache.py:74` 到 `code/vllm/vllm/model_executor/layers/quantization/kv_cache.py:197`
+位置：`vllm/model_executor/layers/quantization/kv_cache.py` 中的 `BaseKVCacheMethod.process_weights_after_loading()`。
 
 这解释了 FP8 KV cache 的精度风险：
 
@@ -763,7 +805,7 @@ Triton attention 对 per-token-head 路径会：
 3. attention 读取时传 k_scale_cache / v_scale_cache。
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/triton_attn.py:590` 到 `code/vllm/vllm/v1/attention/backends/triton_attn.py:767`
+位置：`vllm/v1/attention/backends/triton_attn.py` 中的 `TritonAttentionBackend` 和 `TritonAttentionMetadata`。
 
 取舍是：
 
@@ -788,7 +830,7 @@ if is_quantized_kv_cache(self.kv_cache_dtype):
     )
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/triton_attn.py:678` 到 `code/vllm/vllm/v1/attention/backends/triton_attn.py:722`
+位置：`vllm/v1/attention/backends/triton_attn.py` 中的 encoder attention forward。
 
 所以 encoder / encoder-only / 某些多模态或 encoder-decoder 场景不能简单套用 decoder KV cache 量化经验。
 
@@ -809,18 +851,19 @@ MLA / non-MLA
 sink / sparse / mm_prefix
 compute capability
 attention type
-non-causal / batch invariant / KV connector
+sliding window / non-causal / batch invariant / KV connector
+per-head quant scales
 ```
 
-位置：`code/vllm/vllm/v1/attention/backend.py:307` 到 `code/vllm/vllm/v1/attention/backend.py:375`
+位置：`vllm/v1/attention/backend.py` 中的 `AttentionBackend.validate_configuration()`。
 
 CUDA platform 选择 attention backend 时，会把每个 backend 的 invalid reasons 记录下来：
 
 ```text
-Some attention backends are not valid ... Reasons: {...}
+Some attention backends are not valid for ... Reasons: {...}
 ```
 
-位置：`code/vllm/vllm/platforms/cuda.py:337` 到 `code/vllm/vllm/platforms/cuda.py:419`
+位置：`vllm/platforms/cuda.py` 中的 attention backend 选择逻辑。
 
 所以同样的 `--kv-cache-dtype fp8`，可能因为：
 
@@ -859,7 +902,7 @@ AutoAWQMoEMarlin 不支持某层
   → Falling back to Moe WNA16 kernels
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:240` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:254`、`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:334` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:355`
+位置：`vllm/model_executor/layers/quantization/auto_gptq.py` 中的 `AutoGPTQConfig.get_quant_method()` 和 `vllm/model_executor/layers/quantization/auto_awq.py` 中的 `AutoAWQConfig.get_quant_method()`。
 
 MoE 的性能更依赖实际 batch 中 token 到 expert 的分布：
 
@@ -911,7 +954,7 @@ vLLM 源码里体现最明显的是：
 - FP8 KV cache 缺 scale 时 warning；
 - GPTQ dynamic 支持按模块升 bit 或 skip；
 - ignored_layers / modules_to_not_convert 支持跳过敏感层；
-- online quant 支持 ignore；
+- online quant 支持 ignore / targets；
 - AWQ / GPTQ MoE 不满足 kernel 条件时 fallback。
 ```
 
@@ -970,7 +1013,7 @@ first_token_latency
 num_cached_tokens
 ```
 
-位置：`code/vllm/vllm/v1/metrics/stats.py:202` 到 `code/vllm/vllm/v1/metrics/stats.py:240`
+位置：`vllm/v1/metrics/stats.py` 中的 `FinishedRequestStats`。
 
 这些字段可以对应：
 
@@ -990,12 +1033,15 @@ cache 影响：num_cached_tokens。
 ```text
 Avg prompt throughput: ... tokens/s
 Avg generation throughput: ... tokens/s
-GPU KV cache usage: ...%
+Running: ... reqs
+Waiting: ... reqs
+Preemptions: ...
+<device> KV cache usage: ...%
 Prefix cache hit rate: ...%
 External prefix cache hit rate: ...%
 ```
 
-位置：`code/vllm/vllm/v1/metrics/loggers.py:219` 到 `code/vllm/vllm/v1/metrics/loggers.py:283`
+位置：`vllm/v1/metrics/loggers.py` 中的 `LoggingStatLogger.log()`。
 
 这些指标和量化的关系是：
 
@@ -1006,7 +1052,7 @@ prompt throughput：
 generation throughput：
   看 decode GEMM、KV cache 读取、attention backend 是否受益。
 
-GPU KV cache usage：
+KV cache usage：
   看 KV cache 是否成为容量瓶颈。
 
 Prefix cache hit rate：
@@ -1068,7 +1114,7 @@ BF16 / FP16 baseline
 5. TTFT；
 6. TPOT；
 7. preemption 次数；
-8. GPU KV cache usage；
+8. KV cache usage；
 9. prefix cache hit rate；
 10. kernel 是否命中预期 backend。
 ```
@@ -1123,26 +1169,27 @@ BF16 / FP16 baseline
   不需要预量化 checkpoint；试验成本低。
 
 风险：
-  没有离线校准那么可控；加载阶段更复杂；activation override 支持有限。
+  没有离线校准那么可控；加载阶段更复杂；activation override 只对声明支持的 method 生效。
 
 性能：
   runtime 取决于最终 kernel；加载时间和峰值内存要单独评估。
 ```
 
-### 19.4 bitsandbytes
+### 19.4 MXFP4 / NVFP4
 
 ```text
 优点：
-  易用，生态常见，支持 4bit / 8bit。
+  4bit 权重显存收益大；新硬件上有专门 kernel。
 
 风险：
-  与 vLLM fused kernel、MoE、TP、compile 路径的性能不一定最优。
+  dtype / shape 对齐要求更严格；kernel 支持矩阵比 FP8 窄；
+  没有优化 kernel 时可能回退到 emulation。
 
 性能：
-  更依赖 BNB 自身 kernel 和 quant state。
+  取决于是否命中 FlashInfer / Cutlass / Marlin / B12x 等后端。
 ```
 
-### 19.5 KV cache FP8 / INT8 / NVFP4 / TurboQuant
+### 19.5 KV cache FP8 / INT4 / NVFP4 / TurboQuant
 
 ```text
 优点：
@@ -1275,7 +1322,7 @@ lm_head 未量化。
 优先级：
 
 ```text
-1. 先看 GPU KV cache usage 和 preemption；
+1. 先看 KV cache usage 和 preemption；
 2. 尝试 fp8 / per-token-head / nvfp4 / turboquant KV cache；
 3. 对比长上下文质量；
 4. 检查 attention backend 是否变更；
@@ -1313,56 +1360,57 @@ lm_head 未量化。
 如果量化方法直接不支持：
 
 ```text
-code/vllm/vllm/config/vllm.py:608
-code/vllm/vllm/platforms/interface.py:824
+vllm/config/model.py 中的 ModelConfig._verify_quantization()
+vllm/platforms/interface.py 中的 Platform.verify_quantization()
 ```
 
 如果想知道为什么某个 kernel 没选中：
 
 ```text
-code/vllm/vllm/model_executor/kernels/linear/__init__.py:183
-code/vllm/vllm/model_executor/kernels/linear/__init__.py:531
-code/vllm/vllm/model_executor/kernels/linear/__init__.py:640
+vllm/model_executor/kernels/linear/__init__.py 中的 choose_mp_linear_kernel()
+vllm/model_executor/kernels/linear/__init__.py 中的 init_fp8_linear_kernel()
+vllm/model_executor/kernels/linear/__init__.py 中的 _resolve_backend_kernels()
 ```
 
 如果想看 AWQ 为什么 fallback：
 
 ```text
-code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:284
-code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:915
+vllm/model_executor/layers/quantization/auto_awq.py 中的 AutoAWQConfig.get_quant_method()
+vllm/model_executor/layers/quantization/auto_awq.py 中的 AutoAWQLinearMethod.apply()
 ```
 
 如果想看 GPTQ 的 bit / group / dynamic：
 
 ```text
-code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:97
+vllm/model_executor/layers/quantization/auto_gptq.py 中的 AutoGPTQConfig
 ```
 
 如果想看 FP8 dynamic / static / block-wise：
 
 ```text
-code/vllm/vllm/model_executor/layers/quantization/fp8.py:99
-code/vllm/vllm/model_executor/layers/quantization/fp8.py:267
+vllm/model_executor/layers/quantization/fp8.py 中的 Fp8Config
+vllm/model_executor/layers/quantization/fp8.py 中的 Fp8LinearMethod
 ```
 
 如果想看 KV cache page size：
 
 ```text
-code/vllm/vllm/v1/kv_cache_interface.py:159
+vllm/v1/kv_cache_interface.py 中的 KVCacheSpec
+vllm/v1/kv_cache_interface.py 中的 AttentionSpec
 ```
 
 如果想看 KV cache scale 风险：
 
 ```text
-code/vllm/vllm/model_executor/layers/quantization/kv_cache.py:74
+vllm/model_executor/layers/quantization/kv_cache.py 中的 BaseKVCacheMethod
 ```
 
 如果想看运行指标：
 
 ```text
-code/vllm/vllm/v1/metrics/loggers.py:219
-code/vllm/vllm/v1/metrics/stats.py:202
-code/vllm/vllm/v1/metrics/perf.py:44
+vllm/v1/metrics/loggers.py 中的 LoggingStatLogger
+vllm/v1/metrics/stats.py 中的 FinishedRequestStats
+vllm/v1/metrics/perf.py 中的 _QUANT_WEIGHT_BYTE_SIZE
 ```
 
 ---

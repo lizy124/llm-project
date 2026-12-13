@@ -2,20 +2,21 @@
 
 源码位置：
 
-- `code/vllm/vllm/config/parallel.py`
-- `code/vllm/vllm/distributed/parallel_state.py`
-- `code/vllm/vllm/distributed/communication_op.py`
-- `code/vllm/vllm/v1/engine/core.py`
-- `code/vllm/vllm/v1/executor/abstract.py`
-- `code/vllm/vllm/v1/executor/multiproc_executor.py`
-- `code/vllm/vllm/v1/worker/gpu_worker.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/model_executor/models/utils.py`
-- `code/vllm/vllm/model_executor/layers/linear.py`
-- `code/vllm/vllm/model_executor/layers/attention/attention.py`
-- `code/vllm/vllm/model_executor/layers/logits_processor.py`
-- `code/vllm/vllm/model_executor/layers/fused_moe/`
-- `code/vllm/vllm/v1/attention/`
+- `vllm/config/parallel.py`
+- `vllm/distributed/parallel_state.py`
+- `vllm/distributed/communication_op.py`
+- `vllm/v1/engine/core.py`
+- `vllm/v1/executor/abstract.py`
+- `vllm/v1/executor/multiproc_executor.py`
+- `vllm/v1/worker/gpu_worker.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/distributed/utils.py`
+- `vllm/model_executor/models/utils.py`
+- `vllm/model_executor/layers/linear.py`
+- `vllm/model_executor/layers/attention/attention.py`
+- `vllm/model_executor/layers/logits_processor.py`
+- `vllm/model_executor/layers/fused_moe/`
+- `vllm/v1/attention/`
 
 本文按“先定边界，再走主链路，再拆并行维度，最后看组合和排查入口”的方式，梳理 vLLM V1 的并行体系。
 
@@ -119,10 +120,11 @@ EngineCore.step()
   → collective_rpc("execute_model")
   → Worker.execute_model()
   → GPUModelRunner.execute_model()
-  → _update_states()
-  → _prepare_inputs()
-  → _build_attention_metadata()
-  → _model_forward()
+  → add_requests / update_requests / finish_requests
+  → gather_batch_req_state + dispatch_cg_and_sync_dp
+  → prepare_inputs()
+  → prepare_attn()
+  → 模型 forward / cudagraph replay
   → TP / PP / EP / CP 通信在模型层或 backend 内发生
   → logits / sampling / IntermediateTensors
   → ModelRunnerOutput
@@ -131,9 +133,9 @@ EngineCore.step()
 
 对应入口：
 
-- `EngineCore.step()`：`code/vllm/vllm/v1/engine/core.py:488`
-- `Executor.execute_model()`：`code/vllm/vllm/v1/executor/abstract.py:221`
-- `GPUModelRunner`：`code/vllm/vllm/v1/worker/gpu_model_runner.py:445`
+- `EngineCore.step()`：`vllm/v1/engine/core.py`
+- `Executor.execute_model()`：`vllm/v1/executor/abstract.py`
+- `GPUModelRunner`：`vllm/v1/worker/gpu/model_runner.py`
 
 在这个链路里：
 
@@ -169,7 +171,6 @@ world_size = pipeline_parallel_size
            * prefill_context_parallel_size
 ```
 
-位置：`code/vllm/vllm/config/parallel.py:793`
 
 这表示：
 
@@ -195,7 +196,6 @@ EPLB 不乘进 world_size。
 world_size_across_dp = world_size * data_parallel_size
 ```
 
-位置：`code/vllm/vllm/config/parallel.py:517`
 
 也就是：
 
@@ -217,23 +217,27 @@ world_size_across_dp = 8 * 3 = 24
 
 ### 3.3 DCP 的特殊约束
 
-DCP 复用 TP rank，所以要求：
+DCP 在没有 PCP 时复用 TP rank，所以要求：
 
 ```text
 tensor_parallel_size % decode_context_parallel_size == 0
 ```
 
-位置：`code/vllm/vllm/config/parallel.py:503`
-
-源码注释说明：
+有 PCP 时，`decode_context_parallel_size` 只允许取：
 
 ```text
-DCP 不改变 world size；
-它复用 TP group 的 GPU；
-把一个 TP group 切成 tp_size // dcp_size 个 DCP groups。
+1、pcp 或 tp * pcp
 ```
 
-对应 group 构造位置：`code/vllm/vllm/distributed/parallel_state.py:1820`
+字段注释说明：
+
+```text
+DCP 不扩展 process world size；
+没有 PCP 时复用 TP rank；
+有 PCP 时跨 PCP 轴或整个 TP x PCP block。
+```
+
+对应 group 构造见 `initialize_model_parallel()`。
 
 ### 3.4 EP 的特殊地位
 
@@ -245,7 +249,6 @@ MoE 模型中，EP group 从 rank mesh 里取：
 data_parallel_size * prefill_context_parallel_size * tensor_parallel_size
 ```
 
-位置：`code/vllm/vllm/distributed/parallel_state.py:1898`
 
 含义是：
 
@@ -269,7 +272,6 @@ all_ranks = torch.arange(world_size).reshape(
 )
 ```
 
-位置：`code/vllm/vllm/distributed/parallel_state.py:1788`
 
 可以理解成：
 
@@ -294,7 +296,8 @@ TP group：
   固定 external_dp / dp / pp / pcp，沿 tp 维取 rank。
 
 DCP group：
-  在 TP 维内部按 decode_context_parallel_size 切小组。
+  没有 PCP 时在 TP 维内按 decode_context_parallel_size 切小组；
+  有 PCP 时先跨 PCP 轴，再跨 TP。
 
 PCP group：
   固定 external_dp / dp / pp / tp，沿 pcp 维取 rank。
@@ -309,14 +312,8 @@ EP group：
   MoE 模型中固定 external_dp / pp，合并 dp * pcp * tp。
 ```
 
-对应源码位置：
-
-- TP group：`code/vllm/vllm/distributed/parallel_state.py:1799`
-- DCP group：`code/vllm/vllm/distributed/parallel_state.py:1820`
-- PCP group：`code/vllm/vllm/distributed/parallel_state.py:1838`
-- PP group：`code/vllm/vllm/distributed/parallel_state.py:1856`
-- DP group：`code/vllm/vllm/distributed/parallel_state.py:1874`
-- EP group：`code/vllm/vllm/distributed/parallel_state.py:1898`
+对应构造都在 `vllm/distributed/parallel_state.py` 的 `initialize_model_parallel()` 内，
+分别由 `_TP` / `_DCP` / `_PCP` / `_PP` / `_DP` / `_EP` 保存。
 
 一个例子：
 
@@ -346,6 +343,8 @@ GPU Worker 初始化分布式环境时会调用：
 
 ```text
 init_worker_distributed_environment(...)
+  → init_batch_invariance()
+  → override_envs_for_eplb(...)
   → init_distributed_environment(...)
   → ensure_model_parallel_initialized(
         tensor_parallel_size,
@@ -355,13 +354,13 @@ init_worker_distributed_environment(...)
     )
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:1164`
 
 关键点：
 
 ```text
 1. torch distributed world 先初始化；
-2. vLLM 再按 ParallelConfig 创建 TP / PP / DP / PCP / DCP / EP / EPLB group；
+2. vLLM 再按 ParallelConfig 创建 TP / PP / DP / PCP / DCP / EP group；
+   EPLB group 只在 enable_eplb 且 eplb_config.rebalance=True 时创建；
 3. 后续模型层、attention backend、MoE runner 不重新计算拓扑，而是查询 get_tp_group() / get_pp_group() / get_ep_group() 等全局 group。
 ```
 
@@ -378,7 +377,6 @@ tensor_model_parallel_reduce_scatter(input_, dim)
   → get_tp_group().reduce_scatter(input_, dim)
 ```
 
-位置：`code/vllm/vllm/distributed/communication_op.py:12`
 
 所以：
 
@@ -421,7 +419,6 @@ QKV transformation 的 weight matrix 拼在输出维；
 KV heads 少于 query heads 时，KV head 可能复制。
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/linear.py:914`
 
 关键代码：
 
@@ -433,7 +430,6 @@ num_heads = total_num_heads / tp_size
   num_kv_heads = total_num_kv_heads / tp_size
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/linear.py:966`
 
 因此 TP 下 attention 不是把所有 heads gather 到一个 rank 再算，而是：
 
@@ -487,11 +483,11 @@ start_layer, end_layer = get_pp_indices(
 )
 ```
 
-位置：`code/vllm/vllm/model_executor/models/utils.py:640`
+`get_pp_indices()` 位于 `vllm/distributed/utils.py`；
+`make_layers()` / `PPMissingLayer` 位于 `vllm/model_executor/models/utils.py`。
 
 不属于本 stage 的层用 `PPMissingLayer` 占位。
 
-位置：`code/vllm/vllm/model_executor/models/utils.py:627`
 
 ### 7.2 PP stage 的职责
 
@@ -547,7 +543,7 @@ PP group for tp_rank=1: stage0_tp1 → stage1_tp1
 
 收 `ModelRunnerOutput`。
 
-源码注释位置：`code/vllm/vllm/v1/executor/multiproc_executor.py:495`
+源码注释见 `vllm/v1/executor/multiproc_executor.py` 的 `_get_output_rank()`。
 
 计算逻辑：
 
@@ -555,7 +551,6 @@ PP group for tp_rank=1: stage0_tp1 → stage1_tp1
 output_rank = world_size - tensor_parallel_size * prefill_context_parallel_size
 ```
 
-位置：`code/vllm/vllm/v1/executor/multiproc_executor.py:505`
 
 ---
 
@@ -613,7 +608,6 @@ DP 不是完全没有通信。它会参与：
 
 例如 `ParallelConfig.sync_dp_state()` 会通过 all-reduce 同步 DP 状态。
 
-位置：`code/vllm/vllm/config/parallel.py:691`
 
 ---
 
@@ -653,7 +647,6 @@ vLLM 的 EP group 通常在同一个 PP stage 内合并：
 DP x PCP x TP
 ```
 
-位置：`code/vllm/vllm/distributed/parallel_state.py:1854`
 
 所以：
 
@@ -700,7 +693,8 @@ world_size = PP * TP * PCP
 DCP 不乘进 `world_size`：
 
 ```text
-DCP 复用 TP group 内 rank。
+没有 PCP 时 DCP 复用 TP group 内 rank；
+有 PCP 时 DCP 跨 PCP 轴或整个 TP x PCP block。
 ```
 
 ### 10.2 DCP 为什么需要 LSE merge
@@ -718,8 +712,8 @@ softmax_lse / log-sum-exp
 
 相关源码：
 
-- `merge_attn_states()`：`code/vllm/vllm/v1/attention/ops/triton_merge_attn_states.py:14`
-- DCP A2A 说明：`code/vllm/vllm/v1/attention/ops/dcp_alltoall.py:6`
+- `merge_attn_states()`：`vllm/v1/attention/ops/triton_merge_attn_states.py`
+- DCP 合并与 A2A 实现：`vllm/v1/attention/ops/dcp.py`
 
 ### 10.3 CP 对 attention backend 的要求
 
@@ -788,7 +782,6 @@ GPUWorker.initialize_from_config(kv_cache_config)
   → model_runner.initialize_kv_cache(kv_cache_config)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:563`
 
 ModelRunner 内部持有：
 
@@ -796,7 +789,6 @@ ModelRunner 内部持有：
 self.kv_caches: list[torch.Tensor]
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:525`
 
 ---
 
@@ -825,7 +817,6 @@ TP ranks 都参与 forward，但 Executor 通常只从一个 rank 收 `ModelRunn
 只从最后一个 PP stage 的第一个 TP rank 返回 ModelRunnerOutput。
 ```
 
-位置：`code/vllm/vllm/v1/executor/multiproc_executor.py:495`
 
 ### 12.3 DP 决定多个 replica 的输出归属
 
@@ -897,7 +888,7 @@ send/recv 不是 PP 的同义词。
 3. 标出 TP group：同 stage 内 tensor 合作。
 4. 标出 PP group：跨 stage 传 intermediate tensors。
 5. 标出 DP group：跨 replica 做状态协调。
-6. 标出 DCP group：TP 内部切 decode context。
+6. 标出 DCP group：没有 PCP 时在 TP 内切 decode context，有 PCP 时跨 PCP / TP。
 7. 如果是 MoE，标出 EP group：同 PP stage 内 DP * PCP * TP。
 8. 再看模型层：dense 走 TP，layers 走 PP，experts 走 EP，attention context 走 PCP/DCP。
 9. 最后看输出：last PP stage 的第一个 TP rank。
@@ -1064,7 +1055,8 @@ Output:
 9. MoE all-to-all backend、EP group、expert placement 是否匹配。
 10. Executor output_rank 是否指向 last PP stage 的第一个 TP rank。
 11. DP 下是否所有 replica 都进入了需要 collective 的路径，避免死锁。
-12. 如果开启 DCP A2A，确认 dcp_size > 1 且 tp_size 可被 dcp_size 整除。
+12. 如果开启 DCP A2A，确认 dcp_size > 1；PCP=1 时 tp_size 可被 dcp_size 整除，
+    PCP>1 时 dcp_size 取 1、pcp 或 tp * pcp。
 ```
 
 这份检查表能覆盖大多数并行配置错误、rank group 错误、通信死锁、KV cache 不一致和输出 rank 错误。

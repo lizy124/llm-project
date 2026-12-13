@@ -2,13 +2,16 @@
 
 源码位置：
 
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/v1/worker/gpu/model_runner.py`
-- `code/vllm/vllm/v1/sample/sampler.py`
-- `code/vllm/vllm/v1/outputs.py`
-- `code/vllm/vllm/v1/structured_output/utils.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/sample/sampler.py`
+- `vllm/v1/worker/gpu/sample/output.py`
+- `vllm/v1/worker/gpu/sample/logprob.py`
+- `vllm/v1/worker/gpu/sample/prompt_logprob.py`
+- `vllm/v1/worker/gpu/structured_outputs.py`
+- `vllm/v1/worker/gpu/async_utils.py`
+- `vllm/v1/outputs.py`
 
-本问题关注：`execute_model()` 已经完成 forward 和 logits 计算后，`sample_tokens()` 如何把 logits 变成真正的 sampled token、logprobs、prompt logprobs、routed experts、KV connector output、EC connector output，并最终构造 `ModelRunnerOutput`。同时也要解释异步输出包装 `AsyncGPUModelRunnerOutput` 如何把 GPU 张量复制到 CPU 并返回最终结果。
+本问题关注：`execute_model()` 已经完成 forward 后，`sample_tokens()` 如何把 hidden states 变成真正的 sampled token、logprobs、prompt logprobs、KV connector output、EC connector output，并最终构造 `ModelRunnerOutput`。同时也要解释异步输出包装 `AsyncOutput` 如何把 GPU 张量复制到 CPU 并返回最终结果。
 
 ---
 
@@ -17,37 +20,41 @@
 `sample_tokens()` 是采样链路的收尾阶段：
 
 ```text
-logits
+hidden_states
+  → sample()
+  → logits_indices → compute_sample_logits()
   → apply_grammar_bitmask()
-  → Sampler.sample()
-  → logprobs / prompt_logprobs / bookkeeping
-  → speculative decoding / draft proposal
+  → Sampler / RejectionSampler
+  → prompt logprobs
   → ModelRunnerOutput
-  → （异步场景）AsyncModelRunnerOutput.get_output()
+  → AsyncOutput
+  → add_kv_checksums()
 ```
 
 如果是 generation 模型，通常流程是：
 
 ```text
 execute_model()
-  → forward + logits
-  → 保存 ExecuteModelState
+  → forward + 保存 ExecuteModelState
   → return None
 
 sample_tokens(grammar_output)
   → 解包 ExecuteModelState
-  → 应用 grammar bitmask
-  → 调用 Sampler
-  → 更新状态 / 计算 logprobs / draft tokens
+  → sample()：截取 logits、grammar bitmask、采样
+  → prompt logprobs
   → 构造 ModelRunnerOutput
-  → 同步返回或异步包装返回
+  → 包装成 AsyncOutput
+  → 收集 KV connector 输出
+  → 更新请求状态
+  → spec decode 生成 draft tokens
+  → 返回异步输出
 ```
 
 所以可以记成：
 
 ```text
-execute_model 负责“算出 logits”；
-sample_tokens 负责“把 logits 变成输出”。
+execute_model 负责“跑出 hidden states”；
+sample_tokens 负责“把 hidden states 变成输出”。
 ```
 
 ---
@@ -57,28 +64,34 @@ sample_tokens 负责“把 logits 变成输出”。
 GPUModelRunner 中的主链路在：
 
 ```python
-def sample_tokens(self, grammar_output: "GrammarOutput | None")
+def sample_tokens(
+    self, grammar_output: GrammarOutput | None
+) -> AsyncModelRunnerOutput | ModelRunnerOutput | None:
 ```
 
-位置：`gpu_model_runner.py:4483`
+位置：`GPUModelRunner.sample_tokens`
 
 核心步骤：
 
 ```text
-1. 从 self.execute_model_state 解包 forward 的临时状态；
-2. 如果有 grammar_output，就应用 grammar bitmask；
-3. 调用 self._sample(logits, spec_decode_metadata)；
-4. 调用 _update_states_after_model_execute()；
-5. 处理 async scheduling / PP 广播；
-6. 处理 speculative decoding draft tokens；
-7. 如果 spec decode 延迟了 KV connector finalize，则在 draft model 之后 finalize；
-8. 执行 EPLB step；
-9. 可选附加 routed experts；
-10. 构造 ModelRunnerOutput；
-11. 如果是 async scheduling，则包装成 AsyncGPUModelRunnerOutput，并可携带 EP all2all fault 检查。
+1. 若 self.execute_model_state 为 None，说明上一次 execute_model 失败，直接返回 None；
+2. 解包 self.execute_model_state 并清空它；
+3. 非最后 PP rank：接收最后 rank 广播的 sampled tokens、更新 num_computed_tokens，
+   返回只带 KV connector / EC connector 输出的 ModelRunnerOutput；
+4. 最后 PP rank：调用 self.sample(hidden_states, input_batch, grammar_output)；
+5. PP 场景把 sampled_token_ids / num_sampled / num_rejected 广播给非最后 rank；
+6. PromptLogprobsWorker 计算 prompt_logprobs_dict 和 prompt_token_id_logprobs_dict；
+7. 构造 ModelRunnerOutput；
+8. 构造 AsyncOutput，启动 sampled tokens / logprobs 等的异步 D2H 拷贝；
+9. kv_connector.post_forward() 收集 KV transfer 结果；
+10. postprocess_sampled() 更新 num_computed_tokens、last_sampled_tokens、all_token_ids 等；
+11. speculator.propose() 生成 draft tokens，写入 req_states.draft_tokens；
+12. draft_tokens_handler.set_draft_tokens()，必要时 PP 广播 draft；
+13. defer finalize 的 KV connector 在 drafter 之后 finalize_step()；
+14. add_kv_checksums() 后返回。
 ```
 
-对应源码：`gpu_model_runner.py:4496` 到 `gpu_model_runner.py:4770`
+对应源码：`GPUModelRunner.sample_tokens`
 
 ---
 
@@ -89,31 +102,32 @@ def sample_tokens(self, grammar_output: "GrammarOutput | None")
 `ExecuteModelState` 包含：
 
 ```text
-scheduler_output
-logits
-spec_decode_metadata
-spec_decode_common_attn_metadata
+input_batch
+attn_metadata
+slot_mappings_by_layer
 hidden_states
-sample_hidden_states
 aux_hidden_states
+dp_sync_state
+finished_req_ids
 ec_connector_output
 cudagraph_stats
-slot_mappings
+num_spec_tokens_to_schedule
 ```
 
-位置：`gpu_model_runner.py:4446` 到 `gpu_model_runner.py:4457`
+位置：`ExecuteModelState`（`vllm/v1/worker/gpu/model_runner.py`）
 
 ### 3.1 为什么要先暂存
 
 因为生成型输出不是单纯“跑完 forward 就结束”，而是还要进行：
 
 ```text
+logits 投影
 grammar bitmask
-Sampler.sample()
+Sampler / rejection sampling
 logprobs 收集
-prompt_logprobs 计算
+prompt logprobs 计算
 speculative decoding
-bookkeeping
+请求状态更新
 ```
 
 所以 forward 和 sampling 被拆成两个阶段。
@@ -124,41 +138,48 @@ bookkeeping
 
 ```python
 if self.execute_model_state is None:
-    kv_connector_output = self.kv_connector_output
-    self.kv_connector_output = None
-    if self.use_async_scheduling and not get_pp_group().is_last_rank:
-        self._pp_receive_prev_sampled_token_ids_to_input_batch()
-    return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
+    # The prior execute_model call must have failed.
+    return None
 ```
 
-位置：`gpu_model_runner.py:4486` 到 `gpu_model_runner.py:4494`
+位置：`GPUModelRunner.sample_tokens`
 
-这时只可能返回一个带 KV connector 信息的空输出，或者更一般地说，说明前一步 forward 没有留下可采样状态。
+这时不返回任何输出；EngineCore 侧会把 `None` 视为原 `execute_model()` 失败。
 
 ---
 
 ## 4. grammar / structured output 如何参与采样
 
-`sample_tokens()` 先处理结构化输出约束：
+`sample()` 在算完 logits 后、采样前处理结构化输出约束：
 
 ```python
-if grammar_output is not None:
-    apply_grammar_bitmask(
-        scheduler_output, grammar_output, self.input_batch, logits
+if grammar_output is not None and logits.shape[0] > 0:
+    # Apply grammar bitmask to the logits in-place.
+    assert self.structured_outputs_worker is not None
+    self.structured_outputs_worker.apply_grammar_bitmask(
+        logits,
+        input_batch,
+        grammar_output.structured_output_request_ids,
+        grammar_output.grammar_bitmask,
     )
 ```
 
-位置：`gpu_model_runner.py:4512` 到 `gpu_model_runner.py:4516`
+位置：`GPUModelRunner.sample`、`StructuredOutputsWorker.apply_grammar_bitmask`
 
 ### 4.1 grammar_output 是什么
 
-`grammar_output` 是 Scheduler 生成的 grammar bitmask，来自：
+`grammar_output` 是 Scheduler 生成的 grammar bitmask，EngineCore 在发起 `execute_model` 之后、等待结果并调用采样之前取得：
 
 ```python
-self.scheduler.get_grammar_bitmask(scheduler_output)
+future = self.model_executor.execute_model(scheduler_output, non_block=True)
+grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
+...
+model_output = self._wait_for_output(future)
+if model_output is None:
+    model_output = self.model_executor.sample_tokens(grammar_output)
 ```
 
-位置：`engine/core.py:501`
+位置：`EngineCore.step`（`vllm/v1/engine/core.py`）、`Scheduler.get_grammar_bitmask`
 
 它告诉采样器：
 
@@ -172,8 +193,8 @@ self.scheduler.get_grammar_bitmask(scheduler_output)
 
 ```text
 apply_grammar_bitmask()
-  → 修改 logits 可选空间
-  → Sampler.sample()
+  → 把不允许的 token logits 置为 -inf
+  → Sampler
 ```
 
 这样采样结果从一开始就满足结构约束。
@@ -193,113 +214,101 @@ Worker / ModelRunner 只负责按 bitmask 执行。
 
 ---
 
-## 5. _sample() 是什么
+## 5. sample() 是什么
 
 采样核心封装在：
 
 ```python
-def _sample(
+def sample(
     self,
-    logits: torch.Tensor | None,
-    spec_decode_metadata: SpecDecodeMetadata | None,
-) -> SamplerOutput:
+    hidden_states: torch.Tensor,
+    input_batch: InputBatch,
+    grammar_output: GrammarOutput | None,
+) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
 ```
 
-位置：`gpu_model_runner.py:3623`
+位置：`GPUModelRunner.sample`
 
-它负责把 logits 交给 `Sampler`，得到：
+它负责：
 
 ```text
-sampled_token_ids
-logprobs_tensors
+1. 用 input_batch.logits_indices 截取 hidden states；
+2. 调用 model_state.compute_sample_logits() 得到 logits；
+3. 应用 masked token / grammar bitmask；
+4. 没有 draft token 时交给 Sampler，否则交给 RejectionSampler；
+5. 返回 SamplerOutput 以及 num_sampled / num_rejected。
 ```
 
-### 5.1 Sampler 的工作方式
-
-`Sampler` 定义在：`vllm/v1/sample/sampler.py:20`
-
-其采样流程注释写得很清楚：
-
-```text
-1. 如需 logprobs，先计算 raw_logprobs 或保留 raw_logits；
-2. logits 转 float32；
-3. 处理 allowed token ids；
-4. 处理 bad words；
-5. 处理非 argmax-invariant logits processors；
-6. 处理 penalties；
-7. 执行 greedy 或 random sample；
-8. 收集 top-k / sampled token 的 logprobs；
-9. 返回 SamplerOutput。
-```
-
-位置：`sampler.py:20` 到 `sampler.py:58`
-
-### 5.2 Sampler.sample 的输入输出
-
-```python
-sampled, processed_logprobs = self.sample(logits, sampling_metadata)
-```
-
-位置：`sampler.py:243` 起
-
-它会返回：
-
-```text
-sampled: [batch] token ids
-processed_logprobs: 可选的 logprobs tensor
-```
-
-然后 `Sampler.forward()` 会把 sampled token reshape 成 `SamplerOutput.sampled_token_ids`：
-
-```python
-sampled_token_ids=sampled.unsqueeze(-1)
-```
-
-位置：`sampler.py:141` 到 `sampler.py:148`
+batch-sharded sampling 开启时，先按 rank 归属重排 hidden states，用 `compute_logits_local()` 算局部词表 logits，再 all-to-all 拼成完整词表。
 
 ---
 
 ## 6. Sampler 具体做了什么
 
-Sampler 的核心步骤如下。
+`Sampler` 定义在：`vllm/v1/worker/gpu/sample/sampler.py`
 
-### 6.1 计算 raw_logprobs
-
-如果请求了 logprobs 或 `logprob_token_ids`，Sampler 会先计算：
+### 6.1 入口
 
 ```python
-raw_logprobs = logits.log_softmax(dim=-1, dtype=torch.float32)
+def __call__(
+    self,
+    logits: torch.Tensor,
+    input_batch: InputBatch,
+) -> SamplerOutput:
 ```
 
-位置：`sampler.py:84` 到 `sampler.py:94`，以及 `sampler.py:304` 到 `sampler.py:306`
+位置：`Sampler.__call__`
 
-如果 `logprobs_mode == raw_logits`，则直接保留 logits 作为“原始 logprobs 载体”。
-
-### 6.2 处理 logits processors 和 penalties
-
-Sampler 依次应用：
+流程：
 
 ```text
-allowed token ids
-bad words
-non argmax-invariant logits processors
-temperature
-random/greedy sampling
+1. 取 expanded_idx_mapping / idx_mapping / cu_num_logits / positions / input_ids；
+2. 可选计算 num_nans（get_num_nans）；
+3. 通过 get_logprobs_dims() 判断是否需要 logprobs；
+4. 调 self.sample() 得到 sampled token 和 processed logits；
+5. 可选应用 trace replay；
+6. 需要 logprobs 时用 compute_topk_scores() 收集；
+7. 用 get_num_sampled_and_rejected() 计算 num_sampled / num_rejected；
+8. 需要 sampling mask 时生成 SamplingMaskTensors；
+9. 返回 SamplerOutput。
 ```
 
-位置：`sampler.py:98` 到 `sampler.py:102`，`sampler.py:273` 到 `sampler.py:302`
+### 6.2 logits processors 和 penalties
+
+`apply_sampling_params()` 依次应用：
+
+```text
+logit_bias（LogitBiasState）
+penalties（PenaltiesState）
+bad_words（BadWordsState）
+custom logits processors
+thinking budget（按 reasoning 配置强制输出思考结束标记）
+temperature
+min_p
+top_k / top_p
+```
+
+注意顺序：bias 是加法、penalties 是缩放，两者不可交换；forcing 放在最后，避免被后续步骤覆盖。
+
+位置：`Sampler.apply_sampling_params`
 
 ### 6.3 采样 token
 
 ```python
-random_sampled, processed_logprobs = self.topk_topp_sampler(...)
+return self._sample_random(
+    processed_logits,
+    expanded_idx_mapping,
+    idx_mapping_np,
+    pos,
+    top_k,
+    top_p,
+    use_fused_sampler,
+)
 ```
 
-位置：`sampler.py:286` 到 `sampler.py:291`
+位置：`Sampler.sample`、`Sampler._sample_random`
 
-如果 `all_greedy`，则直接返回 argmax；
-如果 `all_random`，则直接随机采样；
-否则根据 temperature 决定 greedy 和 random 的混合策略。
+如果 FlashInfer / XPU 融合采样器可用且批次中没有 greedy、显式 seed、post-processed logprobs 需求，则走融合采样；否则先用 `apply_top_k_top_p()` 再走 `gumbel_sample()`。
 
 ### 6.4 收集 logprobs
 
@@ -310,31 +319,50 @@ Sampler 支持两种 logprobs 需求：
 - logprob_token_ids：只取指定 token 的 logprobs。
 ```
 
-位置：`sampler.py:84` 到 `sampler.py:137`
-
-最终返回：
+需要时调用：
 
 ```python
-SamplerOutput(
-    sampled_token_ids=sampled.unsqueeze(-1),
-    logprobs_tensors=logprobs_tensors,
+logprobs_tensors = compute_topk_scores(
+    logits,
+    num_logprobs,
+    sampled,
+    cu_num_logits,
+    logprob_token_ids_state=self.logprob_token_ids_state,
+    expanded_idx_mapping=input_batch.expanded_idx_mapping,
+    max_per_req_token_ids=max_per_req_token_ids,
+    logits_mode=self.logprobs_mode in ("raw_logits", "processed_logits"),
 )
 ```
 
-位置：`sampler.py:141` 到 `sampler.py:148`
+位置：`Sampler.__call__`、`compute_topk_scores`（`vllm/v1/worker/gpu/sample/logprob.py`）
 
 ---
 
 ## 7. sample_tokens 里的采样输出结构
 
-`SamplerOutput` 是 GPU 侧张量输出，包含：
+`SamplerOutput`（`vllm/v1/worker/gpu/sample/output.py`）是 GPU 侧张量输出：
 
-```text
-sampled_token_ids: torch.Tensor
-logprobs_tensors: LogprobsTensors | None
+```python
+@dataclass(slots=True)
+class SamplerOutput:
+    sampled_token_ids: torch.Tensor
+    logprobs_tensors: LogprobsTensors | None
+    num_nans: torch.Tensor | None
+    num_sampled: torch.Tensor
+    num_rejected: torch.Tensor
+    sampling_mask_tensors: SamplingMaskTensors | None = None
 ```
 
-位置：`outputs.py:185` 到 `outputs.py:193`
+其中：
+
+```text
+sampled_token_ids：[num_reqs, 1]（rejection sampling 下按 draft 宽度扩展）；
+num_sampled / num_rejected：每个请求实际采样 / 拒绝的 token 数；
+num_nans：logits 中 NaN 数量，按需统计；
+sampling_mask_tensors：仅 return_sampling_mask 开启时生成。
+```
+
+位置：`vllm/v1/worker/gpu/sample/output.py`
 
 而 `sample_tokens()` 里最终要产出的是：
 
@@ -342,7 +370,7 @@ logprobs_tensors: LogprobsTensors | None
 ModelRunnerOutput
 ```
 
-它是用户可见输出之前的内部输出结构。
+它是用户可见输出之前的内部输出结构，定义在：`vllm/v1/outputs.py`。
 
 ---
 
@@ -351,20 +379,26 @@ ModelRunnerOutput
 采样后立即调用：
 
 ```python
-self._update_states_after_model_execute(
-    sampler_output.sampled_token_ids, scheduler_output
+self.postprocess_sampled(
+    input_batch.idx_mapping,
+    sampler_output.sampled_token_ids,
+    num_sampled,
+    num_rejected,
+    input_batch.query_start_loc,
 )
 ```
 
-位置：`gpu_model_runner.py:4521` 到 `gpu_model_runner.py:4523`
+位置：`GPUModelRunner.sample_tokens`
 
-这是为了处理：
+`postprocess_sampled()` 内部调用 `post_update()` 与 `model_state.postprocess_state()`，更新：
 
 ```text
-speculative decoding
-hybrid models / Mamba
-accepted token 计数
-GPU / CPU 状态同步
+num_computed_tokens
+last_sampled_tokens
+all_token_ids / total_len
+penalty 用的 output_bin_counts
+spec decode 的 draft tokens
+mamba 等模型特定状态
 ```
 
 该步骤不直接生成输出，但会影响下一轮 batch 和 token 状态。
@@ -375,102 +409,163 @@ GPU / CPU 状态同步
 
 `sample_tokens()` 里有一整段 speculative decoding 逻辑。
 
-### 9.1 先清理旧 draft 状态
+### 9.1 采样后先更新目标模型状态
+
+最后 PP rank 先 `sample()`（有 draft 时走 `RejectionSampler`），再 `postprocess_sampled()`，然后才运行 drafter。这样 drafter 看到的 `num_computed_tokens` / `last_sampled_tokens` 已是本步验证后的值。
+
+### 9.2 生成 draft tokens
 
 ```python
-self._draft_token_ids = None
-self._draft_probs = None
-self._draft_prob_req_ids = None
-self._draft_token_req_ids = None
-self.valid_sampled_token_count_gpu = None
-self.input_batch.prev_sampled_token_ids = None
-```
-
-位置：`gpu_model_runner.py:4534` 到 `gpu_model_runner.py:4539`
-
-### 9.2 生成 draft tokens 的辅助函数
-
-内部定义：
-
-```python
-def propose_draft_token_ids(sampled_token_ids):
+if self.speculator is not None:
     ...
-    self._draft_token_ids = self.propose_draft_token_ids(...)
-    self._copy_draft_token_ids_to_cpu(scheduler_output)
+    if isinstance(self.speculator, DraftModelSpeculator):
+        self.speculator.prepare_propose(
+            input_batch, num_sampled, num_rejected, self.sampler
+        )
+    spec_hidden_states = get_drafter_hidden_states(
+        self.model, draft_hidden_states
+    )
+    with self.draft_context():
+        draft_tokens = self.speculator.propose(
+            input_batch,
+            attn_metadata,
+            slot_mappings_by_layer,
+            spec_hidden_states,
+            aux_hidden_states,
+            num_sampled,
+            num_rejected,
+            self.req_states.last_sampled_tokens,
+            self.req_states.next_prefill_tokens,
+            ...
+            num_speculative_tokens=num_spec_tokens,
+            dp_sync_state=dp_sync_state,
+            mm_inputs=mm_inputs,
+        )
 ```
 
-位置：`gpu_model_runner.py:4541` 到 `gpu_model_runner.py:4556`
-
-### 9.3 draft model / ngram GPU / Eagle 等分支
-
-当 `speculative_config` 存在时，会根据方法选择：
-
-```text
-EAGLE / draft model / extract hidden states
-ngram GPU
-其他方法
-```
-
-位置：`gpu_model_runner.py:4557` 到 `gpu_model_runner.py:4644`
+位置：`GPUModelRunner.sample_tokens`
 
 核心目标是：
 
 ```text
 生成下一轮 draft tokens；
-如果输入不适合 drafter，则清零 draft tokens，避免调度到旧 draft；
-把 valid sampled token count / draft token ids 按需异步拷到 CPU，供 Scheduler 和下一轮 async spec 修正使用。
+按本轮允许的 num_spec_tokens 截断，未使用的槽位填 -1；
+写入 req_states.draft_tokens，供下一轮 prepare_inputs() 使用。
 ```
 
-`propose_draft_token_ids()` 会读取 `scheduler_output.num_spec_tokens_to_schedule` 作为本轮动态选择的 draft 长度；async scheduling 下只有 structured output、penalties 或 bad words 等需要 CPU 侧 token ids 时，才会把 draft token ids 拷回 CPU。
-
-位置：`gpu_model_runner.py:4940` 到 `gpu_model_runner.py:4957`，`gpu_model_runner.py:4825` 到 `gpu_model_runner.py:4860`
-
-### 9.4 为什么 spec decode 需要在 bookkeeping 前后分支
-
-有些 spec decode 方法使用 GPU sampled tokens，可以先提 draft；
-有些基于 CPU sampled tokens，则要等 bookkeeping 完成后再提 draft。
-
-所以代码里有：
+`num_spec_tokens` 来自 `ExecuteModelState.num_spec_tokens_to_schedule`；`execute_model()` 已经把 `skip_drafts` 折算成 0：
 
 ```python
-draft_after_bookkeeping = True/False
+num_spec_tokens_to_schedule=(
+    0 if skip_drafts else scheduler_output.num_spec_tokens_to_schedule
+)
 ```
 
-位置：`gpu_model_runner.py:4558` 到 `gpu_model_runner.py:4681`
+位置：`GPUModelRunner.execute_model`
+
+### 9.3 draft tokens 如何交给 Scheduler
+
+```python
+if self.num_speculative_steps > 0:
+    draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+    self.draft_tokens_handler.set_draft_tokens(
+        input_batch, draft_tokens[:, :num_spec_tokens]
+    )
+```
+
+位置：`GPUModelRunner.sample_tokens`、`DraftTokensHandler.set_draft_tokens`
+
+Scheduler 取 draft tokens 时，Executor 经 `GPUWorker.take_draft_token_ids()` → `GPUModelRunner.take_draft_token_ids()` 取得 `DraftTokenIds`。`DraftTokensHandler` 只在 batch 含 structured output 请求时才把 draft token ids 异步拷到 CPU，否则只记录 draft 宽度。
+
+位置：`vllm/v1/worker/gpu/spec_decode/utils.py`
+
+### 9.4 为什么 spec decode 需要延迟 KV finalize
+
+有 speculator 时，drafter 也可能写 KV cache，所以目标模型这一步的 KV connector 收尾要延后：
+
+```text
+defer_kv_finalize = self.speculator is not None
+post_forward(..., defer_finalize=True)  → 只收集 transfer 结果，不 wait_for_save
+drafter 跑完
+finalize_step() → wait_for_save() + clear_connector_metadata()
+```
+
+没有 speculator 时，`post_forward()` 内部直接完成 `wait_for_save()` 和 `clear_connector_metadata()`。
 
 ---
 
-## 10. bookkeeping 是什么
+## 10. 状态更新与异步输出的交接
 
-采样后会进入：
-
-```python
-with record_function_or_nullcontext("gpu_model_runner: bookkeep"):
-    (
-        num_nans_in_logits,
-        logprobs_lists,
-        valid_sampled_token_ids,
-        prompt_logprobs_dict,
-        req_ids_output_copy,
-        req_id_to_index_output_copy,
-        invalid_req_indices,
-    ) = self._bookkeeping_sync(...)
-```
-
-位置：`gpu_model_runner.py:4646` 到 `gpu_model_runner.py:4661`
-
-它负责：
+采样结果到结构化输出对象之间由三块逻辑衔接：
 
 ```text
-- 处理 sampled token 的有效性；
-- 生成 logprobs_lists；
-- 生成 prompt_logprobs_dict；
-- 记录 num_nans_in_logits；
-- 生成最终输出用的 req_ids / req_id_to_index 副本；
-- 标记 invalid request indices。
+1. AsyncOutput 构造：把 GPU 张量异步拷到 host；
+2. postprocess_sampled()：更新 GPU / CPU 请求状态；
+3. AsyncOutput.get_output()：拼接为最终 ModelRunnerOutput。
 ```
 
-bookkeeping 是从 GPU 采样结果到结构化输出对象之间的重要桥梁。其实现定义在 `gpu_model_runner.py:3654` 到 `gpu_model_runner.py:3793`：同步调度会在这里把 sampled tokens / logprobs 转成 CPU 结构；async scheduling 则保留 GPU sampled tokens，记录 `invalid_req_indices` 和 `prev_req_id_to_index`，让异步包装和下一轮输入准备继续使用。同步路径如果启用 routed experts，也会在这里发起 routed experts D2H 拷贝。
+### 10.1 AsyncOutput 构造
+
+```python
+async_output = AsyncOutput(
+    model_runner_output=model_runner_output,
+    sampler_output=sampler_output,
+    num_sampled_tokens=num_sampled,
+    main_stream=self.main_stream,
+    copy_stream=self.output_copy_stream,
+    check_ep_fault=self.check_ep_fault,
+    pending_aux_output=pending_aux_output,
+    num_drafted_tokens_per_req=num_drafted_tokens_per_req,
+    num_verified_tokens_per_req=num_verified_tokens_per_req,
+    take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
+)
+```
+
+位置：`GPUModelRunner.sample_tokens`
+
+`AsyncOutput.__init__` 会在独立 copy stream 上启动：
+
+```text
+sampled_token_ids
+logprobs_tensors
+num_nans
+num_sampled_tokens
+num_drafted / num_verified tokens
+sampling_mask_tensors
+prompt_logprobs_dict
+prompt_token_id_logprobs_dict
+aux output
+EP all2all fault 标志
+```
+
+的 D2H 拷贝，并用 `copy_event` 标记完成。
+
+### 10.2 get_output() 做什么
+
+```text
+1. 等待 copy_event；
+2. 可选追加轮询期间完成的 KV transfer 结果；
+3. sampled_token_ids 转 list[list[int]]，按 num_sampled 截断；
+4. 回填 num_drafted_tokens_per_req / num_verified_tokens_per_req；
+5. 回填 sampling_masks（SamplingMaskLists）；
+6. num_nans 转成 req_id → 数量；
+7. logprobs_tensors 转成 LogprobsLists；
+8. 回填 prompt logprobs 字典；
+9. pending_aux_output 产出 aux_output_connector_output / aux_dropped_objects；
+10. 若检测到 EP all2all fault，抛出 RuntimeError。
+```
+
+位置：`AsyncOutput.get_output`（`vllm/v1/worker/gpu/async_utils.py`）
+
+`num_drafted_tokens_per_req` / `num_verified_tokens_per_req` 在目标模型 forward 之后、drafter 覆写 draft 之前计算：
+
+```python
+num_drafted_tokens_per_req, num_verified_tokens_per_req = (
+    self._get_num_drafted_and_verified(input_batch)
+)
+```
+
+位置：`GPUModelRunner._get_num_drafted_and_verified`
 
 ---
 
@@ -480,62 +575,64 @@ bookkeeping 是从 GPU 采样结果到结构化输出对象之间的重要桥梁
 
 ```python
 prompt_logprobs_dict: dict[str, LogprobsTensors | None]
+prompt_token_id_logprobs_dict: dict[str, torch.Tensor]
 ```
 
-位置：`outputs.py:251` 到 `outputs.py:257`
-
-在 V1 GPUModelRunner 中，这部分通常在 bookkeeping 阶段通过 `_get_prompt_logprobs_dict()` 计算并填充。位置：`gpu_model_runner.py:5548` 到 `gpu_model_runner.py:5650`。
-
-在 sampler / logprobs 侧，`SamplingMetadata` 会携带：
-
-```text
-max_num_logprobs
-logprob_token_ids
-```
-
-位置：`sample/metadata.py:25` 到 `sample/metadata.py:49`
-
-Sampler 也支持：
+在最后 PP rank 的 `sample_tokens()` 中由 `PromptLogprobsWorker` 计算：
 
 ```python
-gather_specific_token_logprobs()
+prompt_logprobs_dict = self.prompt_logprobs_worker.compute_prompt_logprobs(
+    self.model.compute_logits,
+    hidden_states,
+    input_batch,
+    self.req_states.all_token_ids.gpu,
+    self.req_states.num_computed_tokens.gpu,
+    self.req_states.prompt_len.np,
+)
+prompt_token_id_logprobs_dict = (
+    self.prompt_logprobs_worker.compute_prompt_token_id_logprobs(
+        self.model.compute_logits,
+        hidden_states,
+        input_batch,
+        self.req_states.prompt_len.np,
+    )
+)
 ```
 
-位置：`sampler.py:151` 到 `sampler.py:225`
+位置：`GPUModelRunner.sample_tokens`、`PromptLogprobsWorker`
 
-这里要区分两类 logprobs：
+这里要区分三类 logprobs：
 
 ```text
 生成 token 的 logprobs：
-  由 Sampler 在采样 logits 上收集，随后 bookkeeping 转成 LogprobsLists。
+  由 Sampler 在采样 logits 上收集，随后 AsyncOutput 转成 LogprobsLists。
 
 prompt_logprobs：
-  在 _bookkeeping_sync() 里调用 _get_prompt_logprobs_dict()，
-  对 prompt hidden states 重新 compute_logits()，再用 sampler.compute_logprobs() / gather_logprobs() 组织到 CPU 侧 LogprobsTensors。
+  在 PromptLogprobsWorker 中对 prompt hidden states 重新调用 model.compute_logits()，
+  分块计算后组织成 CPU 侧 LogprobsTensors。
 
-logprob_token_ids：
-  由 SamplingMetadata 传给 Sampler，Sampler 通过 gather_specific_token_logprobs() 只收集指定 token 的 logprobs。
+prompt_logprob_token_ids：
+  对用户指定的 prompt token id 只取这些 token 的 logprobs，
+  同样通过 model.compute_logits() 计算，再 gather 指定 id。
 ```
+
+`SamplingStates` 记录每个请求的 `num_logprobs`（-1 表示不需要）；`LogprobTokenIdsState` 记录每个请求要额外收集的 token id。
+
+位置：`SamplingStates.add_request`、`LogprobTokenIdsState`（`vllm/v1/worker/gpu/sample/logprob.py`）
 
 ---
 
 ## 12. ModelRunnerOutput 的字段含义
 
-定义在：`outputs.py:234`
+定义在：`vllm/v1/outputs.py`，`ModelRunnerOutput`
 
-### 12.1 req_ids / req_id_to_index
+### 12.1 req_ids
 
 ```python
 req_ids: list[str]
-req_id_to_index: dict[str, int]
 ```
 
-表示：
-
-```text
-这一批输出对应哪些请求；
-每个 request id 在 batch 里的索引是什么。
-```
+表示这一批输出对应哪些请求，顺序与本轮 `InputBatch.req_ids` 一致。`ModelRunnerOutput` 不含 `req_id_to_index` 字段；每个请求在 batch 里的位置由 `InputBatch.idx_mapping` 表达。
 
 ### 12.2 sampled_token_ids
 
@@ -543,13 +640,7 @@ req_id_to_index: dict[str, int]
 sampled_token_ids: list[list[int]]
 ```
 
-表示：
-
-```text
-每个请求在当前 step 生成的 token ids。
-```
-
-注释说明这里可能不是固定每个请求 1 个 token，因为 speculative / jump decoding 下每个请求生成 token 数可以不同。
+表示每个请求在当前 step 生成的 token ids。注释说明这里可能不是固定每个请求 1 个 token，因为 speculative / jump decoding 下每个请求生成 token 数可以不同。
 
 ### 12.3 logprobs
 
@@ -568,15 +659,14 @@ sampled_token_ranks
 cu_num_generated_tokens
 ```
 
-位置：`outputs.py:27` 到 `outputs.py:49`
-
-### 12.4 prompt_logprobs_dict
+### 12.4 prompt_logprobs_dict / prompt_token_id_logprobs_dict
 
 ```python
 prompt_logprobs_dict: dict[str, LogprobsTensors | None]
+prompt_token_id_logprobs_dict: dict[str, torch.Tensor]
 ```
 
-表示每个请求的 prompt token logprobs，或 None。
+前者表示每个请求的 prompt token logprobs，或 None；后者表示用户指定 prompt token id 的打分结果。
 
 ### 12.5 pooler_output
 
@@ -586,31 +676,24 @@ pooler_output: list[torch.Tensor | None] | None
 
 这是 pooling 模型用的字段；生成模型一般不用。
 
-### 12.6 kv_connector_output
+### 12.6 kv_connector_output / ec_connector_output
 
 ```python
 kv_connector_output: KVConnectorOutput | None
-```
-
-表示 KV transfer / connector 的回传信息。
-
-### 12.7 ec_connector_output
-
-```python
 ec_connector_output: ECConnectorOutput | None
 ```
 
-表示 encoder cache / multimodal connector 的输出。
+分别表示 KV transfer / connector 的回传信息，以及 encoder cache / multimodal connector 的输出。
 
-### 12.8 num_nans_in_logits
+### 12.7 num_nans_in_logits
 
 ```python
 num_nans_in_logits: dict[str, int] | None
 ```
 
-用于记录 logits 中 NaN 数量，方便诊断。
+用于记录 logits 中 NaN 数量，方便诊断；仅在开启统计时填充。
 
-### 12.9 cudagraph_stats
+### 12.8 cudagraph_stats
 
 ```python
 cudagraph_stats: CUDAGraphStat | None
@@ -618,34 +701,53 @@ cudagraph_stats: CUDAGraphStat | None
 
 记录本 step 的 CUDA graph 执行统计。
 
-### 12.10 routed_experts
+### 12.9 num_drafted_tokens_per_req / num_verified_tokens_per_req
 
 ```python
-routed_experts: RoutedExpertsLists | None
+num_drafted_tokens_per_req: list[int] | None
+num_verified_tokens_per_req: list[int] | None
 ```
 
-用于 MoE / routed experts 的逐步路由输出。其 `routing_data` 的第一维是本 step 全部 scheduled tokens 的总数，不是每个请求一个元素；`slot_mapping` 表示每行 routed experts 数据对应的物理 KV cache slot。位置：`outputs.py:272` 到 `outputs.py:281`。
+按 `req_ids` 顺序记录本步 drafter 产出的 draft token 数，以及真正进入 target forward 验证的 draft token 数；没有 draft 的 step 为 None。
+
+### 12.10 sampling_masks
+
+```python
+sampling_masks: SamplingMaskLists | None
+```
+
+`return_sampling_mask` 关闭时为 None；开启时按 CSR（`token_ids` + `offsets`）表示每个采样位置允许的 token 集合，支持一个请求多个位置。
+
+### 12.11 iteration_records
+
+```python
+iteration_records: list[SchedulerIterationDetails]
+```
+
+记录 GPU 计时已经完成的迭代；由 Worker 的 `finish_iteration_timing` 装饰器填充，而不是采样逻辑直接写入。
+
+### 12.12 aux_output_connector_output / aux_dropped_objects
+
+```python
+aux_output_connector_output: dict[str, AuxRequestOutput] | None
+aux_dropped_objects: list[str] | None
+```
+
+AuxOutput connector 相关输出；未启用时为 None。
+
+`ModelRunnerOutput` 不含 `routed_experts` 字段；MoE 路由数据不随输出回传。
 
 ---
 
-## 13. async scheduling 下的输出包装
+## 13. 异步输出包装
 
-如果 `self.use_async_scheduling` 为真，`sample_tokens()` 最后不会立刻返回普通 `ModelRunnerOutput`，而会包装成：
+`sample_tokens()` 最后不会直接返回 `ModelRunnerOutput`，而是返回 `AsyncOutput`（或包了 KV checksum 的 `AsyncKVChecksumOutput`）：
 
 ```python
-AsyncGPUModelRunnerOutput(
-    model_runner_output=output,
-    sampled_token_ids=sampler_output.sampled_token_ids,
-    logprobs_tensors=sampler_output.logprobs_tensors,
-    invalid_req_indices=invalid_req_indices,
-    async_output_copy_stream=self._get_or_create_async_output_copy_stream(),
-    vocab_size=self.input_batch.vocab_size,
-    routed_experts=routed_experts_snapshot,
-    check_ep_fault=self.check_ep_fault,
-)
+return self.kv_connector.add_kv_checksums(async_output)
 ```
 
-位置：`gpu_model_runner.py:4750` 到 `gpu_model_runner.py:4759`
+位置：`GPUModelRunner.sample_tokens`
 
 ### 13.1 为什么需要包装
 
@@ -656,37 +758,53 @@ GPU tensor 的 D2H copy 可以和下一步 compute 重叠；
 不能等所有拷贝完再继续调度。
 ```
 
-所以先返回一个异步包装对象，真正的 CPU 结果由 `get_output()` 取出。构造 wrapper 后，`sample_tokens()` 还会调用 `self.input_batch.set_async_sampled_token_ids(async_output.sampled_token_ids_cpu, async_output.async_copy_ready_event)`，让下一轮需要 output ids 的 sampling params 可以等待并读取这份 CPU sampled tokens。位置：`gpu_model_runner.py:4760` 到 `gpu_model_runner.py:4768`。
+所以先返回一个异步包装对象，真正的 CPU 结果由 `get_output()` 取出。
 
-### 13.2 AsyncGPUModelRunnerOutput 的工作方式
+### 13.2 AsyncOutput 的工作方式
 
-定义在：`gpu_model_runner.py:251`
+定义在：`vllm/v1/worker/gpu/async_utils.py`，`AsyncOutput(AsyncModelRunnerOutput)`
 
 它会：
 
 ```text
-1. 在单独 copy stream 上启动 sampled_token_ids / logprobs / routed_experts 的 D2H 拷贝；
-2. 用 event 标记 copy 完成；
+1. 在单独 copy stream 上启动 sampled_token_ids / logprobs / num_nans /
+   draft 计数 / sampling masks / prompt logprobs 的 D2H 拷贝；
+2. 用 blocking event 标记 copy 完成；
 3. get_output() 时等待 event；
 4. 转成 list / numpy / Python 结构；
 5. 回填到 ModelRunnerOutput；
-6. 如果开启 EP fault 检查，发现 all2all fault 时在 `get_output()` 中抛出 RuntimeError。
+6. 如果开启 EP fault 检查，发现 all2all fault 时在 get_output() 中抛出 RuntimeError。
 ```
-
-位置：`gpu_model_runner.py:251` 到 `gpu_model_runner.py:342`
 
 ### 13.3 sampled_token_ids 和 logprobs 的 CPU 化
 
 `get_output()` 里会：
 
 ```text
-- 将 sampled_token_ids_cpu 转成 list[list[int]]；
+- 将 sampled_token_ids_cpu 转成 list[list[int]]，按 num_sampled 截断；
 - 将 logprobs_tensors_cpu 转成 LogprobsLists；
-- 对 invalid requests 清空 token 列表；
-- 把 routed_experts 回填到 output。
+- 把 sampling_masks 转成 SamplingMaskLists；
+- 把 num_nans 转成 num_nans_in_logits；
+- 回填 prompt logprobs 字典。
 ```
 
-位置：`gpu_model_runner.py:300` 到 `gpu_model_runner.py:342`
+### 13.4 与主流程的时序
+
+`AsyncOutput` 先构造、再 `postprocess_sampled()`，是有意为之：
+
+```text
+copy_event 在 postprocess 之前记录，
+异步 D2H copy 不必等 postprocess 完成，
+可以略微降低尾延迟。
+```
+
+如果 `kv_connector.requires_step_completion` 为真、且存在 speculator，还会：
+
+```python
+async_output.wait_for_stream(self.main_stream)
+```
+
+把输出就绪时间推迟到 drafter 的 KV 写入完成之后。
 
 ---
 
@@ -717,23 +835,23 @@ Worker → Scheduler 的对账凭证。
 ### 15.1 generation 模型
 
 ```text
-forward → hidden_states → logits → sampler → ModelRunnerOutput
+forward → hidden_states → logits → sampler → ModelRunnerOutput → AsyncOutput
 ```
 
 ### 15.2 pooling 模型
 
 ```text
-forward → pooler → pooling output → ModelRunnerOutput
+forward → pool() → PoolingRunner → ModelRunnerOutput → AsyncPoolingOutput
 ```
 
 ### 15.3 PP 非最后 rank
 
 ```text
 forward → IntermediateTensors → 下一 stage
-sample_tokens() 可能只负责接收 / 转发 / kv connector output
+sample_tokens() 只接收广播、更新 num_computed_tokens、回传 KV / EC connector 输出
 ```
 
-这三条路径共享 `sample_tokens()` 这个名字，但实际输出结构不同。
+这三条路径共享 `sample_tokens()` / `pool()` 入口，但实际产出结构不同。
 
 ---
 
@@ -742,18 +860,20 @@ sample_tokens() 可能只负责接收 / 转发 / kv connector output
 可以把一次采样理解成下面的顺序：
 
 ```text
-1. execute_model() 保存 logits 和上下文；
+1. execute_model() 保存 hidden_states 和上下文；
 2. EngineCore 取 grammar_output；
 3. sample_tokens(grammar_output)；
-4. apply_grammar_bitmask()；
-5. Sampler.sample()；
-6. _update_states_after_model_execute()；
-7. speculative decoding 处理；
-8. bookkeeping；
-9. spec decode 场景 finalize KV connector，并执行 EPLB step；
-10. 构造 ModelRunnerOutput；
-11. 必要时包装为 AsyncGPUModelRunnerOutput；
-12. Scheduler.update_from_output()。
+4. sample()：logits_indices → compute_sample_logits()；
+5. apply_grammar_bitmask()；
+6. Sampler / RejectionSampler；
+7. PP 广播 sampled tokens；
+8. prompt logprobs；
+9. 构造 ModelRunnerOutput + AsyncOutput（启动 D2H）；
+10. kv_connector.post_forward()；
+11. postprocess_sampled()；
+12. speculator.propose() → set_draft_tokens()；
+13. 必要时 finalize_step() / wait_for_stream()；
+14. Scheduler.update_from_output()。
 ```
 
 ---
@@ -767,12 +887,12 @@ sample_tokens() 可能只负责接收 / 转发 / kv connector output
 它还负责：
 
 ```text
+logits 投影
 grammar bitmask
 spec decode draft proposal
-bookkeeping
+请求状态更新
 spec decode 场景下延迟的 KV connector finalize
-routed experts
-async output packaging
+异步输出包装
 EP all2all fault check
 ```
 
@@ -784,7 +904,7 @@ EP all2all fault check
 
 因为最终用户侧和 Scheduler 侧更容易消费 Python list / 结构化对象，而不是 raw tensor。
 
-### 17.4 为什么 async 需要 AsyncGPUModelRunnerOutput？
+### 17.4 为什么 async 需要 AsyncOutput？
 
 为了把 D2H copy 和后续 compute 重叠，减少同步等待。
 
@@ -792,9 +912,9 @@ EP all2all fault check
 
 因为结构化输出要求采样结果本身就满足约束，而不是采样后再修正。
 
-### 17.6 为什么 model_output 有时是 None？
+### 17.6 为什么 sample_tokens 有时返回 None？
 
-因为 `execute_model()` 已经完成 forward，但真正输出要在 `sample_tokens()` 中完成。
+`execute_model()` 失败时没有留下 `ExecuteModelState`，此时 `sample_tokens()` 返回 None。正常 generation 步骤总是返回 `AsyncOutput`；非最后 PP rank 返回只含 connector 输出的 `ModelRunnerOutput`。
 
 ---
 
@@ -803,18 +923,19 @@ EP all2all fault check
 采样链路可以压缩为：
 
 ```text
-logits
+hidden_states
+  → logits_indices 截取
+  → compute_sample_logits
   → grammar bitmask
-  → Sampler
+  → Sampler / RejectionSampler
   → logprobs / prompt logprobs
-  → speculative decoding
-  → bookkeeping
+  → spec decode draft tokens
   → ModelRunnerOutput
-  → Async wrapper（可选）
+  → AsyncOutput（D2H 拷贝）
 ```
 
 如果只记住一句话：
 
 ```text
-sample_tokens() 把 forward 得到的 logits 变成可回传 Scheduler 的结构化输出，同时处理 grammar、logprobs、spec decode 和异步拷贝。
+sample_tokens() 把 forward 得到的 hidden states 变成可回传 Scheduler 的结构化输出，同时处理 grammar、logprobs、spec decode 和异步拷贝。
 ```

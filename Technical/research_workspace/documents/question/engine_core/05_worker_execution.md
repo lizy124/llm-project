@@ -1,6 +1,6 @@
 # 05. ModelRunner / Worker 执行阶段如何接入？
 
-源码位置：`vllm/vllm/v1/engine/core.py`
+源码位置：`vllm/v1/engine/core.py`
 
 本问题关注：EngineCore 如何把 `SchedulerOutput` 交给 `model_executor`，Executor / Worker 如何接入 ModelRunner，ModelRunner 如何完成 forward / sample，并返回 `ModelRunnerOutput`。
 
@@ -16,17 +16,17 @@
 future = self.model_executor.execute_model(scheduler_output, non_block=True)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:500`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.step()`。
 
 然后等待 Worker / ModelRunner 返回：
 
 ```python
-model_output = future.result()
+model_output = self._wait_for_output(future)
 if model_output is None:
     model_output = self.model_executor.sample_tokens(grammar_output)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:506` 到 `vllm/vllm/v1/engine/core.py:508`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.step()`。
 
 主线是：
 
@@ -62,7 +62,7 @@ ModelRunner 才是真正准备输入、调用模型 forward、采样并构造 Mo
 scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:499`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.step()`。
 
 然后 EngineCore 把这个计划交给 `model_executor`：
 
@@ -70,7 +70,7 @@ scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
 future = self.model_executor.execute_model(scheduler_output, non_block=True)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:500`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.step()`。
 
 注意这里传的是完整 `SchedulerOutput`。
 
@@ -83,17 +83,25 @@ num_scheduled_tokens
 total_num_scheduled_tokens
 scheduled_spec_decode_tokens
 scheduled_encoder_inputs
-num_common_prefix_blocks
+encoder_input_updates
 finished_req_ids
 free_encoder_mm_hashes
 preempted_req_ids
 has_structured_output_requests
+has_structured_output_spec_decode
 pending_structured_output_tokens
-num_invalid_spec_tokens
 kv_connector_metadata
+has_sync_kv_loads
+has_pending_kv_transfers
+kv_checksum_scheduled
+aux_output_connector_metadata
 ec_connector_metadata
 new_block_ids_to_zero
+kv_cache_block_copies
+mamba_prefill_checkpoints
 num_spec_tokens_to_schedule
+skip_drafts
+encoder_cache_events / encoder_cache_epoch
 ```
 
 EngineCore 自己不解释这些字段的细节。
@@ -131,13 +139,14 @@ Executor 的职责是：
 
 ```python
 class Executor(ABC):
-    """Abstract base class for vLLM executors."
+    """Abstract base class for vLLM executors.
 
     An executor is responsible for executing the model on one device,
     or it can be a distributed executor that can execute the model on multiple devices.
+    """
 ```
 
-位置：`vllm/vllm/v1/executor/abstract.py:37` 到 `vllm/vllm/v1/executor/abstract.py:42`
+位置：`vllm/v1/executor/abstract.py` 中的 `class Executor`。
 
 ### 3.1 Executor.execute_model()
 
@@ -153,7 +162,7 @@ def execute_model(
     return output[0]
 ```
 
-位置：`vllm/vllm/v1/executor/abstract.py:221` 到 `vllm/vllm/v1/executor/abstract.py:227`
+位置：`vllm/v1/executor/abstract.py` 中的 `Executor.execute_model()`。
 
 这里的关键点是：
 
@@ -170,6 +179,8 @@ EngineCore 只调用 model_executor；
 model_executor 再负责把调用分发到 Worker。
 ```
 
+`sample_tokens()` 也是同一个模式，只是 RPC 的方法是 `sample_tokens`、参数是 `grammar_output`。
+
 ### 3.2 UniProcExecutor 路径
 
 单进程 Executor 中，`execute_model()` 会调用：
@@ -183,7 +194,7 @@ output = self.collective_rpc(
 )
 ```
 
-位置：`vllm/vllm/v1/executor/uniproc_executor.py:108` 到 `vllm/vllm/v1/executor/uniproc_executor.py:116`
+位置：`vllm/v1/executor/uniproc_executor.py` 中的 `UniProcExecutor.execute_model()`。
 
 `collective_rpc()` 对 driver worker 直接执行方法：
 
@@ -191,7 +202,9 @@ output = self.collective_rpc(
 result = run_method(self.driver_worker, method, args, kwargs)
 ```
 
-位置：`vllm/vllm/v1/executor/uniproc_executor.py:91` 到 `vllm/vllm/v1/executor/uniproc_executor.py:99`
+位置：`vllm/v1/executor/uniproc_executor.py` 中的 `UniProcExecutor.collective_rpc()`。
+
+如果返回值是 `AsyncModelRunnerOutput`，非阻塞路径会把它包成 `AsyncOutputFuture`，阻塞路径会直接 `get_output()`。
 
 所以 UniProc 路径可以理解为：
 
@@ -212,7 +225,7 @@ model_executor.execute_model(scheduler_output)
 
 不同的是底层分发方式不同。
 
-多进程 Executor 会把 `execute_model` 广播给 Worker，并只从输出 rank 或 KV output aggregator 收集结果：
+多进程 Executor 会把 `execute_model` 广播给 Worker，并只从输出 rank 或 KV / EC output aggregator 收集结果：
 
 ```python
 return self.collective_rpc(
@@ -222,46 +235,28 @@ return self.collective_rpc(
     non_block=non_block,
     timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS,
     kv_output_aggregator=self.kv_output_aggregator,
+    ec_output_aggregator=self.ec_output_aggregator,
 )
 ```
 
-位置：`vllm/vllm/v1/executor/multiproc_executor.py:310` 到 `vllm/vllm/v1/executor/multiproc_executor.py:320`
+位置：`vllm/v1/executor/multiproc_executor.py` 中的 `MultiprocExecutor.execute_model()`。
 
-Ray Executor 则不是简单走抽象类里的 `collective_rpc("execute_model")`：
+`sample_tokens()` 的转发方式相同，同样带上 `unique_reply_rank`、`kv_output_aggregator` 和 `ec_output_aggregator`。
 
-```python
-if not self.uses_sampler or not scheduler_output.total_num_scheduled_tokens:
-    return self._execute_dag(scheduler_output, None, non_block)
-
-self.scheduler_output = scheduler_output
-return COMPLETED_NONE_FUTURE if non_block else None
-```
-
-位置：`vllm/vllm/v1/executor/ray_executor.py:390` 到 `vllm/vllm/v1/executor/ray_executor.py:407`
-
-对于需要 sampling 的 generation 路径，Ray Executor 会先暂存 `scheduler_output`，等 EngineCore 随后调用 `sample_tokens(grammar_output)` 时再执行 compiled DAG：
+Ray 后端由 `RayExecutorV2` 承担：
 
 ```python
-scheduler_output = self.scheduler_output
-...
-self.scheduler_output = None
-return self._execute_dag(scheduler_output, grammar_output, non_block)
+class RayExecutorV2(MultiprocExecutor):
+    """Ray-based distributed executor using MessageQueue communication.
+
+    Inherits from MultiprocExecutor to reuse the MQ-based control plane
+    and NCCL data plane. Workers are Ray actors.
+    """
 ```
 
-位置：`vllm/vllm/v1/executor/ray_executor.py:409` 到 `vllm/vllm/v1/executor/ray_executor.py:432`
+位置：`vllm/v1/executor/ray_executor_v2.py` 中的 `class RayExecutorV2`。
 
-Ray compiled DAG 内部会直接调用 Worker 的 `model_runner.execute_model()`，如果返回 `None`，就在 DAG 内继续调用 `sample_tokens(grammar_output)`：
-
-```python
-output = self.worker.model_runner.execute_model(
-    scheduler_output, intermediate_tensors
-)
-...
-elif output is None:
-    output = self.worker.model_runner.sample_tokens(grammar_output)
-```
-
-位置：`vllm/vllm/v1/executor/ray_utils.py:125` 到 `vllm/vllm/v1/executor/ray_utils.py:177`
+它继承 `MultiprocExecutor`，复用同一套 MessageQueue 控制面和 NCCL 数据面，Worker 是 Ray actor。因此 `execute_model` / `sample_tokens` 走的是和多进程路径相同的 `collective_rpc` 分发，不再有单独的 compiled DAG 执行路径。`vllm/v1/executor/ray_utils.py` 只负责 Ray 可用性检查、actor 命名和 placement group / cluster 初始化。
 
 对 EngineCore 来说，这些差异被 `model_executor` 屏蔽。
 
@@ -279,7 +274,7 @@ elif output is None:
 多 GPU；
 tensor parallel；
 pipeline parallel；
-Ray compiled DAG；
+Ray actor；
 多进程 Worker。
 ```
 
@@ -293,21 +288,22 @@ Ray compiled DAG；
 
 ```python
 @torch.inference_mode()
+@with_gpu_sync_check
+@start_iteration_timing
 def execute_model(
     self, scheduler_output: "SchedulerOutput"
 ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_worker.py:1000` 到 `vllm/vllm/v1/worker/gpu_worker.py:1004`
+位置：`vllm/v1/worker/gpu_worker.py` 中的 `GPUWorker.execute_model()`。
 
 它会先判断本轮是否有真实 forward：
 
 ```python
 forward_pass = scheduler_output.total_num_scheduled_tokens > 0
-num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_worker.py:1011` 到 `vllm/vllm/v1/worker/gpu_worker.py:1013`
+位置：`vllm/v1/worker/gpu_worker.py` 中的 `GPUWorker.execute_model()`。
 
 然后调用 ModelRunner：
 
@@ -315,29 +311,30 @@ num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
 output = self.model_runner.execute_model(
     scheduler_output, intermediate_tensors
 )
+if self.model_runner.is_pooling_model and output is None:
+    output = self.model_runner.pool()
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_worker.py:1061` 到 `vllm/vllm/v1/worker/gpu_worker.py:1064`
+位置：`vllm/v1/worker/gpu_worker.py` 中的 `GPUWorker.execute_model()`。
 
 所以 Worker 在这里主要做几类事情：
 
 ```text
-等待上一轮 non-blocking PP send 完成；
-处理 pipeline parallel 的中间 tensor 收发；
+等待上一轮 non-blocking PP send 完成（self._pp_transport.wait_sends()）；
+处理 pipeline parallel 的中间 tensor 收发（recv / send）；
 处理 profiler annotation；
 调用 model_runner.execute_model()；
-V1 pooling 通常在 ModelRunner 内返回，V2 特定路径下 Worker 可能再调用 pool()；
+pooling 模型在 ModelRunner 返回 None 时由 Worker 再调用 model_runner.pool()；
 把 ModelRunnerOutput / AsyncModelRunnerOutput / None 返回给 Executor。
 ```
 
 在 PP 场景下，如果当前 rank 不是最后一段，ModelRunner 可能返回 `IntermediateTensors`，Worker 会把它发送给下一段：
 
 ```python
-self._pp_send_work = get_pp_group().isend_tensor_dict(...)
-return None
+self._pp_transport.send(output.tensors, get_pp_group())
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_worker.py:1083` 到 `vllm/vllm/v1/worker/gpu_worker.py:1090`
+位置：`vllm/v1/worker/gpu_worker.py` 中的 `GPUWorker.execute_model()`。
 
 这说明：
 
@@ -345,6 +342,20 @@ return None
 不是每个 Worker 都直接产出 ModelRunnerOutput；
 最终输出通常由最后一个 pipeline stage 或聚合路径产生。
 ```
+
+`sample_tokens()` 在 Worker 侧只是转发：
+
+```python
+@torch.inference_mode()
+@with_gpu_sync_check
+@finish_iteration_timing
+def sample_tokens(
+    self, grammar_output: "GrammarOutput | None"
+) -> ModelRunnerOutput | AsyncModelRunnerOutput:
+    return self.model_runner.sample_tokens(grammar_output)
+```
+
+位置：`vllm/v1/worker/gpu_worker.py` 中的 `GPUWorker.sample_tokens()`。
 
 ---
 
@@ -355,12 +366,18 @@ GPU ModelRunner 的入口是：
 ```python
 def execute_model(
     self,
-    scheduler_output: "SchedulerOutput",
+    scheduler_output: SchedulerOutput,
     intermediate_tensors: IntermediateTensors | None = None,
+    dummy_run: bool = False,
+    skip_attn_for_dummy_run: bool = False,
+    is_profile: bool = False,
+    context_len: int = 0,
+    valid_dummy_state_slots: bool = False,
+    randomize_inputs: bool = False,
 ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4096` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4101`
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.execute_model()`。
 
 这里才是真正执行模型前后处理的核心路径。
 
@@ -369,45 +386,81 @@ def execute_model(
 ModelRunner 首先会根据 `SchedulerOutput` 更新持久 batch 状态：
 
 ```python
-deferred_state_corrections_fn = self._update_states(scheduler_output)
+self.draft_tokens_handler.begin_step(scheduler_output)
+self.update_pp_decode_requests(has_forward)
+self.finish_requests(scheduler_output)
+self.free_states(scheduler_output)
+self.add_requests(scheduler_output)
+self.update_requests(scheduler_output)
+self.block_tables.apply_staged_writes()
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4133` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4140`
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.execute_model()`。
 
 这一步会把 Scheduler 本轮发来的计划合并到 Worker 本地状态中，例如：
 
 ```text
-新请求加入 input batch；
+新请求加入 input batch / req_states / block_tables / sampler；
 已有请求追加 token / block 信息；
-移除 finished 请求；
+移除 finished / preempted 请求；
+释放 free_encoder_mm_hashes 对应的 encoder cache；
 更新 KV block 映射；
-处理 spec decode / encoder input 相关状态；
-必要时返回 deferred state corrections，在后续安全位置再应用。
+处理 spec decode / encoder input 相关状态。
 ```
+
+各子步骤的职责：
+
+```text
+finish_requests：从 finished_req_ids（并上 preempted_req_ids）里移除请求，
+                 preempted 请求按 req_id 排序释放，保证各 TP rank 槽位一致。
+free_states：按 free_encoder_mm_hashes 释放 encoder cache。
+add_requests：把 scheduled_new_reqs 加进本地状态；
+              streaming 输入更新场景会先移除旧状态再重新加入。
+update_requests：把 scheduled_cached_reqs 的 num_computed_tokens 和 block 增量合并进本地状态。
+```
+
+`update_requests()` 里还会做两类本轮特有的 GPU 侧准备工作：
+
+```python
+if scheduler_output.new_block_ids_to_zero:
+    self.kv_block_zeroer.zero_block_ids(scheduler_output.new_block_ids_to_zero)
+if scheduler_output.kv_cache_block_copies:
+    copy_kv_cache_blocks_inplace(...)
+```
+
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.update_requests()`。
 
 也就是说，Worker 不只是被动执行一个 batch，它还维护一份和 Scheduler 对齐的请求执行状态。
 
 ### 5.2 空执行处理
 
-ModelRunner 会取出本轮 token 总数：
+ModelRunner 会取出本轮 batch 规模和 token 总数：
 
 ```python
-num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
+num_reqs = len(scheduler_output.num_scheduled_tokens)
+num_toks = scheduler_output.total_num_scheduled_tokens
+max_query_len: int | None = max(scheduler_output.num_scheduled_tokens.values())
 ```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4133`
 
 如果没有任何 token 要执行：
 
 ```python
-if not num_scheduled_tokens:
-    ...
-    if not has_kv_transfer_group():
-        return EMPTY_MODEL_RUNNER_OUTPUT
-    return self.kv_connector_no_forward(scheduler_output, self.vllm_config)
+if scheduler_output.total_num_scheduled_tokens == 0:
+    empty_output = self.kv_connector.no_forward(scheduler_output)
+    output = self._merge_ec_connector_no_forward(scheduler_output, empty_output)
+    return self.kv_connector.add_kv_checksums(output)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4149` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4165`
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.execute_model()`。
+
+DP 场景下，所有 rank 的 token 数都可能被 padding / dispatch 后变成 0，此时也有同样的空输出路径：
+
+```python
+if batch_desc.num_tokens == 0:
+    empty_output = self.kv_connector.no_forward(scheduler_output)
+    output = self._merge_ec_connector_no_forward(scheduler_output, empty_output)
+    return self.kv_connector.add_kv_checksums(output)
+```
 
 这对应 EngineCore 文档里的空调度情况：
 
@@ -416,49 +469,76 @@ Scheduler 可能还有清理 / connector 工作，
 但本轮没有真正 token forward。
 ```
 
-这种情况下 Worker 可以返回空的 `ModelRunnerOutput`，或者只返回 KV connector 相关输出。
+这种情况下 Worker 可以返回空的 `ModelRunnerOutput`，或者只返回 KV / EC connector 相关输出。
 
 ### 5.3 准备输入和 attention metadata
 
-如果本轮确实有 token 要执行，ModelRunner 会准备输入。
-
-关键步骤包括：
+如果本轮确实有 token 要执行，ModelRunner 会先确定 batch 描述和 DP 同步状态：
 
 ```python
-logits_indices, spec_decode_metadata = self._prepare_inputs(
-    scheduler_output,
-    num_scheduled_tokens_np,
+batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
+    self.cudagraph_manager,
+    num_reqs,
+    num_toks,
+    uniform_tok_count,
+    self.dp_size,
+    self.dp_rank,
+    max_query_len=max_query_len,
+    need_eager=is_profile or skip_compiled,
+    ...
 )
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4181` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4184`
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.execute_model()`。
 
-以及构造 attention metadata：
+随后准备输入和 block / slot 映射：
 
 ```python
-attn_metadata, spec_decode_common_attn_metadata = (
-    self._build_attention_metadata(...)
+input_batch = self.prepare_inputs(
+    scheduler_output, batch_req_state, batch_desc, num_active_loras
+)
+block_tables, slot_mappings = self.prepare_attn(input_batch)
+self.model_state.preprocess_state(
+    input_batch,
+    block_tables,
+    self.kv_cache_config,
+    self.req_states.num_computed_tokens.gpu,
 )
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4308` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4322`
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.execute_model()`。
 
-再执行通用预处理：
+再构造 attention metadata 和按层 slot mapping：
 
 ```python
-(
-    input_ids,
-    inputs_embeds,
-    positions,
-    intermediate_tensors,
-    model_kwargs,
-    ec_connector_output,
-) = self._preprocess(
-    scheduler_output, num_tokens_padded, intermediate_tensors
+slot_mappings_by_layer = build_slot_mappings_by_layer(
+    slot_mappings, self.kv_cache_config
+)
+attn_metadata = self.model_state.prepare_attn(
+    input_batch,
+    batch_desc.cg_mode,
+    block_tables,
+    slot_mappings,
+    attn_groups,
+    ...
 )
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4324` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4333`
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.execute_model()`。
+
+最后组装模型输入：
+
+```python
+model_inputs = {
+    "input_ids": input_ids,
+    "positions": input_batch.positions,
+    "inputs_embeds": inputs_embeds,
+    "intermediate_tensors": None,
+    **self.model_state.prepare_inputs(input_batch, self.req_states),
+}
+```
+
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.execute_model()`。
 
 可以理解为：
 
@@ -469,33 +549,39 @@ ModelRunner 要把计划转换成模型真正需要的张量输入、position、
 
 ### 5.4 执行模型 forward
 
-真正模型 forward 发生在：
+真正模型 forward 根据 cudagraph 模式走不同分支：
 
 ```python
-model_output = self._model_forward(
-    input_ids=input_ids,
-    positions=positions,
-    intermediate_tensors=intermediate_tensors,
-    inputs_embeds=inputs_embeds,
-    **model_kwargs,
-)
+if batch_desc.cg_mode == CUDAGraphMode.FULL:
+    self.kv_connector.pre_forward(
+        scheduler_output, input_batch, attn_metadata=attn_metadata
+    )
+    model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+else:
+    with set_forward_context(
+        attn_metadata,
+        self.vllm_config,
+        num_tokens=input_batch.num_tokens_after_padding,
+        cudagraph_runtime_mode=batch_desc.cg_mode,
+        num_tokens_across_dp=...,
+        batch_descriptor=batch_descriptor,
+        ubatch_slices=ubatch_slices,
+        slot_mapping=slot_mappings_by_layer,
+        skip_compiled=skip_compiled,
+        is_padding=input_batch.is_padding,
+    ):
+        self.kv_connector.pre_forward(
+            scheduler_output, input_batch, attn_metadata=attn_metadata
+        )
+        ...
+        model_output = self.cudagraph_manager.run_pw_graph(
+            self.model, model_inputs
+        )
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4380` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4386`
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.execute_model()`。
 
-forward 外层会设置 forward context：
-
-```python
-set_forward_context(
-    attn_metadata,
-    self.vllm_config,
-    num_tokens=num_tokens_padded,
-    ...
-    slot_mapping=slot_mappings,
-)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4362` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4378`
+eager（NONE）模式则直接 `self.model(**model_inputs)`；开启 ubatching 时由 `self.ubatch_runner.run(...)` 执行。
 
 这说明模型 forward 需要的不只是 token ids，还包括：
 
@@ -512,24 +598,27 @@ connector 相关上下文。
 
 ### 5.5 forward 后不一定立刻返回 ModelRunnerOutput
 
-普通 generation 模型在 forward 后会得到 hidden states，再计算 logits：
+forward 之后，ModelRunner 会把本轮执行状态保存到 `ExecuteModelState`：
 
 ```python
-sample_hidden_states = hidden_states[logits_indices]
-logits = self.model.compute_logits(sample_hidden_states)
+self.execute_model_state = ExecuteModelState(
+    input_batch=input_batch,
+    attn_metadata=attn_metadata,
+    slot_mappings_by_layer=slot_mappings_by_layer,
+    hidden_states=hidden_states,
+    aux_hidden_states=aux_hidden_states,
+    dp_sync_state=dp_sync_state,
+    finished_req_ids=finished_req_ids,
+    ec_connector_output=ec_connector_output,
+    cudagraph_stats=cudagraph_stats,
+    num_spec_tokens_to_schedule=...,
+)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4414` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4415`
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.execute_model()`。
 
-然后 ModelRunner 会保存一份临时状态：
-
-```python
-self.execute_model_state = ExecuteModelState(...)
-self.kv_connector_output = kv_connector_output
-return None
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4446` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4465`
+- 最后一个 PP stage 返回 `None`，等待 `sample_tokens()` 消费状态；
+- 非最后一个 PP stage 返回 `IntermediateTensors`，由 Worker 发给下一段。
 
 这解释了 EngineCore 中为什么有：
 
@@ -538,12 +627,12 @@ if model_output is None:
     model_output = self.model_executor.sample_tokens(grammar_output)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:507` 到 `vllm/vllm/v1/engine/core.py:508`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.step()`。
 
 含义是：
 
 ```text
-execute_model() 可能只完成 forward 和 logits 准备；
+execute_model() 可能只完成 forward 和 hidden states 准备；
 真正 sampling 需要等 EngineCore 从 Scheduler 拿到 grammar bitmask 后，再调用 sample_tokens()。
 ```
 
@@ -559,7 +648,7 @@ execute_model() 可能只完成 forward 和 logits 准备；
 model_output = self.model_executor.sample_tokens(grammar_output)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:507` 到 `vllm/vllm/v1/engine/core.py:508`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.step()`。
 
 Executor 同样通过 RPC 调 Worker：
 
@@ -570,7 +659,7 @@ output = self.collective_rpc(
 return output[0]
 ```
 
-位置：`vllm/vllm/v1/executor/abstract.py:241` 到 `vllm/vllm/v1/executor/abstract.py:247`
+位置：`vllm/v1/executor/abstract.py` 中的 `Executor.sample_tokens()`。
 
 GPU Worker 直接转给 ModelRunner：
 
@@ -581,64 +670,77 @@ def sample_tokens(
     return self.model_runner.sample_tokens(grammar_output)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_worker.py:993` 到 `vllm/vllm/v1/worker/gpu_worker.py:998`
+位置：`vllm/v1/worker/gpu_worker.py` 中的 `GPUWorker.sample_tokens()`。
 
 ModelRunner 的 `sample_tokens()` 会：
 
 ```text
 取出 execute_model_state；
+在最后一个 PP stage 上执行 sampling；
 应用 structured output grammar bitmask；
-执行 sampling；
-更新 Worker 侧 batch 状态；
 处理 speculative decoding draft tokens；
-收集 logprobs / prompt_logprobs；
+计算 prompt logprobs / prompt token id logprobs；
 收集 KV connector output / EC connector output；
-构造 ModelRunnerOutput。
+用 AsyncOutput 包装 ModelRunnerOutput，异步拷贝到 host。
 ```
 
-其中 grammar bitmask 应用发生在：
+其中 grammar bitmask 应用发生在 `sample()` 内：
 
 ```python
-if grammar_output is not None:
-    apply_grammar_bitmask(
-        scheduler_output, grammar_output, self.input_batch, logits
+if grammar_output is not None and logits.shape[0] > 0:
+    self.structured_outputs_worker.apply_grammar_bitmask(
+        logits,
+        input_batch,
+        grammar_output.structured_output_request_ids,
+        grammar_output.grammar_bitmask,
     )
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4512` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4516`
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.sample()`。
 
 采样发生在：
 
 ```python
-sampler_output = self._sample(logits, spec_decode_metadata)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4518` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4519`
-
-最后构造 `ModelRunnerOutput`：
-
-```python
-output = ModelRunnerOutput(
-    req_ids=req_ids_output_copy,
-    req_id_to_index=req_id_to_index_output_copy,
-    sampled_token_ids=valid_sampled_token_ids,
-    logprobs=logprobs_lists,
-    prompt_logprobs_dict=prompt_logprobs_dict,
-    kv_connector_output=kv_connector_output,
-    ec_connector_output=ec_connector_output if self.supports_mm_inputs else None,
-    num_nans_in_logits=num_nans_in_logits,
-    cudagraph_stats=cudagraph_stats,
-    routed_experts=None,
+sampler_output, num_sampled, num_rejected = self.sample(
+    hidden_states, input_batch, grammar_output
 )
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4696` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4710`
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.sample_tokens()`。
+
+最后构造 `ModelRunnerOutput`，并交给 `AsyncOutput` 包装：
+
+```python
+model_runner_output = ModelRunnerOutput(
+    req_ids=input_batch.req_ids,
+    sampled_token_ids=None,
+    prompt_logprobs_dict=prompt_logprobs_dict,
+    prompt_token_id_logprobs_dict=prompt_token_id_logprobs_dict,
+    cudagraph_stats=cudagraph_stats,
+)
+async_output = AsyncOutput(
+    model_runner_output=model_runner_output,
+    sampler_output=sampler_output,
+    num_sampled_tokens=num_sampled,
+    ...
+    num_drafted_tokens_per_req=num_drafted_tokens_per_req,
+    num_verified_tokens_per_req=num_verified_tokens_per_req,
+    take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
+)
+model_runner_output.kv_connector_output = self.kv_connector.post_forward(
+    finished_req_ids, defer_finalize=defer_kv_finalize
+)
+```
+
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.sample_tokens()`。
+
+`sampled_token_ids` 先放 `None`，是因为采样结果由 `AsyncOutput` 在异步拷贝完成后再填进 `ModelRunnerOutput`。
 
 所以 generation 模型的常见路径其实是：
 
 ```text
 execute_model()
-  → forward / logits
+  → forward / hidden states
   → return None
 
 sample_tokens(grammar_output)
@@ -647,6 +749,8 @@ sample_tokens(grammar_output)
   → ModelRunnerOutput
 ```
 
+非最后一个 PP stage 的 `sample_tokens()` 不会重新采样，而是接收最后一个 stage 广播的 token、更新本地状态，并返回只带 connector 输出的 `ModelRunnerOutput`。
+
 ---
 
 ## 7. ModelRunnerOutput 包含什么
@@ -654,46 +758,54 @@ sample_tokens(grammar_output)
 `ModelRunnerOutput` 定义在：
 
 ```python
-@dataclass
+@dataclass(slots=True)
 class ModelRunnerOutput:
     req_ids: list[str]
-    req_id_to_index: dict[str, int]
     sampled_token_ids: list[list[int]] = field(default_factory=list)
     logprobs: LogprobsLists | None = None
-    prompt_logprobs_dict: dict[str, LogprobsTensors | None] = field(default_factory=dict)
+    prompt_logprobs_dict: dict[str, LogprobsTensors | None] = field(
+        default_factory=dict
+    )
+    prompt_token_id_logprobs_dict: dict[str, torch.Tensor] = field(default_factory=dict)
     pooler_output: list[torch.Tensor | None] | None = None
     kv_connector_output: KVConnectorOutput | None = None
     ec_connector_output: ECConnectorOutput | None = None
     num_nans_in_logits: dict[str, int] | None = None
     cudagraph_stats: CUDAGraphStat | None = None
-    routed_experts: RoutedExpertsLists | None = None
+    num_drafted_tokens_per_req: list[int] | None = None
+    num_verified_tokens_per_req: list[int] | None = None
+    aux_output_connector_output: dict[str, AuxRequestOutput] | None = None
+    aux_dropped_objects: list[str] | None = None
+    sampling_masks: SamplingMaskLists | None = None
+    iteration_records: list[SchedulerIterationDetails] = field(default_factory=list)
 ```
 
-位置：`vllm/vllm/v1/outputs.py:233` 到 `vllm/vllm/v1/outputs.py:281`
+位置：`vllm/v1/outputs.py` 中的 `class ModelRunnerOutput`。
 
 核心字段可以这样理解：
 
 ```text
 req_ids：
-  本轮有输出的请求 ID 列表。
-
-req_id_to_index：
-  req_id 到输出 batch index 的映射，Scheduler 用它找对应输出。
+  本轮有输出的请求 ID 列表，顺序与 Worker 的 batch 一致。
 
 sampled_token_ids：
   每个请求本轮采样出的 token。
 
 logprobs：
-  生成 token 的 logprobs。
+  生成 token 的 logprobs，按请求切片使用。
 
 prompt_logprobs_dict：
   prompt token 的 logprobs。
+
+prompt_token_id_logprobs_dict：
+  prompt logprob token id 的分数。
 
 pooler_output：
   pooling / embedding 类模型的输出。
 
 kv_connector_output：
-  KV transfer 相关结果，例如 finished_sending / finished_recving / invalid blocks。
+  KV transfer 相关结果，例如 finished_sending / finished_recving / invalid blocks /
+  failed_recving / mrope_position_deltas / kv_checksums。
 
 ec_connector_output：
   encoder cache connector 相关结果。
@@ -704,8 +816,17 @@ num_nans_in_logits：
 cudagraph_stats：
   CUDA graph 执行统计。
 
-routed_experts：
-  MoE routed experts 信息，如果启用相关返回。
+num_drafted_tokens_per_req / num_verified_tokens_per_req：
+  每个请求本轮 draft 的 token 数与进入 target forward 的 token 数，供 spec decode 统计。
+
+aux_output_connector_output / aux_dropped_objects：
+  aux output connector 的请求级输出与被丢弃对象。
+
+sampling_masks：
+  开启 return_sampling_mask 时返回的采样 mask。
+
+iteration_records：
+  已完成 GPU 计时的 iteration 记录。
 ```
 
 注意：
@@ -715,13 +836,15 @@ ModelRunnerOutput 还不是最终用户输出；
 它是 Worker 返回给 Scheduler 的模型执行结果。
 ```
 
+`req_ids` 的顺序与 Worker 的 batch 一致；Scheduler 在 `update_from_output()` 里按 `model_runner_output.req_ids` 建立索引，再逐请求取输出。
+
 EngineCore 拿到它后，还要调用：
 
 ```python
 self.scheduler.update_from_output(scheduler_output, model_output)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:513` 到 `vllm/vllm/v1/engine/core.py:515`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.step()`。
 
 由 Scheduler 生成 `EngineCoreOutputs`。
 
@@ -731,19 +854,24 @@ self.scheduler.update_from_output(scheduler_output, model_output)
 
 不是所有任务都会走 generation sampling。
 
-如果是 pooling 模型，ModelRunner 在 forward 后可能直接返回 pooling output：
+如果是 pooling 模型，ModelRunner 的 `execute_model()` 会像普通模型一样执行 forward 并保存 `ExecuteModelState`，但不采样；Worker 看到 `is_pooling_model` 且 `output is None` 时再调用：
 
 ```python
-if self.is_pooling_model:
-    return self._pool(
-        hidden_states,
-        num_scheduled_tokens,
-        num_scheduled_tokens_np,
-        kv_connector_output,
-    )
+if self.model_runner.is_pooling_model and output is None:
+    output = self.model_runner.pool()
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4405` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4412`
+位置：`vllm/v1/worker/gpu_worker.py` 中的 `GPUWorker.execute_model()`。
+
+`pool()` 中真正做 pooling 的是 pooling runner：
+
+```python
+pooler_output, finished_mask = self.pooling_runner.pool(
+    hidden_states, input_batch, self.req_states
+)
+```
+
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.pool()`。
 
 这种情况下输出会体现在：
 
@@ -753,14 +881,23 @@ ModelRunnerOutput.pooler_output
 
 而不是 `sampled_token_ids`。
 
-对于某些 encoder cache / EC transfer 场景，ModelRunner 也可能只执行 encoder 相关工作，然后返回空 encoder 输出：
+对于 encoder-only 实例，使用的是 `vllm/v1/worker/mm_encoder_model_runner.py` 中的 `MMEncoderModelRunner`。它只执行多模态 encoder，然后返回带正确请求记账的空输出：
 
 ```python
-self._execute_mm_encoder(scheduler_output)
-return make_empty_encoder_model_runner_output(scheduler_output)
+with self.ec_connector.maybe_get_output(
+    scheduler_output
+) as ec_connector_output:
+    self.model_state.execute_mm_encoder(scheduled_encoder_inputs)
+
+return ModelRunnerOutput.with_ec_conn_output(
+    make_empty_encoder_model_runner_output(scheduler_output),
+    ec_connector_output,
+)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4141` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4147`
+位置：`vllm/v1/worker/mm_encoder_model_runner.py` 中的 `MMEncoderModelRunner.execute_model()`。
+
+`make_empty_encoder_model_runner_output()` 定义在 `vllm/v1/outputs.py`，它按 `num_scheduled_tokens` 中的请求顺序构造 `req_ids`，并把 `sampled_token_ids` 填成空列表、`pooler_output` 填成 `None` 占位。
 
 所以 Worker 执行阶段不只服务于文本生成，还覆盖：
 
@@ -785,14 +922,17 @@ pipeline parallel 中间 tensor 传递。
 ```python
 try:
     result = run_method(self.driver_worker, method, args, kwargs)
-    ...
+    if isinstance(result, AsyncModelRunnerOutput):
+        return AsyncOutputFuture(result, single_value)
+    future = Future[Any]()
+    future.set_result(result if single_value else [result])
 except Exception as e:
     future = Future[Any]()
     future.set_exception(e)
 return future
 ```
 
-位置：`vllm/vllm/v1/executor/uniproc_executor.py:97` 到 `vllm/vllm/v1/executor/uniproc_executor.py:106`
+位置：`vllm/v1/executor/uniproc_executor.py` 中的 `UniProcExecutor.collective_rpc()`。
 
 并且 `execute_model()` 会在非阻塞模式下尽早暴露已完成 Future 的异常：
 
@@ -801,56 +941,53 @@ if non_block and output.done():
     output.result()
 ```
 
-位置：`vllm/vllm/v1/executor/uniproc_executor.py:117` 到 `vllm/vllm/v1/executor/uniproc_executor.py:120`
+位置：`vllm/v1/executor/uniproc_executor.py` 中的 `UniProcExecutor.execute_model()`。
 
-### 9.2 EngineCore 在 future.result() 处感知执行失败
+### 9.2 EngineCore 在等待输出处感知执行失败
 
 EngineCore 等待 Worker 输出时调用：
 
 ```python
-model_output = future.result()
+model_output = self._wait_for_output(future)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:506`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.step()`。
 
-如果 Worker / ModelRunner 执行失败，异常会在这里抛出。
+`_wait_for_output()` 内部先处理等待期间的输入，再取 `future.result()`。如果 Worker / ModelRunner 执行失败，异常会在这里抛出。
 
 外层还有错误日志上下文：
 
 ```python
-with (
-    self.log_error_detail(scheduler_output),
-    self.log_iteration_details(scheduler_output),
-):
-    model_output = future.result()
+with self.log_error_detail(scheduler_output):
+    model_output = self._wait_for_output(future)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:502` 到 `vllm/vllm/v1/engine/core.py:506`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.step()`。
 
-它能把当前 `SchedulerOutput` 相关信息带进错误日志，便于定位是哪一轮调度导致异常。
+`log_error_detail()` 在捕获异常时会调用 `dump_engine_exception()`，把当前 `SchedulerOutput` 和 scheduler stats 带进错误日志，便于定位是哪一轮调度导致异常。
 
-### 9.3 sample_tokens 状态错误
+### 9.3 sample_tokens 的状态约定
 
-ModelRunner 内部也会检查执行顺序。
+ModelRunner 内部用 `execute_model_state` 维护 `execute_model()` 与 `sample_tokens()` 的配对关系。
 
-例如 GPU ModelRunner 的 `execute_model()` 开头有：
+`sample_tokens()` 开头会检查：
 
 ```python
-if self.execute_model_state is not None:
-    raise RuntimeError(
-        "State error: sample_tokens() must be called "
-        "after execute_model() returns None."
-    )
+if self.execute_model_state is None:
+    # The prior execute_model call must have failed.
+    return None
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4102` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4106`
+位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.sample_tokens()`。
 
-这说明 `execute_model()` 和 `sample_tokens()` 有严格配对关系：
+这说明：
 
 ```text
 如果 execute_model() 返回 None，后续必须调用 sample_tokens() 消费临时状态；
-否则下一次 execute_model() 会发现状态未清理并报错。
+状态已经为空时，sample_tokens() 返回 None。
 ```
+
+在 batch queue 路径中，如果 `sample_tokens()` 返回 None，EngineCore 会再取 `execute_model()` 的 future，把它原本的异常抛出，否则抛 `RuntimeError("unexpected error")`。
 
 ---
 
@@ -878,10 +1015,10 @@ EngineCore.step()
   → model_executor.execute_model(scheduler_output)
   → Executor 实现分发到 Worker / ModelRunner
   → ModelRunner.execute_model(scheduler_output)
-  → _update_states()
-  → _prepare_inputs() / _build_attention_metadata() / _preprocess()
-  → _model_forward()
-  → compute_logits / pooling / intermediate tensors
+  → finish_requests / free_states / add_requests / update_requests
+  → prepare_inputs / prepare_attn / model_state.prepare_attn
+  → 模型 forward（FULL cudagraph / PIECEWISE / eager）
+  → ExecuteModelState
   → sample_tokens(grammar_output)  # generation 常见路径
   → ModelRunnerOutput
   → EngineCore

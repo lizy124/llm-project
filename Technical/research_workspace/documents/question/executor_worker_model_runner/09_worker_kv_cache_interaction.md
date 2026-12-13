@@ -2,16 +2,16 @@
 
 源码位置：
 
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/v1/worker/gpu_input_batch.py`
-- `code/vllm/vllm/v1/worker/kv_connector_model_runner_mixin.py`
-- `code/vllm/vllm/v1/worker/gpu_worker.py`
-- `code/vllm/vllm/v1/core/sched/scheduler.py`
-- `code/vllm/vllm/v1/core/sched/output.py`
-- `code/vllm/vllm/v1/outputs.py`
-- `code/vllm/vllm/v1/core/kv_cache_manager.py`
-- `code/vllm/vllm/v1/core/single_type_kv_cache_manager.py`
-- `code/vllm/vllm/v1/core/block_pool.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/input_batch.py`
+- `vllm/v1/worker/gpu/block_table.py`
+- `vllm/v1/worker/gpu/attn_utils.py`
+- `vllm/v1/worker/gpu/states.py`
+- `vllm/v1/worker/gpu/kv_connector.py`
+- `vllm/v1/worker/gpu_worker.py`
+- `vllm/v1/core/sched/scheduler.py`
+- `vllm/v1/core/sched/output.py`
+- `vllm/v1/outputs.py`
 
 本问题关注：Scheduler 已经把请求调度好并分配了 KV block 后，Worker / ModelRunner 如何真正使用这些 KV cache；block table 如何映射到请求；slot mapping 如何写入 attention kernel；prefix cache / external KV / lookahead / encoder cache 对 KV 使用有什么影响；KV connector 如何把远端 KV 的 load/save、finished_recving、finished_sending 穿过执行链路。
 
@@ -28,7 +28,7 @@ Scheduler：
   分配 block，决定哪些请求本轮能跑。
 
 Worker / ModelRunner：
-  维护 block table，构造 slot mapping，
+  维护 BlockTables，构造 slot mapping，
   把 KV block 交给 attention backend，
   并在 KV connector / prefix cache / external KV / lookahead 场景下处理特殊状态。
 ```
@@ -36,8 +36,8 @@ Worker / ModelRunner：
 Worker 侧实际关心的是：
 
 ```text
-1. 请求的 block_ids 是什么；
-2. 当前 batch 里的每个请求对应哪个 block table row；
+1. 请求的 block_ids 是什么，追加到哪一行；
+2. 当前 batch 里的每个请求对应哪个 req_state_idx；
 3. 每个 token 应该写入 KV cache 的哪个 slot；
 4. 新 block 是否需要 zero；
 5. CoW block copy 是否需要在 forward 前应用；
@@ -53,10 +53,10 @@ Worker / ModelRunner 侧的 KV cache 使用大致分成三层：
 
 ```text
 1. 底层 KV cache tensor
-   → initialize_kv_cache() 分配的 GPU cache 物理内存。
+   → initialize_kv_cache() 中 init_kv_cache() 分配的 GPU cache 物理内存。
 
-2. InputBatch.block_table
-   → 把 request index 映射到 block ids。
+2. BlockTables
+   → 把 req_state_idx 映射到每个 KV cache group 的 block ids。
 
 3. slot mapping / attention metadata
    → 把每个 token 映射到 KV cache 的具体写入 slot，供 attention backend 使用。
@@ -67,9 +67,10 @@ Worker / ModelRunner 侧的 KV cache 使用大致分成三层：
 ```text
 Scheduler 选出请求
   → 分配 block ids
-  → Worker 把 block ids 写入 InputBatch.block_table
-  → _prepare_inputs() 计算 slot mapping
-  → _build_attention_metadata() 组装 attention metadata
+  → Worker 通过 append_block_ids() 写入 BlockTables
+  → prepare_inputs() 计算 positions / logits_indices
+  → prepare_attn() 计算 block tables / slot mappings
+  → model_state.prepare_attn() 组装 attention metadata
   → forward 时 attention backend 使用 block table + slot mapping
 ```
 
@@ -82,55 +83,82 @@ Scheduler 选出请求
 在 `GPUWorker.initialize_from_config()` 中，KV cache 的初始化由：
 
 ```python
-self.model_runner.initialize_kv_cache(kv_cache_config)
+self.model_runner.initialize_kv_cache(
+    kv_cache_config, kv_cache_allocation_context=allocation_context
+)
 ```
 
 完成。
 
-位置：`gpu_worker.py:717` 到 `gpu_worker.py:743`
+位置：`GPUWorker.initialize_from_config`（`vllm/v1/worker/gpu_worker.py`）
 
 这里的顺序是：
 
 ```text
 1. 更新 cache_config.num_gpu_blocks；
-2. 初始化 kv transfer；
-3. 进入 memory pool；
-4. 调用 model_runner.initialize_kv_cache()；
-5. 初始化 routed experts / KV zero metadata 等辅助结构。
-
-`GPUModelRunner.initialize_kv_cache()` 还会初始化 attention backend、metadata builders、按真实 KV cache group 重新初始化 InputBatch、绑定/注册 KV cache tensors；如果存在 KV transfer group，会注册统一 cross-layer KV cache 或普通 kv_caches，并设置 host transfer buffer ops。
-
-位置：`gpu_model_runner.py:7467` 到 `gpu_model_runner.py:7524`
+2. 记录 kv_cache_layout / hash_block_size / cache_hit_alignment_tokens；
+3. ensure_kv_transfer_initialized()；
+4. 取出 kv transfer 或标准分配器的 memory pool context；
+5. 调用 model_runner.initialize_kv_cache()；
+6. 如果 needs_kv_cache_zeroing，再调用 model_runner._init_kv_zero_meta()。
 ```
+
+`GPUModelRunner.initialize_kv_cache()` 负责与 KV cache 布局相关的一切：
+
+```text
+init_attn_backend() → attn_groups / kernel_block_sizes
+构造 BlockTables
+构造 UBatchRunner / ModelCudaGraphManager
+init_kv_cache() → 分配 KV cache tensor 并 bind 到 attention layer
+model_state.initialize_kv_cache()
+get_kv_connector() → NO_OP_KV_CONNECTOR 或 ActiveKVConnector
+```
+
+如果是 profiling，`self.kv_connector` 固定为 `NO_OP_KV_CONNECTOR`，避免 profiling 阶段触发真实传输。
 
 ### 3.2 KV zero metadata
 
-为了避免新分配 block 里有脏数据，Worker 还会在外层预先构造：
+为了避免新分配 block 里有脏数据，Worker 会在外层预先构造：
 
 ```python
-self._init_kv_zero_meta()
+self.model_runner._init_kv_zero_meta()
 ```
 
-位置：`gpu_model_runner.py:1124` 到 `gpu_model_runner.py:1138`
+位置：`GPUWorker.initialize_from_config`、`GPUModelRunner._init_kv_zero_meta`
+
+它创建 `KVBlockZeroer`：
+
+```python
+self.kv_block_zeroer = KVBlockZeroer(
+    self.device,
+    attn_groups_iter=(g for groups in self.attn_groups for g in groups),
+    kernel_block_sizes=self.kernel_block_sizes,
+    static_forward_context=self.compilation_config.static_forward_context,
+    num_blocks=self.kv_cache_config.num_blocks,
+)
+```
 
 之后真正需要 zero 的 block id 会通过：
 
 ```python
-self._zero_block_ids(block_ids)
+self.kv_block_zeroer.zero_block_ids(scheduler_output.new_block_ids_to_zero)
 ```
 
-位置：`gpu_model_runner.py:1140` 到 `gpu_model_runner.py:1143`
+位置：`GPUModelRunner.update_requests`
 
-结合 `GPUModelRunner._update_states()` 中：
+结合 `GPUModelRunner.update_requests()` 中：
 
 ```python
 if scheduler_output.new_block_ids_to_zero:
-    self._zero_block_ids(scheduler_output.new_block_ids_to_zero)
+    assert self.kv_block_zeroer is not None
+    self.kv_block_zeroer.zero_block_ids(scheduler_output.new_block_ids_to_zero)
 if scheduler_output.kv_cache_block_copies:
-    copy_kv_cache_blocks_inplace(...)
+    copy_kv_cache_blocks_inplace(
+        self.kv_caches,
+        self.kv_cache_config.num_blocks,
+        scheduler_output.kv_cache_block_copies,
+    )
 ```
-
-位置：`gpu_model_runner.py:1188` 到 `gpu_model_runner.py:1197`
 
 可以理解为：
 
@@ -144,74 +172,85 @@ Worker 在真正使用前清零这些 block；
 
 ## 4. KV block 如何映射到请求
 
-### 4.1 请求侧保存 block_ids
+### 4.1 请求状态保存的 KV 相关字段
 
-在 Worker 侧，每个请求缓存状态 `CachedRequestState` 都保存：
-
-```python
-block_ids: tuple[list[int], ...]
-```
-
-位置：`gpu_input_batch.py:41` 到 `gpu_input_batch.py:44`
-
-这表示：
-
-```text
-一个请求可能对应多个 KV cache group 的 block ids。
-```
-
-### 4.2 InputBatch.block_table
-
-`InputBatch` 中的 block table 是核心映射：
+在 Worker 侧，每个请求的 `RequestState`（`vllm/v1/worker/gpu/states.py`）保存与 KV 使用相关的进度：
 
 ```python
-self.block_table = MultiGroupBlockTable(...)
+num_computed_tokens: StagedWriteTensor
+num_computed_tokens_np: np.ndarray  # 乐观 CPU 镜像
+num_computed_prefill_tokens: np.ndarray
 ```
 
-位置：`gpu_input_batch.py:173` 到 `gpu_input_batch.py:184`
+`RequestState` 不再保存 `block_ids`；block ids 由 `BlockTables` 按 `req_state_idx` 维护。
+
+### 4.2 BlockTables
+
+`BlockTables`（`vllm/v1/worker/gpu/block_table.py`）按 KV cache group 维护 block table：
+
+```python
+self.block_tables = BlockTables(
+    block_sizes=[g.block_size for g in kv_cache_groups],
+    max_num_reqs=self.max_num_reqs,
+    max_num_batched_tokens=self.max_num_tokens,
+    max_num_blocks_per_group=max_num_blocks_per_group,
+    device=self.device,
+    slot_mapping_enabled=[g.uses_slot_mapping for g in kv_cache_groups],
+    dcp_sharded=[g.dcp_sharded for g in kv_cache_groups],
+    sliding_window_reach=[g.sliding_window_reach for g in kv_cache_groups],
+    cp_size=self.dcp_size,
+    cp_rank=self.dcp_rank,
+    cp_interleave=self.cp_interleave,
+)
+```
+
+位置：`GPUModelRunner.initialize_kv_cache`
 
 它的作用是：
 
 ```text
-把 request index → block ids 的关系组织成 attention backend 可用的 block table。
+把 req_state_idx → block ids 的关系组织成 attention backend 可用的 block table，
+再按 batch 的 idx_mapping gather 成 forward 用的 block table。
 ```
 
-### 4.3 add_request 时写入 block table
+### 4.3 add_requests 时写入 block ids
 
-当请求被加入 InputBatch 时：
+当请求被加入时：
 
 ```python
-self.block_table.add_row(request.block_ids, req_index)
+self.block_tables.append_block_ids(
+    req_index, new_req_data.block_ids, overwrite=True
+)
 ```
 
-位置：`gpu_input_batch.py:380` 到 `gpu_input_batch.py:381`
+位置：`GPUModelRunner.add_requests`
 
 这一步非常关键，意味着：
 
 ```text
 请求不是直接拿着“block ids 列表”去 forward，
-而是先进入 batch 的 block table，再由 attention metadata 读取。
+而是先进入 BlockTables，再由 attention metadata 读取。
 ```
 
-### 4.4 remove_request / condense 时同步移动
-
-删除请求时：
+新增或更新的 block 先 stage，随后在 `execute_model()` 中统一落地：
 
 ```python
-self.block_table.clear_row(req_index)
+self.block_tables.apply_staged_writes()
 ```
 
-位置：`gpu_input_batch.py:523` 到 `gpu_input_batch.py:531`
+### 4.4 update_requests 时追加 block ids
 
-紧缩 batch 时：
+已有请求本轮新分配的 block 通过：
 
 ```python
-self.block_table.move_row(last_req_index, empty_index)
+self.block_tables.append_block_ids(
+    req_index, req_new_block_ids, overwrite=False
+)
 ```
 
-位置：`gpu_input_batch.py:753` 到 `gpu_input_batch.py:760`
+追加到对应行；删除请求时，`req_states.remove_request()` 释放 slot，该 slot 可被后续请求复用。
 
-这说明 block table 是 batch 紧凑化过程的一部分，不是独立静态表。
+这说明 block table 是 batch 维护过程的一部分，不是独立静态表。
 
 ---
 
@@ -219,19 +258,20 @@ self.block_table.move_row(last_req_index, empty_index)
 
 `slot mapping` 是 attention kernel 真正使用的“token → KV cache slot”映射。
 
-### 5.1 compute_slot_mapping 的入口
+### 5.1 compute_slot_mappings 的入口
 
-在 `_prepare_inputs()` 中：
+在 `prepare_attn()` 中：
 
 ```python
-self.input_batch.block_table.compute_slot_mapping(
-    num_reqs,
-    self.query_start_loc.gpu[: num_reqs + 1],
-    self.positions[:total_num_scheduled_tokens],
+slot_mappings = self.block_tables.compute_slot_mappings(
+    input_batch.idx_mapping,
+    input_batch.query_start_loc,
+    input_batch.positions,
+    num_tokens_padded=input_batch.num_tokens_after_padding,
 )
 ```
 
-位置：`gpu_model_runner.py:2167` 到 `gpu_model_runner.py:2171`
+位置：`GPUModelRunner.prepare_attn`
 
 这一步把：
 
@@ -245,22 +285,19 @@ block table + 每个 token 的 position
 slot mapping
 ```
 
-供 attention backend 使用。
+供 attention backend 使用。padding 位置填 `PAD_SLOT_ID`。
 
 ### 5.2 slot mapping 在 attention metadata 里被使用
 
-随后 `_build_attention_metadata()` 会把 slot mapping 填入 CommonAttentionMetadata：
+随后 `build_slot_mappings_by_layer()` 把每个 KV cache group 的 slot mapping 展开到该 group 的所有 layer，再进入 `CommonAttentionMetadata`：
 
 ```python
-cm_base = CommonAttentionMetadata(
-    ...
-    block_table_tensor=block_table_gid_0,
-    slot_mapping=slot_mapping_gid_0,
-    ...
+slot_mappings_by_layer = build_slot_mappings_by_layer(
+    slot_mappings, self.kv_cache_config
 )
 ```
 
-位置：`gpu_model_runner.py:2394` 到 `gpu_model_runner.py:2412`
+位置：`GPUModelRunner.execute_model`、`build_slot_mappings_by_layer`（`vllm/v1/worker/gpu/attn_utils.py`）
 
 也就是说：
 
@@ -282,20 +319,22 @@ attention backend 需要知道：
 3. prefix / cascade / sliding window 应该如何解释这些 blocks。
 ```
 
-因此 `CommonAttentionMetadata` 包含：
+因此 `CommonAttentionMetadata`（`vllm/v1/attention/backend.py`）包含：
 
 ```text
-query_start_loc
+query_start_loc / query_start_loc_cpu
 seq_lens
-_num_computed_tokens_cpu
 block_table_tensor
 slot_mapping
+max_query_len / max_seq_len
+dcp_local_seq_lens
 positions
 is_prefilling
+seq_lens_cpu_upper_bound
 rswa_prefix_lens
 ```
 
-位置：`gpu_model_runner.py:2394` 到 `gpu_model_runner.py:2412`
+位置：`build_attn_metadata`（`vllm/v1/worker/gpu/attn_utils.py`）
 
 attention backend 不是自己推断 block 关系，而是直接消费这份 metadata。
 
@@ -313,24 +352,30 @@ Worker 侧主要消费的是已经确定的 block ids 和 computed token 数。
 
 ### 7.1 请求状态里保存 num_computed_tokens
 
-在 `CachedRequestState` 中：
+在 `RequestState` 中：
 
 ```python
-num_computed_tokens: int
+self.num_computed_tokens = StagedWriteTensor(...)
+self.num_computed_tokens_np = np.zeros(...)
 ```
 
-位置：`gpu_input_batch.py:41` 到 `gpu_input_batch.py:44`
+位置：`vllm/v1/worker/gpu/states.py`
 
-### 7.2 _prepare_inputs 里用它计算 positions
+`add_requests()` / `update_requests()` 把它同步成本轮 Scheduler 给出的值。
+
+### 7.2 prepare_inputs 里用它计算 positions 和 seq_lens
 
 ```python
-positions_np = (
-    self.input_batch.num_computed_tokens_cpu[req_indices]
-    + self.query_pos.np[: cu_num_tokens[-1]]
+prepare_pos_seq_lens(
+    idx_mapping,
+    query_start_loc,
+    self.req_states.num_computed_tokens.gpu,
+    self.input_buffers.positions,
+    self.input_buffers.seq_lens,
 )
 ```
 
-位置：`gpu_model_runner.py:1961` 到 `gpu_model_runner.py:1965`
+位置：`GPUModelRunner.prepare_inputs`、`prepare_pos_seq_lens`（`vllm/v1/worker/gpu/input_batch.py`）
 
 因此 prefix cache 的影响最终表现为：
 
@@ -342,41 +387,50 @@ block table 里已有的 block 继续使用。
 
 ### 7.3 partial prompt / chunked prefill 也依赖它
 
-如果只是部分 prompt 被本轮计算，`num_computed_tokens` 和 `num_prompt_tokens` 的关系会决定：
+如果只是部分 prompt 被本轮计算，`num_computed_tokens` 和 `prefill_len` 的关系会决定：
 
 ```text
-当前请求处于 prefill 还是 decode；
+当前请求处于 prefill 还是 decode（is_prefilling_np）；
 query positions 和 slot mapping 怎么算；
-哪些 token 需要 sample。
+哪些 token 需要 sample（cu_num_logits / logits_indices）。
 ```
 
 ---
 
 ## 8. external KV / KV connector 如何影响 Worker
 
-### 8.1 KV connector mixin 的职责
+### 8.1 KV connector 的职责
 
-`KVConnectorModelRunnerMixin` 把 KV transfer 的生命周期封装到执行链路里。
+`vllm/v1/worker/gpu/kv_connector.py` 把 KV transfer 的生命周期封装到执行链路里。
 
-核心接口：
+核心接口（`KVConnector`）：
 
 ```text
-kv_connector_no_forward()
-maybe_get_kv_connector_output()
-finalize_kv_connector()
-_get_kv_connector_output()
+handle_preemptions()
+pre_forward()
+finish_forward()
+post_forward()
+finalize_step()
+no_forward()
+poll() / next_poll_time()
+transfer_results_taker()
+add_kv_checksums()
 ```
 
-位置：`kv_connector_model_runner_mixin.py:34` 起
+`ActiveKVConnector` 是真实实现，`NO_OP_KV_CONNECTOR` 是未配置 KV transfer 时的空实现。
 
 ### 8.2 forward 前绑定 metadata
 
 ```python
-kv_connector.bind_connector_metadata(scheduler_output.kv_connector_metadata)
-kv_connector.start_load_kv(get_forward_context())
+kv_connector_metadata = scheduler_output.kv_connector_metadata
+assert kv_connector_metadata is not None
+self.kv_connector.bind_connector_metadata(kv_connector_metadata)
+self._pending_load_kwargs = self._build_load_kwargs(
+    scheduler_output, input_batch, attn_metadata
+)
 ```
 
-位置：`kv_connector_model_runner_mixin.py:85` 到 `kv_connector_model_runner_mixin.py:96`
+位置：`ActiveKVConnector.pre_forward`
 
 这说明：
 
@@ -385,44 +439,88 @@ Scheduler 已经决定 KV transfer 相关元信息；
 Worker 在 forward 前把这份 metadata 绑定到连接器。
 ```
 
+同步加载（`has_sync_kv_loads`）会在 forward 前启动；异步加载则留到 `post_forward()` 再启动，避免占用关键路径。
+
 ### 8.3 forward 后收尾
 
 ```python
-output.finished_sending, output.finished_recving = (
-    kv_connector.get_finished(scheduler_output.finished_req_ids)
+transfer_results = self.kv_connector.get_transfer_results(finished_req_ids)
+output = self._build_transfer_output(transfer_results)
+output.kv_connector_worker_meta = (
+    self.kv_connector.build_connector_worker_meta()
 )
-output.invalid_block_ids = kv_connector.get_block_ids_with_load_errors()
-output.kv_connector_stats = kv_connector.get_kv_connector_stats()
-output.kv_cache_events = kv_connector.get_kv_connector_kv_cache_events()
-output.kv_connector_worker_meta = kv_connector.build_connector_worker_meta()
+output.kv_connector_stats = self.kv_connector.get_kv_connector_stats()
+output.kv_cache_events = self.kv_connector.get_kv_connector_kv_cache_events()
+...
+if not defer_finalize:
+    self.kv_connector.clear_connector_metadata()
 ```
 
-位置：`kv_connector_model_runner_mixin.py:99` 到 `kv_connector_model_runner_mixin.py:112`
+位置：`ActiveKVConnector.post_forward`
 
-所以 KV connector 的输出最终会被塞进 `ModelRunnerOutput.kv_connector_output`，然后传回 Scheduler。`KVConnectorOutput` 还带有 `expected_finished_count`，用于多 worker 聚合 finished sending / recving 通知。
+所以 KV connector 的输出最终会被塞进 `ModelRunnerOutput.kv_connector_output`，然后传回 Scheduler。`KVConnectorOutput` 还带有：
 
-位置：`outputs.py:195` 到 `outputs.py:221`
+```text
+finished_sending / finished_recving
+failed_recving / invalid_block_ids
+kv_connector_stats / kv_cache_events / kv_connector_worker_meta
+mrope_position_deltas
+expected_finished_count
+kv_checksums
+```
+
+位置：`vllm/v1/outputs.py`，`KVConnectorOutput`
+
+### 8.4 轮询完成的传输
+
+当 connector 支持 transfer polling 时，`post_forward()` 会先把已完成的 transfer 结果暂存，等输出真正取用时再挂上去：
+
+```python
+if self._polls:
+    self._hold_transfer_results(output)
+    output = KVConnectorOutput()
+```
+
+位置：`ActiveKVConnector.post_forward`
+
+`poll()` 在两次 step 之间被 Worker 调用，把新完成的结果追加到暂存队列；`transfer_results_taker()` 返回的函数在 `AsyncOutput.get_output()` 中把它们合并到 `ModelRunnerOutput`。
 
 ---
 
-## 9. 什么是 kv_connector_no_forward
+## 9. 什么是 no_forward
 
 当本轮没有可执行 token，但仍然需要 KV transfer 维护时，会走：
 
 ```python
-kv_connector_no_forward(scheduler_output, vllm_config)
+self.kv_connector.no_forward(scheduler_output)
 ```
 
-位置：`kv_connector_model_runner_mixin.py:36` 到 `kv_connector_model_runner_mixin.py:48`
+位置：`GPUModelRunner.execute_model`
 
-这表示：
+`ActiveKVConnector.no_forward()` 内部会：
+
+```text
+pre_forward()
+finish_forward()
+post_forward(finished_req_ids)
+```
+
+也就是说：
 
 ```text
 即使没有 forward，也要给 KV connector 一个执行机会：
-绑定 metadata、启动异步 load，并回收 finished_sending / finished_recving / invalid_block_ids 等输出。
+绑定 metadata、启动加载、回收 finished_sending / finished_recving / invalid_block_ids 等输出。
 ```
 
-注意这里传入的是 `wait_for_save=False`，所以它不是完整的 forward 后 save 等待路径。
+0-token step 和所有 DP rank 都无 token 的 step 都会走这条路径，随后再合并 EC connector 在无 forward 时的输出：
+
+```python
+empty_output = self.kv_connector.no_forward(scheduler_output)
+output = self._merge_ec_connector_no_forward(scheduler_output, empty_output)
+return self.kv_connector.add_kv_checksums(output)
+```
+
+位置：`GPUModelRunner.execute_model`、`GPUModelRunner._merge_ec_connector_no_forward`
 
 这在以下场景很常见：
 
@@ -439,43 +537,48 @@ kv_connector_no_forward(scheduler_output, vllm_config)
 在 `GPUModelRunner.execute_model()` 里：
 
 ```python
-with self.maybe_get_kv_connector_output(
-    scheduler_output,
-    defer_finalize=defer_kv_connector_finalize,
-) as kv_connector_output:
-    model_output = self._model_forward(...)
+with set_forward_context(...):
+    self.kv_connector.pre_forward(
+        scheduler_output, input_batch, attn_metadata=attn_metadata
+    )
+    model_output = self.model(**model_inputs)
+self.kv_connector.finish_forward()
 ```
 
-位置：`gpu_model_runner.py:4375` 到 `gpu_model_runner.py:4378`
+位置：`GPUModelRunner.execute_model`
 
 这说明 KV connector 是包在 forward 周围的上下文，不是 forward 后单独补一次。
 
 ### 10.1 defer finalize
 
-如果启用了 speculative decoding，会设置：
+如果启用了 speculative decoding，会在采样阶段设置：
 
 ```python
-defer_kv_connector_finalize = self.speculative_config is not None
+defer_kv_finalize = self.speculator is not None
+model_runner_output.kv_connector_output = self.kv_connector.post_forward(
+    finished_req_ids, defer_finalize=defer_kv_finalize
+)
 ```
 
-位置：`gpu_model_runner.py:4351` 到 `gpu_model_runner.py:4354`
+位置：`GPUModelRunner.sample_tokens`
 
 原因是：
 
 ```text
-draft model 可能也要用 KV connector；
+draft model 可能也要写 KV；
 所以 connector finalize 要延后到 draft 之后。
 ```
 
-### 10.2 finalize_kv_connector()
+### 10.2 finalize_step()
 
-只有 `defer_finalize=True` 的 spec decode 场景，sample 阶段才会在 draft model 之后调用：
+只有 `defer_finalize=True` 的 spec decode 场景，sample 阶段才会在 drafter 之后调用：
 
 ```python
-self.finalize_kv_connector()
+if defer_kv_finalize:
+    self.kv_connector.finalize_step()
 ```
 
-位置：`gpu_model_runner.py:4683` 到 `gpu_model_runner.py:4687`
+位置：`GPUModelRunner.sample_tokens`、`ActiveKVConnector.finalize_step`
 
 它会：
 
@@ -484,9 +587,7 @@ wait_for_save()
 clear_connector_metadata()
 ```
 
-位置：`kv_connector_model_runner_mixin.py:64` 到 `kv_connector_model_runner_mixin.py:73`
-
-非 spec decode 场景下，`_get_kv_connector_output()` 的 `finally` 分支会在退出 forward context 时完成 `wait_for_save()` 和 `clear_connector_metadata()`。
+非 spec decode 场景下，`post_forward()` 的 `not defer_finalize` 分支会直接完成 `wait_for_save()` 和 `clear_connector_metadata()`。
 
 ---
 
@@ -512,15 +613,15 @@ Worker 侧对应行为是：
 ```text
 kv_connector_metadata
 finished_req_ids
+has_sync_kv_loads
+has_pending_kv_transfers
 ```
 
-Worker / ModelRunner 通过 KV connector mixin 把这条链路串起来；`execute_model()` 在 0-token step 且存在 KV transfer group 时会调用 `kv_connector_no_forward()`，否则才返回空输出。
+Worker / ModelRunner 通过 KV connector 把这条链路串起来：同步 load（`has_sync_kv_loads`）在 `pre_forward()` 阶段启动；异步 load 在 `post_forward()` 阶段启动，并在后续 step 通过 `poll()` / `transfer_results_taker()` 收集结果。0-token step 调用 `no_forward()`。
 
-位置：`gpu_model_runner.py:4149` 到 `gpu_model_runner.py:4165`
+Scheduler 侧在 `update_from_output()` 处理到 `finished_recving` 后，先把请求 ID 记入 `finished_recving_kv_req_ids`；后续调度时 `_handle_blocked_waiting_request()` 检查到该 ID 才会调用 `_update_waiting_for_remote_kv()`，把请求从 `WAITING_FOR_REMOTE_KVS` 恢复到可调度状态。
 
-Scheduler 侧在收到 worker 的 `finished_recving` 后，先把请求 ID 记入 `finished_recving_kv_req_ids`，后续 `_try_promote_blocked_waiting_request()` 才会调用 `_update_waiting_for_remote_kv()`，把请求从 `WAITING_FOR_REMOTE_KVS` 恢复到可调度状态。
-
-位置：`scheduler.py:2488` 到 `scheduler.py:2541`、`scheduler.py:2559` 到 `scheduler.py:2586`
+位置：`Scheduler.update_from_output`、`Scheduler._handle_blocked_waiting_request`、`Scheduler._update_waiting_for_remote_kv`（`vllm/v1/core/sched/scheduler.py`）
 
 ---
 
@@ -528,30 +629,35 @@ Scheduler 侧在收到 worker 的 `finished_recving` 后，先把请求 ID 记�
 
 `Scheduler` 只知道应该分配哪些 block、哪些 block 需要复制，不负责真正操作 GPU KV cache memory。
 
-Scheduler 侧会在每轮构造 `SchedulerOutput` 前 drain 新分配 attention block ids 和 pending CoW copies：
+Scheduler 侧会在每轮构造 `SchedulerOutput` 前 drain：
 
 ```python
-new_attn_block_ids = self.kv_cache_manager.take_new_block_ids()
-new_block_ids_to_zero = (
-    (new_attn_block_ids or None) if self.needs_kv_cache_zeroing else None
-)
+new_block_ids_to_zero = self.kv_cache_manager.take_new_block_ids()
+if not self.needs_kv_cache_zeroing:
+    return None
+return new_block_ids_to_zero or None
+
 kv_cache_block_copies, cow_retained_blocks = (
     self.kv_cache_manager.take_kv_cache_block_copies()
 )
 ```
 
-位置：`scheduler.py:1118` 到 `scheduler.py:1133`
+位置：`Scheduler._get_new_block_ids_to_zero`、`Scheduler` 构造 `SchedulerOutput` 的路径
 
-Worker 侧在 `_update_states()` 中先 zero 新 block，再执行 pending KV block copy：
+Worker 侧在 `update_requests()` 中先 zero 新 block，再执行 pending KV block copy：
 
 ```python
 if scheduler_output.new_block_ids_to_zero:
-    self._zero_block_ids(scheduler_output.new_block_ids_to_zero)
+    self.kv_block_zeroer.zero_block_ids(scheduler_output.new_block_ids_to_zero)
 if scheduler_output.kv_cache_block_copies:
-    copy_kv_cache_blocks_inplace(...)
+    copy_kv_cache_blocks_inplace(
+        self.kv_caches,
+        self.kv_cache_config.num_blocks,
+        scheduler_output.kv_cache_block_copies,
+    )
 ```
 
-位置：`gpu_model_runner.py:1188` 到 `gpu_model_runner.py:1197`
+位置：`GPUModelRunner.update_requests`
 
 原因是：
 
@@ -561,9 +667,17 @@ Scheduler 只做资源账本和 copy 计划；
 Worker 负责在 forward 前把物理内存状态落地。
 ```
 
-`SchedulerOutput` 中对应字段也明确说明了这条边界。
+`SchedulerOutput` 中对应字段也明确说明了这条边界：
 
-位置：`output.py:240` 到 `output.py:246`
+```text
+new_block_ids_to_zero：
+  本轮新分配的 block，Worker 使用前清零。
+
+kv_cache_block_copies：
+  在 zero 之后、forward 之前应用的 CoW 拷贝。
+```
+
+位置：`vllm/v1/core/sched/output.py`
 
 ---
 
@@ -574,24 +688,25 @@ Worker 负责在 forward 前把物理内存状态落地。
 它依赖：
 
 ```text
-InputBatch.req_id_to_index
-InputBatch.num_computed_tokens_cpu
-InputBatch.block_table
+InputBatch.idx_mapping
+RequestState.num_computed_tokens
+BlockTables 中已落地的 block ids
 query_start_loc
 positions
 ```
 
-位置：`gpu_model_runner.py:1930` 到 `gpu_model_runner.py:2171`
+位置：`GPUModelRunner.prepare_inputs`、`GPUModelRunner.prepare_attn`
 
 所以顺序是：
 
 ```text
-_update_states()
+finish_requests / add_requests / update_requests
+  → block_tables.apply_staged_writes()
   → InputBatch 就位
-  → _prepare_inputs()
-  → block_table.commit_block_table()
-  → compute_slot_mapping()
-  → _build_attention_metadata()
+  → prepare_inputs()
+  → prepare_attn()
+  → compute_slot_mappings()
+  → model_state.prepare_attn()
 ```
 
 这也是为什么 KV cache 交互和 batch 维护要放在一起看。
@@ -603,18 +718,20 @@ _update_states()
 `CommonAttentionMetadata` 会携带很多和 KV 相关的信息：
 
 ```text
+query_start_loc / query_start_loc_cpu
+seq_lens
 block_table_tensor
 slot_mapping
-seq_lens
-_num_computed_tokens_cpu
-is_prefilling
 max_seq_len
 positions
-mm_req_doc_ranges
+dcp_local_seq_lens
+is_prefilling
+seq_lens_cpu_upper_bound
 rswa_prefix_lens
+mm_req_doc_ranges
 ```
 
-位置：`gpu_model_runner.py:2394` 到 `gpu_model_runner.py:2412`
+位置：`build_attn_metadata`（`vllm/v1/worker/gpu/attn_utils.py`）、`vllm/v1/attention/backend.py`
 
 这些字段说明：
 
@@ -630,10 +747,10 @@ attention backend 不只是看 query / key / value 张量，
 Worker 侧 batch 执行不是简单“把 token 拼成一个大张量”，而是：
 
 ```text
-1. 通过 block table 记录每个请求的 KV 布局；
+1. 通过 BlockTables 记录每个请求的 KV 布局；
 2. 通过 slot mapping 告诉 attention kernel 本轮 token 写入哪些 slot；
 3. 通过 seq_lens / num_computed_tokens 跟踪每个请求当前上下文长度；
-4. 通过 _prepare_inputs() 和 _build_attention_metadata() 形成完整 forward 输入。
+4. 通过 prepare_inputs() 和 prepare_attn() 形成完整 forward 输入。
 ```
 
 因此 KV cache 和 batch 执行是绑定在一起的：
@@ -663,7 +780,7 @@ Worker 侧 batch 执行不是简单“把 token 拼成一个大张量”，而�
 
 ```text
 - 接收 scheduler 分配结果；
-- 把 block ids 写进 InputBatch.block_table；
+- 把 block ids 追加进 BlockTables；
 - 计算 slot mapping；
 - 在 attention metadata 里使用这些映射；
 - 处理 KV connector 的实际 load/save/finalize；
@@ -700,13 +817,13 @@ prefix cache 命中与可复用 block 的决定主要在 Scheduler / KVCacheMana
 
 不是。
 
-KV connector 是包在 forward 上下文中的，load/save 和 finalize 都穿过执行链路。
+KV connector 是包在 forward 上下文中的，load/save 和 finalize 都穿过执行链路；同步 load 在 forward 前启动，异步 load 在 forward 后启动但同样属于本 step 的输出。
 
 ### 17.4 0-token step 是否完全不碰 KV cache？
 
 不是。
 
-如果有 KV connector，0-token step 仍然可能需要 load/save/finalize 或 no_forward 处理。
+0-token step 仍然调用 `kv_connector.no_forward()`；如果配置了 KV connector，它仍可能需要 load/save/finalize 或回收 finished 通知。
 
 ### 17.5 新 block 为什么还要 zero？
 
@@ -714,7 +831,7 @@ KV connector 是包在 forward 上下文中的，load/save 和 finalize 都穿�
 
 ### 17.6 kv_cache_block_copies 是 Scheduler 还是 Worker 做？
 
-Scheduler 负责从 KV cache manager drain 出 copy 计划和 CoW retained blocks；Worker 在 `_update_states()` 中调用 `copy_kv_cache_blocks_inplace()`，真正把 block 内容复制到设备 KV cache。
+Scheduler 负责从 KV cache manager drain 出 copy 计划和 CoW retained blocks；Worker 在 `update_requests()` 中调用 `copy_kv_cache_blocks_inplace()`，真正把 block 内容复制到设备 KV cache。
 
 ---
 
@@ -725,9 +842,10 @@ Worker / ModelRunner 使用 KV cache 的主链路可以压缩成：
 ```text
 Scheduler 分配 block / copy 计划
   → Worker zero 新 block 并应用 CoW block copy
-  → Worker 把 block ids 写进 InputBatch.block_table
-  → _prepare_inputs() 计算 slot mapping
-  → _build_attention_metadata() 组装 block table / slot mapping
+  → Worker 把 block ids 追加进 BlockTables
+  → prepare_inputs() 计算 positions / logits_indices
+  → prepare_attn() 计算 block tables / slot mappings
+  → model_state.prepare_attn() 组装 attention metadata
   → forward / attention backend 使用这些映射
   → KV connector 处理远端 KV load/save/finalize
 ```

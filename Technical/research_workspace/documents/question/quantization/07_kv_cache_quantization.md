@@ -2,14 +2,17 @@
 
 源码位置：
 
-- `code/vllm/vllm/config/cache.py`
-- `code/vllm/vllm/engine/arg_utils.py`
-- `code/vllm/vllm/utils/torch_utils.py`
-- `code/vllm/vllm/model_executor/layers/attention/attention.py`
-- `code/vllm/vllm/model_executor/layers/quantization/kv_cache.py`
-- `code/vllm/vllm/v1/kv_cache_interface.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/distributed/kv_transfer/kv_connector/utils.py`
+- `vllm/config/cache.py`
+- `vllm/config/quantization.py`
+- `vllm/engine/arg_utils.py`
+- `vllm/utils/torch_utils.py`
+- `vllm/model_executor/layers/attention/attention.py`
+- `vllm/model_executor/layers/quantization/kv_cache.py`
+- `vllm/v1/kv_cache_interface.py`
+- `vllm/v1/kv_cache_layout.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/utils.py`
+- `vllm/distributed/kv_transfer/kv_connector/utils.py`
 
 本问题只关注：KV cache quantization 本身如何表示、分配、保存 scale、计算 page size，以及它和 block table / slot mapping / prefix cache / external KV transfer 的关系。attention backend 如何选择、各 backend 支持哪些量化格式，在 `08_attention_backend_interaction.md` 中展开。
 
@@ -26,9 +29,10 @@ KV cache quantization 压缩的是推理过程中产生的 **历史 K/V cache**�
   → CacheConfig.cache_dtype
   → Attention.kv_cache_dtype / kv_cache_torch_dtype
   → KVQuantMode
+  → KVCacheSpec / AttentionSpec
   → KVCacheSpec.page_size_bytes
   → Worker 分配 raw KV cache bytes
-  → backend-specific view / shape / layout
+  → backend customize_spec / KVCacheLayout 生成 view
   → Attention.forward() 写入本轮 K/V
   → 后续 attention 从量化 cache 读取历史 K/V
 ```
@@ -72,6 +76,21 @@ KVQuantMode 是 kernel dispatch 语义；
 KVCacheSpec 是内存预算和分组语义。
 ```
 
+另外，`vllm/config/cache.py` 提供了自定义 dtype 的扩展点：
+
+```text
+KVCacheDTypeHandler：
+  平台 backend 实现的 Protocol，包含 name、torch_dtype()、quant_mode()。
+
+register_kv_cache_dtype(name)：
+  把自定义 dtype 注册进 KV_CACHE_DTYPES 和 STR_DTYPE_TO_TORCH_DTYPE。
+
+get_kv_cache_dtype_handler(name)：
+  查询某个 dtype 是否由 handler 提供。
+```
+
+`get_kv_quant_mode()` 会优先询问 handler；handler 返回 `KVQuantMode.CUSTOM` 表示 kernel 选择完全由 backend 自己管理。
+
 ---
 
 ## 3. kv_cache_dtype 从哪里来
@@ -82,15 +101,13 @@ KVCacheSpec 是内存预算和分组语义。
 
 ```text
 kv_cache_dtype
-calculate_kv_scales
 kv_cache_dtype_skip_layers
 ```
 
 位置：
 
-- `code/vllm/vllm/engine/arg_utils.py:440`
-- `code/vllm/vllm/engine/arg_utils.py:680`
-- `code/vllm/vllm/engine/arg_utils.py:681`
+- `vllm/engine/arg_utils.py` 的 `EngineArgs.kv_cache_dtype`
+- `vllm/engine/arg_utils.py` 的 `EngineArgs.kv_cache_dtype_skip_layers`
 
 构造 `CacheConfig` 前会调用：
 
@@ -98,7 +115,7 @@ kv_cache_dtype_skip_layers
 resolve_kv_cache_dtype_string(self.kv_cache_dtype, model_config)
 ```
 
-位置：`code/vllm/vllm/engine/arg_utils.py:1832`
+位置：`vllm/engine/arg_utils.py` 的 `EngineArgs.create_engine_config()`
 
 最终进入：
 
@@ -106,24 +123,26 @@ resolve_kv_cache_dtype_string(self.kv_cache_dtype, model_config)
 CacheConfig.cache_dtype
 ```
 
+`CacheConfig.cache_dtype` 由 `_validate_cache_dtype()` 用 `is_known_kv_cache_dtype()` 校验。
+
 ### 3.2 CacheDType 支持哪些值
 
-`CacheDType` 包括：
+`CacheDType` 是一个 Literal 列表，当前包含：
 
 ```text
 auto
 float16 / bfloat16
 fp8 / fp8_e4m3 / fp8_e5m2 / fp8_inc / fp8_ds_mla
-int8_per_token_head
-fp8_per_token_head
-nvfp4
-turboquant_k8v4
-turboquant_4bit_nc
-turboquant_k3v4_nc
-turboquant_3bit_nc
+nvfp4 / nvfp4_4over6 / nvfp4_ds_mla / mxfp4_mla
+int4_per_token_head / int8_per_token_head / fp8_per_token_head
+turboquant_k8v4 / turboquant_4bit_nc / turboquant_k3v4_nc / turboquant_3bit_nc
+octave_k3v4 / octave_k3v3 / octave_k3v3_compact
+ultraquant_4bit
 ```
 
-位置：`code/vllm/vllm/config/cache.py:19`
+位置：`vllm/config/cache.py` 的 `CacheDType`
+
+`KV_CACHE_DTYPES` 是同一列表的可变副本；平台 backend 通过 `register_kv_cache_dtype()` 追加自定义 dtype。
 
 含义分层：
 
@@ -132,23 +151,37 @@ float16 / bfloat16：
   显式非量化 KV cache dtype。
 
 fp8*：
-  FP8 KV cache，通常是 per-tensor scale。
+  FP8 KV cache，通常是 per-tensor scale；fp8_ds_mla 是 DS-MLA 的不透明打包格式。
 
-int8_per_token_head / fp8_per_token_head：
+int4 / int8 / fp8_per_token_head：
   每个 token、每个 KV head 动态 scale。
 
-nvfp4：
+nvfp4*：
   packed FP4 data + FP8 block scales。
 
-turboquant_*：
-  TurboQuant 专用 K/V 压缩 cache layout。
+turboquant_* / octave_* / ultraquant_4bit：
+  backend 专用的压缩 KV cache layout。
 ```
 
 ### 3.3 auto 可能从 checkpoint 元数据推断
 
-当 `kv_cache_dtype == "auto"` 时，`resolve_kv_cache_dtype_string()` 会检查模型量化配置中的 KV cache quant metadata。
+当 `kv_cache_dtype == "auto"` 时，`resolve_kv_cache_dtype_string()` 会读取模型 `hf_config.quantization_config`，调用 `get_kv_cache_quant_algo_string()` 解析：
 
-位置：`code/vllm/vllm/utils/torch_utils.py:373`
+```text
+quant_method 以 modelopt 开头：
+  读取 kv_cache_scheme 或 kv_cache_quant_algo。
+  fp8（8bit float，static）→ fp8；
+  4bit float → nvfp4；
+  其他 → auto。
+```
+
+位置：`vllm/utils/torch_utils.py` 的 `resolve_kv_cache_dtype_string()` / `get_kv_cache_quant_algo_string()`
+
+此外，`Attention.__init__()` 在 `kv_cache_dtype == "auto"` 时还会询问：
+
+```python
+quant_config.get_kv_cache_dtype(prefix)
+```
 
 因此：
 
@@ -169,23 +202,24 @@ turboquant_*：
 ```python
 if cache_config is not None:
     kv_cache_dtype = cache_config.cache_dtype
-    calculate_kv_scales = cache_config.calculate_kv_scales
 else:
     kv_cache_dtype = "auto"
-    calculate_kv_scales = False
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:238`
+随后如果 `quant_config` 不为空且仍为 `auto`，会用 `quant_config.get_kv_cache_dtype(prefix)` 覆盖。
+
+位置：`vllm/model_executor/layers/attention/attention.py` 的 `Attention.__init__()`
 
 之后保存为：
 
 ```text
 self.kv_cache_dtype
 self.kv_cache_torch_dtype
-self.calculate_kv_scales
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:291`
+其中 `kv_cache_torch_dtype` 由 `kv_cache_dtype_str_to_dtype()` 得到；`"auto"` 会回落到 `model_config.dtype`。
+
+位置：`vllm/model_executor/layers/attention/attention.py` 的 `Attention.__init__()`
 
 这里要区分：
 
@@ -213,9 +247,18 @@ kv_cache_scheme
 fp8
 ```
 
-并关闭动态计算 scale。
+并把 `cache_config.cache_dtype` 同步写成 `fp8`。
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:246`
+位置：`vllm/model_executor/layers/attention/attention.py` 的 `Attention.__init__()`
+
+同时：
+
+```text
+kv_cache_scheme["strategy"] == "attn_head"
+  → use_per_head_quant_scales = True
+```
+
+这个标志会传入 `get_attn_backend()`。
 
 含义是：
 
@@ -233,7 +276,7 @@ checkpoint 声明 KV cache quant scheme
 
 `CacheConfig.kv_cache_dtype_skip_layers` 可以让部分层跳过 KV cache 量化。
 
-位置：`code/vllm/vllm/config/cache.py:115`
+位置：`vllm/config/cache.py` 的 `CacheConfig.kv_cache_dtype_skip_layers`
 
 支持：
 
@@ -246,10 +289,9 @@ attention 类型："sliding_window"
 
 ```text
 kv_cache_dtype = "auto"
-calculate_kv_scales = False
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:266`
+位置：`vllm/model_executor/layers/attention/attention.py` 的 `Attention.__init__()`
 
 结果是：
 
@@ -258,15 +300,19 @@ calculate_kv_scales = False
 这些层会形成不同 KVCacheSpec / cache group / tensor view。
 ```
 
-TurboQuant 还可能自动把边界层加入 skip。
+TurboQuant 和 UltraQuant 还会自动把边界层加入 skip：
 
-位置：`code/vllm/vllm/engine/arg_utils.py:1862`
+```text
+TurboQuantConfig.get_boundary_skip_layers(model_config)
+```
+
+位置：`vllm/engine/arg_utils.py` 的 `EngineArgs.create_engine_config()`
 
 ---
 
 ## 7. KVQuantMode 是什么
 
-定义在：`code/vllm/vllm/v1/kv_cache_interface.py:33`
+定义在：`vllm/v1/kv_cache_interface.py` 的 `KVQuantMode`
 
 ```python
 class KVQuantMode(IntEnum):
@@ -274,7 +320,18 @@ class KVQuantMode(IntEnum):
     FP8_PER_TENSOR = 1
     INT8_PER_TOKEN_HEAD = 2
     FP8_PER_TOKEN_HEAD = 3
-    NVFP4 = 4
+    INT4_PER_TOKEN_HEAD = 4
+    NVFP4 = 5
+    TURBOQUANT_K8V4 = 6
+    TURBOQUANT_4BIT_NC = 7
+    TURBOQUANT_K3V4_NC = 8
+    TURBOQUANT_3BIT_NC = 9
+    NVFP4_DS_MLA = 10
+    ULTRAQUANT_4BIT = 11
+    OCTAVE_K3V4 = 12
+    OCTAVE_K3V3 = 13
+    OCTAVE_K3V3_COMPACT = 14
+    CUSTOM = 15
 ```
 
 映射函数：
@@ -283,16 +340,32 @@ class KVQuantMode(IntEnum):
 get_kv_quant_mode(kv_cache_dtype)
 ```
 
-位置：`code/vllm/vllm/v1/kv_cache_interface.py:60`
+位置：`vllm/v1/kv_cache_interface.py` 的 `get_kv_quant_mode()`
 
 规则：
 
 ```text
-int8_per_token_head → INT8_PER_TOKEN_HEAD
-fp8_per_token_head  → FP8_PER_TOKEN_HEAD
-nvfp4               → NVFP4
-fp8*                → FP8_PER_TENSOR
-其他                → NONE
+注册了 handler              → handler.quant_mode()
+int4_per_token_head         → INT4_PER_TOKEN_HEAD
+int8_per_token_head         → INT8_PER_TOKEN_HEAD
+fp8_per_token_head          → FP8_PER_TOKEN_HEAD
+nvfp4_ds_mla                → NVFP4_DS_MLA
+其他 nvfp4 前缀             → NVFP4
+turboquant_ 前缀            → 按枚举名映射
+octave_ 前缀                → 按枚举名映射
+ultraquant_4bit             → ULTRAQUANT_4BIT
+fp8 前缀                    → FP8_PER_TENSOR
+其他                        → NONE
+```
+
+枚举还提供属性判断：
+
+```text
+is_per_token_head：INT8 / FP8 / INT4 per-token-head
+is_nvfp4：NVFP4
+is_turboquant：四个 TURBOQUANT 成员
+is_octave：三个 OCTAVE 成员
+is_ultraquant：ULTRAQUANT_4BIT
 ```
 
 这说明：
@@ -306,11 +379,26 @@ KVQuantMode 不是用户配置；
 
 ## 8. KVCacheSpec 如何记录量化格式
 
-`Attention.get_kv_cache_spec()` 会把 layer 上的 KV cache 信息变成 spec。
+`Attention.get_kv_cache_config()` 会把 layer 上的 KV cache 信息变成 spec，并返回 `KVCacheLayerConfig`。
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:581`
+位置：`vllm/model_executor/layers/attention/attention.py` 的 `Attention.get_kv_cache_config()`
 
-关键字段：
+关键流程：
+
+```text
+quant_mode = get_kv_quant_mode(self.kv_cache_dtype)
+spec = AttentionSpec(
+    block_size=...,
+    num_kv_heads=...,
+    head_size=...,
+    head_size_v=...,
+    dtype=self.kv_cache_torch_dtype,
+    kv_quant_mode=quant_mode,
+)
+kv_cache_spec = self.attn_backend.customize_spec(spec)
+```
+
+`AttentionSpec` 关键字段：
 
 ```text
 block_size
@@ -318,14 +406,13 @@ num_kv_heads
 head_size / head_size_v
 dtype
 kv_quant_mode
-sliding_window / attention_chunk_size
+num_head_slots
+state_content_bytes
+page_size_padded
+tokens_per_state
 ```
 
-例如普通 full attention 会返回：
-
-```text
-FullAttentionSpec(..., dtype=self.kv_cache_torch_dtype, kv_quant_mode=quant_mode)
-```
+`customize_spec()` 是 backend 调整 packed 布局的钩子；量化格式的特殊布局大多在这里落地（见第 9 节）。
 
 这让 Scheduler / Worker 知道：
 
@@ -339,49 +426,68 @@ FullAttentionSpec(..., dtype=self.kv_cache_torch_dtype, kv_quant_mode=quant_mode
 
 ## 9. page_size_bytes 如何随量化变化
 
-`AttentionSpec.page_size_bytes` 是 KV cache 内存预算核心。
-
-基础公式：
+`KVCacheSpec.page_size_bytes` 是 KV cache 内存预算核心，基于：
 
 ```text
-2 * block_size * num_kv_heads * head_size * sizeof(dtype)
+unpadded_page_size_bytes = num_heads * num_states * state_content_size_bytes
 ```
 
-位置：`code/vllm/vllm/v1/kv_cache_interface.py:183`
+位置：`vllm/v1/kv_cache_interface.py` 的 `KVCacheSpec.unpadded_page_size_bytes` / `page_size_bytes`
 
-这里的 `2` 表示：
+其中：
 
 ```text
-K cache + V cache
+num_heads：
+  默认等于 num_kv_heads；packed 布局可由 num_head_slots 覆盖。
+
+num_states：
+  block_size / tokens_per_state；普通 attention 的 tokens_per_state=1，因此就是 block_size。
+
+state_content_size_bytes：
+  每个 (head slot, state) 单元的字节数。
 ```
 
-### 9.1 per-token-head scale 的额外内存
-
-如果：
+普通 attention 下：
 
 ```text
-kv_quant_mode.is_per_token_head
+state_content_size_bytes = (head_size + head_size_v) * sizeof(dtype)
 ```
 
-会额外加：
+位置：`vllm/v1/kv_cache_interface.py` 的 `AttentionSpec.state_content_size_bytes`
+
+也就是一个 page 同时容纳 K 和 V，但不再使用固定的 leading `2` 维度。
+
+### 9.1 per-token-head scale 的存放
+
+per-token-head 模式下，backend 在 `customize_spec()` 里覆盖 `state_content_bytes`：
 
 ```text
-2 * block_size * num_kv_heads * sizeof(float32)
+TritonAttentionBackend：
+  content = (head_size_k + head_size_v) * sizeof(dtype) + 2 * sizeof(float32)
 ```
 
-位置：`code/vllm/vllm/v1/kv_cache_interface.py:169`
+其中 `int4_per_token_head` 的 K/V head_size 先除以 2。
 
-原因是每个 token / head 需要 K scale 和 V scale。
+位置：`vllm/v1/attention/backends/triton_attn.py` 的 `TritonAttentionBackend.customize_spec()`
+
+含义是：K scale 和 V scale 以 fp32 内联存放在每个 head slot 的内容里，而不是额外单独预算一个页面级数组。
 
 ### 9.2 NVFP4 的 packed dim
 
-NVFP4 使用：
+NVFP4 走 `FlashInferBackend.customize_spec()`：
 
 ```text
-nvfp4_kv_cache_full_dim(head_size)
+num_head_slots = 2 * num_kv_heads
+state_content_bytes = nvfp4_kv_cache_full_dim(head_size) * sizeof(dtype)
 ```
 
-位置：`code/vllm/vllm/v1/kv_cache_interface.py:185`
+位置：`vllm/v1/attention/backends/flashinfer.py` 的 `FlashInferBackend.customize_spec()` / `NVFP4AttentionSpec`
+
+`nvfp4_kv_cache_full_dim()` 定义在 `vllm/utils/torch_utils.py`：
+
+```text
+head_size // 2 + head_size // 16
+```
 
 含义：
 
@@ -389,48 +495,55 @@ nvfp4_kv_cache_full_dim(head_size)
 packed FP4 data + FP8 block scales
 ```
 
+K 和 V 分别占一个 head slot，再由 `NVFP4AttentionSpec.components` 拆成 `k_data` / `k_scale` / `v_data` / `v_scale` 四个分量。
+
 ### 9.3 TurboQuant 的 slot size
 
-TurboQuant 走 `TQFullAttentionSpec`，page size 使用：
+TurboQuant 走 `TurboQuantAttentionBackend.customize_spec()`：
 
 ```text
-block_size * num_kv_heads * tq_slot_size
+state_content_bytes = tq.slot_size_aligned
 ```
 
-位置：`code/vllm/vllm/v1/kv_cache_interface.py:340`
+位置：`vllm/v1/attention/backends/turboquant_attn.py` 的 `TurboQuantAttentionBackend.customize_spec()`
 
-它不是普通 K/V 分离布局。
+slot 内是 key_packed + value_fp16 + padding，不是普通 K/V 分离布局。
 
 ---
 
 ## 10. Worker 如何分配 KV cache
 
-Worker 初始化 KV cache 时，先按 bytes 分配 raw buffer：
+数量预算在 engine 侧完成；Worker 侧入口是 `GPUModelRunner.initialize_kv_cache()`。
+
+位置：`vllm/v1/worker/gpu/model_runner.py` 的 `GPUModelRunner.initialize_kv_cache()`
+
+实际分配在 `allocate_kv_cache()`：
 
 ```python
-torch.zeros(kv_cache_tensor.size, dtype=torch.int8, device=self.device)
+raw_size = ...
+buf = _allocate_kv_cache_buffer(raw_size, device)
+...
+views = create_kv_cache_views(buf, spec, num_blocks, layout, tensor, ...)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:7033`
-
-随后根据 spec 和 backend reshape：
-
-```text
-KVCacheSpec.page_size_bytes
-  → num_blocks
-  → backend.get_kv_cache_shape(...)
-  → backend.get_kv_cache_stride_order()
-  → _reshape_attention_kv_cache(...)
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:7072`
+位置：`vllm/v1/worker/utils.py` 的 `allocate_kv_cache()` / `_allocate_kv_cache_buffer()`；`create_kv_cache_views()` 定义在 `vllm/v1/kv_cache_interface.py`
 
 关键点：
 
 ```text
 KV cache allocation 是 byte-level；
-具体 dtype / shape / stride 是后续 view。
+buffer 是 int8 raw tensor；
+具体 dtype / shape / stride 由每个 layer 的 KVCacheSpec + KVCacheLayout 创建 view。
 ```
+
+`_allocate_kv_cache_buffer()` 在 ROCm 上会把大小向上对齐到 4096 字节，其他平台按精确大小分配。
+
+分配后，`map_kv_caches_to_kernel_blocks()` 会按 backend 需要的 kernel block size 再生成一层 view；`bind_kv_caches()` 把 view 绑定到各 attention layer。
+
+位置：
+
+- `vllm/v1/worker/utils.py` 的 `map_kv_caches_to_kernel_blocks()`
+- `vllm/v1/worker/gpu/attn_utils.py` 的 `bind_kv_caches()`
 
 这使得 float16、fp8、nvfp4、TurboQuant 等格式都可以复用同一套分配框架。
 
@@ -440,9 +553,9 @@ KV cache allocation 是 byte-level；
 
 KV scale 由 `BaseKVCacheMethod` 处理。
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/kv_cache.py:42`
+位置：`vllm/model_executor/layers/quantization/kv_cache.py` 的 `BaseKVCacheMethod`
 
-它会在 Attention layer 上创建临时可加载参数：
+`create_weights()` 会在 Attention layer 上创建 `KVCacheScaleParameter`：
 
 ```text
 q_scale
@@ -451,18 +564,17 @@ v_scale
 prob_scale
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/kv_cache.py:57`
+`KVCacheScaleParameter` 初始值为 `-1.0`（无效哨兵），只接受标量（shape `()` 或 `(1,)`）。
 
-加载后会写入运行时 buffer：
+加载后 `process_weights_after_loading()` 会把值写回运行时 buffer：
 
 ```text
 _q_scale / _q_scale_float
 _k_scale / _k_scale_float
 _v_scale / _v_scale_float
 _prob_scale / _prob_scale_float
+_k_scale_cpu / _v_scale_cpu
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/kv_cache.py:74`
 
 ### 11.1 checkpoint 有 scale
 
@@ -472,61 +584,63 @@ _prob_scale / _prob_scale_float
 
 ### 11.2 checkpoint 没有 scale
 
-如果是 FP8 per-tensor KV cache 且没有 scale，默认使用：
+如果是量化 KV cache 但 checkpoint 没有 scale，默认使用：
 
 ```text
 1.0
 ```
 
-并可能 warning 精度风险。
+并对 fp8 场景 warning 精度风险。
 
 ### 11.3 per-token-head 不用 checkpoint scale
 
-如果是：
+如果 `kv_cache_uses_per_token_head_scales(layer.kv_cache_dtype)` 为真：
 
 ```text
+int4_per_token_head
 int8_per_token_head
 fp8_per_token_head
 ```
 
-scale 在写 cache kernel 中动态计算，checkpoint scale 会被忽略，layer 的 `_k_scale/_v_scale` 置为 1.0。
+`_k_scale` / `_v_scale` 会被置为 1.0；真正的 scale 在写 cache kernel 中按 token/head 动态计算。
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/kv_cache.py:82`
+位置：`vllm/model_executor/layers/quantization/kv_cache.py` 的 `BaseKVCacheMethod.process_weights_after_loading()`
 
 ---
 
-## 12. calculate_kv_scales 动态 scale 路径
+## 12. runtime 动态 scale 路径
 
-`calculate_kv_scales` 已 deprecated，但仍存在。
+当前代码中不存在按配置一次性计算整层 KV scale 的开关。
 
-位置：`code/vllm/vllm/config/cache.py:110`
+动态 scale 只剩两类：
 
-如果开启，Attention.forward 会调用：
+```text
+per-token-head：
+  写 cache kernel 内按 (token, head) 计算 scale，并内联写入 page。
+
+query quantization：
+  backend 支持 supports_quant_query_input 时，Attention 可用 QuantFP8
+  对 query 做静态量化。
+```
+
+`Attention.__init__()` 中：
+
+```text
+kv_cache_dtype 以 fp8 或 nvfp4 开头
+且不以 per_token_head 结尾
+且 impl.supports_quant_query_input 为真
+  → self.query_quant = QuantFP8(...)
+```
+
+位置：`vllm/model_executor/layers/attention/attention.py` 的 `Attention.__init__()`
+
+`Attention.forward()` 在 `query_quant` 非空且 query 尚未是 fp8 时调用：
 
 ```python
-torch.ops.vllm.maybe_calc_kv_scales(query, key, value, layer_name)
+query, _ = self.query_quant(query, self._q_scale)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:471`
-
-实际计算：
-
-```text
-_q_scale = abs(query).max() / q_range
-_k_scale = abs(key).max() / k_range
-_v_scale = abs(value).max() / v_range
-calculate_kv_scales = False
-```
-
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:546`
-
-注意：
-
-```text
-它是 per-layer / per-tensor scale；
-只计算一次；
-不是 per-token-head scale。
-```
+位置：`vllm/model_executor/layers/attention/attention.py` 的 `Attention.forward()`
 
 ---
 
@@ -552,13 +666,13 @@ fp8：
   slot 存 FP8 K/V，读写时使用 k/v scale。
 
 per-token-head：
-  slot 除量化 K/V 外，还带 token/head 粒度 scale。
+  slot 除量化 K/V 外，还内联 token/head 粒度的 fp32 scale。
 
 nvfp4：
   slot 内是 packed fp4 data + fp8 block scales。
 
 TurboQuant：
-  slot 是 backend 专用的 key_packed + value_packed combined layout。
+  slot 是 backend 专用的 key_packed + value_fp16 combined layout。
 ```
 
 因此：
@@ -617,7 +731,9 @@ KV connector 可以要求特定 cache layout：
 connector_cls.get_required_kvcache_layout(vllm_config)
 ```
 
-位置：`code/vllm/vllm/distributed/kv_transfer/kv_connector/utils.py:34`
+位置：`vllm/distributed/kv_transfer/kv_connector/utils.py` 的 `get_kv_connector_cache_layout()`；具体实现在各 connector 类的 `get_required_kvcache_layout()`
+
+layout 解析统一由 `resolve_kv_cache_layout()` 完成；connector 的偏好只有在所有 backend 支持的候选集合内才会被采用，否则会 warning 并退回候选中的第一项。
 
 因此 external KV transfer 的关键不是重新量化，而是：
 
@@ -627,26 +743,29 @@ connector_cls.get_required_kvcache_layout(vllm_config)
 
 ---
 
-## 16. sleep / wake_up 后为什么要处理 scale
+## 16. sleep / wake_up 与 KV cache
 
-`GPUModelRunner.post_kv_cache_wake_up()` 会调用：
+sleep / wake_up 由 `GPUWorker` 和 `SleepModeBackend` 负责。
 
-```python
-self.init_fp8_kv_scales()
-```
+位置：`vllm/v1/worker/gpu_worker.py` 的 `GPUWorker.sleep()` / `GPUWorker.wake_up()` / `GPUWorker.discard()`
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:935`
-
-如果是量化 KV cache，会：
+流程要点：
 
 ```text
-1. zero KV cache tensors；
-2. 把 Attention / MLAAttention 的 K/V scale 重置为 1.0。
+sleep：
+  1. 通知 model loader on_sleep(level)；
+  2. 有 KV transfer group 时 unregister_kv_caches()；
+  3. extensible KV cache 调用 release_physical()；
+  4. sleep_mode_backend.suspend(discardable)。
+
+wake_up：
+  1. sleep_mode_backend.resume(tags)；
+  2. 需要恢复 kv_cache 时 extensible_kv_cache.recommit()；
+  3. 有 KV transfer group 时 restore_kv_caches()；
+  4. model loader on_wake_up(tags)。
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:938`
-
-原因是 wake_up 后显存和 scale 状态需要恢复到安全初始值，避免 0 scale 或脏 cache 造成输出异常。
+当前代码没有唤醒后重置 fp8 KV scale 的步骤；scale 仍然保存在 Attention layer 的 buffer 上。sleep level 2 的 `_discardable_parameters()` 只收集 model parameters，KV scale 是 buffer，不在这个集合里。
 
 ---
 
@@ -690,7 +809,7 @@ KV cache 量化路径：
 ```text
 1. checkpoint 可能携带 kv_cache_scheme / k_scale / v_scale；
 2. BaseKVCacheMethod 位于 quantization 目录，但作用对象是 Attention KV cache；
-3. 某些 attention backend 会基于 FP8 KV cache 支持 query quantization。
+3. 某些 attention backend 会基于 FP8 / NVFP4 KV cache 支持 query quantization。
 ```
 
 ---
@@ -704,22 +823,25 @@ KV cache 量化路径：
 
 2. 初始化 Attention layer
    → 保存 kv_cache_dtype / kv_cache_torch_dtype
-   → 根据 kv_cache_scheme / skip_layers 调整 dtype
+   → 根据 quant_config.get_kv_cache_dtype / kv_cache_scheme / skip_layers 调整 dtype
    → 初始化 KV scale buffer
+   → get_attn_backend(...) 选择 backend
 
 3. 构建 KVCacheSpec
    → get_kv_quant_mode(kv_cache_dtype)
-   → dtype + kv_quant_mode + block_size + head 信息
+   → AttentionSpec(dtype + kv_quant_mode + block_size + head 信息)
+   → backend.customize_spec() 调整 packed 布局
    → page_size_bytes 计算内存预算
 
 4. Worker 初始化 KV cache
-   → 按 page_size_bytes 分配 raw int8 buffer
-   → 按 backend shape / stride reshape 成 tensor view
+   → 按 page_size_bytes 和 block 数分配 raw int8 buffer
+   → 按 KVCacheLayout / spec 创建 [B, H, N, C] view
+   → 按 kernel block size 生成 kernel view
 
 5. 每轮 forward
    → ModelRunner 准备 block table / slot mapping
    → Attention.forward()
-   → 可选 maybe_calc_kv_scales()
+   → unified_kv_cache_update / backend do_kv_cache_update
    → 写本轮 K/V 到 cache
    → 后续 attention 读取历史 KV cache
 ```
@@ -732,16 +854,16 @@ KV cache 量化路径：
 
 不会。它只影响历史 K/V cache 的存储和读取。
 
-### 20.2 `calculate_kv_scales` 和 per-token-head 是一回事吗？
+### 20.2 还有整层一次性计算动态 scale 的路径吗？
 
-不是。
+没有。当前代码只保留写 cache 时的 per-token-head 动态 scale。
 
 ```text
-calculate_kv_scales：
-  deprecated；per-layer / per-tensor；只算一次。
-
 per-token-head：
-  每个 token、每个 KV head 动态 scale；写 cache 时计算。
+  写 cache kernel 内按 (token, head) 动态计算 scale。
+
+旧式 per-layer / per-tensor 动态 scale：
+  已不存在，scale 只能来自 checkpoint 或默认 1.0。
 ```
 
 ### 20.3 KV cache layout 和 KVQuantMode 是一回事吗？
@@ -750,10 +872,10 @@ per-token-head：
 
 ```text
 layout：
-  NHD / HND，描述维度和 stride 排列。
+  KVCacheLayout，描述逻辑 [L, B, H, N, C] 到物理 stride 顺序的映射。
 
 KVQuantMode：
-  NONE / FP8_PER_TENSOR / INT8_PER_TOKEN_HEAD / FP8_PER_TOKEN_HEAD / NVFP4，描述 bytes 如何解释。
+  NONE / FP8_PER_TENSOR / per-token-head / NVFP4 / TurboQuant / Octave / UltraQuant 等，描述 bytes 如何解释。
 ```
 
 ### 20.4 Prefix cache 是否需要知道 scale？
@@ -762,7 +884,7 @@ KVQuantMode：
 
 ### 20.5 为什么 Worker 先分配 int8 raw buffer？
 
-因为 KV cache 可能最终被 view 成 float16、bfloat16、fp8、uint8 packed 或 TurboQuant slot。先按 bytes 分配最灵活。
+因为 KV cache 可能最终被 view 成 float16、bfloat16、fp8、uint8 packed、NVFP4 packed 或 TurboQuant slot。先按 bytes 分配最灵活。
 
 ---
 
@@ -774,9 +896,10 @@ KV cache quantization 的最小主线是：
 cache_dtype
   → Attention.kv_cache_dtype
   → KVQuantMode
-  → KVCacheSpec.page_size_bytes
+  → KVCacheSpec / AttentionSpec
+  → page_size_bytes
   → raw KV cache bytes allocation
-  → backend-specific tensor view
+  → backend customize_spec / KVCacheLayout view
   → slot_mapping 写入量化 K/V
   → attention 读取量化 K/V + scale
 ```

@@ -1,6 +1,6 @@
 # 04. SchedulerOutput 在 EngineCore 中如何流动？
 
-源码位置：`vllm/vllm/v1/engine/core.py`
+源码位置：`vllm/v1/engine/core.py`
 
 本问题关注：`SchedulerOutput` 是如何由 Scheduler 生成，并在 EngineCore 中传给 Worker / ModelRunner，最后又回到 Scheduler 做结果对账的。
 
@@ -50,7 +50,7 @@ EngineCore 负责把它交给 model_executor，
 scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:499`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.step()`。
 
 也就是说，EngineCore 不自己决定本轮哪些请求执行，而是把这个问题交给 Scheduler。
 
@@ -63,8 +63,9 @@ Scheduler 会根据当前内部状态决定：
 需要哪些 KV cache block；
 需要哪些 encoder input；
 是否带 spec decode tokens；
+是否跳过 draft 提议；
 哪些请求已经 finished，需要通知 Worker 清理缓存；
-是否需要 KV Connector / EC Connector metadata。
+是否需要 KV Connector / EC Connector / KV checksum metadata。
 ```
 
 这些信息被打包到 `SchedulerOutput`。
@@ -80,21 +81,35 @@ class SchedulerOutput:
     total_num_scheduled_tokens: int
     scheduled_spec_decode_tokens: dict[str, list[int]]
     scheduled_encoder_inputs: dict[str, list[int]]
-    num_common_prefix_blocks: list[int]
     finished_req_ids: set[str]
     free_encoder_mm_hashes: list[str]
+
+    encoder_input_updates: dict[str, dict[int, MultiModalKwargsItem | None]] = field(
+        default_factory=dict
+    )
+    iteration_details: IterationDetails | None = None
     preempted_req_ids: set[str] | None = None
     has_structured_output_requests: bool = False
+    has_structured_output_spec_decode: bool = False
     pending_structured_output_tokens: bool = False
-    num_invalid_spec_tokens: dict[str, int] | None = None
     kv_connector_metadata: KVConnectorMetadata | None = None
+    has_sync_kv_loads: bool = False
+    has_pending_kv_transfers: bool = False
+    kv_checksum_scheduled: KVChecksumScheduled | None = None
+    aux_output_connector_metadata: AuxOutputConnectorMetadata | None = None
     ec_connector_metadata: ECConnectorMetadata | None = None
     new_block_ids_to_zero: list[int] | None = None
     kv_cache_block_copies: list[KVCacheBlockCopy] | None = None
+    mamba_prefill_checkpoints: dict[int, dict[str, tuple[int, int]]] | None = None
+    kv_connector_block_state: KVConnectorBlockState | None = None
+    kv_checksums_to_send: dict[str, bytes] | None = None
     num_spec_tokens_to_schedule: int = 0
+    skip_drafts: bool = False
+    encoder_cache_events: list[ECCacheEvent] | None = None
+    encoder_cache_epoch: int = 0
 ```
 
-位置：`vllm/vllm/v1/core/sched/output.py:182` 到 `vllm/vllm/v1/core/sched/output.py:250`
+位置：`vllm/v1/core/sched/output.py` 中的 `class SchedulerOutput`。
 
 可以把它理解成：
 
@@ -102,7 +117,7 @@ class SchedulerOutput:
 SchedulerOutput = Scheduler 发给 Worker 的一轮 batch 执行描述。
 ```
 
-其中部分字段也供 EngineCore 和 Scheduler 回收阶段使用，例如 structured output / deferred sampling 相关字段。
+其中部分字段也供 EngineCore 和 Scheduler 回收阶段使用，例如 `iteration_details`、structured output 与 deferred sampling 相关字段。
 
 注意，`Scheduler.schedule()` 生成 `SchedulerOutput` 后，Scheduler 内部通常已经做了乐观状态更新。
 
@@ -126,7 +141,7 @@ EngineCore 拿到 `SchedulerOutput` 后，第一件事是把它交给 `model_exe
 future = self.model_executor.execute_model(scheduler_output, non_block=True)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:500`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.step()`。
 
 这里体现了 EngineCore 和 Worker 的边界：
 
@@ -142,21 +157,27 @@ EngineCore 不解析 SchedulerOutput 的所有字段，
 
 ```python
 scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+if scheduler_output.total_num_scheduled_tokens > 0:
+    self.num_executed_steps += 1
 future = self.model_executor.execute_model(scheduler_output, non_block=True)
 grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
-...
-model_output = future.result()
-if model_output is None:
-    model_output = self.model_executor.sample_tokens(grammar_output)
-...
+with self.log_error_detail(scheduler_output):
+    model_output = self._wait_for_output(future)
+    if model_output is None:
+        model_output = self.model_executor.sample_tokens(grammar_output)
+iteration_details = self._untimed_iteration_details(scheduler_output)
+
+self._process_aborts_queue()
 engine_core_outputs = self.scheduler.update_from_output(
     scheduler_output, model_output
 )
+self._attach_iteration_details(engine_core_outputs, iteration_details)
+self._attach_weight_version(engine_core_outputs)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:499` 到 `vllm/vllm/v1/engine/core.py:515`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.step()`。
 
-这说明 `SchedulerOutput` 在 EngineCore 中会经历三次关键使用：
+这说明 `SchedulerOutput` 在 EngineCore 中会经历四次关键使用：
 
 ```text
 1. execute_model(scheduler_output)：
@@ -167,6 +188,9 @@ engine_core_outputs = self.scheduler.update_from_output(
 
 3. update_from_output(scheduler_output, model_output)：
    和 Worker 返回结果一起交给 Scheduler 做状态更新。
+
+4. _untimed_iteration_details(scheduler_output)：
+   读取 iteration_details，生成 iteration 级统计。
 ```
 
 也就是说：
@@ -188,8 +212,6 @@ SchedulerOutput 不是一次性发给 Worker 就结束；
 scheduled_new_reqs: list[NewRequestData]
 ```
 
-位置：`vllm/vllm/v1/core/sched/output.py:187`
-
 这是第一次被调度的请求。
 
 Worker 侧还没有缓存这些请求的完整数据，所以需要把请求信息发过去，包括：
@@ -202,8 +224,10 @@ sampling_params / pooling_params
 block_ids
 num_computed_tokens
 lora_request
+prefill_token_ids
 prompt_embeds
 prompt_is_token_ids
+replay_start
 ```
 
 对应定义：
@@ -219,12 +243,18 @@ class NewRequestData:
     block_ids: tuple[list[int], ...]
     num_computed_tokens: int
     lora_request: LoRARequest | None
+    # All the tokens to prefill: the prompt, plus any generated tokens on resume.
+    prefill_token_ids: list[int]
     prompt_embeds: torch.Tensor | None = None
     prompt_is_token_ids: list[bool] | None = None
-    prefill_token_ids: list[int] | None = None
+    replay_start: int = 0
 ```
 
-位置：`vllm/vllm/v1/core/sched/output.py:32` 到 `vllm/vllm/v1/core/sched/output.py:46`
+位置：`vllm/v1/core/sched/output.py` 中的 `class NewRequestData`。
+
+其中 `prefill_token_ids` 是必填字段，包含 prompt 以及 resume 时已经生成的 token；`replay_start` 是 SWA bounded replay 的起点，取自 `Request.replay_start`。
+
+`NewRequestData.from_request()` 在构造时还会用 `strip_covered_mm_data()` 去掉已经被计算覆盖的多模态数据。
 
 可以理解为：
 
@@ -240,17 +270,13 @@ scheduled_new_reqs 是 Worker 首次认识某个请求时需要的完整请求�
 scheduled_cached_reqs: CachedRequestData
 ```
 
-位置：`vllm/vllm/v1/core/sched/output.py:191`
-
 对于之前已经调度过的请求，Worker 侧已经缓存了请求的静态信息，不需要每轮重复发送完整请求。
 
-所以这里只发送增量信息，例如：
+所以这里只发送增量信息：
 
 ```text
 req_ids
-resumed_req_ids
 new_token_ids
-all_token_ids
 new_block_ids
 num_computed_tokens
 num_output_tokens
@@ -262,15 +288,18 @@ num_output_tokens
 @dataclass
 class CachedRequestData:
     req_ids: list[str]
-    resumed_req_ids: set[str]
+    # NOTE(woosuk): new_token_ids is only used for pipeline parallelism.
+    # When PP is not used, new_token_ids will be empty.
     new_token_ids: list[list[int]]
-    all_token_ids: dict[str, list[int]]
+    # Blocks to append to the request's existing block IDs.
     new_block_ids: list[tuple[list[int], ...] | None]
     num_computed_tokens: list[int]
     num_output_tokens: list[int]
 ```
 
-位置：`vllm/vllm/v1/core/sched/output.py:113` 到 `vllm/vllm/v1/core/sched/output.py:128`
+位置：`vllm/v1/core/sched/output.py` 中的 `class CachedRequestData`。
+
+源码注释说明：`new_token_ids` 只在 pipeline parallelism 下使用，非 PP 场景为空。
 
 可以理解为：
 
@@ -289,8 +318,6 @@ num_scheduled_tokens: dict[str, int]
 total_num_scheduled_tokens: int
 ```
 
-位置：`vllm/vllm/v1/core/sched/output.py:193` 到 `vllm/vllm/v1/core/sched/output.py:198`
-
 这两个字段说明本轮到底安排了多少 token：
 
 ```text
@@ -306,7 +333,7 @@ EngineCore 自己也使用 `total_num_scheduled_tokens` 判断本轮是否真正
 return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:517`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.step()`。
 
 所以：
 
@@ -322,8 +349,6 @@ total_num_scheduled_tokens == 0：可能只是清理 finished 请求或空调度
 ```python
 scheduled_spec_decode_tokens: dict[str, list[int]]
 ```
-
-位置：`vllm/vllm/v1/core/sched/output.py:202`
 
 如果请求使用 speculative decoding，Scheduler 会把本轮要验证或参与执行的 draft tokens 放进这里。
 
@@ -349,15 +374,14 @@ Worker / ModelRunner 会根据这些 draft tokens 执行对应的验证或计算
 
 ---
 
-### 4.5 Encoder inputs：scheduled_encoder_inputs
+### 4.5 Encoder inputs：scheduled_encoder_inputs 与 encoder_input_updates
 
 ```python
 scheduled_encoder_inputs: dict[str, list[int]]
+encoder_input_updates: dict[str, dict[int, MultiModalKwargsItem | None]]
 ```
 
-位置：`vllm/vllm/v1/core/sched/output.py:206`
-
-这个字段用于多模态或 encoder-decoder 相关输入。
+`scheduled_encoder_inputs` 用于多模态或 encoder-decoder 相关输入。
 
 源码注释举例：
 
@@ -371,89 +395,129 @@ scheduled_encoder_inputs: dict[str, list[int]]
 scheduled_encoder_inputs 告诉 Worker 本轮哪些 encoder input 需要处理。
 ```
 
-Worker 执行完成后，相关 encoder cache 的释放也会通过 Scheduler / EngineCore 输出链路继续处理。
+`encoder_input_updates` 是请求级的 CPU 侧 payload 更新：值为 `None` 表示释放已消费的输入；值为 payload 表示在 KV load 回滚后重新编码时恢复该输入。GPU embedding 以及 feature 的 identifier / placeholder 元数据不受影响。
+
+Worker 在 `add_requests()` 之后会把 `encoder_input_updates` 应用给 `encoder_cache.update_encoder_inputs()`。
 
 ---
 
-### 4.6 Prefix / KV / EC 相关元信息
+### 4.6 KV / EC / 缓存相关元信息
 
 `SchedulerOutput` 还包含一些缓存和 connector 相关字段：
 
 ```python
-num_common_prefix_blocks: list[int]
 kv_connector_metadata: KVConnectorMetadata | None = None
+has_sync_kv_loads: bool = False
+has_pending_kv_transfers: bool = False
+kv_checksum_scheduled: KVChecksumScheduled | None = None
+aux_output_connector_metadata: AuxOutputConnectorMetadata | None = None
 ec_connector_metadata: ECConnectorMetadata | None = None
 new_block_ids_to_zero: list[int] | None = None
 kv_cache_block_copies: list[KVCacheBlockCopy] | None = None
+mamba_prefill_checkpoints: dict[int, dict[str, tuple[int, int]]] | None = None
+kv_connector_block_state: KVConnectorBlockState | None = None
+kv_checksums_to_send: dict[str, bytes] | None = None
 ```
-
-位置：`vllm/vllm/v1/core/sched/output.py:207` 到 `vllm/vllm/v1/core/sched/output.py:209`、`vllm/vllm/v1/core/sched/output.py:234` 到 `vllm/vllm/v1/core/sched/output.py:246`
 
 含义分别是：
 
 ```text
-num_common_prefix_blocks：
-  本轮请求在各个 KV cache group 中共享的 prefix block 数，可用于 cascade attention。
-
 kv_connector_metadata：
-  KV transfer / KV connector 需要的元信息。
+  KV transfer / KV connector 需要的元信息，由 connector 的 build_connector_meta() 生成。
+
+has_sync_kv_loads：
+  本轮是否存请求消费 connector 在 step 内同步加载（load_async=False）的 KV。
+
+has_pending_kv_transfers：
+  是否还有异步 KV load / send 在途，Worker 需要在 step 之间轮询 connector。
+
+kv_checksum_scheduled：
+  本轮需要 Worker 做 checksum 的 KV block，KV checksums 开启时使用。
+
+aux_output_connector_metadata：
+  aux output connector 的执行辅助输出控制元信息，由 Worker 侧 connector 消费。
 
 ec_connector_metadata：
   Encoder cache connector 需要的元信息。
 
 new_block_ids_to_zero：
-  本轮新分配、需要 Worker 先清零的 block IDs，避免旧数据污染计算。
+  本轮新分配、需要 Worker 先清零的 block IDs，避免旧数据污染 attention 或 SSM 计算。
 
 kv_cache_block_copies：
   新 block 清零后、forward 前需要应用的 KV cache CoW copy 列表。
+
+mamba_prefill_checkpoints：
+  显式的、按 Mamba group 组织的 prefill checkpoint 导出：
+  group_id -> {req_id: (query_offset, block_id)}。
+
+kv_connector_block_state：
+  Scheduler 本地使用的 connector block 状态；下发 Worker 前会被置为 None。
+
+kv_checksums_to_send：
+  已结束 producer 请求的 KV checksum，供 connector 在自己的消息里发送；同样是 Scheduler 本地字段。
 ```
 
 这些字段都不是 EngineCore 自己执行，而是随 `SchedulerOutput` 下发给 Worker / ModelRunner。
+
+前缀复用相关的信息通过 `kv_connector_metadata`、`kv_cache_block_copies` 和 `mamba_prefill_checkpoints` 等字段表达。
 
 ---
 
 ### 4.7 async / structured / dynamic spec 相关字段
 
-`SchedulerOutput` 还包含一些用于异步调度、结构化输出和动态 speculative decoding 的字段：
+`SchedulerOutput` 还包含一些用于异步调度、结构化输出、动态 speculative decoding 和 iteration 统计的字段：
 
 ```python
 preempted_req_ids: set[str] | None = None
 has_structured_output_requests: bool = False
+has_structured_output_spec_decode: bool = False
 pending_structured_output_tokens: bool = False
-num_invalid_spec_tokens: dict[str, int] | None = None
 num_spec_tokens_to_schedule: int = 0
+skip_drafts: bool = False
+iteration_details: IterationDetails | None = None
 ```
-
-位置：`vllm/vllm/v1/core/sched/output.py:219` 到 `vllm/vllm/v1/core/sched/output.py:250`
 
 含义可以概括为：
 
 ```text
 preempted_req_ids：
-  v2 model runner 使用的本轮被抢占请求集合。
+  源码注释标注仅供 v2 model runner 使用的本轮被抢占请求集合。
 
-has_structured_output_requests / pending_structured_output_tokens：
-  async scheduling / batch queue 场景下判断 grammar bitmask 是否能立即计算。
+has_structured_output_requests：
+  本轮调度的请求中是否有使用 structured output 的请求；async scheduling 下设置。
+  Scheduler.get_grammar_bitmask() 用它决定是否要计算 bitmask。
 
-num_invalid_spec_tokens：
-  structured output 过滤 draft tokens 后，用于调整 spec decode 接受率统计。
+has_structured_output_spec_decode：
+  本轮是否有使用 speculative decoding 的 structured output 请求；async scheduling 下设置。
+  batch queue 路径用它决定是否需要先取 draft token ids 再更新输出。
+
+pending_structured_output_tokens：
+  本轮调度的请求是否还没有足够输出 token 来计算 grammar bitmask；
+  为 True 时 batch queue 会推迟 sampling。
 
 num_spec_tokens_to_schedule：
   dynamic speculative decoding 下，Scheduler 选出的下一步 spec token 数。
+
+skip_drafts：
+  本轮之后的 draft 无法被任何已调度请求使用（非最终 prefill chunk，或请求确定达到 max_tokens），
+  drafter 可以跳过提议。
+
+iteration_details：
+  调度时刻的快照（Worker 侧 token 调整之前），用于生成 iteration 级统计。
 ```
 
 ---
 
-### 4.8 finished_req_ids 和 free_encoder_mm_hashes
+### 4.8 finished_req_ids、free_encoder_mm_hashes 与 encoder cache 事件
 
 ```python
 finished_req_ids: set[str]
 free_encoder_mm_hashes: list[str]
+encoder_cache_events: list[ECCacheEvent] | None = None
+encoder_cache_epoch: int = 0
 ```
 
-位置：`vllm/vllm/v1/core/sched/output.py:211` 到 `vllm/vllm/v1/core/sched/output.py:217`
-
-这两个字段用于通知 Worker 侧清理缓存：
+这几个字段用于通知 Worker 侧清理缓存：
 
 ```text
 finished_req_ids：
@@ -461,6 +525,10 @@ finished_req_ids：
 
 free_encoder_mm_hashes：
   可以从 encoder cache 中释放的多模态 encoder output 标识。
+
+encoder_cache_events / encoder_cache_epoch：
+  本轮 Worker 输出处理完后要发布的 encoder cache 事件，以及对应的 cache epoch；
+  epoch 不匹配时事件会被丢弃，避免把属于旧 cache 状态的事件发布出去。
 ```
 
 注意，这类字段不一定表示本轮要执行新的 token。
@@ -482,11 +550,11 @@ if not self.scheduler.has_requests():
     return {}, False
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:495` 到 `vllm/vllm/v1/engine/core.py:498`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.step()`。
 
 这种情况下 EngineCore 不会调用 `Scheduler.schedule()`，也不会生成 `SchedulerOutput`。
 
-含义是：
+`has_requests()` 的语义是：
 
 ```text
 Scheduler 里已经没有未完成请求，也没有需要清理的请求状态；
@@ -527,14 +595,14 @@ EngineCore 判断本轮是否真正执行模型时用的是：
 scheduler_output.total_num_scheduled_tokens > 0
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:517`
-
 因此：
 
 ```text
 has_requests() 决定要不要进入 schedule；
 total_num_scheduled_tokens 决定这一轮是否算作真正执行了模型 token。
 ```
+
+在 `step()` 中，只有 `total_num_scheduled_tokens > 0` 才会递增 `self.num_executed_steps`；`_untimed_iteration_details()` 遇到 0-token step 也会跳过统计。
 
 ### 5.3 batch queue 模式下的空输出
 
@@ -548,7 +616,7 @@ Note that if nothing to output in this step, None is returned.
 """
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:528` 到 `vllm/vllm/v1/engine/core.py:532`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.step_with_batch_queue()`。
 
 它会优先填充 batch queue：
 
@@ -562,12 +630,22 @@ Note that if nothing to output in this step, None is returned.
 
 ```python
 if len(batch_queue) < self.batch_queue_size and (
-    model_executed or self.scheduler.has_requests()
+    model_executed or self.scheduler.should_schedule()
 ):
     return None, model_executed
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:585` 到 `vllm/vllm/v1/engine/core.py:590`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.step_with_batch_queue()`。
+
+这里用 `self.scheduler.should_schedule()` 判断是否还有可调度工作；只有 batch queue 未满且仍有工作可做时才提前返回 None。
+
+batch queue 路径还会处理 `pending_structured_output_tokens`：
+
+```text
+若本轮不需要等任何 token，则立即 get_grammar_bitmask() 并 sample_tokens()；
+否则把 (scheduler_output, exec_future) 存进 self.deferred_step，
+等后续 step 的输出处理完、且队列中没有共享同一批请求的 step 时，再补做 bitmask 和 sampling。
+```
 
 所以 batch queue 模式中，`SchedulerOutput` 可能先进入队列，稍后等 Worker 结果回来时再和 `ModelRunnerOutput` 一起传给 `Scheduler.update_from_output()`。
 
@@ -588,10 +666,13 @@ Worker 返回的是 `ModelRunnerOutput`，它描述真实执行结果，例如�
 ```text
 sampled_token_ids
 logprobs
-prompt_logprobs_dict
+prompt_logprobs_dict / prompt_token_id_logprobs_dict
 pooler_output
-kv_connector_output
+kv_connector_output / ec_connector_output
+num_drafted_tokens_per_req / num_verified_tokens_per_req
+sampling_masks
 cudagraph_stats
+iteration_records
 ```
 
 但 Worker 输出本身并不足以让 Scheduler 完整更新状态。
@@ -617,7 +698,7 @@ engine_core_outputs = self.scheduler.update_from_output(
 )
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:513` 到 `vllm/vllm/v1/engine/core.py:515`
+位置：`vllm/v1/engine/core.py` 中的 `EngineCore.step()`。
 
 它把：
 

@@ -2,21 +2,20 @@
 
 源码位置：
 
-- `code/vllm/vllm/model_executor/model_loader/__init__.py`
-- `code/vllm/vllm/model_executor/model_loader/base_loader.py`
-- `code/vllm/vllm/model_executor/model_loader/default_loader.py`
-- `code/vllm/vllm/model_executor/model_loader/sharded_state_loader.py`
-- `code/vllm/vllm/model_executor/model_loader/bitsandbytes_loader.py`
-- `code/vllm/vllm/model_executor/model_loader/weight_utils.py`
-- `code/vllm/vllm/model_executor/models/utils.py`
-- `code/vllm/vllm/model_executor/models/llama.py`
-- `code/vllm/vllm/model_executor/layers/linear.py`
-- `code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py`
-- `code/vllm/vllm/model_executor/layers/quantization/auto_awq.py`
-- `code/vllm/vllm/model_executor/layers/quantization/fp8.py`
-- `code/vllm/vllm/model_executor/parameter.py`
+- `vllm/model_executor/model_loader/__init__.py`
+- `vllm/model_executor/model_loader/base_loader.py`
+- `vllm/model_executor/model_loader/default_loader.py`
+- `vllm/model_executor/model_loader/sharded_state_loader.py`
+- `vllm/model_executor/model_loader/weight_utils.py`
+- `vllm/model_executor/models/utils.py`
+- `vllm/model_executor/models/llama.py`
+- `vllm/model_executor/layers/linear.py`
+- `vllm/model_executor/layers/quantization/auto_gptq.py`
+- `vllm/model_executor/layers/quantization/auto_awq.py`
+- `vllm/model_executor/layers/quantization/fp8.py`
+- `vllm/model_executor/parameter.py`
 
-本问题关注：量化 checkpoint 中的 `weight`、`qweight`、`scales`、`qzeros`、`zero_point`、`g_idx`、FP8 scale、group / block metadata 等，如何经过 checkpoint iterator、模型命名映射、tensor parallel 切分、fused layer 拆分和量化方法专属 `weight_loader`，最终进入 vLLM layer 和 kernel 可消费的参数布局。
+本问题关注：量化 checkpoint 中的 `weight`、`qweight`、`scales`、`qzeros`、`zero_point`、FP8 scale、group / block metadata 等，如何经过 checkpoint iterator、模型命名映射、tensor parallel 切分、fused layer 拆分和量化方法专属 `weight_loader`，最终进入 vLLM layer 和 kernel 可消费的参数布局。
 
 ---
 
@@ -30,7 +29,7 @@
 LoadConfig.load_format
   → 选择 ModelLoader
   → 初始化带 quant_method 的模型结构
-  → quant_method.create_weights() 注册 qweight / scales / qzeros / g_idx 等参数
+  → quant_method.create_weights() 注册 qweight / scales / qzeros 等参数
   → checkpoint iterator 流式产出 (name, tensor)
   → model.load_weights() 做名字映射和 fused layer 映射
   → param.weight_loader(...) 做 TP 切分、packed offset 调整、scale 映射
@@ -54,7 +53,8 @@ checkpoint 里的低 bit 表示
 
 ```text
 BaseModelLoader.load_model()
-  → initialize_model(...)
+  → create_model()
+      → initialize_model(...)
       → 构造具体模型
       → 构造 Linear / QKV / MLP 层
       → quant_method.create_weights(...)
@@ -74,16 +74,12 @@ BaseModelLoader.load_model()
 对应源码：
 
 ```text
-base_loader.py:42
-base_loader.py:64
-base_loader.py:77
-base_loader.py:80
-
-default_loader.py:244
-
-default_loader.py:415
-
-default_loader.py:427
+base_loader.py 的 BaseModelLoader.load_model()
+base_loader.py 的 BaseModelLoader.create_model()
+base_loader.py 的 _has_online_quant()
+default_loader.py 的 DefaultModelLoader.load_weights()
+default_loader.py 的 DefaultModelLoader.get_all_weights()
+default_loader.py 的 DefaultModelLoader._get_weights_iterator()
 ```
 
 几个关键点：
@@ -110,37 +106,42 @@ vLLM 里至少有两个容易混淆的配置维度。
 ```text
 auto
 hf
-safetensors
+dummy
 fastsafetensors
 instanttensor
-pt
+ipc_cache
+mistral
+modelexpress
 npcache
-bitsandbytes
-sharded_state
+pt
 runai_streamer
 runai_streamer_sharded
+safetensors
+sharded_state
 tensorizer
 ```
 
-位置：`model_loader/__init__.py:33` 到 `model_loader/__init__.py:49`
-
-它决定使用哪个 `ModelLoader`：
+它通过 `_LOAD_FORMAT_TO_MODEL_LOADER` 决定使用哪个 `ModelLoader`：
 
 ```text
-hf / safetensors / pt / npcache / fastsafetensors
+hf / safetensors / pt / npcache / fastsafetensors / instanttensor / mistral
   → DefaultModelLoader
 
-bitsandbytes
-  → BitsAndBytesModelLoader
+ipc_cache
+  → IpcWeightCacheLoader
+
+modelexpress
+  → ModelExpressModelLoader
 
 sharded_state / runai_streamer_sharded
   → ShardedStateLoader
 
+runai_streamer
+  → RunaiModelStreamerLoader
+
 tensorizer
   → TensorizerLoader
 ```
-
-位置：`model_loader/__init__.py:50` 到 `model_loader/__init__.py:66`
 
 ### 3.2 quantization：模型层注册什么参数、forward 用什么 kernel
 
@@ -150,16 +151,13 @@ tensorizer
 
 ```text
 AutoGPTQLinearMethod
-  → qweight / g_idx / scales / qzeros
+  → qweight / scales / qzeros
 
 AutoAWQMarlinLinearMethod
   → qweight / qzeros / scales
 
 Fp8LinearMethod
   → weight / weight_scale 或 weight_scale_inv / input_scale
-
-BitsAndBytes
-  → 特殊 qweight iterator + quant_state 绑定
 ```
 
 也就是说：
@@ -175,7 +173,7 @@ quantization 解决“读出来的 tensor 应该按什么量化参数和 kernel 
 
 量化参数不是 checkpoint 到来时临时创建的。
 
-在 `ColumnParallelLinear` 和 `RowParallelLinear` 初始化时，会调用：
+在 `LinearBase.__init__()` 里，会先通过 `resolve_quant_method(quant_config, self, prefix=prefix)` 得到 `quant_method`，然后在 `ColumnParallelLinear` 初始化时调用：
 
 ```python
 self.quant_method.create_weights(
@@ -189,11 +187,7 @@ self.quant_method.create_weights(
 )
 ```
 
-位置：`linear.py:461` 到 `linear.py:473`
-
-Row parallel 也类似：
-
-位置：`linear.py:1565` 到 `linear.py:1577`
+Row parallel 也类似，在 `RowParallelLinear` 初始化时调用同一套 `create_weights()`。
 
 这一步会根据量化方法注册不同参数。
 
@@ -207,15 +201,12 @@ qweight: PackedvLLMParameter
   - input_dim=0
   - output_dim=1
 
-g_idx: RowvLLMParameter
-  - input_dim=0
-
 scales: ChannelQuantScaleParameter 或 GroupQuantScaleParameter
 
 qzeros: PackedColumnParameter 或 PackedvLLMParameter
 ```
 
-位置：`auto_gptq.py:324` 到 `auto_gptq.py:443`
+这些参数由 `AutoGPTQLinearMethod.create_weights()` 注册。
 
 例如 AWQ：
 
@@ -225,10 +216,13 @@ qweight: PackedvLLMParameter
   - packed_dim=1
 
 qzeros: PackedvLLMParameter
+  - packed_dim=1
+
 scales: GroupQuantScaleParameter
+  - input_dim=0, output_dim=1
 ```
 
-位置：`auto_awq.py:473` 到 `auto_awq.py:516`
+这些参数由 `AutoAWQMarlinLinearMethod.create_weights()` 注册。
 
 例如 FP8：
 
@@ -243,12 +237,12 @@ block FP8：
   weight_scale_inv: BlockQuantScaleParameter
 ```
 
-位置：`fp8.py:352` 到 `fp8.py:385`
+这些参数由 `Fp8LinearMethod.create_weights()` 注册。
 
 这解释了一个重要现象：
 
 ```text
-checkpoint 里的 scales / qzeros / g_idx 不是普通附属 metadata，
+checkpoint 里的 scales / qzeros 不是普通附属 metadata，
 它们在 vLLM 里通常就是注册到 layer 上的 Parameter。
 ```
 
@@ -265,25 +259,21 @@ npcache
   → np_cache_weights_iterator
 
 safetensors
-  → safetensors_weights_iterator
   → fastsafetensors_weights_iterator
   → instanttensor_weights_iterator
   → multi_thread_safetensors_weights_iterator
+  → safetensors_weights_iterator
 
 pt / bin
-  → pt_weights_iterator
   → multi_thread_pt_weights_iterator
+  → pt_weights_iterator
 ```
-
-位置：`default_loader.py:244` 到 `default_loader.py:319`
 
 然后 `DefaultModelLoader.load_weights()` 调用：
 
 ```python
 loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
 ```
-
-位置：`default_loader.py:415` 到 `default_loader.py:427`
 
 这里要注意：
 
@@ -316,19 +306,20 @@ weight_loader = getattr(param, "weight_loader", default_weight_loader)
 weight_loader(param, weight_data)
 ```
 
-位置：`models/utils.py:231` 到 `models/utils.py:232`
+对应 `AutoWeightsLoader._load_param()`。
 
-递归加载 child module / child param 的位置：
-
-```text
-models/utils.py:268
-models/utils.py:300
-models/utils.py:318
-```
+递归加载 child module / child param 的位置分别在 `AutoWeightsLoader._load_module()` 与 `AutoWeightsLoader.load_weights()`。
 
 它适合名字一一对应的模型。
 
 但很多 LLM 不完全依赖它，因为 attention 和 MLP 常常在 vLLM 里是 fused layer，而 checkpoint 里是拆开的 `q_proj` / `k_proj` / `v_proj` 或 `gate_proj` / `up_proj`。
+
+`AutoWeightsLoader.load_weights()` 还会自动应用：
+
+```text
+quant_config.get_cache_scale_mapper()        # KV cache scale 名字重映射
+quant_config._ignore_unexpected_suffixes     # 允许缺失的 scale 后缀
+```
 
 ---
 
@@ -351,19 +342,26 @@ self_attn.qkv_proj.weight
 mlp.gate_up_proj.weight
 ```
 
-所以 `LlamaModel.load_weights()` 里有显式映射：
+`LlamaModel` 通过 `hf_to_vllm_mapper` 声明这种映射：
 
 ```python
-stacked_params_mapping = [
-    (".qkv_proj", ".q_proj", "q"),
-    (".qkv_proj", ".k_proj", "k"),
-    (".qkv_proj", ".v_proj", "v"),
-    (".gate_up_proj", ".gate_proj", 0),
-    (".gate_up_proj", ".up_proj", 1),
-]
+hf_to_vllm_mapper = WeightsMapper(
+    orig_to_new_stacked={
+        ".q_proj": (".qkv_proj", "q"),
+        ".k_proj": (".qkv_proj", "k"),
+        ".v_proj": (".qkv_proj", "v"),
+        ".gate_proj": (".gate_up_proj", 0),
+        ".up_proj": (".gate_up_proj", 1),
+    }
+)
 ```
 
-位置：`models/llama.py:433` 到 `models/llama.py:441`
+`LlamaModel.load_weights()` 本身很短，直接委托给 `AutoWeightsLoader`：
+
+```python
+loader = AutoWeightsLoader(self)
+return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+```
 
 加载时：
 
@@ -374,16 +372,6 @@ stacked_params_mapping = [
 4. 调用 param.weight_loader(param, loaded_weight, shard_id)。
 ```
 
-核心调用：
-
-```python
-param = params_dict[name]
-weight_loader = param.weight_loader
-weight_loader(param, loaded_weight, shard_id)
-```
-
-位置：`models/llama.py:456` 到 `models/llama.py:470`
-
 因此：
 
 ```text
@@ -392,7 +380,7 @@ shard_id=0/1 表示 gate/up shard；
 同一个 vLLM fused parameter 会被多个 checkpoint tensor 分段写入。
 ```
 
-`packed_modules_mapping` 也记录了这种关系：
+`LlamaForCausalLM.packed_modules_mapping` 也记录了这种关系：
 
 ```python
 packed_modules_mapping = {
@@ -400,8 +388,6 @@ packed_modules_mapping = {
     "gate_up_proj": ["gate_proj", "up_proj"],
 }
 ```
-
-位置：`models/llama.py:489` 到 `models/llama.py:492`
 
 ---
 
@@ -420,8 +406,6 @@ BasevLLMParameter
   - 提供 load_merged_column_weight
   - 提供 load_qkv_weight
 ```
-
-位置：`parameter.py:32` 到 `parameter.py:120`
 
 几个重要子类：
 
@@ -448,18 +432,6 @@ BlockQuantScaleParameter
   block-wise quant scale，按 block 维度切，不是简单按原始 hidden size 切。
 ```
 
-位置：
-
-```text
-parameter.py:233
-parameter.py:242
-parameter.py:251
-parameter.py:260
-parameter.py:313
-parameter.py:353
-parameter.py:397
-```
-
 这些参数类把两类信息编码进参数本身：
 
 ```text
@@ -477,7 +449,7 @@ Column parallel 的含义是：
 weight 的 output dimension 被 TP 切分。
 ```
 
-普通 loader 逻辑：
+`ColumnParallelLinear.weight_loader()` 里的普通 loader 逻辑：
 
 ```python
 if output_dim is not None and not is_sharded_weight:
@@ -486,17 +458,15 @@ if output_dim is not None and not is_sharded_weight:
     loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
 ```
 
-位置：`linear.py:517` 到 `linear.py:538`
-
 V2 参数 loader 逻辑更直接：
 
 ```python
 param.load_column_parallel_weight(loaded_weight=loaded_weight)
 ```
 
-位置：`linear.py:540` 到 `linear.py:546`
+对应 `ColumnParallelLinear.weight_loader_v2()`。
 
-在 `parameter.py` 里真正切片：
+在 `parameter.py` 里真正切片（`_ColumnvLLMParameter.load_column_parallel_weight()`）：
 
 ```python
 shard_size = self.data.shape[self.output_dim]
@@ -505,8 +475,6 @@ loaded_weight = loaded_weight.narrow(
 )
 self.data.copy_(loaded_weight)
 ```
-
-位置：`parameter.py:148` 到 `parameter.py:154`
 
 因此 column parallel 的心智模型是：
 
@@ -526,7 +494,7 @@ Row parallel 的含义是：
 weight 的 input dimension 被 TP 切分。
 ```
 
-普通 loader 逻辑：
+`RowParallelLinear.weight_loader()` 里的普通 loader 逻辑：
 
 ```python
 if input_dim is not None and not is_sharded_weight:
@@ -535,17 +503,15 @@ if input_dim is not None and not is_sharded_weight:
     loaded_weight = loaded_weight.narrow(input_dim, start_idx, shard_size)
 ```
 
-位置：`linear.py:1597` 到 `linear.py:1617`
-
 V2 参数 loader：
 
 ```python
 param.load_row_parallel_weight(loaded_weight=loaded_weight)
 ```
 
-位置：`linear.py:1619` 到 `linear.py:1626`
+对应 `RowParallelLinear.weight_loader_v2()`。
 
-对应参数类：
+对应参数类 `RowvLLMParameter.load_row_parallel_weight()`：
 
 ```python
 shard_size = self.data.shape[self.input_dim]
@@ -554,8 +520,6 @@ loaded_weight = loaded_weight.narrow(
 )
 self.data.copy_(loaded_weight)
 ```
-
-位置：`parameter.py:220` 到 `parameter.py:230`
 
 因此 row parallel 的心智模型是：
 
@@ -597,18 +561,18 @@ shard_offset //= self.tp_size
 shard_size //= self.tp_size
 ```
 
-位置：`linear.py:745` 到 `linear.py:750`
-
 接着再考虑量化 packed 情况：
 
 ```python
 if packed_dim == output_dim:
     shard_size = round(shard_size // param.packed_factor)
     shard_offset = round(shard_offset // param.packed_factor)
-    shard_size, shard_offset = adjust_marlin_shard(...)
+    shard_size, shard_offset = adjust_marlin_shard(
+        param, shard_size, shard_offset
+    )
 ```
 
-位置：`linear.py:758` 到 `linear.py:768`
+Block FP8 scale 会先经过 `adjust_block_scale_shard(...)`。
 
 最后拷贝到 fused param 对应区间：
 
@@ -617,8 +581,6 @@ param_data = param_data.narrow(output_dim, shard_offset, shard_size)
 loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
 param_data.copy_(loaded_weight)
 ```
-
-位置：`linear.py:785` 到 `linear.py:805`
 
 ### 11.2 checkpoint 已经是 fused 的 gate_up_proj
 
@@ -630,10 +592,8 @@ param_data.copy_(loaded_weight)
 _load_fused_module_from_checkpoint()
   → 按 output_sizes 拆 gate/up
   → 对 packed 参数调整 shard_size / shard_offset
-  → weight_loader_v2(..., shard_id)
+  → self.weight_loader(param, loaded_weight_shard, shard_id)
 ```
-
-位置：`linear.py:807` 到 `linear.py:845`
 
 这解释了为什么：
 
@@ -665,8 +625,6 @@ num_kv_head_replicas：当 TP 数大于 KV heads 时，KV head 在多个 rank �
 output_sizes：全局意义上的 q/k/v 输出大小
 ```
 
-位置：`linear.py:958` 到 `linear.py:984`
-
 ### 12.1 q/k/v 在 fused 参数里的偏移
 
 V2 loader 中：
@@ -676,8 +634,6 @@ shard_offset = self._get_shard_offset_mapping(loaded_shard_id)
 shard_size = self._get_shard_size_mapping(loaded_shard_id)
 ```
 
-位置：`linear.py:1104` 到 `linear.py:1108`
-
 对应映射：
 
 ```text
@@ -686,17 +642,13 @@ k offset = num_heads * head_size
 v offset = (num_heads + num_kv_heads) * head_size
 ```
 
-位置：`linear.py:1011` 到 `linear.py:1027`
-
 ### 12.2 Q 和 KV 的 TP rank 选择不同
 
-参数类里的 QKV 加载逻辑：
+参数类里的 QKV 加载逻辑（`_ColumnvLLMParameter.load_qkv_weight()`）：
 
 ```python
 shard_id_int = self.tp_rank if shard_id == "q" else self.tp_rank // num_heads
 ```
-
-位置：`parameter.py:193` 到 `parameter.py:198`
 
 `QKVParallelLinear.weight_loader()` 里也有同样语义：
 
@@ -706,8 +658,6 @@ if loaded_shard_id == "q":
 else:
     shard_rank = self.tp_rank // self.num_kv_head_replicas
 ```
-
-位置：`linear.py:1278` 到 `linear.py:1286`
 
 含义是：
 
@@ -719,7 +669,7 @@ K/V heads 在 GQA/MQA 下可能少于 TP rank；
 
 ### 12.3 checkpoint 已经 fused 的 qkv_proj
 
-如果 checkpoint 直接给 `qkv_proj`，没有 `q/k/v shard_id`，loader 会拆：
+如果 checkpoint 直接给 `qkv_proj`，没有 `q/k/v shard_id`，`QKVParallelLinear._load_fused_module_from_checkpoint()` 会拆：
 
 ```text
 _load_fused_module_from_checkpoint()
@@ -728,8 +678,6 @@ _load_fused_module_from_checkpoint()
   → v shard
   → weight_loader_v2(..., shard_id='q'/'k'/'v')
 ```
-
-位置：`linear.py:1029` 到 `linear.py:1077`
 
 ---
 
@@ -766,15 +714,11 @@ PackedColumnParameter / PackedvLLMParameter
   - marlin_tile_size
 ```
 
-位置：`parameter.py:313` 到 `parameter.py:394`
-
-通用调整入口：
+通用调整入口（`PackedColumnParameter.adjust_shard_indexes_for_packing()` / `PackedvLLMParameter.adjust_shard_indexes_for_packing()`）：
 
 ```python
 adjust_shard_indexes_for_packing(...)
 ```
-
-位置：`parameter.py:344` 到 `parameter.py:350`
 
 在 fused MLP 和 QKV loader 中，都会检查：
 
@@ -784,14 +728,7 @@ if packed_dim == output_dim:
     shard_offset = shard_offset // param.packed_factor
 ```
 
-位置：
-
-```text
-linear.py:720 到 linear.py:727
-linear.py:761 到 linear.py:768
-linear.py:1179 到 linear.py:1186
-linear.py:1241 到 linear.py:1249
-```
+对应 `MergedColumnParallelLinear.weight_loader()` 与 `QKVParallelLinear.weight_loader()` 中的 packed 分支。
 
 因此 packed 参数加载时要同时回答三个问题：
 
@@ -803,9 +740,9 @@ linear.py:1241 到 linear.py:1249
 
 ---
 
-## 14. scale / zero point / g_idx 如何映射
+## 14. scale / zero point 如何映射
 
-量化 checkpoint 中的 scale / zero point / group index 也是参数加载主链路的一部分。
+量化 checkpoint 中的 scale / zero point 也是参数加载主链路的一部分。
 
 ### 14.1 group-wise scales
 
@@ -816,14 +753,12 @@ GroupQuantScaleParameter(output_dim=1, input_dim=0)
 PackedvLLMParameter(input_dim=0, output_dim=1, packed_dim=1)
 ```
 
-位置：`auto_gptq.py:428` 到 `auto_gptq.py:438`
-
 这意味着：
 
 ```text
 scales 既可能随 output dim column shard；
 也可能随 input group row shard；
-取决于 desc_act / group_size / row_parallel 等条件。
+取决于 group_size / row_parallel 等条件。
 ```
 
 GPTQ 里有一段显式判断：
@@ -834,8 +769,6 @@ marlin_repeat_scales_on_all_ranks(...)
 否则
   → scales_and_zp_input_dim = 0，scales 按 input groups 切分
 ```
-
-位置：`auto_gptq.py:364` 到 `auto_gptq.py:377`
 
 ### 14.2 per-tensor scales
 
@@ -849,24 +782,14 @@ fused gate_up 有 gate/up 两个逻辑矩阵，scale 参数可以是长度为 2 
 checkpoint 里的 scalar scale 会按 shard_id 写入对应槽位。
 ```
 
-核心逻辑：
+核心逻辑由 `adjust_scalar_to_fused_array()` 完成：
 
 ```python
 param_data = param_data[shard_id]
 param_data.copy_(loaded_weight)
 ```
 
-位置：`parameter.py:291` 到 `parameter.py:310`
-
-对于 checkpoint 已经 fused 且只有一个 scale 的情况，loader 会把同一个 scale 填到所有逻辑 shard 槽位。
-
-QKV：
-
-位置：`linear.py:1085` 到 `linear.py:1096`
-
-Merged MLP：
-
-位置：`linear.py:853` 到 `linear.py:871`
+对于 checkpoint 已经 fused 且只有一个 scale 的情况，loader 会把同一个 scale 填到所有逻辑 shard 槽位（`QKVParallelLinear.weight_loader()` 中遍历 `param.data.shape[0]` 的 `PerTensorScaleParameter` 分支）。
 
 ### 14.3 qzeros / zero_point
 
@@ -876,26 +799,11 @@ GPTQ / AWQ 的 zero point 常以 packed int32 形式存在，例如：
 qzeros: PackedColumnParameter 或 PackedvLLMParameter
 ```
 
-位置：
-
-```text
-auto_gptq.py:402 到 auto_gptq.py:438
-auto_awq.py:490 到 auto_awq.py:516
-```
-
 它们会走和 qweight 类似的 packed offset 调整，只是形状维度代表的是 group 和 output pack。
 
 ### 14.4 g_idx
 
-GPTQ 的 activation order / desc_act 需要 `g_idx`：
-
-```text
-g_idx: RowvLLMParameter(input_dim=0)
-```
-
-位置：`auto_gptq.py:392` 到 `auto_gptq.py:400`
-
-因此 TP 下它按 input dimension 切分。
+GPTQ 的 activation order 元数据 `g_idx` 不再注册为参数。`QuantizationConfig.get_checkpoint_weight_mapper()` 返回的 `WeightsMapper(orig_to_new_suffix={".g_idx": None})` 会把 checkpoint 中的 `g_idx` 丢弃。
 
 ---
 
@@ -903,16 +811,7 @@ g_idx: RowvLLMParameter(input_dim=0)
 
 FP8 checkpoint 里经常有 attention KV scale，名字可能和 vLLM 期望不一致。
 
-LLaMA 加载时遇到：
-
-```python
-if "scale" in name or "zero_point" in name:
-    name = maybe_remap_kv_scale_name(name, params_dict)
-```
-
-位置：`models/llama.py:451` 到 `models/llama.py:455`
-
-`maybe_remap_kv_scale_name()` 支持多种历史 / 外部格式，例如：
+`QuantizationConfig.get_cache_scale_mapper()` 提供了从 checkpoint 名字到 vLLM 名字的正则映射，例如：
 
 ```text
 .kv_scale
@@ -922,9 +821,9 @@ if "scale" in name or "zero_point" in name:
 .self_attn.qkv_proj.v_scale
 ```
 
-并把它们重映射到 vLLM attention 参数期望的名字。
+`AutoWeightsLoader.load_weights()` 会自动应用这个 mapper，因此模型自己的 `load_weights` 不必感知 KV cache scale 命名。
 
-位置：`weight_utils.py:1341` 到 `weight_utils.py:1399`
+同时 `weight_utils.py` 里仍保留 `maybe_remap_kv_scale_name()`，很多模型（如 `deepseek_v2`、`gpt_oss`、`hy_v3` 等）的 `load_weights` 会显式调用它，支持多种历史 / 外部格式。
 
 特殊点：
 
@@ -951,7 +850,7 @@ checkpoint 中 qweight 按 AWQ 格式保存，packed along output dim；
 kernel 最终更希望使用 GPTQ-like 标准格式，packed along input dim。
 ```
 
-AWQ 参数创建：
+AWQ 参数创建（`AutoAWQMarlinLinearMethod.create_weights()`）：
 
 ```text
 qweight:
@@ -964,9 +863,8 @@ qzeros:
 
 scales:
   shape = [num_groups, output_size_per_partition]
+  input_dim = 0, output_dim = 1
 ```
-
-位置：`auto_awq.py:473` 到 `auto_awq.py:516`
 
 加载后处理：
 
@@ -976,8 +874,6 @@ _convert_awq_to_standard_format(
 )
 self.kernel.process_weights_after_loading(layer)
 ```
-
-位置：`auto_awq.py:525` 到 `auto_awq.py:533`
 
 因此 AWQ 的完整链路是：
 
@@ -990,50 +886,41 @@ checkpoint AWQ packed layout
 
 ---
 
-## 17. GPTQ：qweight、qzeros、scales、g_idx 的加载
+## 17. GPTQ：qweight、qzeros、scales 的加载
 
 GPTQ / AutoGPTQ 在 vLLM 中通常走 Marlin 相关 kernel。
 
-参数创建时会先构造 kernel config：
+`AutoGPTQLinearMethod.create_weights()` 会先构造 `MPLinearLayerConfig`：
 
 ```text
 full_weight_shape=(input_size, output_size)
 partition_weight_shape=(input_size_per_partition, output_size_per_partition)
-weight_type=quant_type
-group_size=group_size
+weight_type=self.quant_config.quant_type
+act_type=params_dtype
+group_size=self.quant_config.group_size
 zero_points=False
-has_g_idx=desc_act
 ```
 
-位置：`auto_gptq.py:339` 到 `auto_gptq.py:350`
-
-然后注册：
+然后通过 `choose_mp_linear_kernel(...)` 选择 kernel，并注册：
 
 ```text
 qweight
   PackedvLLMParameter
   input_dim=0, output_dim=1, packed_dim=0
 
-g_idx
-  RowvLLMParameter
-  input_dim=0
-
 scales
   ChannelQuantScaleParameter 或 GroupQuantScaleParameter
 
 qzeros
   PackedColumnParameter 或 PackedvLLMParameter
+  packed_dim=1
 ```
-
-位置：`auto_gptq.py:378` 到 `auto_gptq.py:443`
 
 加载后：
 
 ```python
 self.kernel.process_weights_after_loading(layer)
 ```
-
-位置：`auto_gptq.py:453` 到 `auto_gptq.py:454`
 
 这里的重点是：
 
@@ -1059,17 +946,13 @@ weight_scale: PerTensorScaleParameter
 input_scale: 可选
 ```
 
-位置：`fp8.py:352` 到 `fp8.py:366`
-
-如果 checkpoint 不是已经序列化好的 FP8，后处理会执行量化 / scale 合并：
+如果 checkpoint 不是已经序列化好的 FP8，`Fp8LinearMethod.process_weights_after_loading()` 会执行量化 / scale 合并：
 
 ```text
 process_fp8_weight_tensor_strategy(...)
 replace_parameter(layer, "weight", weight.data)
 replace_parameter(layer, "weight_scale", weight_scale.data)
 ```
-
-位置：`fp8.py:416` 到 `fp8.py:437`
 
 ### 18.2 block FP8
 
@@ -1079,24 +962,15 @@ block FP8 注册：
 weight_scale_inv: BlockQuantScaleParameter
 ```
 
-位置：`fp8.py:367` 到 `fp8.py:379`
-
 它的 shard 不是按原始 output size 简单除以 TP，而是要按 block shape 修正。
 
 在 fused MLP / QKV loader 中可以看到：
 
 ```python
 if isinstance(param, BlockQuantScaleParameter):
-    shard_size, shard_offset = adjust_block_scale_shard(...)
-```
-
-位置：
-
-```text
-linear.py:714 到 linear.py:718
-linear.py:752 到 linear.py:756
-linear.py:1060 到 linear.py:1064
-linear.py:1110 到 linear.py:1114
+    shard_size, shard_offset = adjust_block_scale_shard(
+        weight_block_size, shard_size, shard_offset
+    )
 ```
 
 因此 block FP8 的关键是：
@@ -1107,99 +981,27 @@ scale tensor 的切分单位是 block，不是原始 hidden dimension。
 
 ---
 
-## 19. BitsAndBytes：特殊 loader，不只是普通 iterator
-
-`bitsandbytes` 的加载路径使用 `BitsAndBytesModelLoader`，不是普通 `DefaultModelLoader`。
-
-主入口：
-
-```python
-qweight_iterator, quant_state_dict = self._get_quantized_weights_iterator(...)
-loaded_weights = model.load_weights(qweight_iterator)
-...
-stacked_quant_state_dict = self._stack_quantization_states(...)
-self._bind_quant_states_to_params(model, stacked_quant_state_dict)
-```
-
-位置：`bitsandbytes_loader.py:804` 到 `bitsandbytes_loader.py:836`
-
-它的特点：
-
-```text
-1. 可能边加载边量化 HF 权重；
-2. 也可能读取预量化的 bitsandbytes state；
-3. qweight 仍然走 model.load_weights()；
-4. quant_state 不只是普通参数，还要后续绑定到 param attrs；
-5. fused QKV / gate_up 的 quant_state 也要 stack / fuse。
-```
-
-绑定 quant state 时会设置：
-
-```text
-bnb_quant_state
-bnb_shard_offsets
-matmul_state  # 8bit 场景
-```
-
-位置：`bitsandbytes_loader.py:780` 到 `bitsandbytes_loader.py:802`
-
-并且 bitsandbytes 参数常带有：
-
-```text
-use_bitsandbytes_4bit=True
-is_sharded_weight=True
-```
-
-这会影响 `linear.py` 中 loader 是否再次 narrow。
-
-例如：
-
-```python
-is_sharded_weight = is_sharded_weight or use_bitsandbytes_4bit
-```
-
-位置：
-
-```text
-linear.py:520 到 linear.py:525
-linear.py:1598 到 linear.py:1604
-```
-
-含义是：
-
-```text
-bitsandbytes loader 可能已经给了本地 shard；
-linear weight_loader 不能再按 TP 重复切一次。
-```
-
----
-
-## 20. sharded_state：预切分 checkpoint 的特殊路径
+## 19. sharded_state：预切分 checkpoint 的特殊路径
 
 `ShardedStateLoader` 用于已经按 TP rank 保存的 checkpoint。
 
 它不是走 checkpoint full tensor → param.weight_loader 切分的逻辑，而是：
 
 ```text
-1. 根据当前 TP rank 找 model-rank-{rank}-part-* 文件；
+1. 根据当前 TP rank 找 model-rank-{rank}-part-* 文件（或 pp/tp 双 rank 模式）；
 2. 读出本 rank 的 safetensors；
 3. 直接按 key 找 model.state_dict()[key]；
 4. copy 到本地参数。
 ```
 
-核心代码：
+核心代码在 `ShardedStateLoader.load_weights()`：
 
 ```python
-rank = get_tensor_model_parallel_rank()
-pattern = os.path.join(local_model_path, self.pattern.format(rank=rank, part="*"))
-...
 state_dict = self._filter_subtensors(model.state_dict())
 for key, tensor in self.iterate_over_files(filepaths):
     param_data = state_dict[key].data
     param_data.copy_(tensor)
 ```
-
-位置：`sharded_state_loader.py:110` 到 `sharded_state_loader.py:162`
 
 所以：
 
@@ -1210,7 +1012,7 @@ ShardedStateLoader：checkpoint 已经是本地 shard，直接 copy。
 
 ---
 
-## 21. 严格加载检查为什么量化模型通常不默认开启
+## 20. 严格加载检查为什么量化模型通常不默认开启
 
 `DefaultModelLoader.load_weights()` 最后会决定是否跟踪 missing weights。
 
@@ -1222,8 +1024,6 @@ default_enable_weights_track = (
 )
 ```
 
-位置：`default_loader.py:434` 到 `default_loader.py:438`
-
 也就是说默认只对非量化模型开启严格 tracking。
 
 原因可以理解为：
@@ -1234,7 +1034,6 @@ default_enable_weights_track = (
 - online quantization；
 - process_weights_after_loading 转换；
 - kernel 后处理生成 / 替换；
-- bitsandbytes quant_state 绑定；
 - 兼容性 remap 后跳过的旧 scale。
 ```
 
@@ -1242,11 +1041,11 @@ default_enable_weights_track = (
 
 ---
 
-## 22. 一个完整例子：LLaMA GPTQ q_proj.weight 如何进入 qkv_proj.qweight
+## 21. 一个完整例子：LLaMA GPTQ q_proj.weight 如何进入 qkv_proj.qweight
 
 以 GPTQ LLaMA 的 `q_proj` 为例，可以按以下链路理解。
 
-### 22.1 初始化阶段
+### 21.1 初始化阶段
 
 ```text
 LlamaAttention
@@ -1254,7 +1053,6 @@ LlamaAttention
   → AutoGPTQLinearMethod.create_weights()
   → 在 qkv_proj 上注册：
       qweight
-      g_idx
       scales
       qzeros
 ```
@@ -1265,9 +1063,7 @@ LlamaAttention
 PackedvLLMParameter(input_dim=0, output_dim=1, packed_dim=0)
 ```
 
-位置：`auto_gptq.py:378` 到 `auto_gptq.py:390`
-
-### 22.2 checkpoint iterator 阶段
+### 21.2 checkpoint iterator 阶段
 
 iterator 产出类似：
 
@@ -1275,18 +1071,15 @@ iterator 产出类似：
 model.layers.0.self_attn.q_proj.qweight
 model.layers.0.self_attn.q_proj.scales
 model.layers.0.self_attn.q_proj.qzeros
-model.layers.0.self_attn.q_proj.g_idx
 ```
 
-### 22.3 模型 load_weights 阶段
+### 21.3 模型 load_weights 阶段
 
-LLaMA 映射：
+LLaMA 映射（`hf_to_vllm_mapper` 的 `orig_to_new_stacked`）：
 
 ```text
 .q_proj → .qkv_proj, shard_id='q'
 ```
-
-位置：`models/llama.py:433` 到 `models/llama.py:470`
 
 所以 name 变成：
 
@@ -1300,7 +1093,7 @@ model.layers.0.self_attn.qkv_proj.qweight
 qkv_proj.qweight.weight_loader(param, loaded_weight, shard_id='q')
 ```
 
-### 22.4 QKV loader 阶段
+### 21.4 QKV loader 阶段
 
 `QKVParallelLinear` 计算 q shard 在 fused 参数中的位置：
 
@@ -1308,8 +1101,6 @@ qkv_proj.qweight.weight_loader(param, loaded_weight, shard_id='q')
 q offset = 0
 q size = num_heads * head_size
 ```
-
-位置：`linear.py:1011` 到 `linear.py:1027`
 
 如果参数是 packed 或 block scale，会调整 offset / size。
 
@@ -1325,9 +1116,7 @@ param.load_qkv_weight(
 )
 ```
 
-位置：`linear.py:1116` 到 `linear.py:1123`
-
-### 22.5 参数 copy 阶段
+### 21.5 参数 copy 阶段
 
 `PackedvLLMParameter` 继承 `_ColumnvLLMParameter.load_qkv_weight()`。
 
@@ -1340,8 +1129,6 @@ param.load_qkv_weight(
 4. copy 到 param.data。
 ```
 
-位置：`parameter.py:178` 到 `parameter.py:201`
-
 最终结果是：
 
 ```text
@@ -1352,7 +1139,7 @@ checkpoint 的 q_proj.qweight
 
 ---
 
-## 23. 一个完整例子：AWQ gate_proj/up_proj 如何进入 gate_up_proj
+## 22. 一个完整例子：AWQ gate_proj/up_proj 如何进入 gate_up_proj
 
 AWQ MLP 的 checkpoint 可能有：
 
@@ -1372,16 +1159,12 @@ gate_proj → gate_up_proj, shard_id=0
 up_proj   → gate_up_proj, shard_id=1
 ```
 
-位置：`models/llama.py:433` 到 `models/llama.py:470`
-
 `MergedColumnParallelLinear` 根据 shard_id 写入 fused 参数不同段：
 
 ```text
 shard_id=0 → gate 段
 shard_id=1 → up 段
 ```
-
-位置：`linear.py:745` 到 `linear.py:805`
 
 AWQ 的 `qweight/qzeros` 是 packed 参数，loader 会根据 `packed_dim=1` 对 output 维 offset 和 size 做调整。
 
@@ -1392,8 +1175,6 @@ _convert_awq_to_standard_format()
   → AWQ packed output layout
   → GPTQ-like packed input layout
 ```
-
-位置：`auto_awq.py:525` 到 `auto_awq.py:533`
 
 所以 AWQ gate/up 的完整心智模型是：
 
@@ -1407,15 +1188,15 @@ gate_proj/up_proj checkpoint tensors
 
 ---
 
-## 24. 容易疑惑的点
+## 23. 容易疑惑的点
 
-### 24.1 量化 checkpoint 的 scale 是 metadata 吗？
+### 23.1 量化 checkpoint 的 scale 是 metadata 吗？
 
 不是简单 metadata。
 
-在 vLLM 中，很多 scale / qzeros / g_idx 都是注册到 layer 上的 `Parameter`，只是不参与训练。
+在 vLLM 中，很多 scale / qzeros 都是注册到 layer 上的 `Parameter`，只是不参与训练。
 
-### 24.2 为什么同一个 qkv_proj 参数会被加载三次？
+### 23.2 为什么同一个 qkv_proj 参数会被加载三次？
 
 因为 checkpoint 可能是拆开的：
 
@@ -1433,7 +1214,7 @@ qkv_proj = [q | k | v]
 
 所以同一个 fused parameter 会按 shard_id 写入不同区间。
 
-### 24.3 为什么 TP 下 K/V 的 shard_rank 不是 tp_rank？
+### 23.3 为什么 TP 下 K/V 的 shard_rank 不是 tp_rank？
 
 GQA / MQA 下 KV heads 可能少于 query heads。
 
@@ -1449,7 +1230,7 @@ tp_rank // num_kv_head_replicas
 tp_rank
 ```
 
-### 24.4 为什么 packed qweight 不能直接按原始 hidden size 切？
+### 23.4 为什么 packed qweight 不能直接按原始 hidden size 切？
 
 因为 checkpoint tensor 的某个维度已经被 pack。
 
@@ -1457,35 +1238,19 @@ tp_rank
 
 所以 shard offset / size 必须按 `packed_factor` 和 Marlin tile 规则修正。
 
-### 24.5 为什么有些 scale 是 0 维 scalar？
+### 23.5 为什么有些 scale 是 0 维 scalar？
 
 例如 AutoFP8 checkpoint 里的 per-tensor scale 可能是 scalar。
 
-loader 会把 0-D tensor reshape 成 `[1]`，或者在 fused layer 中按 shard_id 写入 scale 数组。
+`weight_loader` 会把 0-D tensor reshape 成 `[1]`，或者在 fused layer 中通过 `adjust_scalar_to_fused_array()` 按 shard_id 写入 scale 数组。
 
-相关位置：
+### 23.6 为什么量化模型默认不做严格 missing weight 检查？
 
-```text
-linear.py:532 到 linear.py:535
-linear.py:541 到 linear.py:546
-parameter.py:303 到 parameter.py:310
-```
-
-### 24.6 为什么量化模型默认不做严格 missing weight 检查？
-
-因为量化参数可能由 checkpoint、online quant、后处理、kernel 转换、quant_state 绑定共同产生。
+因为量化参数可能由 checkpoint、online quant、后处理、kernel 转换共同产生。
 
 简单的“每个参数必须 checkpoint 命中一次”容易误报。
 
-### 24.7 load_format=bitsandbytes 和 quantization=bitsandbytes 是同一个概念吗？
-
-不是完全同一个层面。
-
-`load_format=bitsandbytes` 选择 `BitsAndBytesModelLoader`，负责 qweight iterator 和 quant_state 绑定。
-
-`quantization` / `quant_config` 决定模型层如何创建 BNB 参数、forward 使用什么量化实现。
-
-### 24.8 sharded_state 还会走 TP 切分吗？
+### 23.7 sharded_state 还会走 TP 切分吗？
 
 通常不会走同样的 full checkpoint 切分逻辑。
 
@@ -1493,7 +1258,7 @@ parameter.py:303 到 parameter.py:310
 
 ---
 
-## 25. 总结
+## 24. 总结
 
 量化权重加载可以压缩成一条链：
 

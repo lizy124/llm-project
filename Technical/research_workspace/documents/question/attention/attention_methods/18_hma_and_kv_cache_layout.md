@@ -2,21 +2,22 @@
 
 源码位置：
 
-- `vllm/vllm/config/vllm.py`
-- `vllm/vllm/config/scheduler.py`
-- `vllm/vllm/v1/kv_cache_interface.py`
-- `vllm/vllm/v1/core/kv_cache_utils.py`
-- `vllm/vllm/v1/core/kv_cache_manager.py`
-- `vllm/vllm/v1/core/kv_cache_coordinator.py`
-- `vllm/vllm/v1/core/single_type_kv_cache_manager.py`
-- `vllm/vllm/v1/core/block_pool.py`
-- `vllm/vllm/v1/core/sched/scheduler.py`
-- `vllm/vllm/v1/worker/gpu_model_runner.py`
-- `vllm/vllm/v1/worker/gpu/block_table.py`
-- `vllm/vllm/v1/worker/gpu/attn_utils.py`
-- `vllm/vllm/v1/worker/kv_connector_model_runner_mixin.py`
-- `vllm/vllm/distributed/kv_transfer/kv_connector/factory.py`
-- `vllm/vllm/distributed/kv_transfer/kv_connector/v1/base.py`
+- `vllm/config/vllm.py`
+- `vllm/config/scheduler.py`
+- `vllm/v1/kv_cache_interface.py`
+- `vllm/v1/kv_cache_layout.py`
+- `vllm/v1/core/kv_cache_planning.py`
+- `vllm/v1/core/kv_cache_manager.py`
+- `vllm/v1/core/kv_cache_coordinator.py`
+- `vllm/v1/core/single_type_kv_cache_manager.py`
+- `vllm/v1/core/block_pool.py`
+- `vllm/v1/core/sched/scheduler.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/block_table.py`
+- `vllm/v1/worker/gpu/attn_utils.py`
+- `vllm/v1/worker/gpu/kv_connector.py`
+- `vllm/distributed/kv_transfer/kv_connector/factory.py`
+- `vllm/distributed/kv_transfer/kv_connector/v1/base.py`
 
 本文用于梳理 HMA / hybrid KV cache manager / KV cache group / layout 与 attention 的关系，说明 HMA 不是 attention 类型本身，而是影响 attention KV cache 管理、block table、slot mapping、attention metadata 和 connector 兼容性的内存组织机制。
 
@@ -31,14 +32,14 @@ KV cache groups 如何影响 attention metadata？
 connector 为什么要声明 supports HMA？
 HMA 如何影响 KV cache layout、block table 和 attention backend？
 HMA 与 Mamba / hybrid attention 模型有什么关系？
-HMA、packed layout、cross-layer layout 是不是一回事？
+HMA 与 packed layout、cross-layer layout 是不是一回事？
 ```
 
 ---
 
 ## 2. 一句话回答
 
-本文沿用 HMA 作为 hybrid KV cache manager 相关机制的简称；源码中的核心名称是 `disable_hybrid_kv_cache_manager`、`HybridKVCacheCoordinator`、`KVCacheGroupSpec` 等。HMA 可以理解为 vLLM v1 的 **hybrid KV cache manager 相关 KV cache 分组与内存组织机制**：
+本文沿用 HMA 作为 hybrid KV cache manager 相关机制的简称；源码中的核心名称是 `disable_hybrid_kv_cache_manager`、`HybridKVCacheCoordinator`、`KVCacheGroup`、`KVCacheLayerConfig` 等。HMA 可以理解为 vLLM v1 的 **hybrid KV cache manager 相关 KV cache 分组与内存组织机制**：
 
 ```text
 它不是一种 attention 算法，
@@ -51,8 +52,8 @@ HMA、packed layout、cross-layer layout 是不是一回事？
 它和 attention 的关系是：
 
 ```text
-attention layer 决定自己需要什么 KVCacheSpec
-  → HMA 根据 KVCacheSpec 把 layer 分成 KV cache groups
+attention layer 决定自己需要什么 KVCacheLayerConfig（manager + KVCacheSpec）
+  → HMA 根据 manager_config / spec 把 layer 分成 KV cache groups
   → Scheduler / KVCacheManager 按 group 分配 blocks
   → Worker / ModelRunner 按 group 构造 block table 和 slot mapping
   → Attention metadata 按 layer 拿到对应 group 的 block table / slot mapping
@@ -129,8 +130,8 @@ block table 和 slot mapping 如何按 group 传给 attention backend。
 
 | 层次 | 负责内容 | 典型对象 |
 |---|---|---|
-| attention 类型 | full / sliding window / MLA / local / cross 等计算语义 | `FullAttentionSpec`、`SlidingWindowSpec`、`MLAAttentionSpec` |
-| HMA / KV manager | 按不同 KV 规格分组、分配 block、维护 prefix cache | `KVCacheGroupSpec`、`KVCacheManager`、`HybridKVCacheCoordinator` |
+| attention 类型 | full / sliding window / MLA / local / cross 等计算语义 | `AttentionSpec`、`MLAAttentionSpec`、`SlidingWindowManager`、`ChunkedLocalAttentionManager` |
+| HMA / KV manager | 按不同 KV 规格分组、分配 block、维护 prefix cache | `KVCacheGroup`、`KVCacheManager`、`HybridKVCacheCoordinator` |
 | Worker block layout | 把请求 block ids 变成 block table / slot mapping | `BlockTables` |
 | attention metadata | 把 group 级 block table 映射到 layer 级 metadata | `CommonAttentionMetadata`、`AttentionMetadataBuilder` |
 | attention backend | 按 metadata 执行 kernel | FlashAttention / FlashInfer / Triton / Mamba backend |
@@ -141,23 +142,45 @@ block table 和 slot mapping 如何按 group 传给 attention backend。
 
 ## 5. 关键数据结构
 
-### 5.1 KVCacheSpec：每层声明自己的 KV cache 需求
+### 5.1 KVCacheLayerConfig：每层声明自己的 KV cache 需求
 
-`kv_cache_interface.py` 里定义了多种 KV cache spec：
+每个 attention layer 返回一个 `KVCacheLayerConfig`，它由“哪个 manager 管”和“KV cache 物理格式”两部分组成：
+
+```python
+@dataclass
+class KVCacheLayerConfig:
+    manager_config: ManagerConfig   # manager_cls + Params
+    spec: KVCacheSpec
+    is_draft: bool = False
+```
+
+`kv_cache_interface.py` 里的 spec 层级是：
 
 ```text
 KVCacheSpec
   ├─ AttentionSpec
-  │   ├─ FullAttentionSpec
   │   ├─ MLAAttentionSpec
-  │   ├─ ChunkedLocalAttentionSpec
-  │   ├─ SlidingWindowSpec
-  │   ├─ SlidingWindowMLASpec
-  │   ├─ EncoderOnlyAttentionSpec
-  │   ├─ CrossAttentionSpec
-  │   └─ SinkFullAttentionSpec
-  ├─ MambaSpec
-  └─ UniformTypeKVCacheSpecs
+  │   │   └─ HiddenStateCacheSpec
+  │   └─（NVFP4AttentionSpec 等 backend 定制子类）
+  ├─ MultiComponentSpec
+  │   └─ MambaSpec
+  └─ HiSparsePageSpec
+      ├─ HiSparseHotPageSpec
+      └─ ...
+```
+
+各种 attention 语义由 `KVCacheSpecKind` 表示：
+
+```text
+FULL_ATTENTION
+MLA_ATTENTION
+SLIDING_WINDOW
+SLIDING_WINDOW_MLA
+CHUNKED_LOCAL_ATTENTION
+SINK_FULL_ATTENTION
+ENCODER_ONLY_ATTENTION
+CROSS_ATTENTION
+MAMBA
 ```
 
 这些 spec 描述的是：
@@ -165,20 +188,18 @@ KVCacheSpec
 ```text
 block_size
 page_size_bytes
-num_kv_heads
-head_size
-dtype
-sliding_window / attention_chunk_size
+num_kv_heads / head_size / head_size_v
+dtype / kv_quant_mode
+tokens_per_state
 Mamba state shape
-cross attention encoder cache size
 是否按 block stride 索引 KV
 ```
 
-其中 `AttentionSpec` 是 attention layer 的 KV cache 规格；`MambaSpec` 不是 attention，但它也走同一套 KV/cache 管理框架。
+其中 `AttentionSpec` 是 attention layer 的 KV cache 物理规格，具体的窗口 / chunk 语义由 manager 的 `Params` 表达；`MambaSpec` 不是 attention，但它也走同一套 KV/cache 管理框架。
 
-### 5.2 KVCacheGroupSpec：把多个 layer 归为一个 KV cache group
+### 5.2 KVCacheGroup：把多个 layer 归为一个 KV cache group
 
-`KVCacheGroupSpec` 表示：
+`KVCacheGroup` 表示：
 
 ```text
 一组共享同一套 block table 语义的 layer。
@@ -188,30 +209,42 @@ cross attention encoder cache size
 
 ```python
 @dataclass
-class KVCacheGroupSpec:
-    layer_names: list[str]
-    kv_cache_spec: KVCacheSpec
-    is_eagle_group: bool = False
+class KVCacheGroup:
+    kv_cache_specs: dict[str, KVCacheSpec]
+    manager_config: ManagerConfig
+    block_size: int
+    dcp_sharded: bool = False
+    host_resident: bool = False
+    enable_kv_transfer: bool = True
+    role: KVCacheGroupRole = KVCacheGroupRole.DEFAULT
+    ...
 ```
 
 含义：
 
 ```text
-layer_names：这个 group 里有哪些模型层；
-kv_cache_spec：这个 group 用什么 KV cache 规格；
-is_eagle_group：是否包含 EAGLE / MTP draft attention layers。
+kv_cache_specs：这个 group 里每个 layer 的 KV cache 规格；
+manager_config：这个 group 由哪个 SingleTypeKVCacheManager 及其 Params 管理；
+block_size：这个 group 的 block table 每块覆盖多少 token；
+dcp_sharded / host_resident / enable_kv_transfer：该 group 的并行、存放位置和传输属性。
 ```
+
+同一个 group 内的 layer 必须共享 `manager_config`、`block_size` 和 `dcp_sharded`，见 `KVCacheGroup.from_layers()`。
 
 ### 5.3 KVCacheConfig：最终给 Scheduler 和 Worker 的 KV 配置
 
-`KVCacheConfig` 包含三类信息：
+`KVCacheConfig` 包含三类核心信息：
 
 ```python
 @dataclass
 class KVCacheConfig:
     num_blocks: int
     kv_cache_tensors: list[KVCacheTensor]
-    kv_cache_groups: list[KVCacheGroupSpec]
+    kv_cache_groups: list[KVCacheGroup]
+    prefix_cache_retention_interval: int | None = None
+    kv_cache_layout: str | None = None
+    hash_block_size: int | None = None
+    ...
 ```
 
 可以理解为：
@@ -254,7 +287,7 @@ HMA 在启动期主要做两件事：
 
 ```text
 1. 判断是否启用 hybrid KV cache manager；
-2. 根据每层 KVCacheSpec 生成 KVCacheConfig。
+2. 根据每层 KVCacheLayerConfig 生成 KVCacheConfig。
 ```
 
 主链路可以概括为：
@@ -262,7 +295,7 @@ HMA 在启动期主要做两件事：
 ```text
 VllmConfig post init
   → 决定 disable_hybrid_kv_cache_manager
-  → 收集每层 KVCacheSpec
+  → 收集每层 KVCacheLayerConfig
   → get_kv_cache_groups()
   → get_kv_cache_config_from_groups()
   → KVCacheConfig
@@ -294,10 +327,12 @@ True：用户显式禁用 HMA。
 
 ```text
 - 当前平台不支持 hybrid KV cache；
-- chunked local attention + EAGLE 当前不支持；
-- chunked local attention 默认因延迟回退而关闭 HMA，除非设置环境变量允许；
+- 存在 attention_chunk_size（chunked local attention），默认因延迟回退而关闭 HMA，
+  除非设置 VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE=1；
 - 配置了 KV connector，但 connector 不支持 HMA。
 ```
+
+另外，HiSparse 必须启用 HMA：如果 `--disable-hybrid-kv-cache-manager` 与 hisparse_config 同时存在，`VllmConfig` 会直接报错。
 
 如果用户显式启用 HMA，但运行时发现必须禁用，则直接抛错。
 
@@ -308,18 +343,18 @@ True：用户显式禁用 HMA。
 当 `disable_hybrid_kv_cache_manager=True` 时，vLLM 会调用：
 
 ```python
-unify_hybrid_kv_cache_specs(kv_cache_spec)
+unify_hybrid_kv_cache_specs(layer_configs)
 ```
 
-它尝试把 hybrid KV specs 规约成单一类型，例如：
+它尝试把 local-attention 层规约成 full-attention 分配：
 
 ```text
-SlidingWindowSpec → FullAttentionSpec
-ChunkedLocalAttentionSpec → FullAttentionSpec
-SlidingWindowMLASpec → MLAAttentionSpec
+SlidingWindowManager        → FullAttentionManager
+ChunkedLocalAttentionManager → FullAttentionManager
+spec 仍为 AttentionSpec，必要时改用 full attention 的 block size / page padding
 ```
 
-这样 Scheduler 侧可以按单一 KV cache 类型管理 blocks。
+这样 Scheduler 侧可以按单一 manager policy 管理 blocks。
 
 但注意：
 
@@ -350,13 +385,13 @@ disable HMA = KV 管理退化为更保守的 full-cache 管理，
 `get_kv_cache_groups()` 的输入是：
 
 ```text
-dict[layer_name, KVCacheSpec]
+dict[layer_name, KVCacheLayerConfig]
 ```
 
 输出是：
 
 ```text
-list[KVCacheGroupSpec]
+list[KVCacheGroup]
 ```
 
 核心分支：
@@ -368,14 +403,14 @@ list[KVCacheGroupSpec]
 2. 如果是 attention-free 模型
    → 返回空 groups
 
-3. 如果所有层 KV spec 完全一致
-   → 生成一个 group
+3. 如果配置了 HiSparse
+   → get_hisparse_kv_cache_groups()
 
-4. 如果所有层属于同一种 KV cache 类型，但 hidden size 等细节不同
-   → 生成一个 UniformTypeKVCacheSpecs group
+4. 如果所有层可以共享同一 block table
+   → KVCacheGroup.from_layers() 生成一个 group
 
-5. 如果是 DeepSeek V4 一类特殊混合形态
-   → group_and_unify_kv_cache_specs()
+5. 如果有 block-outermost packed 分组
+   → _get_packed_kv_cache_groups()
 
 6. 通用 hybrid 模型
    → unify_kv_cache_spec_page_size()
@@ -385,7 +420,7 @@ list[KVCacheGroupSpec]
 这一步的关键点是：
 
 ```text
-HMA 的 group 是按 KV cache spec / attention type / page size 组织的，
+HMA 的 group 是按 manager policy / block size / page size 组织的，
 不是简单按 layer index 平均切分。
 ```
 
@@ -433,15 +468,18 @@ HMA 的 group 是按 KV cache spec / attention type / page size 组织的，
 输入：
 
 ```text
+vllm_config
 kv_cache_groups
-available_memory
+num_blocks
 ```
 
 输出：
 
 ```text
-KVCacheConfig(num_blocks, kv_cache_tensors, kv_cache_groups)
+KVCacheConfig(num_blocks, kv_cache_tensors, kv_cache_groups, ...)
 ```
+
+其中 `num_blocks` 由 engine core 先根据可用显存和每个 block 的字节数算出，再传入。
 
 主要分支：
 
@@ -456,45 +494,48 @@ kv_cache_tensors = []
 
 这里仍保留一个 block 是因为 `BlockPool` 需要 null block。
 
-### 11.2 单 group + UniformTypeKVCacheSpecs
+### 11.2 每个 group 按 spec 生成 KVCacheTensor
 
-当所有层是同一种类型，但每层 page size 可能不同，会按 layer 分别创建 `KVCacheTensor`。
+对每个 group，`_group_layers_by_spec(group)` 把 layer 按 spec 分组；每组生成一个 `KVCacheTensor`：
 
-```text
-每个 layer 一个 tensor，大小按该 layer 的 page_size_bytes * num_blocks 计算。
+```python
+@dataclass
+class KVCacheTensor:
+    size: int
+    layers: list[str]
+    layer_stride: int
+    block_stride: int
+    offset: int = 0
+    host_resident: bool = False
 ```
 
-### 11.3 DeepSeek V4 / 多 UniformTypeKVCacheSpecs 的 page-size bucket
-
-当前源码没有 `VLLM_USE_PACKED_HMA_KV_CACHE` 或 `_get_kv_cache_config_packed()` 这类显式 packed HMA 入口。对于 DeepSeek V4 或多个 `UniformTypeKVCacheSpecs` 这类特殊形态，物理布局更接近按 page size bucket 生成若干 `KVCacheTensor(size, shared_by)`：page size 相同或可统一的一组 layer 共享同类 tensor 描述。
-
-也就是说，当前实现不是通过 `KVCacheTensor.offset` / `block_stride` 表达 packed 子区域，而是通过生成多个 `KVCacheTensor`、page-size bucket 和 `shared_by` 关系描述物理分配。
-
-### 11.4 通用 multi-group layout
-
-通用 HMA 下，会让不同 group 中相同 slot index 的 layer 共享一个 tensor：
+含义：
 
 ```text
-例如 groups：
-  group 0: full.0, full.1
-  group 1: sw.0, sw.2
-  group 2: sw.1, padding
-
-group_size = 2
-
-物理 tensor 0 shared_by:
-  full.0, sw.0, sw.1
-
-物理 tensor 1 shared_by:
-  full.1, sw.2
+size：这块 backing allocation 的字节数；
+layers：共享这块物理描述的 layer 名；
+layer_stride / block_stride：layer 与 block 在物理内存中的步长；
+offset：layers[0] 的 block 0 在 allocation 中的字节偏移。
 ```
 
-注意：
+### 11.3 不同 layout 的物理排布
+
+具体排布由 `CacheConfig.get_resolved_kv_cache_layout()` 决定：
 
 ```text
-共享 tensor 不代表共享 block table。
-不同 KV cache group 仍有独立 block table 和 slot mapping。
+layer-outer：
+  每个 layer 拥有连续区域，layer_stride = page * num_blocks，block_stride = page。
+
+block-outer：
+  每个 block 内依次排布所有 layer 的 page，layer_stride = page，
+  block_stride 是 packed block 的字节数。
 ```
+
+多个 group 的 tensor 从 byte 0 开始 alias：同一 block id 在任一时刻只属于一个 group，因此重叠是安全的。
+
+### 11.4 混合 page size 的约束
+
+如果不同 group 的 page size 不一致，layout 必须是 block-compact（每个 page 的 `[H, N, C]` 连续），否则 `validate_kv_cache_layout()` 会报错，提示 backend 声明 block-outermost layout 或设置 `VLLM_KV_CACHE_LAYOUT=BLHNC`。
 
 ---
 
@@ -546,7 +587,7 @@ self.coordinator = get_kv_cache_coordinator(...)
 verify_and_split_kv_cache_groups()
 ```
 
-它会把 KV cache groups 按 spec 聚成 attention groups，方便批量处理 cache hit。
+它会把 KV cache groups 按 `manager_config` / `block_size` / `dcp_sharded` 聚成 `PrefixLookupGroup`，方便批量处理 cache hit。
 
 同时 full attention 会被排在前面：
 
@@ -581,9 +622,9 @@ sliding window group 可能因为窗口/保留策略只命中一部分；
 缓存 block 时也必须按 group 对齐：
 
 ```text
-cache hit 长度按 scheduler_block_size 对齐；
+cache hit 长度按 hash_block_size / scheduler_block_size 对齐；
 SWA / local 类 group 可能只缓存某些窗口相关 block；
-EAGLE group 可能额外处理 lookahead block。
+full attention group 会按最终 hit_length 截断。
 ```
 
 ### 13.4 remove_skipped_blocks
@@ -676,20 +717,27 @@ Worker 侧初始化 KV cache 时，`ModelRunner.initialize_kv_cache()` 会读取
 
 ```text
 block_size
-max_num_blocks_per_group
-kernel_block_size
+block_table_width(...) 给出的 max_num_blocks_per_group
+uses_slot_mapping
+dcp_sharded
+sliding_window_reach
 ```
 
 然后初始化：
 
 ```python
 self.block_tables = BlockTables(
-    block_sizes=block_sizes,
+    block_sizes=[g.block_size for g in kv_cache_groups],
     max_num_reqs=self.max_num_reqs,
     max_num_batched_tokens=self.max_num_tokens,
     max_num_blocks_per_group=max_num_blocks_per_group,
-    kernel_block_sizes=self.kernel_block_sizes,
-    ...
+    device=self.device,
+    slot_mapping_enabled=[g.uses_slot_mapping for g in kv_cache_groups],
+    dcp_sharded=[g.dcp_sharded for g in kv_cache_groups],
+    sliding_window_reach=[g.sliding_window_reach for g in kv_cache_groups],
+    cp_size=self.dcp_size,
+    cp_rank=self.dcp_rank,
+    cp_interleave=self.cp_interleave,
 )
 ```
 
@@ -720,12 +768,12 @@ slot_mappings shape = [num_kv_cache_groups, max_num_batched_tokens]
 核心字段：
 
 ```text
-block_tables：每个 KV cache group 一个 staged block table；
+block_tables：每个 KV cache group 一个 StagedWriteTensor；
 input_block_tables：forward 时使用的 block table；
 slot_mappings：每个 KV cache group 一条 slot mapping；
-num_blocks：每个 group / request 当前有多少 blocks；
-block_sizes：manager block size；
-kernel_block_sizes：attention backend 实际 kernel block size。
+num_blocks：每个 group / request 当前有多少 blocks（UVA 可见）；
+block_sizes：每个 group 的 manager block size；
+slot_mapping_enabled / dcp_sharded / sliding_window_reach：各 group 的写入与掩码属性。
 ```
 
 ### 17.1 append_block_ids
@@ -737,22 +785,12 @@ for each group:
   new_block_ids[group] → block_tables[group][req_index]
 ```
 
-如果 manager block size 和 kernel block size 不一致，会展开：
-
-```text
-blocks_per_kv_block = block_size // kernel_block_size
-
-manager block 7
-  → kernel block 7*bpk + 0
-  → kernel block 7*bpk + 1
-  → ...
-```
-
-这说明：
+这里直接写入 scheduler 给出的 manager block id：
 
 ```text
 Scheduler 管的是 manager block；
-attention backend 可能需要更细的 kernel block。
+kernel block 的换算发生在 KV cache tensor 的 view / layout 层，
+不在 BlockTables 里重新编号。
 ```
 
 ### 17.2 gather_block_tables
@@ -820,14 +858,14 @@ group 2 block table → group 2 slot mapping
 
 ## 19. Attention metadata 如何按 group 构造
 
-Worker 侧在 `_prepare_inputs()` / `BlockTables` 中准备：
+Worker 侧在 `prepare_inputs()` / `BlockTables` 中准备：
 
 ```text
 block_tables：num_kv_cache_groups x [num_reqs, max_num_blocks]
 slot_mappings：num_kv_cache_groups x [num_tokens]
 ```
 
-随后 `_build_attention_metadata()` 按 group 组装 metadata：
+随后 `build_attn_metadata()` 按 group 组装 metadata：
 
 ```text
 for kv_cache_group_id in range(num_kv_cache_groups):
@@ -844,8 +882,8 @@ for kv_cache_group_id in range(num_kv_cache_groups):
     )
 
     for attention group in attn_groups[group_id]:
-        metadata = builder.build(common_attn_metadata)
-        for layer_name in attention group:
+        metadata = attention group.build_metadata(common_attn_metadata, ubatch_idx)
+        for layer_name in attention group.layer_names:
             attn_metadata[layer_name] = metadata
 ```
 
@@ -874,7 +912,7 @@ attention backend 不需要知道“这是 HMA 模型”这个概念，但它会
 1. 当前 layer 对应哪套 block table；
 2. 当前 token 的 slot_mapping 属于哪个 group；
 3. KV cache tensor 的物理 shape / stride / layout；
-4. block_size 与 kernel_block_size 是否一致；
+4. manager block 如何被拆成 backend 的 kernel block view；
 5. 是否存在 sliding window / local / MLA / Mamba 等特定 metadata。
 ```
 
@@ -889,21 +927,23 @@ HMA 不改变 attention backend 的数学语义，
 
 ## 21. metadata builder 缓存：为什么可以复用
 
-旧版 `gpu_model_runner.py` 里有一段注释说明：
+`build_attn_metadata()` 里有一段复用逻辑：
 
 ```text
-在 hybrid KV-cache groups 之间缓存 attention metadata build。
-如果相同 metadata builder 和 KVCacheSpec 唯一变化只是 block table，
-并且 builder 支持 update_block_table，
-就可以复用 metadata，仅更新 block table。
+如果 attention group 的 kv_cache_spec 是 MambaSpec，
+并且 metadata builder 支持 update_block_table，
+且本步没有 mamba_prefill_checkpoints，
+就复用上一组构建好的 metadata，仅更新 block table 和 slot mapping。
 ```
+
+位置：`vllm/v1/worker/gpu/attn_utils.py`
 
 含义是：
 
 ```text
 HMA 会增加 group 数量；
 如果每个 group 都完整重建 metadata，会增加开销；
-对于结构相同、只换 block table 的情况，可以复用 builder 结果。
+对于结构相同、只换 block table 的 Mamba group，可以复用 builder 结果。
 ```
 
 这进一步说明：
@@ -917,16 +957,16 @@ HMA 对 attention metadata 的主要差异是 block table / slot mapping，
 
 ## 22. HMA 与 Mamba / SSM 模型
 
-`MambaSpec` 也继承自 `KVCacheSpec`，但它不是 attention spec。
+`MambaSpec` 继承自 `MultiComponentSpec`，不是 attention spec。
 
-Mamba 的 cache 可能包含：
+Mamba 的 cache 由多个 component 组成，常见的是：
 
 ```text
 conv state
-SSM state
-speculative blocks
-mamba_cache_mode = none / align / all
+SSM / temporal state
 ```
+
+`MambaSpec` 的字段包括 `shapes`、`dtypes`、`mamba_type`、`tp_replicated`，每个 state 由 `ComponentSpec` 描述。
 
 它仍然通过 KV cache manager 管理，是因为执行层需要统一处理：
 
@@ -943,7 +983,7 @@ model runner metadata。
 
 ```text
 attention layers 和 Mamba layers 的 cache 规格不同，
-很难通过 disable_hybrid_kv_cache_manager 统一成一种 FullAttentionSpec。
+很难通过 disable_hybrid_kv_cache_manager 统一成一种 FullAttentionManager。
 ```
 
 配置警告里也明确提到：
@@ -1040,19 +1080,22 @@ Please set --disable-hybrid-kv-cache-manager.
 
 ## 25. Worker 侧 KV connector 与 HMA 的关系
 
-Worker 侧 connector 生命周期由 `KVConnectorModelRunnerMixin` 包住 forward：
+Worker 侧 connector 生命周期由 `ActiveKVConnector` 包住 forward：
 
 ```text
-maybe_get_kv_connector_output()
-  → bind_connector_metadata()
-  → start_load_kv(forward_context)
-  → model forward / attention layers wait or save KV
-  → wait_for_save()
-  → get_finished()
-  → get_block_ids_with_load_errors()
-  → build_connector_worker_meta()
-  → clear_connector_metadata()
+handle_preemptions()
+  → pre_forward()
+      → bind_connector_metadata()
+      → start_load_kv(forward_context)
+      → model forward / attention layers wait or save KV
+  → post_forward()
+      → wait_for_save()
+      → get_finished()
+      → get_block_ids_with_load_errors()
+      → clear_connector_metadata()
 ```
+
+位置：`vllm/v1/worker/gpu/kv_connector.py`
 
 这里的关键是：
 
@@ -1073,82 +1116,61 @@ request 的 block_ids 在所有 group 中分别是什么；
 
 ---
 
-## 26. HMA 与 cross-layer KV cache layout 不是一回事
+## 26. HMA 与 KV cache layout 不是一回事
 
-源码中还有一个容易混淆的优化：
+HMA 描述的是“哪些 layer 归为一个 KV cache group、各自用哪个 manager 管 block”。
 
-```python
-KVConnectorModelRunnerMixin.use_uniform_kv_cache()
-KVConnectorModelRunnerMixin.allocate_uniform_kv_caches()
-```
-
-它描述的是 **cross-layer / uniform KV cache layout**：
+KV cache layout 描述的是“这些 layer 的 KV tensor 在物理内存里如何排列”，由 `KVCacheLayout` 表示：
 
 ```text
-所有 layer 的 KV cache 共享同一个底层 tensor；
-对于同一个 block number，各层 KV 数据在物理上尽量连续；
-这样 connector 可以一次传输一个 block 对应的所有 layers KV。
+逻辑 shape 固定为 [L, B, H, N, C]；
+每个 layout 枚举值是逻辑轴到物理轴的 stride permutation，
+例如 LBHNC、LBNHC、BLHNC、BLNHC 等。
 ```
 
-它启用需要更具体的条件：
+源码位置：`vllm/v1/kv_cache_layout.py`
 
-```text
-1. KV cache config 只有一个 KV cache group，且其中只有一个 attention group；
-2. KV cache spec 必须是 AttentionSpec；
-3. 配置了 KV connector，并且 connector prefer_cross_layer_blocks=True；
-4. attention backend 的 get_kv_cache_stride_order(include_num_layers_dimension=True)
-   必须能表达额外 num_layers 维；
-5. 返回的 stride order 不能是 identity / num_layers-first layout，
-   否则无法形成 connector 需要的跨层连续组织。
-```
-
-注意第一条：
-
-```text
-cross-layer uniform layout 通常要求只有一个 group；
-HMA 通常是多个 group。
-```
+attention backend 通过 `supported_kv_cache_layouts()` 表达它能消费的 layout；engine core 在所有 backend 的交集里选择一个全局 layout。
 
 所以二者不是同一个概念：
 
 | 概念 | 解决什么问题 | 典型场景 |
 |---|---|---|
-| HMA / hybrid KV cache manager | 多种 KV cache spec 如何分组管理 | full + SWA、attention + Mamba |
-| page-size bucket / shared tensor layout | 多 group / 多 page size 如何生成物理 KV tensor 描述 | DeepSeek V4、多 `UniformTypeKVCacheSpecs`、通用 multi-group |
-| cross-layer uniform layout | 单 group 下同 block 的所有层 KV 如何连续，便于 connector 传输 | connector prefer cross-layer blocks |
+| HMA / hybrid KV cache manager | 多种 KV cache 需求如何分组、分配和回收 | full + SWA、attention + Mamba |
+| KVCacheLayout | 同一组 KV tensor 的物理轴顺序 | NHD / HND、block-outermost、layer-compact |
+| KVCacheTensor | 一个 group 内物理内存块如何描述 | `size / layers / layer_stride / block_stride / offset` |
 
 ---
 
 ## 27. HMA 与 KVCacheTensor / 物理 tensor 描述
 
-当前源码中的 `KVCacheTensor` 只有：
+当前源码中的 `KVCacheTensor` 是：
 
 ```python
-size: int
-shared_by: list[str]
+size: int            # 这块 backing allocation 的字节数
+layers: list[str]    # 共享这块描述的 layer
+layer_stride: int    # layer 之间的字节步长
+block_stride: int    # block 之间的字节步长
+offset: int = 0      # layers[0] 的 block 0 的字节偏移
+host_resident: bool = False
 ```
 
-含义是：
-
-```text
-size：这个物理 KV tensor 需要分配的字节数；
-shared_by：哪些 layer 共享这块物理 tensor 描述。
-```
-
-因此，当前实现不通过 `offset` / `block_stride` 字段表达 packed 子区域，也没有 `VLLM_USE_PACKED_HMA_KV_CACHE` / `_get_kv_cache_config_packed()` 这类显式 packed HMA 开关。
+因此物理布局由 `layer_stride` / `block_stride` / `offset` 精确表达；多个 group 的 tensor 可以从 byte 0 开始 alias。
 
 更准确的物理布局心智模型是：
 
 ```text
-1. 单 group + UniformTypeKVCacheSpecs：
-   每层可以生成独立 KVCacheTensor(size, shared_by)。
+1. 每个 group 内，按 spec 把 layer 分成若干组，每组生成一个 KVCacheTensor。
 
-2. DeepSeek V4 / 多个 UniformTypeKVCacheSpecs：
-   按 page size bucket 生成一组 KVCacheTensor。
+2. layer-outer layout：
+   layer 拥有连续区域，layer_stride = page * num_blocks，block_stride = page。
 
-3. 通用 multi-group：
-   不同 group 中相同 slot index 的 layer 共享同一个 KVCacheTensor，
-   但各 group 仍有独立 block table / slot mapping。
+3. block-outer layout：
+   每个 block 内排布所有 layer 的 page，layer_stride = page，
+   block_stride = packed block 大小。
+
+4. 不同 group 的 tensor 可以重叠在同一段地址空间，
+   因为同一个 block id 在任一时刻只属于一个 group。
 ```
 
 所以这里讨论的是“KV cache 物理 tensor 如何由 group/spec 生成”，不是旧式 offset/stride packed layout。
@@ -1157,14 +1179,14 @@ shared_by：哪些 layer 共享这块物理 tensor 描述。
 
 ## 28. HMA 与 attention backend KV layout
 
-attention backend 还会定义自己的 KV tensor shape，例如：
+attention backend 消费的是 `KVCacheLayout` 解析后的 KV tensor view，逻辑 shape 为：
 
 ```text
-[num_blocks, block_size, num_kv_heads, head_size]
-或
-[2, num_blocks, block_size, num_kv_heads, head_size]
-或 backend 自定义 stride order
+5D：[L, B, H, N, C]
+单 layer view：[B, H, N, C]
 ```
+
+具体物理顺序由全局 layout 决定，backend 通过 `supported_kv_cache_layouts()` 表达可接受集合。
 
 HMA 不直接规定 backend 的内部 layout。它只保证：
 
@@ -1186,11 +1208,11 @@ KVConnectorBase_V1.get_required_kvcache_layout()
 
 ```text
 逻辑 layout：KV cache groups / block tables / slot mappings；
-物理 tensor layout：KVCacheTensor.size / shared_by、page-size bucket、group slot sharing；
-kernel layout：attention backend 的 KV cache shape / stride order。
+物理 tensor layout：KVCacheTensor.size / layers / layer_stride / block_stride / offset；
+kernel layout：KVCacheLayout 决定的 5D 轴顺序。
 ```
 
-HMA 主要影响第一层，也会间接影响第二层；第三层由 backend 决定。
+HMA 主要影响第一层，也会间接影响第二层；第三层由 backend 的 `supported_kv_cache_layouts()` 决定。
 
 ---
 
@@ -1336,7 +1358,7 @@ HMA 不只是 Scheduler 侧概念，
 
 ```text
 模型加载 / 配置阶段
-  → 每个 layer 生成 KVCacheSpec
+  → 每个 layer 生成 KVCacheLayerConfig
   → get_kv_cache_groups()
       → 单 group 或多个 KV cache groups
   → get_kv_cache_config_from_groups()
@@ -1359,13 +1381,13 @@ Scheduler 每步调度
 
 Worker / ModelRunner
   → initialize_kv_cache(kv_cache_config)
-  → BlockTables(num_kv_cache_groups, ...)
+  → BlockTables(block_sizes=..., max_num_blocks_per_group=..., ...)
   → append_block_ids()
   → apply_staged_writes()
-  → _prepare_inputs()
+  → prepare_inputs()
       → gather_block_tables()
       → compute_slot_mappings()
-  → _build_attention_metadata()
+  → build_attn_metadata()
       → CommonAttentionMetadata per group
       → AttentionMetadata per layer
   → set_forward_context()
@@ -1407,9 +1429,9 @@ HMA 是 KV cache 管理机制。attention 类型仍由 layer / backend 决定。
 
 不会。
 
-启用 HMA 时，sliding window 作为自己的 `SlidingWindowSpec` group 管理。
+启用 HMA 时，sliding window 作为自己的 `SlidingWindowManager` group 管理。
 
-禁用 HMA 时，KV manager 可能把 sliding window 的 KV spec 规约成 `FullAttentionSpec`，但计算层面的 sliding window attention 仍可以保留。
+禁用 HMA 时，KV manager 可能把 sliding window 层提升为 `FullAttentionManager`，但计算层面的 sliding window attention 仍可以保留。
 
 ### 35.3 KV cache group 和 attention group 是一回事吗？
 
@@ -1450,11 +1472,11 @@ slot mapping：token → KV slot id。
 
 它首先表示 connector 能正确处理多 KV cache group 的 request finish / block ownership 语义。
 
-### 35.7 cross-layer layout 是不是 HMA？
+### 35.7 KV cache layout 是不是 HMA？
 
 不是。
 
-cross-layer layout 是 connector 友好的单 group 物理布局优化；HMA 是多 KV cache spec 的逻辑分组与管理机制。
+`KVCacheLayout` 是物理轴顺序（NHD / HND / block-outermost 等）；HMA 是多 KV cache 需求的逻辑分组与管理机制。
 
 ---
 
@@ -1463,14 +1485,14 @@ cross-layer layout 是 connector 友好的单 group 物理布局优化；HMA 是
 | 阶段 | 关键函数 / 类 | HMA 相关产物 | 对 attention 的影响 |
 |---|---|---|---|
 | 配置检查 | `VllmConfig` post init | `disable_hybrid_kv_cache_manager` | 决定是否保留 hybrid KV 管理 |
-| 每层规格 | `KVCacheSpec` 系列 | full / SWA / MLA / Mamba specs | layer 声明自己的 KV 需求 |
-| 逻辑分组 | `get_kv_cache_groups()` | `KVCacheGroupSpec` | 决定哪些 layer 共享 block table 语义 |
+| 每层规格 | `KVCacheLayerConfig` + `KVCacheSpec` | full / SWA / MLA / Mamba specs | layer 声明自己的 KV 需求 |
+| 逻辑分组 | `get_kv_cache_groups()` | `KVCacheGroup` | 决定哪些 layer 共享 block table 语义 |
 | 物理布局 | `get_kv_cache_config_from_groups()` | `KVCacheTensor`、`num_blocks` | 决定 KV tensor 怎么分配 |
 | 调度管理 | `KVCacheManager` | `KVCacheBlocks` | 为每个 group 分配 blocks |
 | hybrid 协调 | `HybridKVCacheCoordinator` | multi-group cache hit / allocation | 对齐不同 attention/cache 类型的安全命中长度 |
 | 资源池 | `BlockPool` | `KVCacheBlock` | 管理真实 block 生命周期 |
 | Worker 索引 | `BlockTables` | block tables / slot mappings | 把 group block ids 翻译成 token slots |
-| metadata | `_build_attention_metadata()` | per-layer metadata | attention backend 读取对应 group 的 block table |
+| metadata | `build_attn_metadata()` | per-layer metadata | attention backend 读取对应 group 的 block table |
 | connector | `SupportsHMA` | `request_finished_all_groups()` | 外部 KV transfer 正确保存所有 groups |
 
 ---
@@ -1480,7 +1502,7 @@ cross-layer layout 是 connector 友好的单 group 物理布局优化；HMA 是
 HMA 的完整作用可以压缩成：
 
 ```text
-每层 KVCacheSpec
+每层 KVCacheLayerConfig
   → KV cache groups
   → HybridKVCacheCoordinator
   → KVCacheBlocks(tuple by group)

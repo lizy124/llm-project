@@ -2,20 +2,21 @@
 
 源码位置：
 
-- `code/vllm/vllm/config/attention.py`
-- `code/vllm/vllm/engine/arg_utils.py`
-- `code/vllm/vllm/v1/attention/selector.py`
-- `code/vllm/vllm/v1/attention/backend.py`
-- `code/vllm/vllm/v1/attention/backends/registry.py`
-- `code/vllm/vllm/platforms/cuda.py`
-- `code/vllm/vllm/platforms/rocm.py`
-- `code/vllm/vllm/platforms/cpu.py`
-- `code/vllm/vllm/platforms/xpu.py`
-- `code/vllm/vllm/model_executor/layers/attention/attention.py`
-- `code/vllm/vllm/model_executor/layers/attention/mla_attention.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
+- `vllm/config/attention.py`
+- `vllm/engine/arg_utils.py`
+- `vllm/v1/attention/selector.py`
+- `vllm/v1/attention/backend.py`
+- `vllm/v1/attention/backends/registry.py`
+- `vllm/platforms/cuda.py`
+- `vllm/platforms/rocm.py`
+- `vllm/platforms/cpu.py`
+- `vllm/platforms/xpu.py`
+- `vllm/model_executor/layers/attention/attention.py`
+- `vllm/model_executor/layers/attention/mla_attention.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/attn_utils.py`
 
-本问题关注：vLLM V1 如何把用户显式配置、模型 attention 形态、KV cache dtype、block size、硬件平台、compute capability、backend 能力约束，最终收敛成一个 `AttentionBackend` 类；以及这个选择结果如何继续影响 attention layer、metadata builder、CUDA graph、KV cache shape 和 forward 实现。
+本问题关注：vLLM V1 如何把用户显式配置、模型 attention 形态、KV cache dtype、block size、硬件平台、compute capability、backend 能力约束，最终收敛成一个 `AttentionBackend` 类；以及这个选择结果如何继续影响 attention layer、metadata builder、CUDA graph、KV cache spec / layout 和 forward 实现。
 
 ---
 
@@ -29,7 +30,7 @@ Attention backend selection 本质上是一个“两段式选择 + 一段式落�
 3. current_platform.get_attn_backend_cls(...) 按平台优先级和 backend.validate_configuration() 返回 backend 类路径，selector 再解析成 backend 类
 4. Attention layer 用 backend.get_impl_cls() 创建 forward impl
 5. GPUModelRunner 按 backend.get_builder_cls() 创建 metadata builder
-6. KV cache 初始化按 backend.get_kv_cache_shape() / stride / layout reshape cache tensor
+6. KV cache 初始化按各层 KVCacheSpec 和解析出的全局 layout 创建 cache 视图
 ```
 
 所以，backend selection 不是单纯选择一个 kernel 名字，而是选择一整组运行时协议：
@@ -39,7 +40,7 @@ backend class
   → impl class
   → metadata builder class
   → supported feature checks
-  → KV cache shape / stride / required layout
+  → supported KV cache layouts / kernel block sizes
   → CUDA graph support level
   → forward 中 KV cache update 与 attention kernel 的执行方式
 ```
@@ -60,7 +61,8 @@ Attention.__init__()
         has_sink=...,
         use_mm_prefix=...,
         use_per_head_quant_scales=...,
-        attn_type=...
+        attn_type=...,
+        has_sliding_window=...
     )
   → AttentionSelectorConfig
   → current_platform.get_attn_backend_cls(...)
@@ -81,7 +83,8 @@ MLAAttention.__init__()
         kv_cache_dtype,
         use_mla=True,
         use_sparse=...,
-        num_heads=...
+        num_heads=...,
+        has_sliding_window=...
     )
   → selected MLA AttentionBackend class
   → backend.get_impl_cls()
@@ -93,13 +96,15 @@ MLAAttention.__init__()
 执行时的落地链路是：
 
 ```text
-GPUModelRunner.initialize_attn_backend()
+GPUModelRunner.initialize_kv_cache()
+  → init_attn_backend()
   → 遍历 KV cache group 中的 attention layer
   → layer.get_attn_backend()
-  → 按 backend class + kv_cache_spec + num_heads_q 聚合 AttentionGroup
+  → 按 backend full_cls_name + kv_cache_spec + num_heads_q 聚合 AttentionGroup
   → backend.get_builder_cls()
   → AttentionGroup.create_metadata_builders(...)
-  → _build_attention_metadata()
+  → ModelState.prepare_attn()
+  → build_attn_metadata()
   → builder.build(...)
   → set_forward_context(attn_metadata, slot_mapping, ...)
   → Attention.forward() / MLAAttention.forward()
@@ -110,7 +115,7 @@ GPUModelRunner.initialize_attn_backend()
 
 ```text
 模型层初始化时选 backend；
-KV cache 初始化时按 backend 形状分配和 reshape；
+KV cache 初始化时按各层 spec 和全局 layout 分配并创建视图；
 每轮 execute_model 时按 backend builder 构造 metadata；
 forward 时 attention layer 从 forward context 取 metadata 和 kv_cache；
 最后调用 backend impl 的 kernel 路径。
@@ -150,6 +155,7 @@ ROCM_ATTN
 ROCM_AITER_FA
 CPU_ATTN
 TURBOQUANT
+ULTRAQUANT
 ```
 
 backend selection 做的是：
@@ -160,7 +166,7 @@ backend selection 做的是：
 
 ### 3.2 PagedAttention 不是某一个 backend
 
-PagedAttention 更像 KV cache 分页管理和访问方式。不同 backend 可以共同消费 block table / slot mapping / paged KV cache，只是它们对 KV cache shape、block size、metadata 和 kernel 的要求不同。
+PagedAttention 更像 KV cache 分页管理和访问方式。不同 backend 可以共同消费 block table / slot mapping / paged KV cache，只是它们对 KV cache spec、layout、block size、metadata 和 kernel 的要求不同。
 
 ### 3.3 FlashAttention / FlashInfer / Triton 的区别
 
@@ -180,15 +186,16 @@ FlashMLA / Triton MLA / FlashInfer MLA：服务 DeepSeek-style MLA 的 decode �
 
 ### 4.1 AttentionConfig 里保存显式 backend
 
-`AttentionConfig` 定义在 `config/attention.py`。
+`AttentionConfig` 定义在 `vllm/config/attention.py`。
 
 关键字段：
 
 ```python
 backend: AttentionBackendEnum | None = None
+backend_per_kind: dict[str, AttentionBackendEnum]
 flash_attn_version: Literal[2, 3, 4] | None = None
-use_prefill_decode_attention: bool = False
 flash_attn_max_num_splits_for_cuda_graph: int = 32
+tokenspeed_mla_min_split_kv: int = 1
 tq_max_kv_splits_for_cuda_graph: int = 32
 use_trtllm_attention: bool | None = None
 disable_flashinfer_q_quantization: bool = False
@@ -196,9 +203,8 @@ mla_prefill_backend: MLAPrefillBackendEnum | None = None
 use_prefill_query_quantization: bool = False
 use_non_causal: bool = False
 flex_attn_block_m / flex_attn_block_n / flex_attn_q_block_size / flex_attn_kv_block_size
+hisparse_config: HiSparseConfig | None = None
 ```
-
-位置：`code/vllm/vllm/config/attention.py:16`
 
 其中 `backend` 表示 decode / standard attention backend：
 
@@ -207,9 +213,13 @@ None / "auto"：自动选择；
 FLASH_ATTN / FLASHINFER / TRITON_ATTN / FLASHMLA / ...：显式指定。
 ```
 
-`AttentionConfig.validate_backend_before()` 会把字符串解析成 enum，并把 `"auto"` 变回 `None`。
+`backend_per_kind` 允许按 `KVCacheSpecKind` 覆盖 backend，例如：
 
-位置：`code/vllm/vllm/config/attention.py:97`
+```python
+{"mla_attention": "FLASHINFER_MLA", "sliding_window_mla": "TRITON_MLA"}
+```
+
+`AttentionConfig.validate_backend_before()` 会把字符串解析成 enum，并把 `"auto"` 变回 `None`。
 
 ### 4.2 --attention-backend 和 --attention-config.backend 互斥
 
@@ -222,8 +232,6 @@ CLI 层先复制 `self.attention_config`，再处理 `self.attention_backend`。
   如果 attention_config.backend 也非空：报错
   否则把 --attention-backend 解析后写入 attention_config.backend
 ```
-
-位置：`code/vllm/vllm/engine/arg_utils.py:2235`
 
 这意味着：
 
@@ -268,7 +276,7 @@ backend_class.validate_configuration(...)
 
 所有可选 backend 注册在 `AttentionBackendEnum` 中。
 
-位置：`code/vllm/vllm/v1/attention/backends/registry.py:34`
+源码位置：`vllm/v1/attention/backends/registry.py`
 
 典型映射示例包括：
 
@@ -276,36 +284,47 @@ backend_class.validate_configuration(...)
 FLASH_ATTN          → vllm.v1.attention.backends.flash_attn.FlashAttentionBackend
 FLASH_ATTN_DIFFKV   → vllm.v1.attention.backends.flash_attn_diffkv.FlashAttentionDiffKVBackend
 FLASHINFER          → vllm.v1.attention.backends.flashinfer.FlashInferBackend
+FLASHINFER_TS       → vllm.v1.attention.backends.flashinfer_ts.FlashInferTSBackend
 TRITON_ATTN         → vllm.v1.attention.backends.triton_attn.TritonAttentionBackend
 TRITON_ATTN_DIFFKV  → vllm.v1.attention.backends.triton_attn_diffkv.TritonAttentionDiffKVBackend
+TRITON_FLASH_ATTN   → vllm.v1.attention.backends.triton_flash_attn.TritonFlashAttentionBackend
+TRITON_FLASHINFER   → vllm.v1.attention.backends.triton_flashinfer.TritonFlashInferBackend
 FLEX_ATTENTION      → vllm.v1.attention.backends.flex_attention.FlexAttentionBackend
 FLASHMLA            → vllm.v1.attention.backends.mla.flashmla.FlashMLABackend
+FLASHMLA_SPARSE     → vllm.v1.attention.backends.mla.flashmla_sparse.FlashMLASparseBackend
 FLASH_ATTN_MLA      → vllm.v1.attention.backends.mla.flashattn_mla.FlashAttnMLABackend
+FLASH_ATTN_MLA_SPARSE → vllm.v1.attention.backends.mla.flashattn_mla_sparse.FlashAttnMLASparseBackend
 FLASHINFER_MLA      → vllm.v1.attention.backends.mla.flashinfer_mla.FlashInferMLABackend
 TRITON_MLA          → vllm.v1.attention.backends.mla.triton_mla.TritonMLABackend
 TOKENSPEED_MLA      → vllm.v1.attention.backends.mla.tokenspeed_mla.TokenspeedMLABackend
 CUTLASS_MLA         → vllm.v1.attention.backends.mla.cutlass_mla.CutlassMLABackend
+FLASHINFER_MLA_SPARSE → vllm.v1.attention.backends.mla.flashinfer_mla_sparse.FlashInferMLASparseTRTLLMBackend
 FLASHINFER_MLA_SPARSE_SM120 → vllm.v1.attention.backends.mla.flashinfer_mla_sparse.FlashInferMLASparseSM120Backend
+FLASHINFER_MLA_SPARSE_SM90 → vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm90.FlashInferMLASparseSM90Backend
 HPC_ATTN            → vllm.v1.attention.backends.hpc_attn.HpcAttentionBackend
+B12X                → vllm.v1.attention.backends.b12x.B12xPagedAttentionBackend
 CPU_ATTN            → vllm.v1.attention.backends.cpu_attn.CPUAttentionBackend
+CPU_MLA             → vllm.v1.attention.backends.mla.cpu_mla.CPUMLABackend
+AMX_MLA             → vllm.v1.attention.backends.mla.amx_mla.AMXMLABackend
+XPU_ATTN            → vllm.v1.attention.backends.xpu_attn.XpuAttentionBackend
+XPU_MLA_SPARSE      → vllm.v1.attention.backends.mla.xpu_mla_sparse.XPUMLASparseBackend
 TURBOQUANT          → vllm.v1.attention.backends.turboquant_attn.TurboQuantAttentionBackend
+ULTRAQUANT          → vllm.v1.attention.backends.ultraquant_attn.UltraQuantAttentionBackend
+NO_ATTENTION        → vllm.v1.attention.backends.no_attention.NoAttentionBackend
 CUSTOM              → 运行时注册的自定义 backend
 ```
 
-该列表用于说明 registry 的映射方式，不是完整枚举；源码中还包含 ROCm AITER、sparse MLA 等平台或模型专用 backend。
+该列表用于说明 registry 的映射方式，不是完整枚举；源码中还包含 ROCm AITER、sparse MLA、模型专用 backend 等。
 
-`AttentionBackendEnum.get_class()` 会通过 `resolve_obj_by_qualname()` 懒加载真实类。
-
-位置：`code/vllm/vllm/v1/attention/backends/registry.py:141`
+`AttentionBackendEnum.get_class()` 会通过 `resolve_obj_by_qualname()` 懒加载真实类；`get_path()` 会尊重运行时 override。
 
 这个 registry 还支持 override / custom backend：
 
 ```text
 register_backend(AttentionBackendEnum.FLASH_ATTN, "my.module.MyBackend")
 register_backend(AttentionBackendEnum.CUSTOM, "my.module.CustomBackend")
+register_backend("CUSTOM_MLA", "my.module.CustomMLABackend")
 ```
-
-位置：`code/vllm/vllm/v1/attention/backends/registry.py:233`
 
 所以 enum 是“名字和默认类路径”，最终类路径可以被运行时 override。
 
@@ -315,7 +334,7 @@ register_backend(AttentionBackendEnum.CUSTOM, "my.module.CustomBackend")
 
 入口：`get_attn_backend()`
 
-位置：`code/vllm/vllm/v1/attention/selector.py:54`
+源码位置：`vllm/v1/attention/selector.py`
 
 它的输入包括：
 
@@ -330,6 +349,7 @@ use_mm_prefix
 use_per_head_quant_scales
 attn_type
 num_heads
+has_sliding_window
 ```
 
 这些输入通常来自 attention layer 的构造参数和全局 config。
@@ -343,10 +363,14 @@ cache_config.user_specified_block_size
 kv_transfer_config.is_kv_transfer_instance
 attention_config.use_non_causal
 VLLM_BATCH_INVARIANT
+parallel_config.prefill_context_parallel_size
+parallel_config.decode_context_parallel_size
+model_config.rswa_window
+attention_config.hisparse_config
+speculative_config.enable_adaptive_verification
 attention_config.backend
+attention_config.backend_per_kind
 ```
-
-位置：`code/vllm/vllm/v1/attention/selector.py:75`
 
 然后构造：
 
@@ -362,13 +386,17 @@ AttentionSelectorConfig(
     use_mm_prefix=use_mm_prefix,
     use_per_head_quant_scales=use_per_head_quant_scales,
     attn_type=attn_type or AttentionType.DECODER,
+    has_sliding_window=has_sliding_window,
     use_non_causal=vllm_config.attention_config.use_non_causal,
     use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
     use_kv_connector=use_kv_connector,
+    use_pcp=...,
+    use_adaptive_verification=...,
+    use_dcp=...,
+    use_rswa=...,
+    use_hisparse=...,
 )
 ```
-
-位置：`code/vllm/vllm/v1/attention/selector.py:90`
 
 注意 `block_size` 的处理：
 
@@ -376,8 +404,6 @@ AttentionSelectorConfig(
 只有用户显式指定 --block-size 时，selector 才把 block_size 作为硬约束传给 backend 校验；
 如果不是用户指定，则 block_size=None，后面可以由 backend preferred block size 再调整。
 ```
-
-位置：`code/vllm/vllm/v1/attention/selector.py:79`
 
 ### 6.2 selector 本身不写平台优先级
 
@@ -391,21 +417,18 @@ current_platform.get_attn_backend_cls(
 )
 ```
 
-位置：`code/vllm/vllm/v1/attention/selector.py:121`
-
-这里的 `backend` 是：
+这里的 `backend` 来自：
 
 ```text
-vllm_config.attention_config.backend
+attention_config.backend_per_kind 的 kind 覆盖（若命中）
+否则 attention_config.backend
 ```
 
-也就是用户显式指定的 backend，或者 `None`。平台方法返回的是 backend 的 qualname/path；selector 随后用 `resolve_obj_by_qualname()` 把它解析成 `type[AttentionBackend]`。
+platform 方法返回的是 backend 的 qualname/path；selector 随后用 `resolve_obj_by_qualname()` 把它解析成 `type[AttentionBackend]`。
 
 ### 6.3 结果会被缓存
 
 `_cached_get_attn_backend()` 使用 `@cache`。
-
-位置：`code/vllm/vllm/v1/attention/selector.py:113`
 
 缓存 key 里包括：
 
@@ -413,35 +436,30 @@ vllm_config.attention_config.backend
 selected backend
 AttentionSelectorConfig
 num_heads
+run-wide kv cache dtype
 ```
 
 这避免同样配置的多个 layer 重复选择和重复 import。
 
-### 6.4 选择后可能调整全局 KV cache layout
+### 6.4 KV cache layout 不再由 selector 单点设置
 
-选出 backend class 后，selector 会检查：
+当前 selector 只返回 backend 类；它不会调用 `set_kv_cache_layout()`。
 
-```python
-required_layout = backend.get_required_kv_cache_layout()
-```
-
-位置：`code/vllm/vllm/v1/attention/selector.py:132`
-
-如果 backend 要求特定 layout，则调用：
+全局 KV cache layout 由 engine core 统一解析：
 
 ```text
-set_kv_cache_layout(required_layout)
+executor.get_supported_kv_cache_layouts()
+  → resolve_kv_cache_layout(...)
+  → set_kv_cache_layout(...)
 ```
 
-这说明 backend selection 不只是返回一个类，还可能影响后续 KV cache 全局布局策略。
+原因是单个 layer 的选择看不到同一模型其他 layer 的 backend，必须由 engine core 汇总所有 worker 的 `supported_kv_cache_layouts()` 后统一决定。
 
 ---
 
 ## 7. backend 抽象：一个 backend 必须提供什么
 
-`AttentionBackend` 抽象类定义在 `backend.py`。
-
-位置：`code/vllm/vllm/v1/attention/backend.py:56`
+`AttentionBackend` 抽象类定义在 `vllm/v1/attention/backend.py`。
 
 一个 backend 最核心要提供：
 
@@ -449,10 +467,8 @@ set_kv_cache_layout(required_layout)
 get_name()
 get_impl_cls()
 get_builder_cls()
-get_kv_cache_shape()
+get_supported_kernel_block_sizes()
 ```
-
-位置：`code/vllm/vllm/v1/attention/backend.py:73`
 
 分别对应：
 
@@ -461,11 +477,12 @@ get_kv_cache_shape()
 | `get_name()` | backend 名字，用于日志和 enum 对齐 |
 | `get_impl_cls()` | attention forward 的具体实现类 |
 | `get_builder_cls()` | attention metadata builder 类 |
-| `get_kv_cache_shape()` | 此 backend 期望的 KV cache tensor 逻辑形状 |
-| `get_kv_cache_stride_order()` | 此 backend 期望的 KV cache 物理 stride 顺序 |
+| `full_cls_name()` | 模块 + 类名，用于 attention group 去重 |
 | `get_supported_head_sizes()` | 支持哪些 head size；空列表表示不限制 |
 | `get_supported_kernel_block_sizes()` | 支持哪些 kernel block size |
-| `get_required_kv_cache_layout()` | 是否强制某种全局 KV cache layout |
+| `get_preferred_block_size()` | backend 推荐的 block size |
+| `customize_spec()` | 按 kernel 需要调整 KV cache spec |
+| `supported_kv_cache_layouts()` | 能消费哪些 KV cache layout；None 表示不限制 |
 
 ### 7.1 validate_configuration() 是统一校验入口
 
@@ -483,13 +500,16 @@ multimodal prefix full attention
 per-head quant scales
 compute capability
 attention type
+sliding window
+R-SWA
 non-causal attention
 batch invariance
 KV connector
+HiSparse
+PCP / DCP
+adaptive verification（device-cpu query lens mismatch）
 backend 自定义组合条件
 ```
-
-位置：`code/vllm/vllm/v1/attention/backend.py:309`
 
 它返回的是：
 
@@ -519,19 +539,15 @@ supports_combination(...)
 
 返回具体不合法原因。
 
-位置：`code/vllm/vllm/v1/attention/backend.py:294`
-
 ---
 
 ## 8. CUDA 平台如何选择 backend
 
-CUDA 平台选择逻辑在 `platforms/cuda.py`。
+CUDA 平台选择逻辑在 `vllm/platforms/cuda.py`。
 
 ### 8.1 CUDA 的候选优先级
 
 优先级函数是 `_get_backend_priorities()`。
-
-位置：`code/vllm/vllm/platforms/cuda.py:83`
 
 它按两个大维度分支：
 
@@ -543,41 +559,40 @@ use_mla = True ：DeepSeek-style MLA attention
 再按 device capability 分支：
 
 ```text
-标准 attention：major == 10 走 Blackwell / SM 10.x 优先级，否则走通用 CUDA 优先级；
+标准 attention：major == 10 且非 non-causal 走 Blackwell / SM 10.x 优先级，否则走通用 CUDA 优先级；
 MLA attention：major == 10、major == 12 和其他 CUDA GPU 分别有不同候选列表。
 ```
 
 ### 8.2 标准 attention 的 CUDA 自动优先级
 
-Blackwell / SM 10.x：
+Blackwell / SM 10.x（非 non-causal）：
 
 ```text
-1. FLASHINFER
-2. FLASH_ATTN
-3. TRITON_ATTN
-4. FLEX_ATTENTION
-5. TURBOQUANT
-```
-
-位置：`code/vllm/vllm/platforms/cuda.py:144`
-
-非 Blackwell：
-
-```text
-1. FLASH_ATTN
+1. TRITON_FLASHINFER   # 仅 multimodal prefix
 2. FLASHINFER
-3. TRITON_ATTN
-4. FLEX_ATTENTION
-5. TURBOQUANT
+3. FLASH_ATTN
+4. TRITON_ATTN
+5. FLEX_ATTENTION
+6. TURBOQUANT
 ```
 
-位置：`code/vllm/vllm/platforms/cuda.py:153`
+非 Blackwell（以及 SM10 的 non-causal）：
+
+```text
+1. TRITON_FLASH_ATTN   # 仅 SM90 + multimodal prefix
+2. FLASH_ATTN
+3. FLASHINFER
+4. TRITON_ATTN
+5. FLEX_ATTENTION
+6. TURBOQUANT
+```
 
 直观理解：
 
 ```text
 Hopper/Ampere：FlashAttention 优先；
 Blackwell：FlashInfer / TRT-LLM 路径优先；
+SM10 的 non-causal 会退回 FlashAttention 优先，因为 FlashInfer 的 non-causal cutlass 路径存在问题；
 Triton/Flex/TurboQuant 作为后续可用候选。
 ```
 
@@ -595,16 +610,12 @@ Blackwell / SM 10.x：
 7. sparse MLA 候选
 ```
 
-位置：`code/vllm/vllm/platforms/cuda.py:92`
-
 SM 12.x：
 
 ```text
 1. TRITON_MLA
 2. FLASHINFER_MLA_SPARSE_SM120
 ```
-
-位置：`code/vllm/vllm/platforms/cuda.py:129`
 
 其他 CUDA GPU：
 
@@ -615,9 +626,8 @@ SM 12.x：
 4. TRITON_MLA
 5. FLASH_ATTN_MLA_SPARSE
 6. FLASHMLA_SPARSE
+7. FLASHINFER_MLA_SPARSE_SM90  # head_size 为 512 时排在 sparse 候选之前
 ```
-
-位置：`code/vllm/vllm/platforms/cuda.py:135`
 
 这里要注意两点：
 
@@ -628,13 +638,9 @@ SM 12.x：
 
 `AttentionConfig.backend` / `--attention-backend` 传给 `get_attn_backend(use_mla=True)`，主要决定 MLA attention backend / decode 主路径；MLA prefill backend 由 `mla_prefill_backend` 或自动逻辑决定，入口在 `get_mla_prefill_backend(vllm_config)`。因此 `--attention-backend FLASHMLA` 不等价于 prefill 也走 FlashMLA。
 
-位置：`code/vllm/vllm/model_executor/layers/attention/mla_attention.py:493`
-
 ### 8.4 Blackwell sparse MLA 的特殊排序
 
 CUDA Blackwell 上 sparse MLA 后端会根据 KV cache dtype 和 head 数选择顺序。
-
-位置：`code/vllm/vllm/platforms/cuda.py:94`
 
 逻辑是：
 
@@ -643,10 +649,10 @@ CUDA Blackwell 上 sparse MLA 后端会根据 KV cache dtype 和 head 数选择�
   FLASHINFER_MLA_SPARSE 优先于 FLASHMLA_SPARSE
 
 如果 KV cache 是 bf16 且 num_heads <= 16：
-  FLASHINFER_MLA_SPARSE 优先
+  FLASH_ATTN_MLA_SPARSE_FA4 → FLASHINFER_MLA_SPARSE → FLASHMLA_SPARSE
 
 否则：
-  FLASHMLA_SPARSE 优先
+  FLASHMLA_SPARSE → FLASHINFER_MLA_SPARSE
 ```
 
 这说明 `num_heads` 不是普通标准 attention 必需项，但对某些 MLA sparse backend 的优先级会产生影响。
@@ -654,8 +660,6 @@ CUDA Blackwell 上 sparse MLA 后端会根据 KV cache dtype 和 head 数选择�
 ### 8.5 CUDA 手动选择逻辑
 
 `CudaPlatformBase.get_attn_backend_cls()` 首先处理 `selected_backend`。
-
-位置：`code/vllm/vllm/platforms/cuda.py:391`
 
 如果用户显式指定：
 
@@ -665,8 +669,6 @@ CUDA Blackwell 上 sparse MLA 后端会根据 KV cache dtype 和 head 数选择�
 3. 如果 invalid_reasons 非空：raise ValueError
 4. 否则返回 selected_backend.get_path()
 ```
-
-位置：`code/vllm/vllm/platforms/cuda.py:401`
 
 所以显式选择失败时不会自动 fallback。
 
@@ -683,11 +685,7 @@ CUDA Blackwell 上 sparse MLA 后端会根据 KV cache dtype 和 head 数选择�
 6. 如果没有合法 backend，抛出包含所有原因的 ValueError
 ```
 
-位置：`code/vllm/vllm/platforms/cuda.py:354`
-
 如果用户指定了 `--block-size`，且这个 block size 排除了更高优先级 backend，会打印 warning。
-
-位置：`code/vllm/vllm/platforms/cuda.py:457`
 
 这解释了一个常见现象：
 
@@ -700,13 +698,11 @@ CUDA Blackwell 上 sparse MLA 后端会根据 KV cache dtype 和 head 数选择�
 
 ## 9. ROCm 平台如何选择 backend
 
-ROCm 平台选择逻辑在 `platforms/rocm.py`。
+ROCm 平台选择逻辑在 `vllm/platforms/rocm.py`。
 
 ### 9.1 ROCm 的候选优先级
 
 入口是 `_get_backend_priorities()`。
-
-位置：`code/vllm/vllm/platforms/rocm.py:407`
 
 它按三类分支：
 
@@ -724,8 +720,6 @@ standard attention
 ROCM_AITER_MLA_SPARSE
 ```
 
-位置：`code/vllm/vllm/platforms/rocm.py:414`
-
 ### 9.3 ROCm MLA
 
 如果 `use_mla=True`：
@@ -740,32 +734,30 @@ ROCM_AITER_MLA_SPARSE
   1. TRITON_MLA
 ```
 
-位置：`code/vllm/vllm/platforms/rocm.py:417`
-
 ### 9.4 ROCm standard attention
 
 标准 attention 候选：
 
 ```text
-1. ROCM_ATTN        # 但 KV connector 场景会跳过
+1. ROCM_ATTN        # KV connector 场景会跳过
 2. ROCM_AITER_FA    # AITER MHA enabled 时加入
 3. ROCM_AITER_UNIFIED_ATTN  # AITER found/supported 时加入
 4. TRITON_ATTN
 5. TURBOQUANT
+6. ROCM_OCTAVE
+7. ULTRAQUANT
 ```
-
-位置：`code/vllm/vllm/platforms/rocm.py:429`
 
 两个重要细节：
 
 ```text
-1. ROCM_ATTN 使用 (2, num_blocks, ...) KV cache layout；
-   这和要求 blocks-first layout 的 KV connector 不兼容；
+1. ROCM_ATTN 使用 legacy layout；
+   这和要求统一 layout 的 KV connector 不兼容；
    所以 use_kv_connector=True 时不会把 ROCM_ATTN 加入候选。
 2. encoder-decoder 模型也会从自动候选中移除 ROCM_ATTN，避免 encoder / decoder backend layout 不匹配。
+3. 在 gfx1201 / gfx1100 上，若 KV dtype 不是 fp8_e5m2，TRITON_ATTN 会与 ROCM_ATTN 交换位置；
+4. RDNA4 上 ROCM_AITER_UNIFIED_ATTN 会被提到候选队首。
 ```
-
-位置：`code/vllm/vllm/platforms/rocm.py:429`；encoder-decoder 过滤位置：`code/vllm/vllm/platforms/rocm.py:516`
 
 ### 9.5 ROCm 的校验和选择流程
 
@@ -776,7 +768,7 @@ ROCm 和 CUDA 一样：
 自动 backend：按优先级遍历候选，选择第一个合法 backend。
 ```
 
-位置：`code/vllm/vllm/platforms/rocm.py:545`
+例外：如果显式 backend 与 turboquant / ultraquant 的 packed KV 布局不兼容，ROCm 会记录日志并退回该层的自动选择，而不是直接失败。
 
 ---
 
@@ -787,39 +779,31 @@ ROCm 和 CUDA 一样：
 CPU 平台的 attention backend 很直接：
 
 ```text
-CPU_ATTN
+非 MLA：CPU_ATTN
+MLA：AMX_MLA（AMX 可用且未显式指定 CPU_MLA 时）或 CPU_MLA
+sparse：直接报 NotImplementedError
 ```
-
-位置：`code/vllm/vllm/platforms/cpu.py:75`
 
 如果用户显式指定了非 `CPU_ATTN` backend，CPU 平台只会记录日志，最终仍返回 `CPU_ATTN`。
 
 同时：
 
 ```text
-MLA is not supported on CPU
+MLA is not supported for sparse attention on CPU
 Sparse Attention is not supported on CPU
 ```
 
-位置：`code/vllm/vllm/platforms/cpu.py:81`
-
 ### 10.2 XPU
 
-XPU 平台重写了 `get_attn_backend_cls()`：会先设置 NHD layout，再按 TurboQuant / sparse / MLA / 显式 backend / multimodal prefix / dtype 等分支返回 backend。特殊点是：如果启用 multimodal prefix，或显式选择 `FLASH_ATTN` 但 dtype 是 `torch.float32`，XPU 会 fallback 到 `TRITON_ATTN`。
-
-位置：`code/vllm/vllm/platforms/xpu.py:121` 到 `code/vllm/vllm/platforms/xpu.py:176`
+XPU 平台重写了 `get_attn_backend_cls()`：会先处理 TurboQuant / sparse / MLA / 显式 backend / batch invariant / multimodal prefix / dtype 等分支返回 backend。特殊点是：如果启用 multimodal prefix，或 dtype 是 `torch.float32`，XPU 会 fallback 到 `TRITON_ATTN`；MLA 场景则可能 fallback 到 `TRITON_MLA`。
 
 XPU 也有自己的 config update / block size update；对 GDN attention 这类内核，还会把 block size 对齐到 kernel 支持的大小。
-
-位置：`code/vllm/vllm/platforms/xpu.py:260`
 
 ### 10.3 ViT attention 不是普通 decoder attention selector
 
 平台基类提供 `get_vit_attn_backend()`，默认是 `TORCH_SDPA`。
 
-位置：`code/vllm/vllm/platforms/interface.py:389`
-
-CUDA / ROCm 会 override ViT backend 选择，例如 CUDA 会在：
+CUDA / ROCm / XPU 会 override ViT backend 选择，例如 CUDA 会在：
 
 ```text
 FLASH_ATTN
@@ -829,8 +813,6 @@ FLASHINFER
 ```
 
 之间选择。
-
-位置：`code/vllm/vllm/platforms/cuda.py:489`
 
 所以 ViT attention backend 选择不完全等同于 decoder attention 的 `get_attn_backend()` 主链路。
 
@@ -842,8 +824,6 @@ FLASHINFER
 
 入口：`Attention.__init__()`
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:221`
-
 如果调用者没有显式传入 `attn_backend`，就会调用：
 
 ```python
@@ -853,13 +833,12 @@ self.attn_backend = get_attn_backend(
     kv_cache_dtype,
     use_mla=False,
     has_sink=self.has_sink,
-    use_mm_prefix=self.use_mm_prefix,
+    use_mm_prefix=...,
     use_per_head_quant_scales=use_per_head_quant_scales,
     attn_type=attn_type,
+    has_sliding_window=sliding_window is not None,
 )
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:349`
 
 这里几个参数的来源很关键：
 
@@ -869,9 +848,10 @@ self.attn_backend = get_attn_backend(
 | `dtype` | 当前默认 dtype，通常是模型 dtype | 过滤 fp16 / bf16 / fp32 支持 |
 | `kv_cache_dtype` | `cache_config.cache_dtype` | 过滤 fp8 / fp16 / bf16 / turboquant 等 KV cache 支持 |
 | `has_sink` | `extra_impl_args.get("sinks")` | StreamingLLM sink 支持 |
-| `use_mm_prefix` | `model_config.is_mm_prefix_lm` | 多模态 prefix bidirectional/full attention 支持 |
+| `use_mm_prefix` | `use_mm_prefix and model_config.is_mm_prefix_lm` | 多模态 prefix bidirectional/full attention 支持 |
 | `use_per_head_quant_scales` | checkpoint kv_cache_scheme | per-head KV quant scale 支持 |
 | `attn_type` | decoder / encoder / encoder_decoder | 不同 attention 类型支持 |
+| `has_sliding_window` | `sliding_window is not None` | sliding window 支持 |
 
 选出 backend 后：
 
@@ -880,13 +860,9 @@ impl_cls = self.attn_backend.get_impl_cls()
 self.impl = impl_cls(...)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:417`
-
 ### 11.2 MLAAttention 层
 
 入口：`MLAAttention.__init__()`
-
-位置：`code/vllm/vllm/model_executor/layers/attention/mla_attention.py:339`
 
 如果没有显式传入 `attn_backend`：
 
@@ -898,18 +874,15 @@ self.attn_backend = get_attn_backend(
     use_mla=True,
     use_sparse=use_sparse,
     num_heads=self.num_heads,
+    has_sliding_window=sliding_window is not None,
 )
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/attention/mla_attention.py:404`
 
 MLA 的 `head_size` 不是普通 attention 的 head dim，而是：
 
 ```text
 kv_lora_rank + qk_rope_head_dim
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/attention/mla_attention.py:381`
 
 因此 MLA backend 的 head size 判断要按 MLA cache 表示理解，而不是普通 Q/K/V head dim。
 
@@ -921,9 +894,7 @@ kv_lora_rank + qk_rope_head_dim
 attn_backend is not None：直接使用传入 backend，不再调用 get_attn_backend()
 ```
 
-标准 attention 位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:348`
-
-MLA 位置：`code/vllm/vllm/model_executor/layers/attention/mla_attention.py:397`
+`MLAAttention` 还会断言传入 backend 是 MLA backend。
 
 这种路径常用于特殊模型包装、测试或动态 subclass backend。
 
@@ -931,31 +902,25 @@ MLA 位置：`code/vllm/vllm/model_executor/layers/attention/mla_attention.py:39
 
 ## 12. GPUModelRunner 如何使用选择结果
 
-backend selection 发生在 attention layer 初始化时，但真正“批处理和执行层”是在 `GPUModelRunner` 里把 backend 组织起来。初始化顺序上，legacy runner 会先 `initialize_attn_backend()` 聚合 attention groups / 检查 CUDA graph，再 `prepare_kernel_block_sizes()`，然后 `initialize_metadata_builders()`，最后 `initialize_kv_cache_tensors()`。
+backend selection 发生在 attention layer 初始化时，但真正“批处理和执行层”是在 `GPUModelRunner` 里把 backend 组织起来。初始化顺序上，`initialize_kv_cache()` 会先 `init_attn_backend()` 聚合 attention groups / 检查 CUDA graph，再解析 cudagraph mode，然后 `init_kv_cache()` 分配并绑定 KV cache。
 
-### 12.1 initialize_attn_backend() 按 KV cache group 聚合 backend
+### 12.1 init_attn_backend() 按 KV cache group 聚合 backend
 
-`GPUModelRunner.initialize_attn_backend()` 会遍历 `kv_cache_config.kv_cache_groups`。
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:6854`
+`init_attn_backend()` 会遍历 `kv_cache_config.kv_cache_groups`。
 
 它对每个 layer 调用：
 
 ```python
-attn_backend = layers[layer_name].get_attn_backend()
+attn_backend = attn_layers[layer_name].get_attn_backend()
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:6896`
 
 然后按这个 key 聚合：
 
 ```text
-full backend class name
+backend full_cls_name
 layer KVCacheSpec
 num_heads_q
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:6915`
 
 聚合的结果是 `AttentionGroup`。
 
@@ -963,34 +928,25 @@ num_heads_q
 同一 KV cache group 内，backend 相同、KV spec 相同、num_heads_q 相同的 layer 可以共享 metadata builder。
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:6925`
-
 ### 12.2 backend 会影响 CUDA graph 模式
 
-在真正创建 builder 前，ModelRunner 会先检查所有 backend builder 的 CUDA graph 支持级别：
+在真正创建 builder 后，ModelRunner 会检查所有 backend builder 的 CUDA graph 支持级别：
 
 ```python
-builder_cls = attn_backend.get_builder_cls()
-cg_support = builder_cls.get_cudagraph_support(...)
+cg_support = builder.get_cudagraph_support(vllm_config, group.kv_cache_spec)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:7014`
-
-然后取最保守的支持级别，交给：
+`init_attn_backend()` 汇总成 `AttentionCGSupportInfo`，再交给：
 
 ```text
 compilation_config.resolve_cudagraph_mode_and_sizes(...)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:7022`
-
 所以 backend 不只是影响 attention kernel，还会影响 CUDA graph capture 能不能开、怎么开、capture size 怎么定。
 
-### 12.3 initialize_metadata_builders() 创建 builder
+### 12.3 AttentionGroup.create_metadata_builders() 创建 builder
 
-`initialize_metadata_builders()` 会让每个 `AttentionGroup` 创建 metadata builder。
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:6961`
+`init_attn_backend()` 第二阶段会让每个 `AttentionGroup` 创建 metadata builder。
 
 核心关系：
 
@@ -1002,7 +958,7 @@ AttentionGroup.backend
   → per-layer AttentionMetadata
 ```
 
-后续 `_build_attention_metadata()` 每轮执行时就会调用这些 builder。
+后续 `build_attn_metadata()` 每轮执行时就会调用这些 builder。
 
 ---
 
@@ -1010,15 +966,11 @@ AttentionGroup.backend
 
 `AttentionMetadataBuilder` 是 backend 和 ModelRunner 之间的协议层。
 
-位置：`code/vllm/vllm/v1/attention/backend.py:600`
-
 它至少要实现：
 
 ```text
 build(common_prefix_len, common_attn_metadata, fast_build=False)
 ```
-
-位置：`code/vllm/vllm/v1/attention/backend.py:667`
 
 输入是通用的 `CommonAttentionMetadata`，输出是 backend 自己的 `AttentionMetadata`。
 
@@ -1039,18 +991,19 @@ slot_mapping
 causal
 logits_indices_padded
 num_logits_indices
+max_logits_per_req
 encoder_seq_lens
 encoder_seq_lens_cpu
 dcp_local_seq_lens
-dcp_local_seq_lens_cpu
+dcp_local_seq_lens_cpu_upper_bound
 positions
 is_prefilling
 seq_lens_cpu_upper_bound
+req_idx
 mm_req_doc_ranges
 rswa_prefix_lens
+mamba_prefill_checkpoints
 ```
-
-位置：`code/vllm/vllm/v1/attention/backend.py:395`
 
 这是一份“所有 backend 都可能用到的 batch 描述”。
 
@@ -1059,14 +1012,14 @@ rswa_prefix_lens
 例如：
 
 ```text
-FlashAttention builder 关心 varlen / cu_seqlens / block table / cascade 等；
+FlashAttention builder 关心 varlen / cu_seqlens / block table / scheduler_metadata / mm prefix / R-SWA；
 Triton builder 主要准备 Triton kernel 所需的统一 paged attention metadata 和 scratch / segment buffer，不像 FlashInfer / MLA 那样显式拆出 prefill / decode 子对象；
 FlashInfer builder 会显式构造 prefill / decode wrapper metadata；
 MLA builder 会额外拆 num_decodes / num_prefills / chunked_context / prefill_backend；
 Flex builder 会构造更灵活的 block mask / prefix mask。
 ```
 
-这就是为什么 backend selection 会影响 `_build_attention_metadata()` 的产物。
+这就是为什么 backend selection 会影响 `build_attn_metadata()` 的产物。
 
 ### 13.3 builder 还能要求 batch reorder
 
@@ -1076,64 +1029,37 @@ Flex builder 会构造更灵活的 block mask / prefix mask。
 reorder_batch_threshold
 ```
 
-位置：`code/vllm/vllm/v1/attention/backend.py:607`
+它声明“query 长度不超过该阈值的 request 可以按 decode 处理”。builder 可通过 `_init_reorder_batch_threshold()` 结合 spec-as-decode 能力调整该值。
 
-ModelRunner 会收集所有 group 的 threshold，取最保守值。
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:7052`
-
-这会影响 decode / prefill 混合 batch 的排列方式。
+当前 GPU runner 在 `prepare_inputs()` 中用 `sort_batch_req_ids()` 把 verification/decode → short_extend → prefill 排序；builder 内部再用 `split_decodes_and_prefills()` 做 prefill/decode 拆分。
 
 ---
 
 ## 14. backend 如何影响 KV cache
 
-### 14.1 backend 决定 KV cache shape
+### 14.1 KV cache 由 spec + layout 决定
 
-KV cache tensor 分配后会被 reshape 成 backend 期望的形状。
+当前代码的 KV cache 形状由 `KVCacheSpec` 和全局 layout 决定。流程是：
 
-在 `GPUModelRunner._reshape_kv_cache_tensors()` 中：
-
-```python
-kv_cache_shape = attn_backend.get_kv_cache_shape(
-    kernel_num_blocks,
-    shape_block_size,
-    kv_cache_spec.num_kv_heads,
-    kv_cache_spec.head_size,
-    cache_dtype_str=self.cache_config.cache_dtype,
-)
+```text
+Attention.get_kv_cache_config() / MLAAttention.get_kv_cache_config()
+  → AttentionSpec / MLAAttentionSpec
+  → KVCacheConfig
+  → allocate_kv_cache(..., layout=cache_config.get_resolved_kv_cache_layout(), ...)
+  → create_kv_cache_views(...)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:7264`
+backend 通过 `customize_spec()` 调整 spec（例如 MLA 的 per-token-head scale 字节），通过 `supported_kv_cache_layouts()` 参与全局 layout 解析。
 
 这意味着不同 backend 可以有不同 KV cache layout，例如：
 
 ```text
-标准 attention 常见形状可能包含 K/V 维度；
+标准 attention 常见 layout 包含 K/V 维度；
 MLA cache 通常存 compressed latent KV + rope 部分；
 TurboQuant / sparse / special backend 可能有更特殊的 packed layout。
 ```
 
-### 14.2 backend 还能决定 stride order
-
-ModelRunner 会尝试读取：
-
-```text
-attn_backend.get_kv_cache_stride_order()
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:7272`
-
-如果 backend 实现了这个方法，就按它返回的顺序重排物理维度。
-
-这说明：
-
-```text
-KV cache 的逻辑 shape 和物理 memory layout 可以不同；
-backend selection 会同时决定这两者。
-```
-
-### 14.3 backend 可以影响 block size
+### 14.2 backend 可以影响 block size
 
 平台在模型加载后会调用：
 
@@ -1141,18 +1067,12 @@ backend selection 会同时决定这两者。
 current_platform.update_block_size_for_backend(vllm_config)
 ```
 
-例如单进程 executor 在 load_model 后调用。
-
-位置：`code/vllm/vllm/v1/executor/uniproc_executor.py:69`
-
-通用逻辑会找到模型里的第一个 non-SSM attention backend，然后：
+通用逻辑会找到模型里的所有 non-SSM attention backend，然后：
 
 ```text
 如果用户没显式指定 block_size：
-  cache_config.block_size = backend_cls.get_preferred_block_size(DEFAULT_BLOCK_SIZE)
+  cache_config.block_size = 所有 backend 都能接受的 preferred block size
 ```
-
-位置：`code/vllm/vllm/platforms/interface.py:609`
 
 这解释了为什么 selector 里用户没指定 block size 时传 `None`：
 
@@ -1177,8 +1097,6 @@ current_platform.update_block_size_for_backend(vllm_config)
 6. unified_attention_with_output 再从 forward context 取 attention metadata / kv_cache / slot_mapping，并调用 self.impl.forward(...)。
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:485`
-
 最终调用：
 
 ```python
@@ -1194,8 +1112,6 @@ self.impl.forward(
 )
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:830`
-
 这里的 `self.impl` 就是 backend selection 后的 `backend.get_impl_cls()`。
 
 ### 15.2 backend 决定 KV cache update 是否在 forward 内完成
@@ -1206,8 +1122,6 @@ self.impl.forward(
 forward_includes_kv_cache_update: bool = True
 ```
 
-位置：`code/vllm/vllm/v1/attention/backend.py:67`
-
 如果某 backend 不把 KV cache update 包在 forward 里，`Attention.forward()` 会先调用：
 
 ```text
@@ -1215,8 +1129,6 @@ unified_kv_cache_update(...)
 ```
 
 再调用 attention。
-
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:540`
 
 这说明 backend selection 会影响：
 
@@ -1233,8 +1145,6 @@ forward_mha：prefill / compute-friendly path
 forward_mqa：decode / data-movement-friendly path
 ```
 
-位置：`code/vllm/vllm/v1/attention/backend.py:943`
-
 `MLAAttention.forward_impl()` 会根据 metadata 中的：
 
 ```text
@@ -1243,14 +1153,12 @@ num_decode_tokens
 num_prefills
 ```
 
-`forward_impl()` 会据此计算局部变量 `num_mqa_tokens` / `num_mha_tokens`，再分别调用：
+计算局部变量 `num_mqa_tokens` / `num_mha_tokens`，再分别调用：
 
 ```text
 self.impl.forward_mha(...)
 self.impl.forward_mqa(...)
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/attention/mla_attention.py:696`
 
 这就是为什么 MLA backend selection 比标准 attention 更复杂：
 
@@ -1296,7 +1204,7 @@ backend=FLASH_ATTN
 ValueError: Selected backend FLASH_ATTN is not valid for this configuration. Reason: [...]
 ```
 
-但这不是所有平台的通用规则：CPU 会忽略非 `CPU_ATTN` 的显式 backend 并返回 `CPU_ATTN`；XPU 在 multimodal prefix 或 dtype 为 `torch.float32` 时会 fallback 到 `TRITON_ATTN`。
+但这不是所有平台的通用规则：CPU 会忽略非 `CPU_ATTN` 的显式 backend 并返回 `CPU_ATTN`；XPU 在 multimodal prefix 或 dtype 为 `torch.float32` 时会 fallback 到 `TRITON_ATTN`；ROCm 在 turboquant / ultraquant packed KV 场景会退回该层的自动选择。
 
 ### 16.3 为什么 CUDA / ROCm 不 fallback
 
@@ -1318,8 +1226,6 @@ supports_dtype(dtype)
 
 过滤。
 
-位置：`code/vllm/vllm/v1/attention/backend.py:163`
-
 ### 17.2 KV cache dtype
 
 `kv_cache_dtype` 来自 `cache_config.cache_dtype`。
@@ -1334,6 +1240,7 @@ fp8
 fp8_e4m3
 fp8_e5m2
 fp8_ds_mla
+mxfp4_mla
 turboquant_...
 ```
 
@@ -1344,8 +1251,6 @@ supports_kv_cache_dtype(kv_cache_dtype)
 ```
 
 过滤。
-
-位置：`code/vllm/vllm/v1/attention/backend.py:168`
 
 ### 17.3 block size
 
@@ -1358,8 +1263,6 @@ supports_block_size(block_size)
 ```
 
 过滤。
-
-位置：`code/vllm/vllm/v1/attention/backend.py:176`
 
 如果用户没有指定 block size，则：
 
@@ -1379,10 +1282,6 @@ DeviceCapability(major, minor)
 
 传给 backend 校验。
 
-CUDA 抽象 stub 位置：`code/vllm/vllm/platforms/cuda.py:256`；实际实现分别在 NVML / non-NVML 平台类中：`code/vllm/vllm/platforms/cuda.py:728`、`code/vllm/vllm/platforms/cuda.py:964`
-
-ROCm 获取位置：`code/vllm/vllm/platforms/rocm.py:698`
-
 backend 会通过：
 
 ```text
@@ -1390,8 +1289,6 @@ supports_compute_capability(device_capability)
 ```
 
 过滤。
-
-位置：`code/vllm/vllm/v1/attention/backend.py:290`
 
 ### 17.5 attention type
 
@@ -1404,8 +1301,6 @@ encoder_only
 encoder_decoder
 ```
 
-定义位置：`code/vllm/vllm/v1/attention/backend.py:33`
-
 backend 会通过：
 
 ```text
@@ -1416,9 +1311,7 @@ supports_attn_type(attn_type)
 
 默认 backend 只支持 decoder，其他类型需要 backend override。
 
-位置：`code/vllm/vllm/v1/attention/backend.py:281`
-
-### 17.6 multimodal prefix / non-causal / sink
+### 17.6 multimodal prefix / non-causal / sink / sliding window
 
 这些特殊能力分别通过：
 
@@ -1426,11 +1319,11 @@ supports_attn_type(attn_type)
 supports_mm_prefix()
 supports_non_causal()
 supports_sink()
+supports_sliding_window()
+supports_rswa()
 ```
 
 过滤。
-
-位置：`code/vllm/vllm/v1/attention/backend.py:241`
 
 例如多模态 prefix LM 要求部分 multimodal token 能做 full / bidirectional attention，不支持该能力的 backend 会被排除。
 
@@ -1444,8 +1337,6 @@ use_kv_connector=True
 
 selector 会把它写入 `AttentionSelectorConfig`。
 
-位置：`code/vllm/vllm/v1/attention/selector.py:85`
-
 backend 会通过：
 
 ```text
@@ -1454,11 +1345,7 @@ supports_kv_connector()
 
 过滤。
 
-位置：`code/vllm/vllm/v1/attention/backend.py:277`
-
 ROCm 还会在候选阶段直接跳过某些 layout 不兼容的 backend，例如 `ROCM_ATTN`。
-
-位置：`code/vllm/vllm/platforms/rocm.py:429`
 
 ---
 
@@ -1473,8 +1360,6 @@ if use_mla != cls.is_mla():
   use_mla=True  且 backend 非 MLA → MLA not supported
   use_mla=False 且 backend 是 MLA → non-MLA not supported
 ```
-
-位置：`code/vllm/vllm/v1/attention/backend.py:339`
 
 所以：
 
@@ -1491,8 +1376,6 @@ MLAAttention 不会误选标准 backend。
 use_sparse == backend.is_sparse()
 ```
 
-位置：`code/vllm/vllm/v1/attention/backend.py:346`
-
 因此：
 
 ```text
@@ -1508,7 +1391,19 @@ MLAAttention 在 decode backend 选完后，还会创建：
 self.prefill_backend = get_mla_prefill_backend(vllm_config)(...)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/mla_attention.py:493`
+`MLAPrefillBackendEnum` 当前包括：
+
+```text
+FLASH_ATTN
+FLASHINFER
+TRTLLM_RAGGED
+TOKENSPEED_MLA
+ROCM_AITER_FA
+ROCM_AITER_FLYDSL_FP8
+CPU
+ZEN_CPU
+CUSTOM
+```
 
 这意味着一个 MLA layer 里可能同时存在：
 
@@ -1519,17 +1414,15 @@ prefill backend：FLASH_ATTN / FLASHINFER / TRTLLM_RAGGED / TOKENSPEED_MLA / ...
 
 所以看到 `FLASHMLA` 不代表 prefill 也走 FlashMLA。
 
-### 18.4 MLA KV cache shape 不同
+### 18.4 MLA KV cache 表示不同
 
-`MLACommonBackend.get_kv_cache_shape()` 返回：
+MLA 的 KV cache 配置由 `MLAAttentionSpec` 描述，`num_kv_heads` 为 1，`head_size` 为：
 
 ```text
-(num_blocks, block_size, head_size)
+kv_lora_rank + qk_rope_head_dim
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/mla_attention.py:1216`
-
-普通 attention backend 通常需要同时存 K 和 V；MLA 存的是 compressed latent KV 与 rope 相关部分，语义不同。
+普通 attention backend 通常需要同时存 K 和 V；MLA 存的是 compressed latent KV 与 rope 相关部分，并通过 `state_content_bytes` 描述特殊 packed 格式（如 `fp8_ds_mla`、`mxfp4_mla`）。因此 MLA 的 KV cache 不是普通 K/V 二元组的简单变体。
 
 ---
 
@@ -1538,7 +1431,7 @@ prefill backend：FLASH_ATTN / FLASHINFER / TRTLLM_RAGGED / TOKENSPEED_MLA / ...
 backend selection 直接影响三件事：
 
 ```text
-1. KV cache tensor 怎么分配和 reshape
+1. KV cache spec / layout 如何确定
 2. block table / slot mapping 如何进入 metadata
 3. forward kernel 如何解释这些 metadata 和 cache tensor
 ```
@@ -1551,13 +1444,13 @@ slot_mapping 当前轮具体是什么；
 Scheduler 如何决定 prefill / decode token 数。
 ```
 
-这些由 Scheduler、KV cache manager、InputBatch 和 `_build_attention_metadata()` 共同完成。
+这些由 Scheduler、KV cache manager、InputBatch 和 `build_attn_metadata()` 共同完成。
 
 更准确的边界是：
 
 ```text
 Scheduler / KV manager：决定资源和本轮计划；
-InputBatch：保存请求状态和 block table；
+InputBatch / BlockTables：保存请求状态和 block table；
 ModelRunner：构造 CommonAttentionMetadata；
 backend builder：把 CommonAttentionMetadata 翻译成 backend metadata；
 backend impl：按 metadata 和 KV cache 执行 kernel。
@@ -1596,7 +1489,7 @@ Attention.__init__()
   → 合法则选择 FLASH_ATTN
   → Attention.impl = FlashAttentionImpl(...)
   → GPUModelRunner 创建 FlashAttention metadata builder
-  → KV cache 按 FlashAttention backend shape reshape
+  → KV cache 按 AttentionSpec + 全局 layout 创建视图
   → forward 调用 FlashAttention impl
 ```
 
@@ -1612,6 +1505,7 @@ Attention.__init__()
 GPU：Blackwell，compute capability 10.x
 模型：普通 decoder-only
 没有显式 backend
+非 non-causal
 ```
 
 CUDA 标准 attention 优先级变成：
@@ -1623,8 +1517,6 @@ TRITON_ATTN
 FLEX_ATTENTION
 TURBOQUANT
 ```
-
-位置：`code/vllm/vllm/platforms/cuda.py:144`
 
 所以只要 FlashInfer 当前配置合法，它会优先于 FlashAttention。
 
@@ -1723,8 +1615,6 @@ subclass_attention_backend(...)
 subclass_attention_backend_with_overrides(...)
 ```
 
-位置：`code/vllm/vllm/v1/attention/backend.py:1114`
-
 ### 23.7 FlashAttention 版本在哪里选？
 
 FlashAttention backend 内部会参考：
@@ -1762,7 +1652,11 @@ attention sinks not supported
 compute capability not supported
 attention type encoder_decoder not supported
 non-causal attention not supported
+sliding window not supported
+R-SWA not supported
 KV connector not supported
+DCP not supported
+PCP not supported
 ImportError
 ```
 
@@ -1772,14 +1666,14 @@ ImportError
 
 | 阶段 | 主要函数 / 类 | 核心输入 | 核心输出 | 作用 |
 |---|---|---|---|---|
-| 配置解析 | `AttentionConfig` / `arg_utils` | `--attention-backend` / `--attention-config` | `attention_config.backend` | 保存显式 backend 或 auto |
+| 配置解析 | `AttentionConfig` / `arg_utils` | `--attention-backend` / `--attention-config` | `attention_config.backend` / `backend_per_kind` | 保存显式 backend 或 auto |
 | 层级触发 | `Attention.__init__()` / `MLAAttention.__init__()` | head size、dtype、KV dtype、MLA 标志 | `get_attn_backend(...)` 调用 | 从模型层发起选择 |
 | selector 打包 | `get_attn_backend()` | 层参数 + 当前 `vllm_config` | `AttentionSelectorConfig` | 构造统一选择条件 |
 | 平台选择 | `current_platform.get_attn_backend_cls()` | selected backend + selector config | backend class path | 按平台优先级和校验选 backend |
 | backend 校验 | `AttentionBackend.validate_configuration()` | dtype、head、block、capability 等 | invalid reasons | 判断 backend 是否支持当前配置 |
 | impl 落地 | `backend.get_impl_cls()` | backend class | `AttentionImpl` / `MLAAttentionImpl` | 真正执行 forward kernel |
 | builder 落地 | `backend.get_builder_cls()` | backend class | `AttentionMetadataBuilder` | 构造每轮 attention metadata |
-| cache 落地 | `backend.get_kv_cache_shape()` | num_blocks、block_size、head 信息 | KV cache shape | 决定 KV cache tensor 形状 |
+| cache 落地 | `Attention.get_kv_cache_config()` / `MLAAttention.get_kv_cache_config()` | block_size、heads、dtype | `KVCacheLayerConfig` | 决定 KV cache spec |
 | 执行落地 | `Attention.forward()` / `MLAAttention.forward()` | forward context + metadata + kv_cache | attention output | 调用 backend impl |
 
 ---
@@ -1790,7 +1684,7 @@ Attention backend selection 可以压缩成下面这条线：
 
 ```text
 用户配置 / auto
-  → AttentionConfig.backend
+  → AttentionConfig.backend / backend_per_kind
   → Attention / MLAAttention 构造时调用 get_attn_backend()
   → AttentionSelectorConfig
   → current_platform.get_attn_backend_cls()
@@ -1798,8 +1692,8 @@ Attention backend selection 可以压缩成下面这条线：
   → selected AttentionBackend qualname/path
   → selector resolve_obj_by_qualname()
   → selected AttentionBackend class
-  → get_impl_cls() / get_builder_cls() / get_kv_cache_shape()
-  → AttentionGroup / metadata builder / KV cache reshape
+  → get_impl_cls() / get_builder_cls() / customize_spec() / supported_kv_cache_layouts()
+  → AttentionGroup / metadata builder / KV cache spec & layout
   → forward context
   → backend impl 执行 attention
 ```

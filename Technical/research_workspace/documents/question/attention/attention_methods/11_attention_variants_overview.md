@@ -2,31 +2,34 @@
 
 源码位置：
 
-- `vllm/vllm/model_executor/layers/attention/attention.py`
-- `vllm/vllm/model_executor/layers/attention/mla_attention.py`
-- `vllm/vllm/model_executor/layers/attention/cross_attention.py`
-- `vllm/vllm/model_executor/layers/attention/chunked_local_attention.py`
-- `vllm/vllm/model_executor/layers/attention/prefill_prefix_lm_attention.py`
-- `vllm/vllm/model_executor/layers/attention/static_sink_attention.py`
-- `vllm/vllm/v1/attention/backend.py`
-- `vllm/vllm/v1/attention/selector.py`
-- `vllm/vllm/v1/attention/backends/registry.py`
-- `vllm/vllm/v1/attention/backends/flash_attn.py`
-- `vllm/vllm/v1/attention/backends/flashinfer.py`
-- `vllm/vllm/v1/attention/backends/triton_attn.py`
-- `vllm/vllm/v1/attention/backends/flex_attention.py`
-- `vllm/vllm/v1/attention/backends/utils.py`
-- `vllm/vllm/v1/attention/ops/triton_unified_attention.py`
-- `vllm/vllm/v1/attention/backends/mla/prefill/registry.py`
-- `vllm/vllm/v1/attention/backends/mla/prefill/selector.py`
-- `vllm/vllm/v1/kv_cache_interface.py`
-- `vllm/vllm/v1/worker/gpu/attn_utils.py`
-- `vllm/vllm/v1/worker/gpu_model_runner.py`
-- `vllm/vllm/platforms/cuda.py`
-- `vllm/vllm/platforms/rocm.py`
-- `vllm/vllm/config/attention.py`
+- `vllm/model_executor/layers/attention/attention.py`
+- `vllm/model_executor/layers/attention/mla_attention.py`
+- `vllm/model_executor/layers/attention/cross_attention.py`
+- `vllm/model_executor/layers/attention/chunked_local_attention.py`
+- `vllm/model_executor/layers/attention/prefill_prefix_lm_attention.py`
+- `vllm/model_executor/layers/attention/static_sink_attention.py`
+- `vllm/model_executor/layers/attention/encoder_only_attention.py`
+- `vllm/v1/attention/backend.py`
+- `vllm/v1/attention/selector.py`
+- `vllm/v1/attention/backends/registry.py`
+- `vllm/v1/attention/backends/utils.py`
+- `vllm/v1/attention/backends/flash_attn.py`
+- `vllm/v1/attention/backends/flashinfer.py`
+- `vllm/v1/attention/backends/triton_attn.py`
+- `vllm/v1/attention/backends/flex_attention.py`
+- `vllm/v1/attention/ops/triton_unified_attention.py`
+- `vllm/v1/attention/backends/mla/prefill/registry.py`
+- `vllm/v1/attention/backends/mla/prefill/selector.py`
+- `vllm/v1/kv_cache_interface.py`
+- `vllm/v1/core/single_type_kv_cache_manager.py`
+- `vllm/v1/worker/gpu/attn_utils.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/block_table.py`
+- `vllm/platforms/cuda.py`
+- `vllm/platforms/rocm.py`
+- `vllm/config/attention.py`
 
-本文用于给 FlashAttention、PagedAttention、MHA / MQA / GQA、MLA、Sliding Window、FlashInfer、FlashMLA、Triton、FlexAttention、cascade attention、chunked prefill、HMA / hybrid KV cache 等名词建立分类框架，避免把模型结构、KV cache 管理、kernel backend 和调度优化混在一起。
+本文用于给 FlashAttention、PagedAttention、MHA / MQA / GQA、MLA、Sliding Window、FlashInfer、FlashMLA、Triton、FlexAttention、chunked prefill、HMA / hybrid KV cache 等名词建立分类框架，避免把模型结构、KV cache 管理、kernel backend 和调度优化混在一起。
 
 本文中的源码路径按 vLLM 源码仓库根目录写作，例如 `vllm/...`。
 
@@ -43,8 +46,8 @@
 - mask 语义层：causal / non-causal / sliding window / local / PrefixLM
 - KV cache 管理层：PagedAttention / block table / slot mapping / KV cache groups / HMA
 - kernel backend 层：FlashAttention / FlashInfer / FlashMLA / Triton / FlexAttention / torch SDPA
-- 调度优化层：prefill / decode / chunked prefill / cascade attention / prefix cache / spec decode
-- 分布式和内存协作层：KV connector / disaggregated prefill-decode / external KV / cross-layer KV cache
+- 调度优化层：prefill / decode / chunked prefill / prefix cache / spec decode
+- 分布式和内存协作层：KV connector / disaggregated prefill-decode / external KV
 ```
 
 要回答的问题分成 8 组：
@@ -94,7 +97,7 @@ FlashAttention / FlashInfer / Triton / FlexAttention / FlashMLA：
 Sliding window / local / causal / PrefixLM：
   描述 token 可见性和 mask 语义。
 
-chunked prefill / cascade attention / prefix cache / spec decode：
+chunked prefill / prefix cache / spec decode：
   描述调度、分块、复用或混合 batch 的优化方式。
 ```
 
@@ -123,19 +126,18 @@ chunked prefill / cascade attention / prefix cache / spec decode：
 | PagedAttention | KV cache 管理 | 历史 KV 如何分页、如何按 block table 读取 | KV cache spec、block table、slot mapping、backend paged kernel |
 | FlashAttention | kernel backend | 用哪种高效 attention kernel 计算 | `flash_attn.py` |
 | FlashInfer | kernel backend | 用 FlashInfer wrapper 做 prefill / decode | `flashinfer.py` |
-| FlashMLA | MLA kernel backend | MLA decode / sparse MLA 的高性能 kernel | backend registry 中 MLA 项 |
+| FlashMLA | MLA kernel backend | MLA decode / sparse MLA 的高性能 kernel | `backends/mla/flashmla.py` |
 | Triton attention | kernel backend | 用 vLLM 自有 Triton unified kernel | `triton_attn.py`、`triton_unified_attention.py` |
 | FlexAttention | kernel backend + mask 表达 | 用 PyTorch FlexAttention 和 block mask 表达可见性 | `flex_attention.py` |
-| Sliding window | mask 语义 + cache spec | 每个 token 只能看固定窗口内历史 token | `SlidingWindowSpec`、backend `window_size` |
+| Sliding window | mask 语义 + cache 管理 | 每个 token 只能看固定窗口内历史 token | `SlidingWindowManager`、backend `window_size` |
 | Local attention | mask 语义 + batch 变换 | 将长序列拆成局部可见 virtual batches | `chunked_local_attention.py` |
 | PrefixLM / non-causal prefill | mask 语义 | prefill 阶段部分或全部 token 双向可见 | `prefill_prefix_lm_attention.py` |
 | Static sink attention | mask / cache 变体 | 固定 sink tokens 始终可见 | `static_sink_attention.py` |
 | Chunked prefill | 调度优化 | 长 prompt 分多轮或分 chunk 计算 | scheduler + metadata + MLA chunked context |
-| Cascade attention | 调度 / kernel 优化 | 对共同 prefix 和 suffix 分开算再 merge | FlashAttention / FlashInfer metadata |
 | Prefix cache | KV 复用优化 | 已有前缀 KV 是否可复用 | Scheduler / KVCacheManager / block table |
 | Spec decode metadata | 混合执行优化 | draft / target token 的 logits 和 attention 如何对齐 | ModelRunner + attention metadata |
-| HMA / hybrid KV cache | KV cache 分组和布局 | 不同层或不同 attention spec 如何共享 / 分组 cache | `kv_cache_interface.py`、`attn_utils.py` |
-| KV connector | 分布式 KV 协作 | KV 如何在远端加载、保存、迁移 | `distributed/kv_transfer`、ModelRunner mixin |
+| HMA / hybrid KV cache | KV cache 分组和布局 | 不同层或不同 attention spec 如何共享 / 分组 cache | `kv_cache_interface.py`、`single_type_kv_cache_manager.py`、`attn_utils.py` |
+| KV connector | 分布式 KV 协作 | KV 如何在远端加载、保存、迁移 | `distributed/kv_transfer`、`v1/worker/gpu/kv_connector.py` |
 
 ### 2.2 最核心的判断方法
 
@@ -155,7 +157,7 @@ chunked prefill / cascade attention / prefix cache / spec decode：
    是 → FlashAttention / FlashInfer / Triton / FlexAttention / FlashMLA 这一层。
 
 5. 它是不是改变一轮请求怎么拆、怎么复用、怎么合并？
-   是 → chunked prefill / cascade / prefix cache / spec decode 这一层。
+   是 → chunked prefill / prefix cache / spec decode 这一层。
 ```
 
 ---
@@ -170,12 +172,17 @@ chunked prefill / cascade attention / prefix cache / spec decode：
 
 ```text
 SchedulerOutput
-  → GPUModelRunner._update_states()
-  → GPUModelRunner._prepare_inputs()
+  → GPUModelRunner.execute_model()
+  → gather_batch_req_state()
+  → dispatch_cg_and_sync_dp()
+  → prepare_inputs()
       → input_ids / positions / query_start_loc / seq_lens
-      → block_table.commit_block_table()
-      → compute_slot_mapping()
-  → GPUModelRunner._build_attention_metadata()
+      → block_tables.apply_staged_writes()
+  → prepare_attn()
+      → block_tables.gather_block_tables()
+      → block_tables.compute_slot_mappings()
+  → model_state.prepare_attn()
+      → build_attn_metadata()
       → CommonAttentionMetadata
       → per-backend AttentionMetadata
   → set_forward_context(...)
@@ -188,11 +195,11 @@ SchedulerOutput
 
 相关源码位置：
 
-- `vllm/vllm/v1/worker/gpu_model_runner.py:1930`：`_prepare_inputs()` 准备本轮 token 级输入。
-- `vllm/vllm/v1/worker/gpu_model_runner.py:2254`：`_build_attention_metadata()` 构造 attention metadata。
-- `vllm/vllm/v1/worker/gpu/attn_utils.py:454`：`build_attn_metadata()` 按 group / builder 构造 metadata。
-- `vllm/vllm/model_executor/layers/attention/attention.py:485`：`Attention.forward()` 是普通 attention 层入口。
-- `vllm/vllm/model_executor/layers/attention/attention.py:726`：forward 中从上下文拿 metadata / cache 的主逻辑附近。
+- `GPUModelRunner.prepare_inputs()`：准备本轮 token 级输入、block table 与 slot mapping。
+- `GPUModelRunner.prepare_attn()`：收集 block tables / slot mappings。
+- `build_attn_metadata()`：按 group / builder 构造 metadata。
+- `Attention.forward()`：普通 attention 层入口。
+- `get_attention_context()`：从 forward context 取 metadata / layer / kv_cache / slot mapping。
 
 ### 3.2 Attention 层做什么
 
@@ -202,18 +209,18 @@ SchedulerOutput
 1. 初始化时选择 backend；
 2. 根据 backend 决定 KV cache shape / layout；
 3. forward 时读取当前 layer 的 metadata；
-4. 把本轮 K/V 写入 KV cache；
+4. 把本轮 K/V 写入 KV cache（或交给 backend 在 forward 内写入）；
 5. 调用 backend 的 AttentionImpl；
 6. 返回 attention output。
 ```
 
 关键位置：
 
-- `vllm/vllm/model_executor/layers/attention/attention.py:221`：`Attention` 类定义附近。
-- `vllm/vllm/model_executor/layers/attention/attention.py:349`：根据参数选择 backend 的逻辑附近。
-- `vllm/vllm/model_executor/layers/attention/attention.py:616`：生成 KV cache spec 的逻辑附近。
-- `vllm/vllm/model_executor/layers/attention/attention.py:769`：统一 KV cache update 路径附近。
-- `vllm/vllm/model_executor/layers/attention/attention.py:813`：统一 attention op 调用路径附近。
+- `Attention` 类定义。
+- `Attention.__init__()` 中根据参数选择 backend。
+- `Attention.get_kv_cache_config()` 生成 KV cache layer config。
+- `unified_kv_cache_update()`：统一 KV cache update 路径。
+- `unified_attention_with_output()`：统一 attention op 调用路径。
 
 可以把 `Attention` 理解成：
 
@@ -241,23 +248,17 @@ vLLM V1 中 attention backend 抽象主要分成三部分。
 - 是否支持 sliding window / sink / non-causal / encoder-decoder 等能力。
 ```
 
-位置：`vllm/vllm/v1/attention/backend.py:55`
-
 第二层是 `AttentionImpl`：
 
 ```text
 真正执行普通 attention forward 的接口。
 ```
 
-位置：`vllm/vllm/v1/attention/backend.py:860`
-
 第三层是 `AttentionMetadataBuilder`：
 
 ```text
 把 CommonAttentionMetadata 转成 backend 自己要的 metadata。
 ```
-
-位置：`vllm/vllm/v1/attention/backend.py:600`
 
 对于 MLA，还有单独的 `MLAAttentionImpl`：
 
@@ -266,13 +267,20 @@ forward_mha：prefill / compute-friendly 路径。
 forward_mqa：decode / memory-friendly 路径。
 ```
 
-位置：`vllm/vllm/v1/attention/backend.py:943`
+通用基类是 `AttentionImplBase`，它提供：
+
+```text
+num_heads / head_size / scale
+can_return_lse_for_decode
+supports_pcp / supports_dcp
+dcp_world_size / dcp_rank / pcp_world_size / pcp_rank
+```
 
 ---
 
 ## 4. Attention type：decoder、encoder、cross attention 是另一条维度
 
-vLLM 还会区分 attention type：
+vLLM 还会区分 attention type（`AttentionType` 枚举）：
 
 ```text
 DECODER
@@ -280,8 +288,6 @@ ENCODER
 ENCODER_ONLY
 ENCODER_DECODER
 ```
-
-位置：`vllm/vllm/v1/attention/backend.py:32`
 
 这组概念回答的是：
 
@@ -305,9 +311,10 @@ CrossAttention 是 attention 语义 / 模型结构层的包装；
 
 相关实现：
 
-- `vllm/vllm/model_executor/layers/attention/cross_attention.py:73`：`CrossAttention` 包装底层 backend。
-- `vllm/vllm/model_executor/layers/attention/cross_attention.py:123`：cross attention KV cache / slot mapping 相关逻辑附近。
-- `vllm/vllm/v1/attention/backends/flash_attn.py:68`：FlashAttention backend 支持 attention type 的声明附近。
+- `CrossAttention`：包装底层 backend。
+- `CrossAttention` 中处理 cross attention KV cache / slot mapping 的逻辑。
+- `FlashAttentionBackend` 支持 attention type 的声明。
+- `create_encoder_only_attention_backend()`：encoder-only attention 的 backend 包装。
 
 ---
 
@@ -317,8 +324,6 @@ CrossAttention 是 attention 语义 / 模型结构层的包装；
 
 vLLM 把 backend 集中注册在 `AttentionBackendEnum` 中。
 
-位置：`vllm/vllm/v1/attention/backends/registry.py:34`
-
 常见 backend 可以粗分为：
 
 ```text
@@ -327,10 +332,13 @@ vLLM 把 backend 集中注册在 `AttentionBackendEnum` 中。
   FLASH_ATTN_DIFFKV
   TRITON_ATTN
   TRITON_ATTN_DIFFKV
+  TRITON_FLASH_ATTN
   FLASHINFER
+  FLASHINFER_TS
   FLEX_ATTENTION
   CPU_ATTN
   TURBOQUANT
+  B12X
 
 MLA backend：
   FLASHINFER_MLA
@@ -343,11 +351,16 @@ MLA backend：
 Sparse MLA / model-specific backend：
   FLASHINFER_MLA_SPARSE
   FLASHMLA_SPARSE
-  DeepSeek V4 sparse MLA variants
-  MiniMax M3 sparse backend
+  FLASHMLA_SPARSE_DSV4 / FLASHINFER_MLA_SPARSE_DSV4
+  MINIMAX_M3_SPARSE
+  CUTLASS_MSA / TRITON_MSA
+
+非 attention 或特殊 backend：
+  NO_ATTENTION
+  CUSTOM
 ```
 
-这只是常见 attention backend 的分类示例，完整枚举以 `AttentionBackendEnum` 为准；当前源码还包含 ROCm / XPU / model-specific / no-attention / custom 等后端，例如 `ROCM_AITER_MLA_SPARSE`、`ROCM_AITER_TRITON_MLA`、`XPU_MLA_SPARSE`、`NO_ATTENTION`、`CUSTOM`。
+这只是常见 attention backend 的分类示例，完整枚举以 `AttentionBackendEnum` 为准；当前源码还包含 ROCm / XPU / model-specific 等后端，例如 `ROCM_AITER_MLA_SPARSE`、`ROCM_AITER_TRITON_MLA`、`XPU_MLA_SPARSE`。
 
 这里要注意：
 
@@ -361,15 +374,31 @@ FlashMLA 是 MLA 场景下的特化 backend。
 
 普通 attention backend 选择入口是 `get_attn_backend()`。
 
-位置：`vllm/vllm/v1/attention/selector.py:21`
-
 它会构造 `AttentionSelectorConfig`，再交给当前 platform 决定具体 backend。
 
-位置：
+`AttentionSelectorConfig` 的字段包括：
 
-- `vllm/vllm/v1/attention/selector.py:54`
-- `vllm/vllm/v1/attention/selector.py:90`
-- `vllm/vllm/v1/attention/selector.py:106`
+```text
+head_size
+dtype
+kv_cache_dtype
+block_size
+use_mla
+has_sink
+use_sparse
+use_mm_prefix
+use_per_head_quant_scales
+attn_type
+has_sliding_window
+use_non_causal
+use_batch_invariant
+use_kv_connector
+use_pcp
+use_adaptive_verification
+use_dcp
+use_rswa
+use_hisparse
+```
 
 大致可以理解成：
 
@@ -384,11 +413,11 @@ platform 按硬件和已安装库选择：
   CUDA / ROCm / CPU / XPU / TPU / custom platform
 ```
 
+另外 `get_attn_spec_kind()` 会从 `use_mla / has_sliding_window / attn_type` 推导出 `KVCacheSpecKind`，用于 `AttentionConfig.backend_per_kind` 的按组覆盖。
+
 ### 5.3 CUDA 上的选择逻辑
 
-CUDA 平台会按硬件能力、是否 MLA、KV cache dtype、backend 可用性等选择。
-
-位置：`vllm/vllm/platforms/cuda.py:82`
+CUDA 平台通过 `_get_backend_priorities()` 生成候选优先级，再按硬件能力、是否 MLA、KV cache dtype、backend 可用性等选择。
 
 粗略优先级可以记成：
 
@@ -397,25 +426,17 @@ CUDA 平台会按硬件能力、是否 MLA、KV cache dtype、backend 可用性�
   FlashAttention → FlashInfer → Triton → FlexAttention → TurboQuant
 
 Blackwell + 非 MLA：
-  FlashInfer → FlashAttention → Triton → FlexAttention → TurboQuant
+  使用 mm prefix 时先试 TRITON_FLASHINFER；
+  否则 FlashInfer → FlashAttention → Triton → FlexAttention → TurboQuant
 
 MLA：
   根据 Blackwell、稀疏 MLA、已安装库、配置项选择
   FlashInfer MLA / TokenSpeed MLA / Cutlass MLA / FlashAttention MLA / FlashMLA / Triton MLA 等。
 ```
 
-相关位置：
-
-- `vllm/vllm/platforms/cuda.py:92`
-- `vllm/vllm/platforms/cuda.py:117`
-- `vllm/vllm/platforms/cuda.py:130`
-- `vllm/vllm/platforms/cuda.py:147`
-
 ### 5.4 配置覆盖
 
 `AttentionConfig` 提供显式配置入口。
-
-位置：`vllm/vllm/config/attention.py:16`
 
 常见字段包括：
 
@@ -423,11 +444,11 @@ MLA：
 backend：
   显式指定 attention backend；auto / None 表示自动选择。
 
-flash_attn_version：
-  强制 FlashAttention 版本。
+backend_per_kind：
+  按 KVCacheSpecKind 为不同 KV cache group 指定 backend。
 
-use_prefill_decode_attention：
-  使用独立 prefill / decode kernel，而不是 unified Triton kernel。
+flash_attn_version：
+  强制 FlashAttention 版本（2 / 3 / 4）。
 
 mla_prefill_backend：
   指定 MLA prefill backend。
@@ -438,18 +459,12 @@ use_prefill_query_quantization：
 use_non_causal：
   非因果 attention。
 
-FlexAttention block 配置：
-  控制 FlexAttention 的 block mask / block size 等行为。
+flex_attn_block_m / flex_attn_block_n：
+  FlexAttention Triton kernel tile size。
+
+flex_attn_q_block_size / flex_attn_kv_block_size：
+  FlexAttention block mask 的逻辑 block size。
 ```
-
-位置：
-
-- `vllm/vllm/config/attention.py:19`
-- `vllm/vllm/config/attention.py:22`
-- `vllm/vllm/config/attention.py:26`
-- `vllm/vllm/config/attention.py:45`
-- `vllm/vllm/config/attention.py:49`
-- `vllm/vllm/config/attention.py:59`
 
 ---
 
@@ -501,9 +516,9 @@ GQA：
 
 关键位置：
 
-- `vllm/vllm/model_executor/layers/attention/attention.py:221`：`Attention` 类入口。
-- `vllm/vllm/model_executor/layers/attention/attention.py:196`：head 数、head size 等初始化参数附近。
-- `vllm/vllm/model_executor/layers/attention/attention.py:616`：根据 layer 配置生成 KV cache spec。
+- `Attention.__init__()`：head 数、head size 等初始化参数。
+- `Attention.get_kv_cache_config()`：根据 layer 配置生成 KV cache layer config。
+- `AttentionSpec`：KV cache spec 中保存 `num_kv_heads` / `head_size` / `head_size_v`。
 
 在 backend 层，普通 `AttentionImpl` 看到的是已经整理好的：
 
@@ -549,8 +564,6 @@ MLA 不像 MHA / GQA 那样只是“head 数关系”的简单变化。
 
 MLA 走 `MLAAttention`。
 
-位置：`vllm/vllm/model_executor/layers/attention/mla_attention.py:322`
-
 MLA 初始化时会选择：
 
 ```text
@@ -559,12 +572,6 @@ MLA 初始化时会选择：
 - MLA KV cache spec / metadata builder；
 - 是否启用 chunked prefill context。
 ```
-
-相关位置：
-
-- `vllm/vllm/model_executor/layers/attention/mla_attention.py:387`
-- `vllm/vllm/model_executor/layers/attention/mla_attention.py:446`
-- `vllm/vllm/model_executor/layers/attention/mla_attention.py:478`
 
 ### 7.3 MLA 的 prefill / decode 分流
 
@@ -578,27 +585,13 @@ forward_mqa：
   decode 路径，更偏 memory-friendly。
 ```
 
-位置：
-
-- `vllm/vllm/v1/attention/backend.py:943`
-- `vllm/vllm/v1/attention/backend.py:924`
-- `vllm/vllm/v1/attention/backend.py:939`
-
 `MLACommonMetadata` 中会记录：
 
 ```text
-num_decodes
-num_decode_tokens
-num_prefills
 prefill metadata
 decode metadata
+chunked context metadata
 ```
-
-位置：
-
-- `vllm/vllm/model_executor/layers/attention/mla_attention.py:1275`
-- `vllm/vllm/model_executor/layers/attention/mla_attention.py:1298`
-- `vllm/vllm/model_executor/layers/attention/mla_attention.py:1307`
 
 forward 时大致是：
 
@@ -607,29 +600,27 @@ prefill tokens → forward_mha()
 decode tokens  → forward_mqa()
 ```
 
-位置：
-
-- `vllm/vllm/model_executor/layers/attention/mla_attention.py:681`
-- `vllm/vllm/model_executor/layers/attention/mla_attention.py:688`
-- `vllm/vllm/model_executor/layers/attention/mla_attention.py:713`
-- `vllm/vllm/model_executor/layers/attention/mla_attention.py:724`
+`MLACommonBaseImpl.supports_dense_mha_prefill` / `is_sparse` 等标志决定某些 backend 是否真的提供 dense MHA prefill 路径。
 
 ### 7.4 MLA prefill backend
 
 MLA prefill backend 还有单独 registry。
 
-位置：`vllm/vllm/v1/attention/backends/mla/prefill/registry.py:34`
-
-常见项包括：
+`MLAPrefillBackendEnum` 常见项包括：
 
 ```text
 FLASH_ATTN
 FLASHINFER
 TRTLLM_RAGGED
 TOKENSPEED_MLA
+ROCM_AITER_FA
+ROCM_AITER_FLYDSL_FP8
+CPU
+ZEN_CPU
+CUSTOM
 ```
 
-选择器位置：`vllm/vllm/v1/attention/backends/mla/prefill/selector.py:48`
+选择器入口是 `get_mla_prefill_backend(vllm_config)`。
 
 这说明：
 
@@ -685,13 +676,13 @@ slot mapping：
   当前 token → KV cache 中的具体写入 slot
 ```
 
-ModelRunner 先根据 Scheduler 分配的 block ids 更新 `InputBatch.block_table`，再在 `_prepare_inputs()` 中计算 slot mapping，最后放入 attention metadata。
+ModelRunner 先根据 Scheduler 分配的 block ids 更新 block table，再在 `prepare_attn()` 中计算 slot mapping，最后放入 attention metadata。
 
 相关位置：
 
-- `vllm/vllm/v1/worker/gpu_model_runner.py:2118`：`compute_slot_mapping()` 调用附近。
-- `vllm/vllm/v1/worker/gpu_model_runner.py:2330`：`CommonAttentionMetadata` 填充 block table / slot mapping 附近。
-- `vllm/vllm/v1/attention/backend.py:395`：`CommonAttentionMetadata` 定义附近。
+- `BlockTables.gather_block_tables()`
+- `BlockTables.compute_slot_mappings()`
+- `CommonAttentionMetadata` 中的 `block_table_tensor` / `slot_mapping`
 
 可以这样记：
 
@@ -700,44 +691,46 @@ block table 决定“读哪些历史 blocks”；
 slot mapping 决定“当前 token 写到哪个 KV slot”。
 ```
 
-### 8.3 KV cache spec 类型
+### 8.3 KV cache spec 与管理器
 
-vLLM 不只一种 KV cache spec。
-
-位置：`vllm/vllm/v1/kv_cache_interface.py:86`
-
-常见类型包括：
+vLLM 的 KV cache spec 现在只有少量基础类型：
 
 ```text
-FullAttentionSpec
+KVCacheSpec
+AttentionSpec
 MLAAttentionSpec
-SlidingWindowSpec
-SlidingWindowMLASpec
-ChunkedLocalAttentionSpec
-SinkFullAttentionSpec
-EncoderOnlyAttentionSpec
-CrossAttentionSpec
+HiSparsePageSpec / HiSparseHotPageSpec
+MambaSpec
+HiddenStateCacheSpec
 ```
 
-相关位置：
+不同 attention variant 通过 `KVCacheSpecKind` 和对应的 `SingleTypeKVCacheManager` 区分：
 
-- `vllm/vllm/v1/kv_cache_interface.py:204`：MLA spec 附近。
-- `vllm/vllm/v1/kv_cache_interface.py:366`：sliding window 相关 spec 附近。
-- `vllm/vllm/v1/kv_cache_interface.py:477`：`SlidingWindowSpec` 附近。
-- `vllm/vllm/v1/kv_cache_interface.py:549`：sink attention spec 附近。
-- `vllm/vllm/v1/kv_cache_interface.py:676`：encoder / cross attention spec 附近。
+```text
+FULL_ATTENTION            → FullAttentionManager
+SLIDING_WINDOW            → SlidingWindowManager
+SLIDING_WINDOW_MLA        → SlidingWindowManager（MLA spec）
+CHUNKED_LOCAL_ATTENTION   → ChunkedLocalAttentionManager
+SINK_FULL_ATTENTION       → SinkFullAttentionManager
+CROSS_ATTENTION           → CrossAttentionManager
+MLA_ATTENTION             → FullAttentionManager（spec 为 MLAAttentionSpec）
+ENCODER_ONLY_ATTENTION    → 不产生 KV cache group
+MAMBA                     → MambaManager
+```
+
+每个 manager 通过 `layer_config(spec, **params)` 生成 `KVCacheLayerConfig`。
 
 这说明：
 
 ```text
-attention variant 最终经常会落成不同的 KV cache spec。
+attention variant 最终经常会落成不同的 KVCacheSpecKind + manager 组合。
 
 例如：
-- 普通 decoder attention → FullAttentionSpec
-- sliding window attention → SlidingWindowSpec
-- MLA → MLAAttentionSpec
-- sink attention → SinkFullAttentionSpec
-- cross attention → CrossAttentionSpec
+- 普通 decoder attention → FULL_ATTENTION
+- sliding window attention → SLIDING_WINDOW
+- MLA → MLA_ATTENTION
+- sink attention → SINK_FULL_ATTENTION
+- cross attention → CROSS_ATTENTION
 ```
 
 ### 8.4 HMA / hybrid KV cache 在哪一层
@@ -762,10 +755,10 @@ KV cache group / layout / allocation 组织方式。
 
 相关位置：
 
-- `vllm/vllm/v1/worker/gpu/attn_utils.py:74`：初始化 attention backend / metadata builders。
-- `vllm/vllm/v1/worker/gpu/attn_utils.py:166`：KV cache tensor reshape / layout 处理附近。
-- `vllm/vllm/v1/worker/gpu/attn_utils.py:250`：packed backing / page padding / stride 相关逻辑附近。
-- `vllm/vllm/v1/worker/gpu/attn_utils.py:416`：hybrid attention layout 相关逻辑附近。
+- `v1/worker/gpu/attn_utils.py` 中的 `init_attn_backend()`：初始化 attention backend / metadata builders。
+- `v1/worker/utils.py` 中的 `map_kv_caches_to_kernel_blocks()` / `bind_kv_cache_to_layers()`：KV cache tensor reshape / layout 处理。
+- `KVCacheConfig` / `KVCacheGroup`：分组与布局描述。
+- `v1/worker/utils.py` 中的 `prepare_kernel_block_sizes()`：每个 KV cache group 的 kernel block size。
 
 ---
 
@@ -795,7 +788,7 @@ backend 层回答：
 
 FlashAttention backend 的实现位置：
 
-- `vllm/vllm/v1/attention/backends/flash_attn.py`
+- `vllm/v1/attention/backends/flash_attn.py`
 
 它的特点：
 
@@ -804,23 +797,23 @@ FlashAttention backend 的实现位置：
 - 支持 decoder、encoder、encoder-only、encoder-decoder 等 attention type；
 - 支持 non-causal；
 - 支持 sliding window 时转换成 window_size；
-- 可在部分场景启用 cascade attention；
-- 支持 sink / PrefixLM / multimodal PrefixLM mask 等能力取决于 backend 版本。
+- 支持 sink / PrefixLM / multimodal PrefixLM mask 等能力取决于 backend 版本；
+- forward_includes_kv_cache_update = False，KV 写入走 unified_kv_cache_update。
 ```
 
 关键位置：
 
-- `vllm/vllm/v1/attention/backends/flash_attn.py:68`：backend 能力声明附近。
-- `vllm/vllm/v1/attention/backends/flash_attn.py:651`：sliding window 转换逻辑附近。
-- `vllm/vllm/v1/attention/backends/flash_attn.py:701`：forward 主路径附近。
-- `vllm/vllm/v1/attention/backends/flash_attn.py:1490`：cascade attention 启发式判断附近。
-- `vllm/vllm/v1/attention/backends/flash_attn.py:1568`：cascade attention 执行路径附近。
+- `FlashAttentionBackend`：backend 能力声明。
+- `FlashAttentionMetadata`：metadata 字段。
+- `FlashAttentionMetadataBuilder.build()`：构造 metadata。
+- `FlashAttentionImpl.forward()`：forward 主路径。
+- `_forward_encoder_attention()`：encoder attention 路径。
 
 ### 9.3 FlashInfer backend
 
 FlashInfer backend 的实现位置：
 
-- `vllm/vllm/v1/attention/backends/flashinfer.py`
+- `vllm/v1/attention/backends/flashinfer.py`
 
 它的特点：
 
@@ -830,16 +823,9 @@ FlashInfer backend 的实现位置：
 - 可以走 FlashInfer native path；
 - 也可能走 TRTLLM prefill / decode path；
 - 支持 FP8、NVFP4 等 KV cache dtype / quant mode；
-- 某些设备和 dtype 下要求特定 KV layout。
+- 某些设备和 dtype 下要求特定 KV layout；
+- forward_includes_kv_cache_update = False。
 ```
-
-关键位置：
-
-- `vllm/vllm/v1/attention/backends/flashinfer.py:519`：`FlashInferMetadata` 字段附近。
-- `vllm/vllm/v1/attention/backends/flashinfer.py:558`：prefill / decode wrapper 初始化附近。
-- `vllm/vllm/v1/attention/backends/flashinfer.py:937`：metadata build 中拆分 prefill / decode 附近。
-- `vllm/vllm/v1/attention/backends/flashinfer.py:1436`：forward 主路径附近。
-- `vllm/vllm/v1/attention/backends/flashinfer.py:1587`：prefill / decode 分流附近。
 
 可以记成：
 
@@ -852,8 +838,8 @@ Triton unified attention 更强调用统一 metadata 表达 mixed batch。
 
 Triton backend 的实现位置：
 
-- `vllm/vllm/v1/attention/backends/triton_attn.py`
-- `vllm/vllm/v1/attention/ops/triton_unified_attention.py`
+- `vllm/v1/attention/backends/triton_attn.py`
+- `vllm/v1/attention/ops/triton_unified_attention.py`
 
 它的特点：
 
@@ -862,22 +848,21 @@ Triton backend 的实现位置：
 - metadata 不一定显式保存 prefill / decode 数量；
 - 通过 query_start_loc、seq_lens、block_table、slot_mapping 统一表达 mixed batch；
 - 支持 sliding window、non-causal、sink、mm prefix、KV quant mode 等；
-- KV cache update 和 attention forward 可以分离。
+- KV cache update 和 attention forward 分离。
 ```
 
 关键位置：
 
-- `vllm/vllm/v1/attention/backends/triton_attn.py:58`：metadata 定义附近。
-- `vllm/vllm/v1/attention/backends/triton_attn.py:248`：backend 能力声明附近。
-- `vllm/vllm/v1/attention/backends/triton_attn.py:530`：forward 主路径附近。
-- `vllm/vllm/v1/attention/backends/triton_attn.py:642`：调用 `unified_attention()` 附近。
-- `vllm/vllm/v1/attention/ops/triton_unified_attention.py:179`：Triton unified kernel 入口附近。
+- `TritonAttentionMetadata`
+- `TritonAttentionBackend`
+- `TritonAttentionImpl.forward()`
+- `unified_attention()`（Triton kernel 入口）
 
 ### 9.5 FlexAttention backend
 
 FlexAttention backend 的实现位置：
 
-- `vllm/vllm/v1/attention/backends/flex_attention.py`
+- `vllm/v1/attention/backends/flex_attention.py`
 
 它的特点：
 
@@ -891,9 +876,9 @@ FlexAttention backend 的实现位置：
 
 关键位置：
 
-- `vllm/vllm/v1/attention/backends/flex_attention.py:85`：backend 能力声明附近。
-- `vllm/vllm/v1/attention/backends/flex_attention.py:362`：block mask / mask mod 构造附近。
-- `vllm/vllm/v1/attention/backends/flex_attention.py:454`：forward 路径附近。
+- `FlexAttentionBackend`：backend 能力声明。
+- block mask / mask mod 构造逻辑。
+- `FlexAttentionImpl.forward()`。
 
 ---
 
@@ -913,7 +898,7 @@ Sliding window attention 的核心语义是：
 同样的 sliding window 语义，可以落到：
 
 ```text
-- KV cache spec：SlidingWindowSpec；
+- KV cache manager：SlidingWindowManager；
 - FlashAttention 参数：window_size；
 - Triton unified kernel 参数：window_left / sliding_window；
 - FlashInfer metadata：window_left 一致性约束；
@@ -924,19 +909,13 @@ Sliding window attention 的核心语义是：
 
 普通 `Attention` 初始化支持 sliding window。
 
-位置：
-
-- `vllm/vllm/model_executor/layers/attention/attention.py:215`
-- `vllm/vllm/model_executor/layers/attention/attention.py:228`
-- `vllm/vllm/model_executor/layers/attention/attention.py:308`
-
-生成 KV cache spec 时，如果是 sliding window，会返回 `SlidingWindowSpec`。
+生成 KV cache config 时，如果是 sliding window，会选择 SW 的 block size，并交给 `SlidingWindowManager`。
 
 位置：
 
-- `vllm/vllm/model_executor/layers/attention/attention.py:594`
-- `vllm/vllm/model_executor/layers/attention/attention.py:598`
-- `vllm/vllm/v1/kv_cache_interface.py:477`
+- `Attention.__init__()` 中的 `self.sliding_window`
+- `Attention.get_kv_cache_config()` 中的 sliding window 分支
+- `SlidingWindowManager.layer_config()`
 
 这意味着：
 
@@ -949,18 +928,18 @@ sliding window 不只影响 kernel mask，
 
 FlashAttention：
 
-- `vllm/vllm/v1/attention/backends/flash_attn.py:651`
-- `vllm/vllm/v1/attention/backends/flash_attn.py:825`
+- `_maybe_symmetrize_window()`
+- `FlashAttentionImpl` 的 `sliding_window`
 
 Triton：
 
-- `vllm/vllm/v1/attention/backends/triton_attn.py:460`
-- `vllm/vllm/v1/attention/backends/triton_attn.py:655`
+- `TritonAttentionImpl` 的 sliding window 参数
+- `unified_attention()` 的 window 参数
 
 FlashInfer：
 
-- `vllm/vllm/v1/attention/backends/utils.py:118`
-- `vllm/vllm/v1/attention/backends/flashinfer.py:1018`
+- metadata 中对 window_left 的一致性约束
+- prefill / decode wrapper 的 window 参数
 
 ### 10.4 chunked local attention
 
@@ -968,8 +947,8 @@ Local attention 可以通过“把请求拆成局部 virtual batches”来表达
 
 实现位置：
 
-- `vllm/vllm/model_executor/layers/attention/chunked_local_attention.py:30`
-- `vllm/vllm/v1/attention/backends/utils.py:199`
+- `vllm/model_executor/layers/attention/chunked_local_attention.py`
+- `vllm/v1/core/single_type_kv_cache_manager.py` 中的 `ChunkedLocalAttentionManager`
 
 它的关键思路是：
 
@@ -978,6 +957,8 @@ Local attention 可以通过“把请求拆成局部 virtual batches”来表达
 而是包装已有 backend 的 metadata builder，
 把原 batch 改造成多个局部可见的 virtual batches。
 ```
+
+`ChunkedLocalAttention` 继承 `Attention`，通过 `create_chunked_local_attention_backend()` 生成包装后的 backend。
 
 ---
 
@@ -1002,12 +983,18 @@ mixed batch：
 
 ### 11.2 通用拆分工具
 
-vLLM 有工具函数将 batch 拆成 decode / prefill 段。
+vLLM 有工具函数将 batch 拆成 decode / prefill 段：
 
-位置：
+```text
+split_decodes_and_prefills(
+    common_attn_metadata,
+    decode_threshold=1,
+    require_uniform=False,
+    treat_short_extends_as_decodes=True,
+)
+```
 
-- `vllm/vllm/v1/attention/backends/utils.py:538`：`split_decodes_and_prefills()`。
-- `vllm/vllm/v1/attention/backends/utils.py:637`：`reorder_batch_to_split_decodes_and_prefills()`。
+位置：`vllm/v1/attention/backends/utils.py`
 
 这个函数假设 batch 已按类似顺序组织：
 
@@ -1029,11 +1016,6 @@ metadata 里记录 num_decodes / num_prefills，
 forward 时分别调用 prefill wrapper 和 decode wrapper。
 ```
 
-位置：
-
-- `vllm/vllm/v1/attention/backends/flashinfer.py:519`
-- `vllm/vllm/v1/attention/backends/flashinfer.py:1587`
-
 Triton unified attention 则更像：
 
 ```text
@@ -1041,19 +1023,12 @@ Triton unified attention 则更像：
 统一表达 mixed batch，kernel 内部处理不同形态。
 ```
 
-位置：
-
-- `vllm/vllm/v1/attention/backends/triton_attn.py:58`
-- `vllm/vllm/v1/attention/ops/triton_unified_attention.py:179`
-
 MLA 则显式走：
 
 ```text
 prefill → forward_mha
 decode  → forward_mqa
 ```
-
-位置：`vllm/vllm/model_executor/layers/attention/mla_attention.py:681`
 
 ---
 
@@ -1090,18 +1065,11 @@ chunked prefill 的思路是：
 - attention metadata 标记当前请求处于 prefill / extend。
 ```
 
-这部分和 `ModelRunner._prepare_inputs()`、`_build_attention_metadata()` 强相关。
-
-位置：
-
-- `vllm/vllm/v1/worker/gpu_model_runner.py:1930`
-- `vllm/vllm/v1/worker/gpu_model_runner.py:2254`
+这部分和 `ModelRunner.prepare_inputs()`、`prepare_attn()`、`build_attn_metadata()` 强相关。
 
 ### 12.3 MLA chunked context
 
 MLA 文件顶部对 chunked prefill 有专门设计说明。
-
-位置：`vllm/vllm/model_executor/layers/attention/mla_attention.py:14`
 
 MLA 场景下，chunked context 的核心是：
 
@@ -1112,11 +1080,13 @@ MLA 场景下，chunked context 的核心是：
 4. 用 merge_attn_states 合并 attention state。
 ```
 
-关键位置：
+关键函数：
 
-- `vllm/vllm/model_executor/layers/attention/mla_attention.py:1235`：chunked context metadata 附近。
-- `vllm/vllm/model_executor/layers/attention/mla_attention.py:2060`：`_compute_prefill_context()` 附近。
-- `vllm/vllm/model_executor/layers/attention/mla_attention.py:2275`：`forward_mha()` 中 chunked context 合并路径附近。
+- `plan_mla_context_chunks()`
+- `build_mla_chunked_context_metadata()`
+- `MLACommonBaseImpl._compute_prefill_context()`
+- `forward_mha()` 中的 chunked context 合并路径
+- `accumulate_mla_context_chunk()`
 
 所以：
 
@@ -1127,91 +1097,9 @@ chunked prefill 不是一种 attention 公式，
 
 ---
 
-## 13. Cascade attention：共同 prefix 复用的 kernel / metadata 优化
+## 13. Prefix cache / spec decode：调度状态如何影响 attention
 
-### 13.1 它解决什么问题
-
-当一个 batch 中多个请求共享较长 prefix 时，可以把 attention 分成：
-
-```text
-shared prefix 部分：
-  多个请求共同使用。
-
-suffix 部分：
-  每个请求自己的后缀。
-```
-
-cascade attention 的思路是：
-
-```text
-先算 shared prefix 的非因果 / prefix attention state，
-再算 suffix 的 causal attention state，
-最后 merge_attn_states。
-```
-
-它属于：
-
-```text
-调度信息 + backend kernel 支持 + attention state 合并
-```
-
-不是模型结构层的 attention 类型。
-
-### 13.2 FlashAttention 中的 cascade
-
-FlashAttention metadata 中有 cascade 相关字段：
-
-```text
-use_cascade
-common_prefix_len
-prefix / suffix KV lens
-```
-
-位置：
-
-- `vllm/vllm/v1/attention/backends/flash_attn.py:254`
-- `vllm/vllm/v1/attention/backends/flash_attn.py:489`
-- `vllm/vllm/v1/attention/backends/flash_attn.py:528`
-
-是否启用 cascade 有启发式判断，例如：
-
-```text
-- common prefix 太短不启用；
-- ALiBi、sliding window、local attention 不支持；
-- 请求数太少不启用；
-- DCP 场景不启用；
-- 根据 FlashDecoding 与 cascade 的粗略性能模型决定。
-```
-
-位置：
-
-- `vllm/vllm/v1/attention/backends/flash_attn.py:1490`
-- `vllm/vllm/v1/attention/backends/flash_attn.py:1189`
-- `vllm/vllm/v1/attention/backends/flash_attn.py:1195`
-- `vllm/vllm/v1/attention/backends/flash_attn.py:1203`
-
-执行路径：
-
-- `vllm/vllm/v1/attention/backends/flash_attn.py:1568`
-- `vllm/vllm/v1/attention/backends/flash_attn.py:1289`
-- `vllm/vllm/v1/attention/backends/flash_attn.py:1317`
-
-### 13.3 FlashInfer 中的 cascade
-
-FlashInfer metadata 中保留了 cascade wrapper / metadata 路径，但当前 `FlashInferMetadataBuilder.use_cascade_attention()` 明确返回 `False`，因此常规调度不会自动选择 FlashInfer cascade；不要把它理解成和 FlashAttention cascade 同等启用的路径。
-
-位置：
-
-- `vllm/vllm/v1/attention/backends/flashinfer.py:547`
-- `vllm/vllm/v1/attention/backends/flashinfer.py:873`
-- `vllm/vllm/v1/attention/backends/flashinfer.py:1112`
-- `vllm/vllm/v1/attention/backends/flashinfer.py:1325`
-
----
-
-## 14. Prefix cache / spec decode：调度状态如何影响 attention
-
-### 14.1 prefix cache
+### 13.1 prefix cache
 
 prefix cache 不是 backend，也不是 attention 公式。
 
@@ -1231,11 +1119,6 @@ prefix cache 不是 backend，也不是 attention 公式。
 - attention backend 通过 block table 读取已有历史 KV。
 ```
 
-相关位置：
-
-- `vllm/vllm/v1/worker/gpu_model_runner.py:1920`：positions 根据 `num_computed_tokens` 计算附近。
-- `vllm/vllm/v1/worker/gpu_model_runner.py:2330`：metadata 携带 block table / slot mapping 附近。
-
 所以：
 
 ```text
@@ -1243,7 +1126,9 @@ prefix cache 命中发生在调度和 KV cache manager 层，
 attention backend 只消费最后形成的 block table / seq_lens / positions。
 ```
 
-### 14.2 spec decode metadata
+当前代码没有 cascade attention，因此 prefix cache 不会再触发 prefix / suffix 两次 attention 的拆分。
+
+### 13.2 spec decode metadata
 
 Spec decode 会让一个请求在一轮里出现 draft token、target token、bonus token 等位置关系。
 
@@ -1258,14 +1143,15 @@ Spec decode 会让一个请求在一轮里出现 draft token、target token、bo
 
 相关位置：
 
-- `vllm/vllm/v1/worker/gpu_model_runner.py:1930`：`_prepare_inputs()` 构造 spec decode metadata 的主入口附近。
-- `vllm/vllm/v1/worker/gpu_model_runner.py:2254`：attention metadata 构造会接入 spec decode 相关公共 metadata。
+- `GPUModelRunner.prepare_inputs()`：构造 spec decode 输入。
+- `build_attn_metadata()`：接入 spec decode 相关公共 metadata。
+- `AttentionMetadataBuilder.get_varlen_cudagraph_max_query_len()`：spec decode 下可变长 decode graph 的上界。
 
 ---
 
-## 15. PrefixLM / non-causal / static sink：mask 语义变体
+## 14. PrefixLM / non-causal / static sink：mask 语义变体
 
-### 15.1 PrefixLM / prefill prefix LM attention
+### 14.1 PrefixLM / prefill prefix LM attention
 
 PrefixLM 的核心是：
 
@@ -1276,18 +1162,19 @@ decoder attention 仍然保留 KV cache，
 
 实现位置：
 
-- `vllm/vllm/model_executor/layers/attention/prefill_prefix_lm_attention.py:17`
-- `vllm/vllm/model_executor/layers/attention/prefill_prefix_lm_attention.py:73`
+- `vllm/model_executor/layers/attention/prefill_prefix_lm_attention.py`
+- `PrefillPrefixLMAttention`
 
 它会影响：
 
 ```text
-- KV cache spec 中的 non_causal 标记；
+- AttentionConfig.use_non_causal；
+- multimodal PrefixLM 的 query range（mm_prefix_query_range_tensor）；
 - chunked prefill / prefix caching 等是否兼容；
 - backend 的 causal 参数或 mask 表达。
 ```
 
-### 15.2 Static sink attention
+### 14.2 Static sink attention
 
 Static sink attention 的核心是：
 
@@ -1298,44 +1185,36 @@ Static sink attention 的核心是：
 
 实现位置：
 
-- `vllm/vllm/model_executor/layers/attention/static_sink_attention.py:40`
-- `vllm/vllm/model_executor/layers/attention/static_sink_attention.py:80`
-- `vllm/vllm/model_executor/layers/attention/static_sink_attention.py:196`
+- `vllm/model_executor/layers/attention/static_sink_attention.py`
+- `StaticSinkAttention`
 
 它会影响：
 
 ```text
-- seq_lens；
-- block_table；
+- seq_lens（加上 sink_len）；
+- block_table（前置 sink blocks）；
 - sink K/V 写入 KV cache 的时机；
-- backend 是否支持 sink。
+- backend 是否支持 sink；
+- KV cache manager 选择 SinkFullAttentionManager。
 ```
 
 ---
 
-## 16. KV cache quantization 和 layout：不是 attention 类型，但会限制 backend
+## 15. KV cache quantization 和 layout：不是 attention 类型，但会限制 backend
 
-### 16.1 KVQuantMode
+### 15.1 KVQuantMode
 
 KV cache dtype / quant mode 会显著影响 backend 选择。
 
-位置：`vllm/vllm/v1/kv_cache_interface.py:33`
-
-常见模式包括：
+`KVQuantMode` 定义在 `vllm/v1/kv_cache_interface.py`，常见模式包括：
 
 ```text
-none
-FP8 per tensor
+NONE
+FP8_PER_TENSOR
 INT8 per token/head
 FP8 per token/head
 NVFP4
 ```
-
-相关位置：
-
-- `vllm/vllm/v1/kv_cache_interface.py:40`
-- `vllm/vllm/v1/kv_cache_interface.py:60`
-- `vllm/vllm/v1/kv_cache_interface.py:77`
 
 这类信息不是 attention 语义，但会影响：
 
@@ -1347,16 +1226,18 @@ NVFP4
 - Blackwell / Hopper 上是否使用特定布局。
 ```
 
-### 16.2 KV cache layout
+`AttentionSpec` 中保存 `kv_quant_mode`，backend 的 `customize_spec()` 可以进一步调整。
+
+### 15.2 KV cache layout
 
 不同 backend 可能要求不同 KV cache layout，例如 NHD / HND、packed backing、page padding、stride order 等。
 
 相关位置：
 
-- `vllm/vllm/v1/worker/gpu/attn_utils.py:166`
-- `vllm/vllm/v1/worker/gpu/attn_utils.py:194`
-- `vllm/vllm/v1/worker/gpu/attn_utils.py:303`
-- `vllm/vllm/v1/worker/gpu/attn_utils.py:312`
+- `AttentionSpec` / `MLAAttentionSpec` 中的 page size / stride / alignment 字段；
+- `map_kv_caches_to_kernel_blocks()`；
+- `prepare_kernel_block_sizes()`；
+- `KVConnectorBase_V1.get_required_kvcache_layout()`。
 
 可以记成：
 
@@ -1369,13 +1250,13 @@ layout 是 backend 与 KV cache tensor 之间的契约。
 
 ---
 
-## 17. Cross attention / encoder-only attention：模型类型维度
+## 16. Cross attention / encoder-only attention：模型类型维度
 
-### 17.1 CrossAttention
+### 16.1 CrossAttention
 
 Cross attention 用于 encoder-decoder 模型。
 
-实现位置：`vllm/vllm/model_executor/layers/attention/cross_attention.py:73`
+实现位置：`vllm/model_executor/layers/attention/cross_attention.py`
 
 它的特点：
 
@@ -1387,13 +1268,13 @@ Cross attention 用于 encoder-decoder 模型。
 - 底层仍然可以复用某个 attention backend。
 ```
 
-关键位置：
+关键函数：
 
-- `vllm/vllm/model_executor/layers/attention/cross_attention.py:81`
-- `vllm/vllm/model_executor/layers/attention/cross_attention.py:123`
-- `vllm/vllm/model_executor/layers/attention/cross_attention.py:189`
+- `create_cross_attention_backend()`
+- `CrossAttention`
+- `_get_cross_slot_mapping()`
 
-### 17.2 Encoder-only attention
+### 16.2 Encoder-only attention
 
 Encoder-only attention 常见于 embedding / rerank / encoder 模型。
 
@@ -1402,18 +1283,19 @@ Encoder-only attention 常见于 embedding / rerank / encoder 模型。
 ```text
 - 不一定需要自回归 causal mask；
 - 不一定需要像生成模型一样长期维护 decoder KV cache；
-- metadata / KV cache spec 可能走 EncoderOnlyAttentionSpec；
+- metadata / KV cache 走 EncoderOnly 路径；
 - backend 必须声明自己支持对应 attention type。
 ```
 
-相关位置：
+相关实现：
 
-- `vllm/vllm/v1/attention/backend.py:40`
-- `vllm/vllm/v1/kv_cache_interface.py:669`
+- `AttentionType.ENCODER_ONLY` / `AttentionType.ENCODER`
+- `create_encoder_only_attention_backend()`
+- `Attention.get_kv_cache_config()` 对 ENCODER_ONLY / ENCODER 返回 `None`，即不产生 KV cache group。
 
 ---
 
-## 18. 分布式 KV / KV connector：不是 attention 类型，但会穿过 attention 链路
+## 17. 分布式 KV / KV connector：不是 attention 类型，但会穿过 attention 链路
 
 KV connector、disaggregated prefill-decode、external KV 等概念属于分布式 KV 协作层。
 
@@ -1449,9 +1331,9 @@ Scheduler 和 Worker 如何同步 finished_sending / finished_recving；
 
 ---
 
-## 19. 几个容易混淆的问题
+## 18. 几个容易混淆的问题
 
-### 19.1 FlashAttention 和 PagedAttention 是一类东西吗？
+### 18.1 FlashAttention 和 PagedAttention 是一类东西吗？
 
 不是。
 
@@ -1465,7 +1347,7 @@ PagedAttention：
 
 它们可以组合使用。
 
-### 19.2 MHA / MQA / GQA 和 FlashAttention 是什么关系？
+### 18.2 MHA / MQA / GQA 和 FlashAttention 是什么关系？
 
 ```text
 MHA / MQA / GQA 决定 Q/K/V head 结构；
@@ -1474,7 +1356,7 @@ FlashAttention 决定如何高效计算 attention。
 
 一个 GQA 模型可以使用 FlashAttention，也可以使用 Triton 或 FlashInfer。
 
-### 19.3 MLA 是 backend 吗？
+### 18.3 MLA 是 backend 吗？
 
 不完全是。
 
@@ -1490,7 +1372,7 @@ MLA：模型结构 / KV 表示。
 FlashMLA：MLA 场景下的一个 backend / kernel 实现。
 ```
 
-### 19.4 Sliding window 是 backend 吗？
+### 18.4 Sliding window 是 backend 吗？
 
 不是。
 
@@ -1499,7 +1381,7 @@ Sliding window 是 mask / 可见性语义；
 backend 只是负责支持这种语义。
 ```
 
-### 19.5 Chunked prefill 是 attention 类型吗？
+### 18.5 Chunked prefill 是 attention 类型吗？
 
 不是。
 
@@ -1509,21 +1391,18 @@ Chunked prefill 是长 prompt / long context 的执行和调度优化。
 不改变 attention 的基本数学定义。
 ```
 
-### 19.6 Cascade attention 是 prefix cache 吗？
+### 18.6 Prefix cache 是 attention 类型吗？
 
-不是同一个概念。
+不是。
 
 ```text
 prefix cache：
   跨请求 / 跨轮复用已经算好的 KV blocks。
-
-cascade attention：
-  在同一轮 attention 计算中利用共同 prefix，把 prefix 和 suffix 分开算再合并 state。
 ```
 
-二者都和 prefix 有关，但层次不同。
+当前代码也没有 cascade attention 这种基于公共 prefix 的 attention kernel 拆分；prefix cache 的收益只体现在 block table 复用上。
 
-### 19.7 HMA / hybrid KV cache 是 attention 类型吗？
+### 18.7 HMA / hybrid KV cache 是 attention 类型吗？
 
 不是。
 
@@ -1531,41 +1410,45 @@ cascade attention：
 
 ---
 
-## 20. 源码路径速查表
+## 19. 源码路径速查表
 
 | 想看什么 | 入口文件 | 重点 |
 |---|---|---|
-| 普通 attention 层 | `model_executor/layers/attention/attention.py` | `Attention` 初始化、KV cache spec、forward、backend dispatch |
+| 普通 attention 层 | `model_executor/layers/attention/attention.py` | `Attention` 初始化、KV cache config、forward、backend dispatch |
 | MLA attention 层 | `model_executor/layers/attention/mla_attention.py` | `MLAAttention`、prefill/decode 分流、chunked context |
 | backend 抽象 | `v1/attention/backend.py` | `AttentionBackend`、`AttentionImpl`、`MLAAttentionImpl`、`CommonAttentionMetadata` |
 | backend registry | `v1/attention/backends/registry.py` | 所有 attention backend 枚举 |
 | backend selector | `v1/attention/selector.py` | 构造 selector config，交给 platform 选择 |
-| CUDA backend 优先级 | `platforms/cuda.py` | FlashAttention / FlashInfer / Triton / MLA backend 自动选择 |
+| CUDA backend 优先级 | `platforms/cuda.py` | `_get_backend_priorities()`、FlashAttention / FlashInfer / Triton / MLA backend 自动选择 |
 | ROCm backend 优先级 | `platforms/rocm.py` | AITER / Triton / ROCm attention 选择 |
-| FlashAttention backend | `v1/attention/backends/flash_attn.py` | FA backend、sliding window、cascade attention |
+| FlashAttention backend | `v1/attention/backends/flash_attn.py` | FA backend、sliding window、encoder attention |
 | FlashInfer backend | `v1/attention/backends/flashinfer.py` | prefill / decode wrapper、TRTLLM path、FlashInfer metadata |
 | Triton backend | `v1/attention/backends/triton_attn.py` | vLLM Triton unified attention backend |
 | Triton kernel | `v1/attention/ops/triton_unified_attention.py` | unified attention kernel 参数和 mask / quant 支持 |
 | FlexAttention backend | `v1/attention/backends/flex_attention.py` | PyTorch FlexAttention、block mask / mask mod |
 | MLA prefill backend | `v1/attention/backends/mla/prefill/registry.py` | MLA prefill backend 注册 |
-| MLA prefill selector | `v1/attention/backends/mla/prefill/selector.py` | MLA prefill backend 选择 |
-| KV cache spec | `v1/kv_cache_interface.py` | Full / MLA / SlidingWindow / Sink / Cross attention specs |
-| attention metadata build | `v1/worker/gpu/attn_utils.py` | backend 初始化、KV cache reshape、metadata builder |
-| ModelRunner attention metadata | `v1/worker/gpu_model_runner.py` | `_prepare_inputs()`、`_build_attention_metadata()` |
+| MLA prefill selector | `v1/attention/backends/mla/prefill/selector.py` | `get_mla_prefill_backend()` |
+| KV cache spec | `v1/kv_cache_interface.py` | `AttentionSpec` / `MLAAttentionSpec` / `KVCacheSpecKind` |
+| KV cache manager | `v1/core/single_type_kv_cache_manager.py` | Full / SlidingWindow / ChunkedLocal / Cross / Sink manager |
+| attention metadata build | `v1/worker/gpu/attn_utils.py` | backend 初始化、metadata builder |
+| KV cache 视图与 kernel block | `v1/worker/utils.py` | KV cache reshape、bind、kernel block size |
+| ModelRunner attention 输入 | `v1/worker/gpu/model_runner.py` | `prepare_inputs()`、`prepare_attn()` |
+| block table / slot mapping | `v1/worker/gpu/block_table.py` | `gather_block_tables()`、`compute_slot_mappings()` |
 | Cross attention | `model_executor/layers/attention/cross_attention.py` | encoder-decoder cross attention 包装 |
 | PrefixLM attention | `model_executor/layers/attention/prefill_prefix_lm_attention.py` | prefill non-causal / PrefixLM 语义 |
 | Static sink attention | `model_executor/layers/attention/static_sink_attention.py` | sink tokens 注入和 metadata 调整 |
 | Chunked local attention | `model_executor/layers/attention/chunked_local_attention.py` | local attention virtual batches |
-| backend 工具 | `v1/attention/backends/utils.py` | prefill/decode 拆分、local virtual batches、window 处理 |
-| attention 配置 | `config/attention.py` | backend override、FA version、MLA prefill backend、non-causal 等 |
+| encoder-only attention | `model_executor/layers/attention/encoder_only_attention.py` | encoder-only backend 包装 |
+| backend 工具 | `v1/attention/backends/utils.py` | prefill/decode 拆分、window 处理、PAD_SLOT_ID / NULL_BLOCK_ID |
+| attention 配置 | `config/attention.py` | backend override、FA version、MLA prefill backend、non-causal、FlexAttention 配置 |
 
 ---
 
-## 21. 后续专题如何展开
+## 20. 后续专题如何展开
 
 ```text
 12_flash_attention_family.md：
-  梳理 FlashAttention v1-v4、FlashAttention backend、FlashAttention MLA、cascade attention 的关系。
+  梳理 FlashAttention v1-v4、FlashAttention backend、FlashAttention MLA 的关系。
 
 13_paged_attention.md：
   梳理 vLLM paged KV cache、block table、slot mapping、KV cache spec、prefix cache 与 attention backend 的关系。
@@ -1588,7 +1471,7 @@ cascade attention：
 
 ---
 
-## 22. 一句话总结
+## 21. 一句话总结
 
 vLLM 里的 attention 相关名词要按层次理解：
 
@@ -1605,7 +1488,7 @@ FlashAttention / FlashInfer / FlashMLA / Triton / FlexAttention
 causal / non-causal / sliding window / local / PrefixLM / sink
   → mask 和可见性语义。
 
-prefill / decode / chunked prefill / cascade / prefix cache / spec decode
+prefill / decode / chunked prefill / prefix cache / spec decode
   → 执行阶段、调度复用和 metadata 优化。
 ```
 

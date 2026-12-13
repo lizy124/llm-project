@@ -2,17 +2,17 @@
 
 源码位置：
 
-- `vllm/vllm/config/parallel.py`
-- `vllm/vllm/config/vllm.py`
-- `vllm/vllm/config/model.py`
-- `vllm/vllm/distributed/parallel_state.py`
-- `vllm/vllm/distributed/communication_op.py`
-- `vllm/vllm/model_executor/layers/linear.py`
-- `vllm/vllm/model_executor/layers/vocab_parallel_embedding.py`
-- `vllm/vllm/model_executor/layers/logits_processor.py`
-- `vllm/vllm/model_executor/parameter.py`
-- `vllm/vllm/model_executor/models/llama.py`
-- `vllm/vllm/model_executor/models/`
+- `vllm/config/parallel.py`
+- `vllm/config/vllm.py`
+- `vllm/config/model.py`
+- `vllm/distributed/parallel_state.py`
+- `vllm/distributed/communication_op.py`
+- `vllm/model_executor/layers/linear.py`
+- `vllm/model_executor/layers/vocab_parallel_embedding.py`
+- `vllm/model_executor/layers/logits_processor.py`
+- `vllm/model_executor/parameter.py`
+- `vllm/model_executor/models/llama.py`
+- `vllm/model_executor/models/`
 
 本问题关注：Tensor Parallel 在 vLLM 中切分哪些 tensor，QKV projection、MLP、embedding、lm_head 如何分片，每个 TP rank 计算哪一部分，forward 中哪些位置需要 all-reduce / all-gather，以及 TP 如何影响 attention head、KV head、GQA/MQA、logits 和权重加载。
 
@@ -114,7 +114,6 @@ prefill_context_parallel_size: int = Field(default=1, ge=1)
 data_parallel_size: int = Field(default=1, ge=1)
 ```
 
-位置：`vllm/vllm/config/parallel.py:117` 到 `vllm/vllm/config/parallel.py:126`
 
 这里的 `tensor_parallel_size` 表示：
 
@@ -134,7 +133,6 @@ self.world_size = (
 )
 ```
 
-位置：`vllm/vllm/config/parallel.py:793` 到 `vllm/vllm/config/parallel.py:797`
 
 如果使用 `external_launcher`，还会把 DP 也乘进去：
 
@@ -143,7 +141,6 @@ if self.distributed_executor_backend == "external_launcher":
     self.world_size *= self.data_parallel_size
 ```
 
-位置：`vllm/vllm/config/parallel.py:799` 到 `vllm/vllm/config/parallel.py:800`
 
 因此普通内部执行里可以先记成：
 
@@ -155,24 +152,25 @@ DP 在很多场景下是外层副本维度，不总是直接计入这个 worker 
 
 ### 4.3 DCP 复用 TP 维度
 
-`decode_context_parallel_size` 的注释说明：
+`decode_context_parallel_size` 的字段注释说明：
 
 ```text
-world size does not change by dcp, it simply reuse the GPUs of TP group
+DCP does not expand the process world size.
+Without PCP, DCP reuses TP ranks.
+With PCP, DCP either spans the PCP axis or the full TP x PCP block.
 ```
 
-位置：`vllm/vllm/config/parallel.py:339` 到 `vllm/vllm/config/parallel.py:342`
-
-并且要求：
+`ParallelConfig._validate_parallel_config()` 中的约束：
 
 ```python
-if self.tensor_parallel_size % self.decode_context_parallel_size != 0:
+if pcp == 1:
+    if tp % dcp != 0:
+        raise ValueError(...)
+elif dcp not in (1, pcp, tp * pcp):
     raise ValueError(...)
 ```
 
-位置：`vllm/vllm/config/parallel.py:503` 到 `vllm/vllm/config/parallel.py:507`
-
-这说明 DCP 复用 TP 相关 rank 来组织 decode context parallel，不会增加总 worker 数。
+这说明 DCP 复用已有 rank 来组织 decode context parallel，不会增加总 worker 数。
 
 ---
 
@@ -184,7 +182,6 @@ if self.tensor_parallel_size % self.decode_context_parallel_size != 0:
 self.model_config.verify_with_parallel_config(self.parallel_config)
 ```
 
-位置：`vllm/vllm/config/vllm.py:929` 到 `vllm/vllm/config/vllm.py:929`
 
 ### 5.1 attention heads 必须能被 TP 整除
 
@@ -195,7 +192,6 @@ if total_num_attention_heads % tensor_parallel_size != 0:
     raise ValueError(...)
 ```
 
-位置：`vllm/vllm/config/model.py:1212` 到 `vllm/vllm/config/model.py:1215`
 
 原因是：
 
@@ -214,7 +210,6 @@ def get_num_attention_heads(self, parallel_config: ParallelConfig) -> int:
     return num_heads // parallel_config.tensor_parallel_size
 ```
 
-位置：`vllm/vllm/config/model.py:1323` 到 `vllm/vllm/config/model.py:1325`
 
 本地 KV heads：
 
@@ -227,7 +222,6 @@ def get_num_kv_heads(self, parallel_config: ParallelConfig) -> int:
     return max(1, total_num_kv_heads // parallel_config.tensor_parallel_size)
 ```
 
-位置：`vllm/vllm/config/model.py:1310` 到 `vllm/vllm/config/model.py:1320`
 
 关键区别：
 
@@ -238,17 +232,26 @@ KV heads：能切则切，少于 TP size 时每个 rank 至少保留 1 个 KV he
 
 ### 5.3 DCP + GQA/MQA 有额外约束
 
-当 `decode_context_parallel_size > 1` 且不是 MLA 时：
+当 `decode_context_parallel_size > prefill_context_parallel_size` 且不是 MLA 时，
+`ModelConfig.verify_with_parallel_config()` 会检查 GQA/MQA 约束：
 
 ```python
-assert tensor_parallel_size > total_num_kv_heads
-max_dcp_size = tensor_parallel_size // total_num_kv_heads
-assert decode_context_parallel_size <= max_dcp_size
-num_q_per_kv = total_num_attention_heads // total_num_kv_heads
-assert num_q_per_kv % decode_context_parallel_size == 0
+dcp_over_tp = decode_context_parallel_size // prefill_context_parallel_size
+replicas_per_head = tensor_parallel_size // total_num_kv_heads
 ```
 
-位置：`vllm/vllm/config/model.py:1238` 到 `vllm/vllm/config/model.py:1250`
+规则是：
+
+```text
+DCP 必须是 PCP 的整数倍；
+默认要求 tensor_parallel_size > total_num_kv_heads；
+dcp_over_tp 不能超过每个 KV head 的 TP 副本数；
+num_q_per_kv 必须能被 dcp_over_tp 整除。
+```
+
+如果模型声明 `supports_multi_kv_head_dcp = True`，DCP group 可以跨整个 KV head，
+此时改为要求 `tp % total_num_kv_heads == 0` 且
+`dcp_over_tp % replicas_per_head == 0`。
 
 这说明：
 
@@ -275,7 +278,6 @@ def initialize_model_parallel(
 ) -> None:
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1713` 到 `vllm/vllm/distributed/parallel_state.py:1719`
 核心区别可以这么记：
 
 ```text
@@ -296,17 +298,16 @@ PP groups:
   [g0, g2, g4, g6], [g1, g3, g5, g7]
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1711` 到 `vllm/vllm/distributed/parallel_state.py:1718`
 
 ### 6.2 rank layout 是 ExternalDP x DP x PP x PCP x TP
 
 代码中明确写了 layout：
 
 ```python
-# the layout order is: ExternalDP x DP x PP x TP
+# the layout order is: ExternalDP x DP x PP x PCP x TP
 ```
-注释滞后/简写了
-实际 reshape 包含 PCP：
+
+对应的 reshape：
 
 ```python
 all_ranks = torch.arange(world_size).reshape(
@@ -318,7 +319,6 @@ all_ranks = torch.arange(world_size).reshape(
 )
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1760` 到 `vllm/vllm/distributed/parallel_state.py:1775`
 
 可以理解为：
 
@@ -343,9 +343,11 @@ _TP = init_model_parallel_group(
 )
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1777` 到 `vllm/vllm/distributed/parallel_state.py:1792`
 
 创建后，全局 `_TP` 保存这个 group。
+
+开启 elastic EP 时，TP group 改为从 `local_all_ranks`
+（`PP x PCP x TP` 的本 DP rank 视图）切出，再交给 `init_model_parallel_group()`。
 
 ### 6.4 获取 TP group / rank / world size
 
@@ -357,7 +359,6 @@ def get_tp_group() -> GroupCoordinator:
     return _TP
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1368` 到 `vllm/vllm/distributed/parallel_state.py:1371`
 
 以及：
 
@@ -369,7 +370,6 @@ def get_tensor_model_parallel_rank() -> int:
     return get_tp_group().rank_in_group
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:2031` 到 `vllm/vllm/distributed/parallel_state.py:2036`
 
 模型层不会自己算 global rank，而是通过这些 helper 知道：
 
@@ -398,7 +398,6 @@ def tensor_model_parallel_gather(input_: torch.Tensor, dst: int = 0, dim: int = 
     return get_tp_group().gather(input_, dst, dim)
 ```
 
-位置：`vllm/vllm/distributed/communication_op.py:12` 到 `vllm/vllm/distributed/communication_op.py:35`
 
 它的意义是：
 
@@ -429,7 +428,6 @@ Y = X A + b
 A is parallelized along its second dimension as A = [A_1, ..., A_p].
 ```
 
-位置：`vllm/vllm/model_executor/layers/linear.py:397` 到 `vllm/vllm/model_executor/layers/linear.py:421`
 
 也就是说：
 
@@ -442,14 +440,25 @@ A is parallelized along its second dimension as A = [A_1, ..., A_p].
 ### 8.2 初始化时计算本 rank 输出大小
 
 ```python
-self.tp_rank = get_tensor_model_parallel_rank()
-self.tp_size = get_tensor_model_parallel_world_size()
+if disable_tp:
+    self.tp_rank, self.tp_size = 0, 1
+else:
+    self.tp_rank = (
+        tp_rank if tp_rank is not None else get_tensor_model_parallel_rank()
+    )
+    self.tp_size = (
+        tp_size
+        if tp_size is not None
+        else get_tensor_model_parallel_world_size()
+    )
 self.input_size_per_partition = input_size
 self.output_size_per_partition = divide(output_size, self.tp_size)
 self.output_partition_sizes = [self.output_size_per_partition]
 ```
 
-位置：`vllm/vllm/model_executor/layers/linear.py:425` 到 `vllm/vllm/model_executor/layers/linear.py:448`
+`tp_rank` / `tp_size` 允许调用方覆盖默认 TP 切分粒度，例如
+`DCPGroupColumnParallelLinear` 按 DCP group 而不是单 rank 切分。
+
 
 因此权重形状大致是：
 
@@ -462,7 +471,9 @@ self.output_partition_sizes = [self.output_size_per_partition]
 forward 中：
 
 ```python
-output_parallel = self.quant_method.apply(self, input_, bias)
+bias = self.bias if not self.skip_bias_add else None
+apply = partial(self.quant_method.apply, self, bias=bias)
+output_parallel = apply_flattened(apply, input_)
 
 if self.gather_output and self.tp_size > 1:
     output = tensor_model_parallel_all_gather(output_parallel)
@@ -470,7 +481,6 @@ else:
     output = output_parallel
 ```
 
-位置：`vllm/vllm/model_executor/layers/linear.py:560` 到 `vllm/vllm/model_executor/layers/linear.py:564`
 
 默认 `gather_output=False`，所以：
 
@@ -493,7 +503,6 @@ Y = X A + b
 A is parallelized along its first dimension and X along its second dimension
 ```
 
-位置：`vllm/vllm/model_executor/layers/linear.py:1537` 到 `vllm/vllm/model_executor/layers/linear.py:1569`
 
 也就是说：
 
@@ -512,7 +521,6 @@ self.output_size_per_partition = output_size
 self.output_partition_sizes = [output_size]
 ```
 
-位置：`vllm/vllm/model_executor/layers/linear.py:1575` 到 `vllm/vllm/model_executor/layers/linear.py:1591`
 
 权重形状大致是：
 
@@ -532,7 +540,6 @@ else:
     input_parallel = split_input[self.tp_rank].contiguous()
 ```
 
-位置：`vllm/vllm/model_executor/layers/linear.py:1676` 到 `vllm/vllm/model_executor/layers/linear.py:1680`
 
 常见主线里，前一个 column-parallel 层已经输出分片，所以 `input_is_parallel=True`。
 
@@ -547,7 +554,6 @@ else:
     output = output_parallel
 ```
 
-位置：`vllm/vllm/model_executor/layers/linear.py:1690` 到 `vllm/vllm/model_executor/layers/linear.py:1693`
 
 默认 `reduce_results=True`，所以：
 
@@ -561,7 +567,6 @@ RowParallelLinear 通常是 TP dense block 中的通信汇合点。
 bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
 ```
 
-位置：`vllm/vllm/model_executor/layers/linear.py:1687` 到 `vllm/vllm/model_executor/layers/linear.py:1687`
 
 原因是：
 
@@ -585,11 +590,11 @@ self.gate_up_proj = MergedColumnParallelLinear(
 )
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:92` 到 `vllm/vllm/model_executor/models/llama.py:100`
 
 `MergedColumnParallelLinear` 是打包版 column parallel：
 
 ```text
+继承关系：MergedColumnParallelLinear → StackedColumnParallelLinear → ColumnParallelLinear；
 把多个输出矩阵沿输出维拼在一起；
 每个 logical matrix 分别按 TP 切分；
 常见用途是 gate_proj + up_proj。
@@ -601,7 +606,6 @@ self.gate_up_proj = MergedColumnParallelLinear(
 assert all(output_size % self.tp_size == 0 for output_size in output_sizes)
 ```
 
-位置：`vllm/vllm/model_executor/layers/linear.py:617` 到 `vllm/vllm/model_executor/layers/linear.py:622`
 
 ### 10.2 down 使用 RowParallelLinear
 
@@ -614,17 +618,15 @@ self.down_proj = RowParallelLinear(
 )
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:100` 到 `vllm/vllm/model_executor/models/llama.py:106`
 
 ### 10.3 forward 主线
 
 ```python
 x, _ = self.gate_up_proj(x)
-x = self.act_fn(x)
+x = maybe_fused_act_quant(self.act_fn, x, self.down_proj)
 x, _ = self.down_proj(x)
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:108` 到 `vllm/vllm/model_executor/models/llama.py:111`
 
 通信模式：
 
@@ -658,7 +660,6 @@ self.num_heads = self.total_num_heads // tp_size
 self.total_num_kv_heads = num_kv_heads
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:128` 到 `vllm/vllm/model_executor/models/llama.py:148`
 
 KV head 逻辑：
 
@@ -670,7 +671,6 @@ else:
 self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:148` 到 `vllm/vllm/model_executor/models/llama.py:153`
 
 含义：
 
@@ -693,7 +693,6 @@ self.qkv_proj = QKVParallelLinear(
 )
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:165` 到 `vllm/vllm/model_executor/models/llama.py:173`
 
 `QKVParallelLinear` 注释说明：
 
@@ -703,7 +702,6 @@ When the number of key/value heads is smaller than the number of query heads
 while the query heads are partitioned.
 ```
 
-位置：`vllm/vllm/model_executor/layers/linear.py:914` 到 `vllm/vllm/model_executor/layers/linear.py:923`
 
 ### 11.3 QKVParallelLinear 的切分逻辑
 
@@ -717,7 +715,6 @@ else:
     self.num_kv_head_replicas = 1
 ```
 
-位置：`vllm/vllm/model_executor/layers/linear.py:942` 到 `vllm/vllm/model_executor/layers/linear.py:973`
 
 输出分组：
 
@@ -729,7 +726,6 @@ self.output_sizes = [
 ]
 ```
 
-位置：`vllm/vllm/model_executor/layers/linear.py:974` 到 `vllm/vllm/model_executor/layers/linear.py:984`
 
 虽然 `output_sizes` 记录的是全局逻辑大小，但每个 rank 实际只拿其中一片。
 
@@ -743,7 +739,6 @@ attn_output = self.attn(q, k, v)
 output, _ = self.o_proj(attn_output)
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:224` 到 `vllm/vllm/model_executor/models/llama.py:234`
 
 其中：
 
@@ -752,7 +747,6 @@ q_size = 本地 num_heads * head_dim
 kv_size = 本地 num_kv_heads * head_dim
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:158` 到 `vllm/vllm/model_executor/models/llama.py:162`
 
 ### 11.5 o_proj 是 RowParallelLinear
 
@@ -764,7 +758,6 @@ self.o_proj = RowParallelLinear(
 )
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:175` 到 `vllm/vllm/model_executor/models/llama.py:181`
 
 attention 输出在每个 rank 上对应本地 heads 的 shard，`o_proj` 把它映射回 hidden，并 all-reduce。
 
@@ -812,7 +805,6 @@ Q heads 被切分；
 self.num_kv_head_replicas = divide(tp_size, self.total_num_kv_heads)
 ```
 
-位置：`vllm/vllm/model_executor/layers/linear.py:968` 到 `vllm/vllm/model_executor/layers/linear.py:973`
 
 在权重加载时，K/V 的 shard rank 使用：
 
@@ -823,7 +815,6 @@ else:
     shard_rank = self.tp_rank // self.num_kv_head_replicas
 ```
 
-位置：`vllm/vllm/model_executor/layers/linear.py:1278` 到 `vllm/vllm/model_executor/layers/linear.py:1286`
 
 含义：
 
@@ -851,7 +842,6 @@ Embedding parallelized in the vocabulary dimension.
 we pad the vocabulary size to make sure it is divisible by the number of model parallel GPUs.
 ```
 
-位置：`vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:196` 到 `vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:235`
 
 padding 函数：
 
@@ -860,7 +850,6 @@ def pad_vocab_size(vocab_size: int, pad_to: int = DEFAULT_VOCAB_PADDING_SIZE) ->
     return ((vocab_size + pad_to - 1) // pad_to) * pad_to
 ```
 
-位置：`vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:87` 到 `vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:89`
 
 ### 13.2 每个 rank 有自己的 vocab range
 
@@ -870,7 +859,6 @@ self.num_embeddings_per_partition = divide(
 )
 ```
 
-位置：`vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:300` 到 `vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:315`
 
 range 计算：
 
@@ -880,25 +868,24 @@ padded_org_vocab_start_index, padded_org_vocab_end_index = (
 )
 ```
 
-位置：`vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:327` 到 `vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:363`
 
 ### 13.3 forward 用 mask + all-reduce 合并 embedding
 
 ```python
-if self.tp_size > 1:
-    masked_input, input_mask = get_masked_input_and_mask(...)
+if self.tp_size == 1:
+    return self.quant_method.embedding(self, input_.long())
+
+if self.use_fused_embedding:
+    output_parallel = ops.vocab_parallel_embedding(...)
 else:
-    masked_input = input_
-
-output_parallel = self.quant_method.embedding(self, masked_input.long())
-
-if self.tp_size > 1:
+    masked_input, input_mask = get_masked_input_and_mask(...)
+    output_parallel = self.quant_method.embedding(self, masked_input.long())
     output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
 
-output = tensor_model_parallel_all_reduce(output_parallel)
+if self.reduce_results:
+    output_parallel = tensor_model_parallel_all_reduce(output_parallel)
 ```
 
-位置：`vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:472` 到 `vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:492`
 
 这表示：
 
@@ -925,7 +912,6 @@ class ParallelLMHead(VocabParallelEmbedding):
     """Parallelized LM head."""
 ```
 
-位置：`vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:503` 到 `vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:521`
 
 LM head 权重和 embedding 类似，也是按 vocab 维切。
 
@@ -937,7 +923,6 @@ def forward(self, input_):
     raise RuntimeError("LMHead's weights should be used in the sampler.")
 ```
 
-位置：`vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:562` 到 `vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:564`
 
 ### 14.2 LogitsProcessor 负责用 lm_head 计算 logits
 
@@ -947,18 +932,20 @@ def forward(self, input_):
 logits = self._get_logits(hidden_states, lm_head, embedding_bias)
 ```
 
-位置：`vllm/vllm/model_executor/layers/logits_processor.py:54` 到 `vllm/vllm/model_executor/layers/logits_processor.py:73`
-
-`_get_logits()`：
+`_get_logits()` 先经 `_apply_head()` 投影，再按需 gather：
 
 ```python
-logits = lm_head.quant_method.apply(lm_head, hidden_states, bias=embedding_bias)
-logits = self._gather_logits(logits)
+logits = self._apply_head(lm_head, hidden_states, embedding_bias)
+if skip_gather:
+    return logits
+
+if lm_head.tp_size > 1:
+    logits = self._gather_logits(logits)
+
 if logits is not None:
     logits = logits[..., : self.org_vocab_size]
 ```
 
-位置：`vllm/vllm/model_executor/layers/logits_processor.py:89` 到 `vllm/vllm/model_executor/layers/logits_processor.py:104`
 
 ### 14.3 logits gather / all-gather
 
@@ -969,7 +956,6 @@ else:
     logits = tensor_model_parallel_gather(logits)
 ```
 
-位置：`vllm/vllm/model_executor/layers/logits_processor.py:75` 到 `vllm/vllm/model_executor/layers/logits_processor.py:87`
 
 含义：
 
@@ -985,17 +971,20 @@ else:
 
 ```python
 local_max_vals, local_max_indices = logits.max(dim=-1)
-local_pair = torch.stack([local_max_vals.float(), global_indices.float()], dim=-1)
+global_indices = local_max_indices + vocab_start
+local_pair = torch.stack(
+    [local_max_vals.float(), global_indices.float()], dim=-1
+)
 gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
 ```
 
-位置：`vllm/vllm/model_executor/layers/logits_processor.py:106` 到 `vllm/vllm/model_executor/layers/logits_processor.py:156`
+`get_top_k_tokens()` 把同样的思路扩展到 top-k 草稿采样。
 
 这个优化说明：
 
 ```text
 vocab parallel 的 logits 通信可能很贵；
-如果只需要 argmax，可以只通信每个 shard 的 top 候选。
+如果只需要 argmax / top-k，可以只通信每个 shard 的候选。
 ```
 
 ---
@@ -1014,7 +1003,6 @@ lm_head：ParallelLMHead
 logits_processor：LogitsProcessor
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:38` 到 `vllm/vllm/model_executor/models/llama.py:53`
 
 一个 decoder layer 的 TP 主链路：
 
@@ -1056,7 +1044,6 @@ if output_dim is not None and not is_sharded_weight:
     loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
 ```
 
-位置：`vllm/vllm/model_executor/layers/linear.py:517` 到 `vllm/vllm/model_executor/layers/linear.py:538`
 
 含义：
 
@@ -1073,7 +1060,6 @@ if input_dim is not None and not is_sharded_weight:
     loaded_weight = loaded_weight.narrow(input_dim, start_idx, shard_size)
 ```
 
-位置：`vllm/vllm/model_executor/layers/linear.py:1597` 到 `vllm/vllm/model_executor/layers/linear.py:1617`
 
 含义：
 
@@ -1089,7 +1075,6 @@ QKV loader 支持 `loaded_shard_id` 为：
 q / k / v
 ```
 
-位置：`vllm/vllm/model_executor/layers/linear.py:999` 到 `vllm/vllm/model_executor/layers/linear.py:1009`
 
 每类 shard 的本地 offset / size：
 
@@ -1099,21 +1084,20 @@ q / k / v
 "v": self.num_kv_heads * self.v_head_size
 ```
 
-位置：`vllm/vllm/model_executor/layers/linear.py:1011` 到 `vllm/vllm/model_executor/layers/linear.py:1027`
 
-Llama 的权重加载映射：
+Llama 的权重加载映射由 `LlamaModel.hf_to_vllm_mapper` 的
+`orig_to_new_stacked` 声明：
 
 ```python
-stacked_params_mapping = [
-    (".qkv_proj", ".q_proj", "q"),
-    (".qkv_proj", ".k_proj", "k"),
-    (".qkv_proj", ".v_proj", "v"),
-    (".gate_up_proj", ".gate_proj", 0),
-    (".gate_up_proj", ".up_proj", 1),
-]
+orig_to_new_stacked={
+    ".q_proj": (".qkv_proj", "q"),
+    ".k_proj": (".qkv_proj", "k"),
+    ".v_proj": (".qkv_proj", "v"),
+    ".gate_proj": (".gate_up_proj", 0),
+    ".up_proj": (".gate_up_proj", 1),
+}
 ```
 
-位置：`vllm/vllm/model_executor/models/llama.py:433` 到 `vllm/vllm/model_executor/models/llama.py:441`
 
 这说明：
 
@@ -1128,11 +1112,10 @@ checkpoint 里分开的 gate_proj/up_proj，会加载进 fused 的 gate_up_proj�
 start_idx = self.shard_indices.org_vocab_start_index
 shard_size = self.shard_indices.org_vocab_end_index - start_idx
 loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
-param[: loaded_weight.shape[0]].data.copy_(loaded_weight)
+copy_weight_(param[: loaded_weight.shape[0]].data, loaded_weight)
 param[loaded_weight.shape[0] :].data.fill_(0)
 ```
 
-位置：`vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:430` 到 `vllm/vllm/model_executor/layers/vocab_parallel_embedding.py:470`
 
 含义：
 
@@ -1161,7 +1144,6 @@ self.quant_method.apply(...)
 
 来创建权重和执行计算。
 
-位置：`vllm/vllm/model_executor/layers/linear.py:138` 到 `vllm/vllm/model_executor/layers/linear.py:176`
 
 但 TP 切分仍由 layer 决定：
 
@@ -1183,14 +1165,14 @@ bitsandbytes 4bit shard
 FP8 block scale shape mismatch
 ```
 
-例如 ColumnParallelLinear 里有：
+例如 `QKVParallelLinear.weight_loader()` 和
+`MergedColumnParallelLinear.weight_loader()` 里有：
 
 ```python
 if isinstance(param, BlockQuantScaleParameter):
     shard_size, shard_offset = adjust_block_scale_shard(...)
 ```
 
-位置：`vllm/vllm/model_executor/layers/linear.py:70` 到 `vllm/vllm/model_executor/layers/linear.py:91`
 
 所以结论是：
 
@@ -1245,7 +1227,6 @@ enable_expert_parallel: bool = False
 """Use expert parallelism instead of tensor parallelism for MoE layers."""
 ```
 
-位置：`vllm/vllm/config/parallel.py:160` 到 `vllm/vllm/config/parallel.py:164`
 
 含义是：
 
@@ -1261,8 +1242,9 @@ DCP / PCP 属于 context parallel，和 attention / KV cache 关系更强。
 对 TP 来说关键是：
 
 ```text
-DCP 复用 TP group 内的 ranks；
-TP size 必须能被 DCP size 整除；
+DCP 复用已有 rank；
+PCP=1 时 TP size 必须能被 DCP size 整除；
+PCP>1 时 DCP 只能取 1、PCP 或 TP × PCP；
 GQA/MQA 还要满足 Q-per-KV 的整除约束。
 ```
 
@@ -1341,7 +1323,8 @@ lm_head 也是按 vocab 切的。
 num_attention_heads 必须能被 TP size 整除；
 某些 MLP intermediate_size / fused output_sizes 要能被 TP size 整除；
 vocab padded 后按 TP size 切；
-TP size 必须能被 DCP size 整除；
+PCP=1 时 TP size 必须能被 DCP size 整除；
+PCP>1 时 DCP 只能取 1、PCP 或 TP × PCP；
 GQA/MQA + DCP 有额外整除关系。
 ```
 

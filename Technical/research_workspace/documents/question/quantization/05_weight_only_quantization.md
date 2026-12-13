@@ -2,16 +2,16 @@
 
 源码位置：
 
-- `code/vllm/vllm/config/vllm.py`
-- `code/vllm/vllm/model_executor/model_loader/weight_utils.py`
-- `code/vllm/vllm/model_executor/model_loader/utils.py`
-- `code/vllm/vllm/model_executor/layers/quantization/`
-- `code/vllm/vllm/model_executor/layers/linear.py`
-- `code/vllm/vllm/model_executor/parameter.py`
-- `code/vllm/vllm/model_executor/kernels/linear/`
-- `code/vllm/vllm/model_executor/layers/fused_moe/`
+- `vllm/config/vllm.py`
+- `vllm/model_executor/model_loader/weight_utils.py`
+- `vllm/model_executor/model_loader/utils.py`
+- `vllm/model_executor/layers/quantization/`
+- `vllm/model_executor/layers/linear.py`
+- `vllm/model_executor/parameter.py`
+- `vllm/model_executor/kernels/linear/`
+- `vllm/model_executor/layers/fused_moe/`
 
-本问题关注：GPTQ、AWQ、Marlin、INT4、INT8、FP8、bitsandbytes、compressed-tensors、MoE WNA16 等权重量化路径如何接入 vLLM；量化配置如何被解析；量化后的参数如何创建、加载、TP 切分和 repack；forward 时如何从 `LinearBase.forward()` 或 `RoutedExperts.forward_*()` 进入对应 kernel。
+本问题关注：GPTQ、AWQ、Marlin、INT4、INT8、FP8、compressed-tensors、MoE WNA16 等权重量化路径如何接入 vLLM；量化配置如何被解析；量化后的参数如何创建、加载、TP 切分和 repack；forward 时如何从 `LinearBase.forward()` 或 `RoutedExperts.forward_*()` 进入对应 kernel。
 
 ---
 
@@ -28,14 +28,14 @@ ModelConfig.quantization / checkpoint quantization_config
   → get_quantization_config(name).from_config(...)
   → initialize_model(...)
   → configure_quant_config(...)
-  → LinearBase / RoutedExperts 初始化时调用 quant_config.get_quant_method(...)
+  → LinearBase / RoutedExperts 调用 resolve_quant_method(quant_config, layer, prefix)
   → quant_method.create_weights(...)
-  → checkpoint weight_loader 填充 qweight / scales / qzeros / g_idx / weight_scale
+  → checkpoint weight_loader 填充 qweight / scales / qzeros / weight_scale
   → process_weights_after_loading(...)
   → quant_method.process_weights_after_loading(...)
-  → Linear.forward() / RoutedExperts.forward_*()
+  → Linear.forward() / RoutedExperts.forward_*
   → quant_method.apply(...)
-  → Marlin / Cutlass / Triton / torch / bitsandbytes / fused MoE kernel
+  → Marlin / Cutlass / Triton / torch / fused MoE kernel
 ```
 
 所以可以把它理解成：
@@ -67,19 +67,16 @@ quant_config is None
   → UnquantizedLinearMethod
 
 quant_config exists
-  → quant_config.get_quant_method(layer, prefix)
+  → resolve_quant_method(quant_config, layer, prefix)
   → AutoGPTQLinearMethod / AutoAWQLinearMethod / Fp8LinearMethod / ...
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/linear.py:269`
 
 forward 时：
 
 ```python
-output = self.quant_method.apply(self, input_, bias)
+apply = partial(self.quant_method.apply, self, bias=bias)
+output = apply_flattened(apply, input_)
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/linear.py:555`
 
 也就是说，Linear 层本身不关心 GPTQ、AWQ、FP8 的细节；它只持有一个 `quant_method`。
 
@@ -94,13 +91,12 @@ RoutedExperts.quant_method
 初始化时：
 
 ```text
-RoutedExperts
-  → quant_config.get_quant_method(self, prefix)
+RoutedExperts.__init__()
+  → self._get_quant_method(layer_name, quant_config, moe_config)
+  → resolve_quant_method(quant_config, self, prefix)
   → AutoGPTQMoEMethod / AutoAWQMoEMethod / Fp8MoEMethod / MoeWNA16Method / ...
   → quant_method.create_weights(...)
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:114`
 
 执行时：
 
@@ -112,8 +108,6 @@ forward_monolithic(...)
   → quant_method.apply_monolithic(...)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:1053` 和 `code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:1090`
-
 ---
 
 ## 3. 配置从哪里来
@@ -124,8 +118,6 @@ forward_monolithic(...)
 def _get_quantization_config(model_config, load_config)
 ```
 
-位置：`code/vllm/vllm/config/vllm.py:609`
-
 它会：
 
 ```text
@@ -135,8 +127,6 @@ def _get_quantization_config(model_config, load_config)
 4. 调用 quant_config.maybe_update_config(...);
 5. 返回 quant_config。
 ```
-
-对应源码：`code/vllm/vllm/config/vllm.py:615` 到 `code/vllm/vllm/config/vllm.py:641`
 
 这说明量化在模型真正创建前就已经被解析，并且会提前做硬件和 activation dtype 校验。
 
@@ -150,19 +140,17 @@ def _get_quantization_config(model_config, load_config)
 def get_quant_config(model_config, load_config) -> QuantizationConfig
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/weight_utils.py:240`
-
 核心流程：
 
 ```text
 model_config.quantization
   → get_quantization_config(model_config.quantization)
   → 得到 QuantizationConfig 子类
-  → 从 HF config 读取 quantization_config / compression_config
+  → 从 HF config 读取 quantization_config / text_config.quantization_config / compression_config
   → quant_cls.from_config(hf_quant_config)
+  → 如果 model_config.quantization_config 非空，
+     把用户配置包装成 OnlineQuantizationConfig 挂到 checkpoint config 上
 ```
-
-位置：`code/vllm/vllm/model_executor/model_loader/weight_utils.py:245` 到 `code/vllm/vllm/model_executor/model_loader/weight_utils.py:291`
 
 ### 4.1 常见配置来源
 
@@ -173,7 +161,7 @@ model_config.quantization
 4. hf_overrides 里的 quantization_config_file；
 5. hf_overrides 里的 quantization_config_dict_json；
 6. CLI / API 传入的 online quantization_config；
-7. bitsandbytes 的 inflight 量化空配置。
+7. modelopt_mixed 的 hf_quant_config.json 文件。
 ```
 
 ### 4.2 compressed-tensors 的特殊处理
@@ -187,32 +175,37 @@ total_num_kv_heads
 
 写入 quant config，用于 KV cache scale 的 TP-aware 加载。
 
-位置：`code/vllm/vllm/model_executor/model_loader/weight_utils.py:257` 到 `code/vllm/vllm/model_executor/model_loader/weight_utils.py:273`
-
 ---
 
 ## 5. quantization 方法注册表
 
-量化方法名在：`code/vllm/vllm/model_executor/layers/quantization/__init__.py:12`
+量化方法名在 `vllm/model_executor/layers/quantization/__init__.py` 的 `QuantizationMethods` 中定义。
 
-典型名字包括：
+当前包含的名字包括：
 
 ```text
 awq / auto_awq / awq_marlin
 gptq / auto_gptq / gptq_marlin
-fp8 / fbgemm_fp8 / fp_quant
+fp8 / fbgemm_fp8 / w4afp8
+modelopt / modelopt_fp4 / modelopt_mxfp8 / modelopt_int8 / modelopt_mixed
 compressed-tensors
-bitsandbytes
 experts_int8
 quark
 moe_wna16
 torchao
 inc
+humming
 mxfp4 / gpt_oss_mxfp4
+mxfp8
+deepseek_v4_fp8
+inkling2
 online
+# online shorthand
 fp8_per_tensor / fp8_per_block / fp8_per_channel
 int8_per_channel_weight_only
-mxfp8
+nvfp4_per_token / nvfp4_weight_only
+lut_b_moe
+mxfp4_hadamard32
 ```
 
 映射入口：
@@ -220,8 +213,6 @@ mxfp8
 ```python
 def get_quantization_config(quantization: str) -> type[QuantizationConfig]
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/__init__.py:108`
 
 它把方法名映射到具体类，例如：
 
@@ -238,14 +229,17 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]
 "compressed-tensors"
   → CompressedTensorsConfig
 
-"bitsandbytes"
-  → BitsAndBytesConfig
-
 "moe_wna16"
   → MoeWNA16Config
+
+"humming"
+  → HummingConfig
+
+"online"
+  → OnlineQuantizationConfig
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/__init__.py:140` 到 `code/vllm/vllm/model_executor/layers/quantization/__init__.py:170`
+`_ONLINE_SHORTHANDS` 里的名字通过 `setdefault` 注册，默认指向 `OnlineQuantizationConfig`。
 
 ---
 
@@ -253,7 +247,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]
 
 ### 6.1 QuantizationConfig 负责什么
 
-抽象定义：`code/vllm/vllm/model_executor/layers/quantization/base_config.py:77`
+抽象定义：`vllm/model_executor/layers/quantization/base_config.py` 的 `QuantizationConfig`。
 
 核心接口：
 
@@ -266,6 +260,8 @@ from_config(config)
 get_quant_method(layer, prefix)
 maybe_update_config(...)
 apply_vllm_mapper(...)
+get_cache_scale_mapper()
+get_checkpoint_weight_mapper()
 ```
 
 其中最重要的是：
@@ -274,13 +270,13 @@ apply_vllm_mapper(...)
 def get_quant_method(self, layer, prefix) -> QuantizeMethodBase | None
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/base_config.py:157`
-
 它决定某个具体 layer 应该使用哪种执行方法。
+
+同文件的 `resolve_quant_method(quant_config, layer, prefix)` 在此之上叠加 online 量化：有 online 目标时返回 online 方法，并在需要时把 checkpoint 方法设为 `requantization_source`。
 
 ### 6.2 QuantizeMethod 负责什么
 
-抽象定义：`code/vllm/vllm/model_executor/layers/quantization/base_config.py:19`
+抽象定义：`base_config.py` 的 `QuantizeMethodBase`。
 
 核心接口：
 
@@ -294,7 +290,7 @@ process_weights_after_loading(layer)
 
 ```text
 create_weights：
-  在 layer 上注册 qweight / scales / qzeros / g_idx / input_scale 等参数。
+  在 layer 上注册 qweight / scales / qzeros / input_scale 等参数。
 
 process_weights_after_loading：
   checkpoint 权重加载完后，把权重转成 kernel 需要的布局。
@@ -310,10 +306,8 @@ apply：
 模型初始化入口：
 
 ```python
-initialize_model(vllm_config)
+initialize_model(vllm_config, ...)
 ```
-
-位置：`code/vllm/vllm/model_executor/model_loader/utils.py:40`
 
 在创建模型前：
 
@@ -321,8 +315,6 @@ initialize_model(vllm_config)
 if vllm_config.quant_config is not None:
     configure_quant_config(vllm_config.quant_config, model_class)
 ```
-
-位置：`code/vllm/vllm/model_executor/model_loader/utils.py:54`
 
 `configure_quant_config()` 会把模型类里的：
 
@@ -333,30 +325,24 @@ packed_modules_mapping
 
 传给 quant config。
 
-位置：`code/vllm/vllm/model_executor/model_loader/utils.py:274` 到 `code/vllm/vllm/model_executor/model_loader/utils.py:295`
-
 这一步很重要，因为很多 checkpoint 的量化配置是按 HF 模块名写的，而 vLLM 模型会把 QKV、gate/up 等模块 fuse 起来。
 
 ---
 
 ## 8. LinearBase 如何接入量化
 
-`LinearBase` 是所有 linear 层的基类。
-
-位置：`code/vllm/vllm/model_executor/layers/linear.py:228`
+`LinearBase` 是所有 linear 层的基类，定义在 `vllm/model_executor/layers/linear.py`。
 
 初始化时：
 
 ```python
 if quant_config is None:
     self.quant_method = UnquantizedLinearMethod()
-elif quant_method := quant_config.get_quant_method(self, prefix=prefix):
+elif quant_method := resolve_quant_method(quant_config, self, prefix=prefix):
     self.quant_method = quant_method
 else:
     raise ValueError("All linear layers should support quant method.")
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/linear.py:269` 到 `code/vllm/vllm/model_executor/layers/linear.py:274`
 
 然后不同 Linear 子类调用：
 
@@ -367,25 +353,23 @@ self.quant_method.create_weights(...)
 例如：
 
 ```text
-ReplicatedLinear：linear.py:338
-ColumnParallelLinear：linear.py:461
-RowParallelLinear：linear.py:1565
+ReplicatedLinear：ReplicatedLinear.__init__
+ColumnParallelLinear：ColumnParallelLinear.__init__
+RowParallelLinear：RowParallelLinear.__init__
 ```
 
 forward 时统一走：
 
 ```text
 ColumnParallelLinear.forward()
-  → quant_method.apply(self, input_, bias)
+  → apply_flattened(quant_method.apply)
   → 如果 gather_output，做 tensor_model_parallel_all_gather
 
 RowParallelLinear.forward()
   → 必要时切 input
-  → quant_method.apply(self, input_parallel, bias)
+  → apply_flattened(quant_method.apply)
   → 如果 reduce_results，做 tensor_model_parallel_all_reduce
 ```
-
-对应位置：`code/vllm/vllm/model_executor/layers/linear.py:548` 和 `code/vllm/vllm/model_executor/layers/linear.py:1628`
 
 这意味着 TP 的通信仍由 Linear 子类控制，而低 bit GEMM 由量化 method 控制。
 
@@ -399,11 +383,10 @@ RowParallelLinear.forward()
 qweight：低 bit 打包后的整数张量；
 scales：per-tensor / per-channel / per-group / per-block scale；
 qzeros：zero point，也可能被 packed；
-g_idx：GPTQ act-order / desc_act 场景下的 group index；
 input_scale：activation static quant 场景下的输入 scale。
 ```
 
-vLLM 用一组 Parameter 子类处理这些布局：
+vLLM 用一组 Parameter 子类处理这些布局，定义在 `vllm/model_executor/parameter.py`：
 
 ```text
 ModelWeightParameter
@@ -414,9 +397,8 @@ ChannelQuantScaleParameter
 PerTensorScaleParameter
 BlockQuantScaleParameter
 RowvLLMParameter
+SharedWeightParameter
 ```
-
-位置：`code/vllm/vllm/model_executor/parameter.py:18`
 
 关键能力：
 
@@ -425,7 +407,8 @@ RowvLLMParameter
 2. 根据 packed_factor 调整 shard_size / shard_offset；
 3. 对 QKV / MergedColumn 的 shard_id 做局部加载；
 4. 对 per-tensor scale 处理 fused logical matrix；
-5. 对 block scale 处理 block 维度。
+5. 对 block scale 处理 block 维度；
+6. 对 marlin_tile_size 再做一次 tile 换算。
 ```
 
 ### 9.1 packed_factor
@@ -440,7 +423,7 @@ pack_factor = 32 // 4 = 8
 
 当 TP 切输出或输入时，不能直接按原始浮点矩阵的维度切，必须考虑 packed 后维度缩小。
 
-对应逻辑：`code/vllm/vllm/model_executor/parameter.py:353` 到 `code/vllm/vllm/model_executor/parameter.py:394`
+对应逻辑：`parameter.py` 的 `adjust_shard_indexes_for_packing()` 和 `_adjust_shard_indexes_for_marlin()`。
 
 ### 9.2 Linear 层加载时的特殊调整
 
@@ -449,11 +432,8 @@ pack_factor = 32 // 4 = 8
 ```text
 adjust_marlin_shard()
 adjust_block_scale_shard()
-adjust_bitsandbytes_4bit_shard()
 adjust_scalar_to_fused_array()
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/linear.py:70` 到 `code/vllm/vllm/model_executor/layers/linear.py:135`
 
 这些函数解决的是：
 
@@ -469,16 +449,15 @@ vLLM 当前 rank 上实际注册的 packed 参数维度
 
 ## 10. 加载后处理 process_weights_after_loading
 
-checkpoint 权重加载完后，vLLM 会遍历所有模块：
+checkpoint 权重加载完后，`vllm/model_executor/model_loader/utils.py` 的 `process_weights_after_loading()` 会遍历所有模块：
 
 ```python
-for _, module in model.named_modules():
+for name, module in model.named_modules():
     quant_method = getattr(module, "quant_method", None)
     if isinstance(quant_method, QuantizeMethodBase):
-        quant_method.process_weights_after_loading(module)
+        with device_loading_context(module, target_device):
+            quant_method.process_weights_after_loading(module)
 ```
-
-位置：`code/vllm/vllm/model_executor/model_loader/utils.py:100` 到 `code/vllm/vllm/model_executor/model_loader/utils.py:113`
 
 这一步通常做：
 
@@ -486,7 +465,7 @@ for _, module in model.named_modules():
 1. AWQ packed order 转换；
 2. GPTQ / AWQ / FP8 权重 repack；
 3. Marlin / Cutlass / Triton 需要的 layout 转换；
-4. FP8 在线量化；
+4. online FP8 / MXFP4 等权重重新量化；
 5. MoE 权重转换成 fused MoE kernel 格式；
 6. 替换 layer 上的参数对象；
 7. 初始化 kernel workspace / moe_quant_config。
@@ -498,7 +477,7 @@ for _, module in model.named_modules():
 
 ## 11. GPTQ 路径
 
-源码：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py`
+源码：`vllm/model_executor/layers/quantization/auto_gptq.py`
 
 ### 11.1 配置
 
@@ -507,8 +486,6 @@ for _, module in model.named_modules():
 ```python
 class AutoGPTQConfig(QuantizationConfig)
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:97`
 
 从 config 读取：
 
@@ -522,16 +499,14 @@ dynamic
 modules_in_block_to_quantize
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:195` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:216`
-
-支持的核心组合：
+支持的核心组合由 `TYPE_MAP` 决定：
 
 ```text
-INT4 symmetric → scalar_types.uint4b8
-INT8 symmetric → scalar_types.uint8b128
+(4, True) → scalar_types.uint4b8
+(8, True) → scalar_types.uint8b128
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:100`
+即 GPTQ 只接受 symmetric，其他组合在 `__init__` 里直接报错。
 
 ### 11.2 Linear method
 
@@ -541,25 +516,29 @@ Linear 方法：
 class AutoGPTQLinearMethod(LinearMethodBase)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:304`
-
 创建的参数：
 
 ```text
-qweight：PackedvLLMParameter，通常 int32 packed；
-g_idx：RowvLLMParameter，用于 desc_act / act-order；
+qweight：PackedvLLMParameter，int32 packed，packed_dim=0；
 scales：ChannelQuantScaleParameter 或 GroupQuantScaleParameter；
 qzeros：PackedColumnParameter 或 PackedvLLMParameter。
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:378` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:443`
+不创建 `g_idx`；checkpoint 的 `.g_idx` 由 `get_checkpoint_weight_mapper()` 丢弃。
 
 ### 11.3 kernel 选择
 
 GPTQ Linear 会构造：
 
 ```python
-MPLinearLayerConfig(...)
+MPLinearLayerConfig(
+    full_weight_shape=(input_size, output_size),
+    partition_weight_shape=(input_size_per_partition, output_size_per_partition),
+    weight_type=self.quant_config.quant_type,
+    act_type=params_dtype,
+    group_size=self.quant_config.group_size,
+    zero_points=False,
+)
 ```
 
 然后调用：
@@ -568,11 +547,9 @@ MPLinearLayerConfig(...)
 choose_mp_linear_kernel(mp_linear_kernel_config)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:339` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:352`
+这会在 Marlin、Machete、Cutlass、Triton、Exllama、Conch、Humming 等 mixed precision kernel 中选择可用实现。
 
-这会在 Marlin、Machete、Cutlass、Triton、Exllama、CPU 等 mixed precision kernel 中选择可用实现。
-
-kernel 列表在：`code/vllm/vllm/model_executor/kernels/linear/__init__.py:353`
+kernel 候选表在：`vllm/model_executor/kernels/linear/__init__.py` 的 `_POSSIBLE_KERNELS`。
 
 ### 11.4 post-load 和 forward
 
@@ -582,36 +559,31 @@ kernel 列表在：`code/vllm/vllm/model_executor/kernels/linear/__init__.py:353
 self.kernel.process_weights_after_loading(layer)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:453`
-
 forward：
 
 ```python
 return self.kernel.apply_weights(layer, x, bias)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:456` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:462`
-
 也就是说 GPTQ 的热路径不是 Python 解包权重，而是把已经准备好的 packed 权重交给选中的 kernel。
 
-### 11.5 desc_act / g_idx
+### 11.5 desc_act
 
-GPTQ 的 `desc_act` 会影响：
+GPTQ 的 `desc_act` 现在主要影响：
 
 ```text
-has_g_idx=True / False
-scales 是否在 TP rank 上重复
-w2 scales 是否完整加载
-MoE kernel 是否需要 g_idx_sort_indices
+normalize_and_validate_gptq_desc_act() 的合法性校验；
+MoeWNA16 是否接受该 checkpoint；
+moe kernel 的 scale/qzeros 布局要求。
 ```
 
-这也是 GPTQ 比普通 per-group INT4 更复杂的原因。
+当前 Linear 实现不创建 `g_idx` 参数。
 
 ---
 
 ## 12. AWQ 路径
 
-源码：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py`
+源码：`vllm/model_executor/layers/quantization/auto_awq.py`
 
 ### 12.1 配置
 
@@ -620,8 +592,6 @@ MoE kernel 是否需要 g_idx_sort_indices
 ```python
 class AutoAWQConfig(QuantizationConfig)
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:170`
 
 从 config 读取：
 
@@ -633,60 +603,55 @@ lm_head
 modules_to_not_convert
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:237` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:256`
-
-当前 AutoAWQ 主路径支持：
+`TYPE_MAP` 当前只支持：
 
 ```text
-4-bit AWQ weight-only
+4 → scalar_types.uint4
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:177`
+即 4-bit AWQ weight-only。
 
 ### 12.2 方法选择
 
 `get_quant_method()` 会根据平台和 kernel 支持选择：
 
 ```text
-XPU
-  → AutoAWQXPULinearMethod
-
-CPU
-  → AutoAWQMarlinLinearMethod，实际可选 CPUWNA16LinearKernel
-
-CUDA + Marlin 支持 + 非 batch invariant
+CPU / XPU
   → AutoAWQMarlinLinearMethod
+     （choose_mp_linear_kernel 在 CPU 选 CPUWNA16LinearKernel，
+      在 XPU 选 XPUwNa16LinearKernel）
+
+CUDA + 非 VLLM_BATCH_INVARIANT + check_marlin_supported()
+  → check_marlin_supports_layer(allow_tile_padding=True)
+     通过：AutoAWQMarlinLinearMethod
+     失败：warning + AutoAWQLinearMethod
 
 否则
   → AutoAWQLinearMethod，走 AWQ Triton/custom op 路径
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:284` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:332`
 
 ### 12.3 普通 AWQ Linear
 
 普通 AWQ 创建：
 
 ```text
-qweight：PackedvLLMParameter
-qzeros：PackedvLLMParameter
+qweight：PackedvLLMParameter，packed_dim=1
+qzeros：PackedvLLMParameter，packed_dim=1
 scales：GroupQuantScaleParameter
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:821` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:900`
 
 forward 时：
 
 ```text
-如果 token 数较大或 batch invariant：
+如果 token 数 >= 256 或 batch invariant：
   awq_dequantize(qweight, scales, qzeros)
   torch.matmul(...)
 
 否则：
   ops.awq_gemm(...)
-```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:921` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:939`
+最后按需 add bias，并 reshape 回原形状。
+```
 
 ### 12.4 AWQ Marlin
 
@@ -699,19 +664,17 @@ _convert_awq_to_standard_format(layer, "qweight", "qzeros", size_bits)
 self.kernel.process_weights_after_loading(layer)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:525` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:533`
-
 转换原因：
 
 ```text
 AWQ checkpoint：
   qweight 沿 output dim packed，并且 int32 内部 bit 顺序是 AWQ 特有顺序。
 
-Marlin / MPLinearKernel：
-  期望更标准的 GPTQ-like packed 格式，通常沿 input dim packed。
+MPLinearKernel：
+  期望标准 GPTQ-like packed 格式，通常沿 input dim packed。
 ```
 
-转换函数位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:92`
+转换后的 qweight 是 `(K // pack, N)`、packed_dim=0；qzeros 是 `(N // pack, G)`、packed_dim=0。
 
 ---
 
@@ -733,15 +696,17 @@ MXFP4 / MXFP8 / NVFP4 Marlin
 
 ```text
 choose_mp_linear_kernel(...)
+choose_scaled_mm_linear_kernel(...)
 init_fp8_linear_kernel(...)
+init_wfp8_a16_linear_kernel(...)
+init_int8_linear_kernel(...)
 init_mxfp4_linear_kernel(...)
 init_mxfp8_linear_kernel(...)
+init_mxfp6_linear_kernel(...)
 init_nvfp4_linear_kernel(...)
 ```
 
 被选中。
-
-位置：`code/vllm/vllm/model_executor/kernels/linear/__init__.py:531`、`code/vllm/vllm/model_executor/kernels/linear/__init__.py:640`
 
 ### 13.1 Marlin 的关键要求
 
@@ -753,7 +718,7 @@ Marlin 关心：
 3. 是否有 zero point；
 4. activation dtype；
 5. 矩阵 shape 是否能被 tile 支持；
-6. packed_dim / packed_factor；
+6. packed_dim / packed_factor / marlin_tile_size；
 7. post-load 后的 weight layout。
 ```
 
@@ -763,7 +728,7 @@ Marlin 关心：
 
 ## 14. FP8 路径
 
-源码：`code/vllm/vllm/model_executor/layers/quantization/fp8.py`
+源码：`vllm/model_executor/layers/quantization/fp8.py`
 
 ### 14.1 配置
 
@@ -773,19 +738,17 @@ Marlin 关心：
 class Fp8Config(QuantizationConfig)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/fp8.py:99`
-
 关键字段：
 
 ```text
-is_checkpoint_fp8_serialized：checkpoint 是否已经是 FP8；
+is_checkpoint_fp8_serialized：必须为 True；
 activation_scheme：static / dynamic；
 ignored_layers：跳过量化的层；
 weight_block_size：是否 block-wise FP8；
 store_dtype：部分 MoE / MXFP4 场景使用。
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/fp8.py:102` 到 `code/vllm/vllm/model_executor/layers/quantization/fp8.py:137`
+`__init__()` 在 `is_checkpoint_fp8_serialized=False` 时直接抛 `ValueError`，提示改用 `--quantization fp8_per_tensor`。也就是说 `fp8` 只用于加载原生 FP8 checkpoint；加载时把 BF16/FP16 权重转成 FP8 由 `online/` 路径负责。
 
 ### 14.2 FP8 不一定是纯 weight-only
 
@@ -801,21 +764,23 @@ W8A8：
 
 所以本问题虽然聚焦 weight-only，但 FP8 在 vLLM 中实际覆盖了 weight-only 和 weight+activation 两种语义。
 
-### 14.3 offline FP8 和 online FP8
+### 14.3 方法选择
 
 `get_quant_method()` 里：
 
 ```text
-如果 checkpoint 不是 fp8 serialized：
-  → Fp8PerTensorOnlineLinearMethod
-  → 加载 fp16/bf16 后在线量化
+LinearBase：
+  ignored_layers 命中 → UnquantizedLinearMethod；
+  否则 → Fp8LinearMethod。
 
-如果 checkpoint 已经是 fp8 serialized：
-  → Fp8LinearMethod
-  → 直接加载 FP8 weight / scale
+RoutedExperts：
+  ignored_layers 命中 → UnquantizedFusedMoEMethod；
+  store_dtype == "mxfp4" → Mxfp4MoEMethod；
+  ROCm + VLLM_FP8_MOE_REQUANT=mxfp4 + block FP8 → Fp8BlockExpertsAsMxfp4FusedMoE；
+  否则 → Fp8MoEMethod。
+
+Attention → Fp8KVCacheMethod。
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/fp8.py:179` 到 `code/vllm/vllm/model_executor/layers/quantization/fp8.py:200`
 
 ### 14.4 FP8 Linear 参数
 
@@ -823,33 +788,35 @@ W8A8：
 
 ```text
 weight：FP8 weight parameter；
-weight_scale：per-tensor scale；
-weight_scale_inv：block-wise scale 场景；
+weight_scale：per-tensor scale（非 block）；
+weight_scale_inv：block-wise scale（block FP8）；
 input_scale：static activation scale 场景。
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/fp8.py:322` 到 `code/vllm/vllm/model_executor/layers/quantization/fp8.py:386`
 
 然后调用：
 
 ```python
-init_fp8_linear_kernel(...)
+init_fp8_linear_kernel(
+    activation_quant_key=...,
+    weight_quant_key=...,
+    weight_shape=layer.weight.shape,
+    input_dtype=...,
+    out_dtype=...,
+    module_name=...,
+)
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/fp8.py:387`
-
-kernel 选择入口：`code/vllm/vllm/model_executor/kernels/linear/__init__.py:531`
 
 可能选择：
 
 ```text
-MarlinFP8ScaledMMLinearKernel
-FlashInferFP8ScaledMMLinearKernel
-CutlassFP8ScaledMMLinearKernel
-TritonFp8BlockScaledMMKernel
-DeepGemmFp8BlockScaledMMKernel
-Torch FP8 fallback
-ROCm / AITER / XPU 相关 kernel
+FlashInferFp8LinearKernel
+CutlassFp8LinearKernel
+B12xTensorFp8LinearKernel
+PerTensorTorchFp8LinearKernel
+ChannelWiseTorchFp8LinearKernel
+MarlinFp8LinearKernel
+HummingFp8LinearKernel
+（block FP8 走 _POSSIBLE_FP8_BLOCK_KERNELS）
 ```
 
 ### 14.5 FP8 post-load
@@ -857,14 +824,12 @@ ROCm / AITER / XPU 相关 kernel
 加载后处理会：
 
 ```text
-1. 如果走 Marlin，可能转置 weight 并调用 Marlin post-load；
-2. 如果 checkpoint 不是 serialized FP8，把 fp16/bf16 weight 量化成 FP8；
-3. 如果是 per-tensor fused module，合并 / max scale；
-4. 如果 static activation scale，整理 input_scale；
-5. 最后调用 fp8_linear.process_weights_after_loading(layer)。
+1. 如果走 Marlin，非 block 时先转置 weight 到 (K, N)，再调用 kernel post-load；
+2. 非 block 时用 process_fp8_weight_tensor_strategy() 把 fused module 的
+   多个 logical shard 重新量化为单个 weight / weight_scale；
+3. 如果 static activation scale，取 input_scale 的 max；
+4. 最后调用 fp8_linear.process_weights_after_loading(layer)。
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/fp8.py:398` 到 `code/vllm/vllm/model_executor/layers/quantization/fp8.py:444`
 
 forward：
 
@@ -872,83 +837,81 @@ forward：
 return self.fp8_linear.apply_weights(layer, x, bias)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/fp8.py:446` 到 `code/vllm/vllm/model_executor/layers/quantization/fp8.py:489`
-
 ---
 
-## 15. bitsandbytes 路径
+## 15. online 量化路径
 
-源码：`code/vllm/vllm/model_executor/layers/quantization/bitsandbytes.py`
+在线量化入口在 `vllm/model_executor/layers/quantization/online/`，配置类是 `OnlineQuantizationConfig`。
 
-### 15.1 配置
+线性方法包括：
 
-配置类：
+```text
+Fp8PerTensorOnlineLinearMethod
+Fp8PerBlockOnlineLinearMethod
+Fp8PtpcOnlineLinearMethod
+Nvfp4WeightOnlyOnlineLinearMethod
+Mxfp8OnlineLinearMethod
+Mxfp4OnlineLinearMethod
+```
+
+用户可见的 shorthand 在 `vllm/config/quantization.py` 的 `_ONLINE_SHORTHANDS` 中：
+
+```text
+fp8_per_tensor
+fp8_per_block
+fp8_per_channel
+int8_per_channel_weight_only
+nvfp4_per_token
+nvfp4_weight_only
+mxfp8
+mxfp4
+mxfp4_hadamard32
+lut_b_moe
+```
+
+`resolve_quant_method()` 负责把 checkpoint 方法和 online 方法合成：
+
+```text
+offline checkpoint 与 online 都命中：
+  用 online 方法执行，并 set_requantization_source(checkpoint_method)，
+  加载后先反量化 checkpoint 权重，再按 online 设置重新量化。
+
+checkpoint 已量化、online 未命中：
+  保留 checkpoint 方法。
+
+checkpoint 未量化、online 命中：
+  直接使用 online 方法。
+```
+
+`Fp8PerTensorOnlineLinearMethod.process_weights_after_loading()` 的核心是：
 
 ```python
-class BitsAndBytesConfig(QuantizationConfig)
+weight = self.get_weight_for_quantization(layer)
+amax = weight_amax(weight).reshape(1)
+amax = amax_for_tp_weight_quant(amax, _is_tp_sharded(layer))
+weight_scale = _fp8_scale(amax)
+qweight, _ = ops.scaled_fp8_quant(weight, scale=weight_scale)
+replace_parameter(layer, "weight", qweight.t().data)
+replace_parameter(layer, "weight_scale", weight_scale.data)
+self.fp8_linear.process_weights_after_loading(layer)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/bitsandbytes.py:49`
+`Fp8PerBlockOnlineLinearMethod` 则用 `per_block_cast_to_fp8()` 生成 `weight` 和 `weight_scale_inv`。
 
-关键字段：
+这类路径的特点是：
 
 ```text
-load_in_8bit
-load_in_4bit
-bnb_4bit_compute_dtype
-bnb_4bit_quant_storage
-bnb_4bit_quant_type
-bnb_4bit_use_double_quant
-llm_int8_skip_modules
-llm_int8_threshold
+checkpoint 本身不是低 bit；
+加载时或加载后转换；
+峰值内存和 post-load 时间会受影响；
+但用户不需要提前准备量化 checkpoint。
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/bitsandbytes.py:55` 到 `code/vllm/vllm/model_executor/layers/quantization/bitsandbytes.py:79`
-
-### 15.2 Linear 参数
-
-8bit 路径创建：
-
-```text
-Int8Params，dtype=torch.int8
-```
-
-4bit 路径创建：
-
-```text
-BitsAndBytesWeightParameter，dtype=torch.uint8
-```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/bitsandbytes.py:225` 到 `code/vllm/vllm/model_executor/layers/quantization/bitsandbytes.py:269`
-
-### 15.3 forward
-
-```text
-8bit：
-  bitsandbytes.matmul(...)
-
-4bit：
-  bitsandbytes.matmul_4bit(...)
-```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/bitsandbytes.py:291` 和 `code/vllm/vllm/model_executor/layers/quantization/bitsandbytes.py:361`
-
-BNB 的特点是：
-
-```text
-1. 更依赖 bitsandbytes 自身的量化 state；
-2. 4bit 权重是 flat packed tensor；
-3. TP 切分有专门的 adjust_bitsandbytes_4bit_shard；
-4. MoE 4bit 目前会在 apply 前 dequant 成普通 w13 / w2，再调用 fused_experts。
-```
-
-MoE 4bit dequant 位置：`code/vllm/vllm/model_executor/layers/quantization/bitsandbytes.py:594`
 
 ---
 
 ## 16. compressed-tensors 路径
 
-源码：`code/vllm/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py`
+源码：`vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py`
 
 ### 16.1 配置模型
 
@@ -957,8 +920,6 @@ MoE 4bit dequant 位置：`code/vllm/vllm/model_executor/layers/quantization/bit
 ```python
 class CompressedTensorsConfig(QuantizationConfig)
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py:80`
 
 compressed-tensors 不是单一格式，而是从 `config_groups` 中解析 target 和 scheme：
 
@@ -972,25 +933,22 @@ config_groups
   → target_scheme_map
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py:297` 到 `code/vllm/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py:367`
-
 ### 16.2 scheme 选择
 
 `CompressedTensorsConfig._get_scheme_from_parts()` 会根据权重和 activation 配置选择：
 
 ```text
 CompressedTensorsWNA16：INT4/INT8 weight-only，activation A16；
+CompressedTensorsWNA4Int / WNA8Int / WNA8O8Int：INT weight-only；
 CompressedTensorsW8A16Fp8：FP8 weight-only / A16；
 CompressedTensorsW8A8Fp8：FP8 weight + FP8 activation；
 CompressedTensorsW8A8Int8：INT8 weight + INT8 activation；
 CompressedTensorsW4A8Int：INT4 weight + INT8 activation；
 CompressedTensorsW4A8Fp8：INT4/FP8 mixed；
-CompressedTensorsW4A4Mxfp4 / W4A4Fp4；
-CompressedTensorsW8A8Mxfp8；
-CompressedTensorsWNA8O8Int。
+CompressedTensorsW4A8Mxfp4 / W4A4Mxfp4 / W4A4Fp4；
+CompressedTensorsW6A8Mxfp6；
+CompressedTensorsW8A8Mxfp8。
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py:692` 到 `code/vllm/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py:813`
 
 ### 16.3 Linear 执行
 
@@ -1004,10 +962,8 @@ process_weights_after_loading(...)
   → layer.scheme.process_weights_after_loading(layer)
 
 apply(...)
-  → layer.scheme.apply_weights(layer, x, bias)
+  → scheme.apply_weights(layer, x, bias=bias)
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py:910` 到 `code/vllm/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py:958`
 
 所以 compressed-tensors 的复杂性在 scheme 子类，而不是顶层 Linear method。
 
@@ -1015,16 +971,15 @@ apply(...)
 
 ## 17. MoE weight-only 量化路径
 
-MoE 不走普通 `LinearBase`，而是走：
+MoE 层由 `vllm/model_executor/layers/fused_moe/layer.py` 的 `FusedMoEFactory(...)` 构造：
 
 ```text
-FusedMoE(...)
-  → RoutedExperts(...)
-  → quant_config.get_quant_method(RoutedExperts, prefix)
+FusedMoEFactory(...)
+  → 构造 RoutedExperts
+  → RoutedExperts._get_quant_method(layer_name, quant_config, moe_config)
+  → resolve_quant_method(quant_config, RoutedExperts, prefix)
   → FusedMoEMethodBase 子类
 ```
-
-入口：`code/vllm/vllm/model_executor/layers/fused_moe/layer.py:103`
 
 `RoutedExperts` 创建后会调用：
 
@@ -1032,7 +987,7 @@ FusedMoE(...)
 self.quant_method.create_weights(layer=self, **moe_quant_params)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:168`
+`moe_quant_params` 携带 `num_experts`、`hidden_size`、`intermediate_size_per_partition`、`params_dtype`、`weight_loader`、`global_num_experts` 等。
 
 ### 17.1 MoE 的典型权重名
 
@@ -1053,8 +1008,6 @@ w2：down_proj
 
 `RoutedExperts.weight_loader()` 会根据 shard_id 和 expert_id 把 checkpoint 权重加载到本 rank 的本地 expert 参数中。
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:571`
-
 ### 17.2 AutoGPTQMoE
 
 GPTQ MoE 方法：
@@ -1063,20 +1016,14 @@ GPTQ MoE 方法：
 class AutoGPTQMoEMethod(FusedMoEMethodBase)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:465`
-
 它创建：
 
 ```text
 w13_qweight / w2_qweight
 w13_scales / w2_scales
 w13_qzeros / w2_qzeros
-w13_g_idx / w2_g_idx
-w13_g_idx_sort_indices / w2_g_idx_sort_indices
 workspace / moe_kernel
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:492` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:650`
 
 post-load 时会调用：
 
@@ -1084,8 +1031,6 @@ post-load 时会调用：
 convert_to_wna16_moe_kernel_format(...)
 make_wna16_moe_kernel(...)
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:651` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:750`
 
 ### 17.3 AutoAWQMoE
 
@@ -1095,43 +1040,35 @@ AWQ MoE 方法：
 class AutoAWQMoEMethod(FusedMoEMethodBase)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:544`
-
-它只支持 4bit，并创建：
+它只支持 4bit（`__init__` 中 `weight_bits != 4` 直接报错），并创建：
 
 ```text
 w13_qweight / w2_qweight
 w13_scales / w2_scales
 w13_qzeros / w2_qzeros
 workspace
+moe_kernel
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:562` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:661`
-
-post-load 同样转换成 WNA16 MoE kernel 格式。
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:663` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:741`
+post-load 同样转换成 WNA16 MoE kernel 格式，`apply` / `apply_monolithic` 都委托给 `self.moe_kernel`。
 
 ### 17.4 MoeWNA16 fallback
 
 `MoeWNA16Config` 是 MoE W4A16 / W8A16 的通用路径。
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/moe_wna16.py:34`
-
 它支持：
 
 ```text
-gptq：4bit / 8bit，要求 desc_act 为 False；
-awq：4bit；
+gptq：4bit / 8bit，desc_act 必须可被 normalize_and_validate_gptq_desc_act 接受；
+awq / awq_marlin：4bit，且要求设备 capability 满足 AutoAWQConfig.get_min_capability()。
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/moe_wna16.py:134` 到 `code/vllm/vllm/model_executor/layers/quantization/moe_wna16.py:156`
+当 GPTQ/AWQ MoE 不满足 Marlin kernel 的 shape 要求时，会 fallback 到 MoeWNA16：
 
-当 GPTQ/AWQ MoE 不满足 Marlin kernel 的 shape 要求时，会 fallback 到 MoeWNA16。
-
-GPTQ fallback 位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:243`
-
-AWQ fallback 位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:342`
+```text
+AutoGPTQConfig.get_quant_method() 的 RoutedExperts 分支
+AutoAWQConfig.get_quant_method() 的 RoutedExperts 分支
+```
 
 ---
 
@@ -1164,15 +1101,12 @@ GroupQuantScaleParameter
 BlockQuantScaleParameter
 ```
 
-位置：`code/vllm/vllm/model_executor/parameter.py:242`、`code/vllm/vllm/model_executor/parameter.py:251`、`code/vllm/vllm/model_executor/parameter.py:260`、`code/vllm/vllm/model_executor/parameter.py:397`
-
 ### 18.2 zero point
 
 zero point 通常出现在 asymmetric INT 量化里，例如：
 
 ```text
 AWQ zero_point=True
-GPTQ sym=False
 MoE WNA16 has_zp=True
 ```
 
@@ -1185,15 +1119,13 @@ MoE WNA16 has_zp=True
 (8, True)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:100`
-
 而 AWQ 配置显式保存：
 
 ```text
 zero_point
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:192`
+并作为 `MPLinearLayerConfig.zero_points` 传给 kernel 选择器。
 
 ### 18.3 group_size 与 TP
 
@@ -1212,11 +1144,7 @@ input_size_per_partition % group_size == 0
 output_size_per_partition % pack_factor == 0
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:843` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:856`
-
 MoE WNA16 会在必要时缩小 group_size，并记录 `group_size_div_factor`，后续 repeat scale / qzeros。
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/moe_wna16.py:216` 到 `code/vllm/vllm/model_executor/layers/quantization/moe_wna16.py:224`
 
 ---
 
@@ -1227,7 +1155,7 @@ MoE WNA16 会在必要时缩小 group_size，并记录 `group_size_div_factor`�
 GPTQ、AWQ、compressed-tensors、部分 FP8 通常是离线量化：
 
 ```text
-checkpoint 已经包含 qweight / scales / qzeros / g_idx 等；
+checkpoint 已经包含 qweight / scales / qzeros 等；
 vLLM 只负责加载、切分、repack、调用 kernel。
 ```
 
@@ -1236,15 +1164,17 @@ vLLM 只负责加载、切分、repack、调用 kernel。
 部分路径会在加载后把 fp16/bf16 权重量化成低 bit：
 
 ```text
-fp8 非 serialized checkpoint
-  → Fp8PerTensorOnlineLinearMethod
+--quantization fp8_per_tensor / fp8_per_block / fp8_per_channel
+  → Fp8PerTensorOnlineLinearMethod / Fp8PerBlockOnlineLinearMethod / Fp8PtpcOnlineLinearMethod
 
-Fp8OnlineMoEMethod
-  → uses_meta_device=True
-  → 加载后 ops.scaled_fp8_quant(...)
+--quantization nvfp4_weight_only
+  → Nvfp4WeightOnlyOnlineLinearMethod
+
+MoE：
+  Fp8PerTensorOnlineMoEMethod / Fp8PerBlockOnlineMoEMethod
+  → OnlineMoEMethodBase.uses_meta_device = True
+  → 加载后按 expert 逐个计算 amax 并写回 FP8 权重
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/fp8.py:189` 和 `code/vllm/vllm/model_executor/layers/quantization/fp8.py:857`
 
 这类路径的特点是：
 
@@ -1267,18 +1197,14 @@ GPTQ、AWQ Marlin 等 WNA16 路径通常走：
 choose_mp_linear_kernel(MPLinearLayerConfig)
 ```
 
-位置：`code/vllm/vllm/model_executor/kernels/linear/__init__.py:640`
-
 候选 kernel 包括：
 
 ```text
-CUDA：CutlassW4A8、Machete、AllSpark、Marlin、Humming、Conch、Exllama、TritonW4A16
-ROCm：RDNA3W4A16、TritonW4A16、Conch、Exllama
+CUDA：CutlassW4A8、Machete、Marlin、Conch、Exllama、TritonW4A16、Humming
+ROCm：RDNA3W4A16、RDNAHybridW4A16、RDNAW8A16、TritonW4A16、Conch、Exllama
 XPU：XPUW4A8Int、XPUwNa16
 CPU：Dynamic4bit、ZentorchWNA16、CPUWNA16
 ```
-
-位置：`code/vllm/vllm/model_executor/kernels/linear/__init__.py:353` 到 `code/vllm/vllm/model_executor/kernels/linear/__init__.py:379`
 
 ### 20.2 FP8 scaled-mm kernel
 
@@ -1288,16 +1214,27 @@ FP8 路径通常走：
 init_fp8_linear_kernel(...)
 ```
 
-位置：`code/vllm/vllm/model_executor/kernels/linear/__init__.py:531`
-
 候选 kernel 包括：
 
 ```text
-MarlinFP8ScaledMMLinearKernel
-FlashInferFP8ScaledMMLinearKernel
-CutlassFP8ScaledMMLinearKernel
-Torch FP8 fallback
-AITER / ROCm / XPU / Triton / DeepGemm block kernel
+非 block：
+  FlashInferFp8LinearKernel
+  CutlassFp8LinearKernel
+  B12xTensorFp8LinearKernel
+  PerTensorTorchFp8LinearKernel / ChannelWiseTorchFp8LinearKernel
+  MarlinFp8LinearKernel
+  HummingFp8LinearKernel
+
+block：
+  FlashInferFp8DeepGemmDynamicBlockLinearKernel
+  DeepGemmFp8BlockLinearKernel
+  FlashInferTrtllmFp8BlockLinearKernel
+  CutlassFp8BlockLinearKernel
+  B12xFp8BlockLinearKernel
+  MarlinFp8LinearKernel
+  HummingFp8LinearKernel
+  TritonFp8BlockLinearKernel
+  BlockWiseTorchFp8LinearKernel
 ```
 
 ### 20.3 backend 过滤
@@ -1305,12 +1242,15 @@ AITER / ROCm / XPU / Triton / DeepGemm block kernel
 如果用户设置：
 
 ```text
---linear-backend cutlass / marlin / triton / torch / aiter / machete / ...
+--linear-backend cutlass / marlin / triton / torch / aiter / machete / humming / ...
 ```
 
 kernel 选择会被 `_filter_kernels_by_backend()` 限制。
 
-位置：`code/vllm/vllm/model_executor/kernels/linear/__init__.py:183` 到 `code/vllm/vllm/model_executor/kernels/linear/__init__.py:272`
+`_LINEAR_BACKEND_KERNEL_MAP` 当前覆盖的取值包括：
+`b12x`、`cutlass`、`flashinfer_cutlass`、`flashinfer_cutedsl`、`flashinfer_trtllm`、`flashinfer_cudnn`、`flashinfer_b12x`、`humming`、`marlin`、`triton`、`deep_gemm`、`torch`、`aiter`、`machete`、`fbgemm`、`conch`、`exllama`、`emulation`、`xpu`、`xpu_woq`。
+
+也可以按量化方案单独覆盖：`kernel_config.linear_backend_per_quant`，由 `_get_linear_backend()` 读取。
 
 ---
 
@@ -1333,11 +1273,11 @@ kernel 选择会被 `_filter_kernels_by_backend()` 限制。
 not envs.VLLM_BATCH_INVARIANT
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:309`
+GPTQ 在 batch invariant 模式下不选 MPLinearKernel，直接走 `gptq_linear_batch_invariant()`。
 
-FP8 在 batch invariant 模式下也有直接 FP8 / BF16 fallback 的特殊分支。
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/fp8.py:452` 到 `code/vllm/vllm/model_executor/layers/quantization/fp8.py:489`
+FP8 在 batch invariant 模式下也有直接 FP8 / BF16 fallback 的特殊分支：
+`Fp8LinearMethod.apply()` 先用 `fp8_scaled_mm_is_batch_invariant()` 判断，
+不满足时把 weight 反量化到 BF16 再做 `torch.nn.functional.linear`。
 
 ---
 
@@ -1345,8 +1285,8 @@ FP8 在 batch invariant 模式下也有直接 FP8 / BF16 fallback 的特殊分�
 
 ```text
 GPTQ：
-  qweight / scales / qzeros / g_idx
-  INT4 或 INT8，常见 per-group scale，desc_act 影响 g_idx。
+  qweight / scales / qzeros
+  INT4 或 INT8，常见 per-group scale，仅 symmetric。
 
 AWQ：
   qweight / scales / qzeros
@@ -1358,18 +1298,18 @@ Marlin：
 
 FP8：
   weight / weight_scale / input_scale / weight_scale_inv
-  支持 serialized FP8，也支持加载时在线量化。
+  只加载 serialized FP8 checkpoint，支持 static / dynamic activation。
 
-bitsandbytes：
-  使用 BNB 自己的 quant state 和 matmul/matmul_4bit。
-  4bit 权重常是 flat packed tensor。
+online：
+  checkpoint 可以是 BF16/FP16，加载后重新量化。
+  覆盖 FP8 per-tensor / per-block / per-channel、NVFP4、MXFP8、MXFP4、INT8 等。
 
 compressed-tensors：
   根据 config_groups 动态选择 scheme。
   可覆盖 WNA16、W8A8、W4A8、FP8、MXFP4/MXFP8、KV cache scale 等。
 
 MoE WNA16：
-  w13_qweight / w2_qweight / w13_scales / w2_scales / qzeros / g_idx。
+  w13_qweight / w2_qweight / w13_scales / w2_scales / qzeros。
   需要转换到 fused MoE kernel 格式。
 ```
 
@@ -1401,8 +1341,6 @@ quantization 模块
 
 在当前路径里，`gptq`、`auto_gptq`、`gptq_marlin` 都映射到 `AutoGPTQConfig`。
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/__init__.py:151`
-
 真正使用哪个 kernel，由 `choose_mp_linear_kernel()` 根据平台、shape、quant config、backend 设置选择。
 
 ### 23.3 AWQ 是否总是 Marlin？
@@ -1414,8 +1352,8 @@ AWQ 可能走：
 ```text
 AutoAWQMarlinLinearMethod
 AutoAWQLinearMethod
-AutoAWQXPULinearMethod
-CPU WNA16 kernel
+CPUWNA16LinearKernel（CPU 上的 AutoAWQMarlinLinearMethod）
+XPUwNa16LinearKernel（XPU 上的 AutoAWQMarlinLinearMethod）
 ```
 
 取决于平台、batch invariant、Marlin 支持和 layer shape。
@@ -1431,7 +1369,7 @@ INT4 packed into int32 或 uint8；
 通过 packed_factor 表示一个元素里塞了多少低 bit 权重。
 ```
 
-例如 GPTQ / AWQ 常用 int32 packed，bitsandbytes 4bit 常用 uint8 packed。
+例如 GPTQ / AWQ 常用 int32 packed，MXFP4 / NVFP4 权重用 uint8 存储 FP4 编码。
 
 ### 23.5 为什么 post-load 还要改参数？
 
@@ -1476,7 +1414,7 @@ Weight-only 量化在 vLLM 中的完整关系可以压缩成：
 ```text
 quantization_config
   → QuantizationConfig.from_config()
-  → quant_config.get_quant_method(layer, prefix)
+  → resolve_quant_method(quant_config, layer, prefix)
   → quant_method.create_weights()
   → weight_loader 按 TP / fused module / packed layout 加载 checkpoint
   → quant_method.process_weights_after_loading()
@@ -1495,6 +1433,7 @@ vLLM 的 weight-only 量化难点不是“把权重变小”，而是让 checkpo
 
 ```text
 QuantizationConfig 选方法；
+resolve_quant_method 合成 checkpoint / online 方法；
 QuantizeMethod 建参数和跑 kernel；
 Parameter / weight_loader 处理切分；
 process_weights_after_loading 处理格式转换；

@@ -57,6 +57,13 @@ sampling_and_output_overview.md
 sampling_and_output_overview.md：
   总览主文档，建立从 logits 到用户输出的全局图。
 
-01-11：
-  按问题拆开的专题文档，用于逐篇核对源码细节和输出链路边界。
+01-06：
+  采样侧输入、参数、logits / logprobs、sampler、spec decode 与 grammar。
+
+07-08：
+  执行层输出边界：ModelRunnerOutput 的字段与异步 D2H 包装，
+  以及 Scheduler.update_from_output() 如何结算并构造 EngineCoreOutputs。
+
+09-11：
+  OutputProcessor、streaming / client 输出，以及 pooling / embedding 分支。
 ```

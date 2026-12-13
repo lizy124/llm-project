@@ -2,19 +2,24 @@
 
 源码位置：
 
-- `vllm/vllm/config/parallel.py`
-- `vllm/vllm/config/model.py`
-- `vllm/vllm/distributed/parallel_state.py`
-- `vllm/vllm/distributed/communication_op.py`
-- `vllm/vllm/v1/worker/gpu_worker.py`
-- `vllm/vllm/v1/worker/gpu_model_runner.py`
-- `vllm/vllm/v1/worker/dp_utils.py`
-- `vllm/vllm/model_executor/layers/linear.py`
-- `vllm/vllm/model_executor/layers/logits_processor.py`
-- `vllm/vllm/model_executor/layers/attention/attention.py`
-- `vllm/vllm/model_executor/layers/attention/mla_attention.py`
-- `vllm/vllm/model_executor/layers/fused_moe/`
-- `vllm/vllm/v1/attention/`
+- `vllm/config/parallel.py`
+- `vllm/config/model.py`
+- `vllm/distributed/parallel_state.py`
+- `vllm/distributed/communication_op.py`
+- `vllm/distributed/pp_transport/`
+- `vllm/v1/worker/gpu_worker.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/dp_utils.py`
+- `vllm/v1/worker/dp_utils.py`
+- `vllm/v1/worker/gpu/cp_utils.py`
+- `vllm/v1/worker/gpu/block_table.py`
+- `vllm/v1/worker/gpu/pp_utils.py`
+- `vllm/model_executor/layers/linear.py`
+- `vllm/model_executor/layers/logits_processor.py`
+- `vllm/model_executor/layers/attention/attention.py`
+- `vllm/model_executor/layers/attention/mla_attention.py`
+- `vllm/model_executor/layers/fused_moe/`
+- `vllm/v1/attention/`
 
 本问题关注：TP / PP / DP / EP / PCP / DCP 同时开启时，vLLM 如何理解 rank mesh；哪些并行维度会乘进 worker world size，哪些只是复用已有 rank；单个请求的一次 forward 会经过哪些 group；模型权重、请求状态、KV cache、attention metadata、logits / sampling 分别归属于哪个并行维度；以及组合并行下最容易混淆的约束和执行边界。
 
@@ -36,7 +41,7 @@
 
 ```text
 DP replica 内部是一套模型并行拓扑：PP x PCP x TP。
-DCP 不增加 world size，而是复用 TP 相关 rank 组织 context parallel group。
+DCP 不增加 world size，而是在已有 rank 上按 DCP size 成组；PCP 关闭时复用 TP ranks，PCP 开启时可以先跨 PCP、再跨 TP。
 EP 也不额外增加 worker，而是在 MoE layer 所在 PP stage 内用 DP x PCP x TP rank 组成 expert group。
 ```
 
@@ -90,21 +95,17 @@ world_size = pipeline_parallel_size
            * prefill_context_parallel_size
 ```
 
-位置：`vllm/vllm/config/parallel.py:793`
-
 这个 `world_size` 表示：
 
 ```text
 一个 DP replica 内部承载一个模型副本需要多少 worker。
 ```
 
-如果考虑 DP：
+如果考虑 DP，属性 `world_size_across_dp` 给出：
 
 ```text
 world_size_across_dp = world_size * data_parallel_size
 ```
-
-位置：`vllm/vllm/config/parallel.py:517`
 
 所以默认情况下：
 
@@ -119,39 +120,33 @@ world_size_across_dp = world_size * data_parallel_size
 DCP 不乘进 world_size；
 EP 不乘进 world_size；
 EPLB 不乘进 world_size。
-```
 
 它们都是在已有 rank 上创建额外 group。
+```
 
 ### 3.2 Group 层：parallel_state.py 创建通信组
 
-Worker 初始化时会调用：
+Worker 初始化分布环境时调用：
 
 ```text
-init_distributed_environment(...)
-ensure_model_parallel_initialized(...)
-  → initialize_model_parallel(...)
+init_worker_distributed_environment(...)
+  → init_distributed_environment(...)
+  → ensure_model_parallel_initialized(...)
+    → initialize_model_parallel(...)
 ```
-
-位置：
-
-- `vllm/vllm/v1/worker/gpu_worker.py:1326`
-- `vllm/vllm/v1/worker/gpu_worker.py:1359`
-- `vllm/vllm/distributed/parallel_state.py:1713`
 
 `initialize_model_parallel()` 创建：
 
 ```text
 TP group
+ETP group
 DCP group
 PCP group
 PP group
 DP group
-EP group
-EPLB group
+EP group（仅 MoE 模型或 model config 未知时）
+EPLB group（enable_eplb 且 eplb_config.rebalance 时）
 ```
-
-位置：`vllm/vllm/distributed/parallel_state.py:1799`
 
 ### 3.3 执行层：不同模块查询不同 group
 
@@ -175,7 +170,7 @@ tensor_model_parallel_all_gather()     → get_tp_group().all_gather(...)
 tensor_model_parallel_reduce_scatter() → get_tp_group().reduce_scatter(...)
 ```
 
-位置：`vllm/vllm/distributed/communication_op.py:12`
+位置：`vllm/distributed/communication_op.py`。
 
 ---
 
@@ -184,10 +179,10 @@ tensor_model_parallel_reduce_scatter() → get_tp_group().reduce_scatter(...)
 `initialize_model_parallel()` 中有一段关键注释：
 
 ```text
-the layout order is: ExternalDP x DP x PP x TP
+the layout order is: ExternalDP x DP x PP x PCP x TP
 ```
 
-当前实际 reshape 已经包含 PCP：
+实际 reshape 为：
 
 ```text
 all_ranks = torch.arange(world_size).reshape(
@@ -198,8 +193,6 @@ all_ranks = torch.arange(world_size).reshape(
     tensor_model_parallel_size,
 )
 ```
-
-位置：`vllm/vllm/distributed/parallel_state.py:1788`
 
 因此完整 rank mesh 可以理解为：
 
@@ -279,10 +272,8 @@ DP groups:
 TP group 创建逻辑：
 
 ```text
-group_ranks = all_ranks.view(-1, tensor_model_parallel_size)
+group_ranks = all_ranks.view(-1, tensor_model_parallel_size).unbind(0)
 ```
-
-位置：`vllm/vllm/distributed/parallel_state.py:1799`
 
 因为 TP 是最后一维，所以每个 TP group 是 mesh 中固定：
 
@@ -307,7 +298,7 @@ tp 维度
 典型使用：
 
 ```text
-ColumnParallelLinear：按输出维切权重，必要时 all-gather 输出；
+ColumnParallelLinear：按输出维切权重，只有 gather_output=True 时才 all-gather 输出；
 RowParallelLinear：按输入维切权重，通常 all-reduce 聚合输出；
 LogitsProcessor：vocab parallel logits 需要 gather / all-gather；
 Attention：本 rank 只持有局部 Q heads / KV heads。
@@ -321,15 +312,11 @@ self.tp_size = get_tensor_model_parallel_world_size()
 output_size_per_partition = output_size / tp_size
 ```
 
-位置：`vllm/vllm/model_executor/layers/linear.py:438`
-
 如果需要完整输出：
 
 ```text
 output = tensor_model_parallel_all_gather(output_parallel)
 ```
-
-位置：`vllm/vllm/model_executor/layers/linear.py:562`
 
 ---
 
@@ -340,9 +327,8 @@ PP group 创建逻辑：
 ```text
 group_ranks = all_ranks.transpose(2, 4)
                      .reshape(-1, pipeline_model_parallel_size)
+                     .unbind(0)
 ```
-
-位置：`vllm/vllm/distributed/parallel_state.py:1858`
 
 这表示：
 
@@ -365,32 +351,27 @@ group_ranks = all_ranks.transpose(2, 4)
 last PP rank：计算 logits / sampling / final output。
 ```
 
-V1 worker 中非 first rank 接收：
+V1 worker 中：
+
+```text
+self._pp_transport = create_pp_transport(...)
+```
+
+非 first rank 接收：
 
 ```text
 if forward_pass and not get_pp_group().is_first_rank:
-    tensor_dict, comm_handles, comm_postprocess = (
-        get_pp_group().irecv_tensor_dict(...)
-    )
+    intermediate_tensors = self._pp_transport.recv(get_pp_group())
 ```
-
-位置：`vllm/vllm/v1/worker/gpu_worker.py:1049`
 
 非 last rank 发送：
 
 ```text
-self._pp_send_work = get_pp_group().isend_tensor_dict(...)
+if not get_pp_group().is_last_rank:
+    self._pp_transport.send(output.tensors, get_pp_group())
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_worker.py:1084`
-
-`GPUModelRunner` 中也有同步 send：
-
-```text
-get_pp_group().send_tensor_dict(...)
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4427`
+这两条路径都封装在 `vllm/v1/worker/gpu_worker.py` 的 `Worker.execute_model()` 中，具体传输由 `vllm/distributed/pp_transport/` 的 `PPTransport` 实现。
 
 ---
 
@@ -401,9 +382,8 @@ PCP group 创建逻辑：
 ```text
 group_ranks = all_ranks.transpose(3, 4)
                      .reshape(-1, prefill_context_model_parallel_size)
+                     .unbind(0)
 ```
-
-位置：`vllm/vllm/distributed/parallel_state.py:1838`
 
 这表示：
 
@@ -419,8 +399,6 @@ PCP 是 prefill context parallel。
 ```text
 world_size = PP * TP * PCP
 ```
-
-位置：`code/vllm/vllm/config/parallel.py:782`
 
 所以 PCP 会实际增加每个 DP replica 内的 worker 数。
 
@@ -441,8 +419,6 @@ total_cp_rank = pcp_rank * dcp_world_size + dcp_rank
 total_cp_world_size = pcp_world_size * dcp_world_size
 ```
 
-位置：`vllm/vllm/config/parallel.py:351`
-
 ---
 
 ## 9. DCP group 如何从 mesh 里切出来
@@ -450,44 +426,54 @@ total_cp_world_size = pcp_world_size * dcp_world_size
 DCP group 创建逻辑：
 
 ```text
-group_ranks = all_ranks.reshape(-1, decode_context_model_parallel_size)
+dcp_ranks = all_ranks
+if dcp_size > 1:
+    dcp_ranks = dcp_ranks.transpose(-1, -2)   # 先 PCP，再 TP
+group_ranks = dcp_ranks.reshape(-1, dcp_size)
+group_ranks = [sorted(x.tolist()) for x in group_ranks]
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1820`
-
-因为 TP 是最后一维，而 DCP 直接 reshape 成 `decode_context_model_parallel_size`，所以 DCP 复用 TP 相关 rank，在现有 rank mesh 上按 DCP size 成组。
-
-这也是为什么配置校验要求：
+含义：
 
 ```text
-tensor_parallel_size % decode_context_parallel_size == 0
+DCP size == 1 时：每个 rank 自己一组；
+DCP size > 1 时：DCP 先沿 PCP 维、再沿 TP 维展开，按 dcp_size 切组；
+组内成员按 global rank 排序，保证 rank_in_group 与 torch.distributed 的成员顺序一致。
 ```
 
-位置：`vllm/vllm/config/parallel.py:503`
+这也是为什么配置校验分两种情况（`ParallelConfig._validate_parallel_config()`）：
+
+```text
+如果 pcp == 1：
+  tensor_parallel_size % decode_context_parallel_size == 0
+
+如果 pcp > 1：
+  decode_context_parallel_size 必须是 1、pcp，或 tp * pcp 之一
+```
 
 源码注释说得很直接：
 
 ```text
-DCP does not change world size;
-it reuses the GPUs of TP group;
-it splits one TP group into tp_size // dcp_size DCP groups.
+DCP reuses the TP ranks when PCP is disabled.
 ```
 
-位置：`vllm/vllm/config/parallel.py:503`
+PCP 开启时，代码允许 DCP 只跨 PCP 维，或跨完整 TP x PCP 集合。
 
 举例：
 
 ```text
-TP group = [0, 1, 2, 3]
-DCP size = 2
+PCP = 1, TP group = [0, 1, 2, 3], DCP size = 2
 DCP groups = [0, 1], [2, 3]
+
+PCP = 2, TP = 2, DCP = 4
+DCP group 覆盖整个 TP x PCP 集合
 ```
 
 因此：
 
 ```text
 TP 负责 tensor/head 维度分片；
-DCP 复用 TP ranks 中的一部分来切 decode context；
+DCP 复用已有 rank 切 decode context，不新增 worker；
 DCP 不能被看成和 TP 完全正交的新 worker 维度。
 ```
 
@@ -500,9 +486,8 @@ DP group 创建逻辑：
 ```text
 group_ranks = all_ranks.transpose(1, 4)
                      .reshape(-1, data_parallel_size)
+                     .unbind(0)
 ```
-
-位置：`vllm/vllm/distributed/parallel_state.py:1874`
 
 这表示：
 
@@ -546,7 +531,7 @@ sync_dp_state(...)
 sync_kv_cache_memory_size(...)
 ```
 
-位置：`vllm/vllm/config/parallel.py:688`
+它们都做 CPU 小 tensor all-reduce。
 
 ---
 
@@ -563,8 +548,6 @@ group_ranks = all_ranks.transpose(1, 2)
                          * tensor_model_parallel_size,
                      )
 ```
-
-位置：`vllm/vllm/distributed/parallel_state.py:1894`
 
 这表示：
 
@@ -590,17 +573,13 @@ if config.model_config is None or config.model_config.is_moe:
     create EP group
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1898`
-
 MoE all-to-all manager 通过：
 
 ```text
 get_ep_group().device_communicator.all2all_manager
 ```
 
-取得通信管理器。
-
-位置：`vllm/vllm/model_executor/layers/fused_moe/all2all_utils.py:59`
+取得通信管理器，封装函数是 `vllm/model_executor/layers/fused_moe/all2all_utils.py` 的 `get_ep_all2all_manager()`。
 
 ---
 
@@ -612,15 +591,14 @@ EPLB 是 expert parallel load balancing。
 
 ```text
 enable_eplb = True
+eplb_config.rebalance = True
 ```
 
-vLLM 会创建和 EP ranks 相同的一组 EPLB group：
+vLLM 会创建和 EP ranks 相同的一组 EPLB group，注释写明：
 
 ```text
 Create EPLB group with the same ranks as EP if EPLB is enabled.
 ```
-
-位置：`vllm/vllm/distributed/parallel_state.py:1917`
 
 但它是单独的 process group。
 
@@ -635,10 +613,9 @@ EPLB 通信和 MoE forward 通信如果混用同一个 group，
 
 ```text
 This is a separate process group to isolate EPLB communications
-from MoE forward pass collectives and prevent deadlocks.
+from MoE forward pass collectives and prevent deadlocks when
+using torch.distributed in execution with torch.distributed in EPLB.
 ```
-
-位置：`vllm/vllm/distributed/parallel_state.py:1917`
 
 所以：
 
@@ -690,18 +667,17 @@ PP group：同一个 TP lane 上纵向串 stage。
 
 ```text
 pp_rank = (
-    parallel_config.rank // parallel_config.tensor_parallel_size
-) % parallel_config.pipeline_parallel_size
+    parallel_config.rank
+    // (tensor_parallel_size * prefill_context_parallel_size)
+) % pipeline_parallel_size
 start, end = get_pp_indices(total_num_hidden_layers, pp_rank, pp_size)
 ```
-
-位置：`vllm/vllm/config/model.py:1333`
 
 这说明：
 
 ```text
 PP 影响 layer 范围；
-TP 影响每层内参数 / heads 分片。
+TP / PCP 影响同一 PP stage 内的 rank 坐标。
 ```
 
 ---
@@ -749,14 +725,13 @@ DP 是多个 replica 并行服务不同请求。
 
 但 DP ranks 仍然需要协调 batch 执行形态。
 
-例如 `_determine_batch_execution_and_padding()` 中：
+`GPUModelRunner.execute_model()` 中：
 
 ```text
-if data_parallel_size > 1:
-    coordinate_batch_across_dp(...)
+batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(...)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:3863`
+位置：`vllm/v1/worker/gpu/model_runner.py`，实现在 `vllm/v1/worker/gpu/dp_utils.py`。
 
 ---
 
@@ -766,27 +741,26 @@ DP replica 处理的是不同请求，所以每个 DP rank 本轮 token 数可�
 
 但是 CUDA graph、DBO / ubatching、某些 collective path 要求各 DP rank 执行形态一致。
 
-`coordinate_batch_across_dp()` 做三件事：
+`sync_cudagraph_and_dp_padding()` 做三件事：
 
 ```text
 1. 决定所有 DP rank 是否都启用 microbatching；
 2. 决定每个 DP rank 本轮 padded token 数；
-3. 同步 cudagraph_mode，取最保守值。
+3. 同步 cudagraph_mode，取最保守值（min）。
 ```
 
-位置：`vllm/vllm/v1/worker/dp_utils.py:164`
-
-内部通过 DP group all-reduce：
+内部通过 DP group CPU all-reduce：
 
 ```text
-tensor[0][dp_rank] = orig_num_tokens_per_ubatch
-tensor[1][dp_rank] = padded_num_tokens_per_ubatch
-tensor[2][dp_rank] = should_ubatch
-tensor[3][dp_rank] = cudagraph_mode
-dist.all_reduce(tensor, group=get_dp_group())
+tensor[0][dp_rank] = num_tokens
+tensor[1][dp_rank] = cudagraph_mode
+tensor[2][dp_rank] = uniform_token_count（0 表示 None）
+tensor[3][dp_rank] = max_query_len（-1 表示 None）
+tensor[4][dp_rank] = allow_ubatching
+tensor[5][dp_rank] = num_reqs
+tensor[6][dp_rank] = allow_skip_drafts
+get_dp_group().cpu_all_reduce_(tensor)
 ```
-
-位置：`vllm/vllm/v1/worker/dp_utils.py:36`
 
 如果需要 DP padding：
 
@@ -794,13 +768,13 @@ dist.all_reduce(tensor, group=get_dp_group())
 所有 DP ranks pad 到最大 token 数。
 ```
 
-位置：`vllm/vllm/v1/worker/dp_utils.py:77`
-
 这说明：
 
 ```text
 DP 不共享请求状态，但可能共享执行形态约束。
 ```
+
+CPU standalone runner 与 `forward_context.py` 走的是 `coordinate_batch_across_dp()`，使用 `[4, dp_size]` tensor，语义相近但不携带 cudagraph descriptor。
 
 ---
 
@@ -821,10 +795,8 @@ MoE shared expert 或输出聚合：可能仍需要 TP all-reduce。
 ```text
 data_parallel_size:
   MoE layers will be sharded according to
-  the product of tensor_parallel_size and data_parallel_size.
+  the product of the tensor, prefill-context, and data parallel sizes.
 ```
-
-位置：`vllm/vllm/config/parallel.py:126`
 
 开启 EP：
 
@@ -832,15 +804,11 @@ data_parallel_size:
 enable_expert_parallel = True
 ```
 
-位置：`vllm/vllm/config/parallel.py:162`
-
 MoE all-to-all backend：
 
 ```text
 all2all_backend
 ```
-
-位置：`vllm/vllm/config/parallel.py:185`
 
 MoE dispatch 的核心不是普通 TP all-reduce，而是：
 
@@ -854,7 +822,7 @@ EP 使用的通信 manager 来自：
 get_ep_group().device_communicator.all2all_manager
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/all2all_utils.py:67`
+封装函数是 `get_ep_all2all_manager()`。
 
 ---
 
@@ -865,23 +833,31 @@ get_ep_group().device_communicator.all2all_manager
 条件：
 
 ```text
-all2all_backend in (... deepep / mori / nixl_ep ...)
+all2all_backend in (
+  allgather_reducescatter,
+  deepep_high_throughput,
+  deepep_low_latency,
+  deepep_v2,
+  flashinfer_nvlink_one_sided,
+  passthrough,
+  mori_high_throughput,
+  mori_low_latency,
+  mori,
+  nixl_ep,
+  mooncake_ep,
+)
 enable_expert_parallel = True
 tensor_parallel_size > 1
 data_parallel_size > 1
 ```
 
-位置：`vllm/vllm/config/parallel.py:642`
-
 源码注释解释原因：
 
 ```text
 TP attention o_proj 后的 all_reduce 会让输入在 TP group 内复制。
-如果 DeepEP All2All 直接消费复制后的 tokens，
+如果 All2All 直接消费复制后的 tokens，
 会产生无用的重复 expert 计算和通信。
 ```
-
-位置：`vllm/vllm/config/parallel.py:642`
 
 所以 sequence parallel MoE 的目的：
 
@@ -909,33 +885,33 @@ attention metadata 中有：
 
 ```text
 dcp_local_seq_lens
-dcp_local_seq_lens_cpu
+dcp_local_seq_lens_cpu_upper_bound
 ```
 
-位置：`vllm/vllm/v1/attention/backend.py:400`
+定义在 `vllm/v1/attention/backend.py` 的 `CommonAttentionMetadata`。
 
-在 `_build_attention_metadata()` 中，如果 DCP 开启：
+在 `GPUModelRunner.prepare_attn()` 路径中，如果 DCP 开启：
 
 ```text
-self.dcp_local_seq_lens.cpu[:num_reqs] = get_dcp_local_seq_lens(...)
-cm_base.dcp_local_seq_lens = ...
-cm_base.dcp_local_seq_lens_cpu = ...
+input_batch.dcp_local_seq_lens = prepare_dcp_local_seq_lens(
+    input_buffers.dcp_local_seq_lens,
+    input_batch.seq_lens,
+    input_batch.num_reqs,
+    self.dcp_size,
+    ...
+)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:2254`
+`prepare_dcp_local_seq_lens()` 在 `vllm/v1/worker/gpu/cp_utils.py`，用 Triton kernel 按 `dcp_size` 和 `cp_interleave` 计算每个 rank 负责的本地 KV 长度。
 
-slot mapping 也会受 CP 影响：
+slot mapping 也会受 CP 影响（`vllm/v1/worker/gpu/block_table.py`）：
 
 ```text
-virtual_block_size = block_size * total_cp_world_size
-is_local = ... == total_cp_rank
-slot_ids = local ? slot_id : PAD_SLOT_ID
+virtual_block_size = kv_block_size * CP_SIZE
+virtual_block_offsets = positions % virtual_block_size
+is_local = virtual_block_offsets // CP_INTERLEAVE % CP_SIZE == cp_rank
+slot_ids = where(is_local, ..., PAD_SLOT_ID)
 ```
-
-相关逻辑在：
-
-- block table：`code/vllm/vllm/v1/worker/block_table.py:357`
-- GPUModelRunner block table 使用路径：`code/vllm/vllm/v1/worker/block_table.py:283`
 
 所以 CP 的核心影响是：
 
@@ -946,13 +922,7 @@ slot_ids = local ? slot_id : PAD_SLOT_ID
 4. 多个 CP ranks 的 partial attention 需要按 backend 协议合并。
 ```
 
-MLA 中可以看到 DCP group 通信，例如：
-
-```text
-mqa_q = get_dcp_group().all_gather(mqa_q, dim=1)
-```
-
-位置：`vllm/vllm/model_executor/layers/attention/mla_attention.py:786`
+MLA 中 DCP 的输出合并由 `vllm/v1/attention/ops/dcp.py` 的 `MLADCPManager` 组织：它按层选择 q gather / KV gather / partial output combine 的具体实现。MLA 层的权重准备仍会直接调用 `get_dcp_group().all_gather(...)` 来复制 q-replicated 的权重。
 
 ---
 
@@ -965,7 +935,7 @@ PCP：prefill context parallel；
      乘进 world_size，增加 DP replica 内 worker 数。
 
 DCP：decode context parallel；
-     不乘进 world_size，复用 TP 相关 rank 组织 DCP group。
+     不乘进 world_size，复用已有 rank 组织 DCP group。
 ```
 
 配置字段：
@@ -975,28 +945,26 @@ prefill_context_parallel_size
 decode_context_parallel_size
 ```
 
-位置：
-
-- `code/vllm/vllm/config/parallel.py:124`
-- `code/vllm/vllm/config/parallel.py:331`
-
-DCP 约束：
+DCP 约束（`ParallelConfig._validate_parallel_config()`）：
 
 ```text
-tensor_parallel_size % decode_context_parallel_size == 0
+pcp == 1 时：
+  tensor_parallel_size % decode_context_parallel_size == 0
+
+pcp > 1 时：
+  decode_context_parallel_size 必须是 1、pcp，或 tp * pcp
 ```
 
-位置：`vllm/vllm/config/parallel.py:503`
-
-非 MLA 的 GQA / MQA 模型上，DCP 还有额外校验：
+非 MLA 的 GQA / MQA 模型上，当 `decode_context_parallel_size > prefill_context_parallel_size` 时还有额外校验（`ModelConfig.verify_with_parallel_config()`）：
 
 ```text
-tensor_parallel_size > total_num_kv_heads
-decode_context_parallel_size <= tensor_parallel_size // total_num_kv_heads
-num_q_per_kv % decode_context_parallel_size == 0
+dcp_size 必须能被 pcp_size 整除；
+tp_size 通常必须大于 total_num_kv_heads；
+dcp_size // pcp_size 不能超过每个 KV head 的 TP 副本数；
+num_q_per_kv 必须能被 dcp_size // pcp_size 整除。
 ```
 
-位置：`vllm/vllm/config/model.py:1236`
+允许 `supports_multi_kv_head_dcp` 的模型可以跨 KV heads 组成 DCP group，此时要求 TP 对每个 KV head 的复制数相等，且 `dcp_size // pcp_size` 是该复制数的整数倍。
 
 原因：
 
@@ -1016,23 +984,17 @@ DCP 要在复制 KV heads 的 TP ranks 上切 context；
 total_num_attention_heads % tensor_parallel_size == 0
 ```
 
-位置：`vllm/vllm/config/model.py:1212`
-
 本 rank Q heads：
 
 ```text
 num_heads = total_num_attention_heads // tensor_parallel_size
 ```
 
-位置：`vllm/vllm/config/model.py:1302`
-
 本 rank KV heads：
 
 ```text
 num_kv_heads = max(1, total_num_kv_heads // tensor_parallel_size)
 ```
-
-位置：`vllm/vllm/config/model.py:1290`
 
 注意这个 `max(1, ...)`：
 
@@ -1058,16 +1020,15 @@ attention backend 的 num_heads / num_kv_heads
 
 PP 决定每个 rank 持有哪些 layers。
 
-`get_layers_start_end_indices()` 中：
+`ModelConfig.get_layers_start_end_indices()` 中：
 
 ```text
 pp_rank = (
-    parallel_config.rank // parallel_config.tensor_parallel_size
-) % parallel_config.pipeline_parallel_size
+    parallel_config.rank
+    // (tensor_parallel_size * prefill_context_parallel_size)
+) % pipeline_parallel_size
 start, end = get_pp_indices(total_num_hidden_layers, pp_rank, pp_size)
 ```
-
-位置：`vllm/vllm/config/model.py:1333`
 
 因此：
 
@@ -1120,21 +1081,17 @@ KV cache tensor 是 replica-local。
 
 DP group 做的是跨 replica 的协调，而不是共享 KV cache。
 
-例如同步 batch padding：
+例如同步 batch 执行形态：
 
 ```text
-coordinate_batch_across_dp(...)
+dispatch_cg_and_sync_dp(...)
 ```
-
-位置：`vllm/vllm/v1/worker/dp_utils.py:164`
 
 同步是否还有未完成请求：
 
 ```text
 ParallelConfig.has_unfinished_dp(...)
 ```
-
-位置：`vllm/vllm/config/parallel.py:688`
 
 ---
 
@@ -1178,24 +1135,20 @@ EP 不改变普通 attention 的 block table / slot mapping 公式；
 
 在 PP 下，非 last stage 返回 intermediate tensors。
 
-classic runner 中：
+`GPUModelRunner.execute_model()` 中：
 
 ```text
-if not get_pp_group().is_last_rank:
-    return intermediate_tensors
+if not self.is_last_pp_rank:
+    assert isinstance(model_output, IntermediateTensors)
+    ...
 ```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4399`
 
 last stage 才继续：
 
 ```text
-sample_hidden_states = hidden_states[logits_indices]
-compute_logits(...)
-sample(...)
+hidden_states 来自 model_output
+self.sample(hidden_states, input_batch, grammar_output)
 ```
-
-相关位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4399`
 
 ### 24.2 TP：logits 可能需要 gather vocab shards
 
@@ -1211,8 +1164,6 @@ logits = tensor_model_parallel_all_gather(logits)
 logits = tensor_model_parallel_gather(logits)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/logits_processor.py:75`
-
 普通路径：
 
 ```text
@@ -1221,8 +1172,6 @@ TP gather 得到完整 vocab logits；
 去掉 padding vocab；
 sampling 使用完整 logits。
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/logits_processor.py:89`
 
 ### 24.3 DP：每个 replica 独立采样
 
@@ -1240,22 +1189,14 @@ CUDA graph / padding / ubatch 执行形态。
 
 PP 非 last stage 没有最终 logits，但下一轮输入也需要 sampled token。
 
-因此 last PP stage 会广播 sampled token ids：
+因此由 `PPHandler` 承担这件事：
 
 ```text
-if pp.world_size > 1 and pp.is_last_rank:
-    _pp_broadcast_prev_sampled_token_ids(...)
+last PP rank：PPHandler.broadcast(sampled_token_ids, num_sampled, num_rejected, input_batch)
+非 last PP rank：PPHandler.receive(input_batch, recv_drafts=...)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4469`
-
-非 last stage 接收：
-
-```text
-_pp_receive_prev_sampled_token_ids_to_input_batch()
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4430`
+广播通道是 PP transport 或 PP `device_group` 的 sibling group；非 last rank 的接收结果在 `pp_size` 步之后通过 `get_prev_sampled_outputs()` 消费。
 
 这解释了为什么 PP 下非 last stage 也要维护 token ids / InputBatch 状态。
 
@@ -1301,7 +1242,7 @@ EP enabled
    TP gather vocab logits；
    sampler 采样。
 
-8. PP last stage 将 sampled token ids 广播给前面 stages。
+8. PP last stage 通过 PPHandler 把 sampled token ids 广播给前面 stages。
 
 9. DP group 只在需要同步执行状态 / padding / ubatch / pause 时参与。
 ```
@@ -1324,7 +1265,7 @@ EP enabled
 | token ids / InputBatch | DP / PP | replica-local；PP 非 last stage 也需要同步 sampled token |
 | KV cache tensor | TP / PP / DP / CP | TP 切 heads，PP 切 layers，DP 独立 replica，CP 切 context / slot |
 | block table | DP / PP / CP 间接受影响 | replica-local、stage-local layer 使用；CP 改 slot mapping 解释 |
-| slot mapping | TP / CP / CUDA graph | 本 rank本地 KV slot；CP 非本地 token 填 PAD_SLOT_ID |
+| slot mapping | TP / CP / CUDA graph | 本 rank 本地 KV slot；CP 非本地 token 填 PAD_SLOT_ID |
 | attention metadata | TP / PP / CP / backend | 本 rank heads、layers、seq lens、block table、slot mapping 共同决定 |
 | logits | PP / TP | last PP stage 计算，TP gather vocab shards |
 | sampling | PP / DP | last PP stage、当前 DP replica 内采样 |
@@ -1347,8 +1288,6 @@ EP enabled
 total_num_attention_heads % tensor_parallel_size == 0
 ```
 
-位置：`vllm/vllm/config/model.py:1212`
-
 否则每个 TP rank 无法获得相同数量 Q heads。
 
 ### 27.2 PP 需要模型支持 SupportsPP
@@ -1367,35 +1306,31 @@ self.registry.is_pp_supported_model(...)
 
 否则报错。
 
-位置：`code/vllm/vllm/config/model.py:1173`
-
-### 27.3 DCP size 必须整除 TP size
+### 27.3 DCP size 与 TP / PCP 的关系
 
 ```text
-tensor_parallel_size % decode_context_parallel_size == 0
+pcp == 1：tp % dcp == 0
+pcp > 1 ：dcp ∈ {1, pcp, tp * pcp}
 ```
-
-位置：`vllm/vllm/config/parallel.py:503`
 
 ### 27.4 DCP + GQA / MQA 还有额外限制
 
-非 MLA 模型上：
+非 MLA 模型上，当 `dcp_size > pcp_size`：
 
 ```text
-tp_size > total_num_kv_heads
-dcp_size <= tp_size // total_num_kv_heads
-num_q_per_kv % dcp_size == 0
+dcp_size % pcp_size == 0
+tp_size > total_num_kv_heads（除非模型支持 multi-KV-head DCP）
+dcp_size // pcp_size <= 每个 KV head 的 TP 副本数
+num_q_per_kv % (dcp_size // pcp_size) == 0
 ```
 
-位置：`vllm/vllm/config/model.py:1236`
-
-### 27.5 dcp_comm_backend=a2a 要求 DCP > 1
+### 27.5 dcp_comm_backend 选择 DCP 合并实现
 
 ```text
-dcp_comm_backend='a2a' requires decode_context_parallel_size > 1
+dcp_comm_backend = None / "ag_rs" / "a2a"
 ```
 
-位置：`code/vllm/vllm/config/parallel.py:501`
+attention backend 初始化时据此选择 `cp_lse_ag_out_rs` 或 `dcp_a2a_lse_reduce`；配置层没有对 DCP size 追加单独校验。
 
 ### 27.6 Elastic EP 不支持 PP
 
@@ -1411,7 +1346,7 @@ enable_elastic_ep = True
 pipeline_parallel_size > 1 会报错
 ```
 
-位置：`code/vllm/vllm/config/parallel.py:804`
+并且 elastic EP 必须同时开启 `enable_eplb`。
 
 ### 27.7 torch_shm multimodal IPC 不支持多并行 world
 
@@ -1424,21 +1359,7 @@ world_size_across_dp > 1
 
 会报错。
 
-位置：`code/vllm/vllm/config/model.py:1207`
-
-原因是 torch shared memory IPC 当前不能覆盖 DP / TP / PP 的复杂分发。
-
-### 27.8 sequence parallel 要求 token 数能被 TP 整除
-
-如果启用 sequence parallel 编译 pass：
-
-```text
-batch_descriptor.num_tokens % tensor_parallel_size == 0
-```
-
-否则报错。
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3869`
+原因是 torch shared memory IPC 使用单条到 rank 0 的 IPC 队列，当前不能覆盖 DP / TP / PP 的复杂分发。
 
 ---
 
@@ -1457,13 +1378,11 @@ world_size_across_dp = world_size * DP
 distributed_executor_backend == "external_launcher"
 ```
 
-`__post_init__()` 会：
+`ParallelConfig.__post_init__()` 会：
 
 ```text
 self.world_size *= self.data_parallel_size
 ```
-
-位置：`code/vllm/vllm/config/parallel.py:790`
 
 因为 external launcher 下，外部启动器已经把 DP rank 也作为进程维度纳入全局 world。
 
@@ -1472,8 +1391,6 @@ self.world_size *= self.data_parallel_size
 ```text
 data_parallel_rank = int(os.environ["RANK"]) // (world_size // data_parallel_size)
 ```
-
-位置：`code/vllm/vllm/config/parallel.py:816`
 
 所以读代码时要注意：
 
@@ -1614,6 +1531,7 @@ TP = 8
 DCP = 2
 PP = 1
 DP = 1
+PCP = 1
 ```
 
 含义：
@@ -1648,7 +1566,7 @@ backend 需要合并 partial attention。
 约束：
 
 ```text
-TP % DCP == 0
+TP % DCP == 0（PCP = 1 时）
 ```
 
 ---
@@ -1716,8 +1634,6 @@ MoE layer 属于某个 pipeline stage；
 
 `initialize_model_parallel()` 中 EP 创建固定 PP 维度，将 DP x PCP x TP 合并。
 
-位置：`vllm/vllm/distributed/parallel_state.py:1894`
-
 所以：
 
 ```text
@@ -1751,7 +1667,7 @@ DP rank 1 调度自己的请求。
 如果 DP padding / ubatch / cudagraph 需要一致：
 
 ```text
-coordinate_batch_across_dp()
+dispatch_cg_and_sync_dp()
 ```
 
 会跨 DP group 同步执行形态。
@@ -1762,7 +1678,7 @@ coordinate_batch_across_dp()
 first PP rank 准备 input_ids / positions；
 每个 TP rank 根据本地 heads / weights 执行 layers；
 attention 用本 stage 的 KV cache；
-DCP attention 在 TP 内子组做 context parallel；
+DCP attention 在 DCP group 内做 context parallel；
 MoE layer 用当前 stage 的 EP group dispatch tokens；
 输出 intermediate tensors。
 ```
@@ -1781,8 +1697,8 @@ sampler 采样。
 ### 35.4 PP sampled token 同步
 
 ```text
-last PP stage 把 sampled token ids 广播给前面 stages；
-前面 stages 更新 InputBatch token state，准备下一轮。
+last PP stage 通过 PPHandler.broadcast 把 sampled token ids 广播给前面 stages；
+前面 stages 通过 PPHandler.receive / get_prev_sampled_outputs 更新 InputBatch token state，准备下一轮。
 ```
 
 这就是组合并行下“一次请求”真正走过的路径。
@@ -1794,8 +1710,8 @@ last PP stage 把 sampled token ids 广播给前面 stages；
 | 并行 | 典型通信 | 使用位置 | 目的 |
 |---|---|---|---|
 | TP | all-reduce / all-gather / reduce-scatter | linear、logits、部分 norm / attention | 聚合 tensor shard |
-| PP | send / recv tensor dict | worker / model runner | stage 间传 intermediate tensors |
-| DP | all-reduce | dp_utils、状态同步 | 同步 padding、ubatch、是否有未完成请求 |
+| PP | PPTransport send / recv；sampled token broadcast | worker / model runner / pp_utils | stage 间传 intermediate tensors、回传采样结果 |
+| DP | 小 tensor CPU all-reduce | gpu/dp_utils、dp_utils、parallel_state | 同步 padding、ubatch、cudagraph、是否有未完成请求 |
 | EP | all-to-all / dispatch / combine | fused_moe | token 到 expert rank 的路由与回收 |
 | EPLB | 独立 group 通信 | eplb | expert 负载统计和重平衡 |
 | PCP | backend-specific collectives | attention prefill | prefill context parallel |
@@ -1836,7 +1752,7 @@ external launcher 下还会把 DP 乘进 `world_size` 本身。
 
 ```text
 PCP 乘进 world_size；
-DCP 不乘进 world_size，而是在 TP group 内切分。
+DCP 不乘进 world_size，而是在已有 rank 上成组；PCP 关闭时复用 TP ranks。
 ```
 
 ### 37.3 误区：EP 是 TP 的一种
@@ -1865,7 +1781,7 @@ DP：多个 replica 处理不同请求或 batch。
 
 PP 非 last stage 下一轮也要处理对应请求的前面 layers，因此需要维护 token ids / InputBatch 状态。
 
-last stage 会把 sampled token ids 广播回非 last stages。
+last stage 会通过 PPHandler 把 sampled token ids 广播回非 last stages。
 
 ### 37.6 误区：EP 跨 DP 就表示 DP 请求状态共享
 
@@ -1903,49 +1819,34 @@ TP 下 logits 还需要 gather vocab shards。
 
 ```text
 1. ParallelConfig.__post_init__()
-   看 world_size / world_size_across_dp / external_launcher / DCP 约束。
+   看 world_size / world_size_across_dp / external_launcher。
 
-2. init_distributed_environment()
+2. ParallelConfig._validate_parallel_config()
+   看 all2all backend 解析、DCP 与 TP/PCP 约束、EPLB 约束。
+
+3. init_distributed_environment()
    看 DP 是否被纳入 torch distributed world，rank 是否被 DP offset。
 
-3. initialize_model_parallel()
+4. initialize_model_parallel()
    看 all_ranks reshape 和 TP / DCP / PCP / PP / DP / EP group_ranks。
 
-4. ModelConfig.verify_with_parallel_config()
-   看 TP heads、PP 支持性、DCP + GQA/MQA 约束。
+5. ModelConfig.verify_with_parallel_config()
+   看 TP heads、PP 支持性、DCP + GQA/MQA 约束、torch_shm IPC 约束。
 
-5. ModelConfig.get_layers_start_end_indices()
+6. ModelConfig.get_layers_start_end_indices()
    看当前 PP rank 持有哪些 layers。
 
-6. Linear / Attention / MoE layer 初始化
+7. Linear / Attention / MoE layer 初始化
    看 TP shard、KV heads、本地 experts 如何决定。
 
-7. GPUWorker.execute_model()
-   看 PP recv / send intermediate tensors。
+8. Worker.execute_model()
+   看 PP recv / send intermediate tensors 和 PPHandler 调用。
 
-8. GPUModelRunner._determine_batch_execution_and_padding()
-   看 DP padding、cudagraph、ubatching 如何同步。
-
-9. GPUModelRunner._build_attention_metadata()
-   看 DCP local seq lens、block table、slot mapping。
+9. GPUModelRunner.execute_model()
+   看 dispatch_cg_and_sync_dp、prepare_inputs、prepare_attn、forward、sample。
 
 10. LogitsProcessor / sampler
     看 last PP stage 和 TP logits gather。
-```
-
-常看位置：
-
-```text
-code/vllm/vllm/config/parallel.py:117
-code/vllm/vllm/config/parallel.py:490
-code/vllm/vllm/config/parallel.py:782
-code/vllm/vllm/distributed/parallel_state.py:1674
-code/vllm/vllm/distributed/parallel_state.py:1757
-code/vllm/vllm/config/model.py:1157
-code/vllm/vllm/config/model.py:1280
-code/vllm/vllm/v1/worker/gpu_worker.py:853
-code/vllm/vllm/v1/worker/gpu_model_runner.py:3879
-code/vllm/vllm/model_executor/layers/logits_processor.py:75
 ```
 
 ---
@@ -1957,7 +1858,7 @@ code/vllm/vllm/model_executor/layers/logits_processor.py:75
 | TP | 是 | 固定 DP/PP/PCP，沿 TP 维度 | tensor、heads、vocab shard | linear、attention、logits |
 | PP | 是 | 固定 DP/PCP/TP，沿 PP 维度 | transformer layers | worker send/recv、model runner |
 | PCP | 是 | 固定 DP/PP/TP，沿 PCP 维度 | prefill context | attention backend |
-| DCP | 否 | 复用 TP 相关 rank 按 DCP size 成组 | decode context | attention / MLA backend |
+| DCP | 否 | 复用已有 rank；PCP 关闭时沿 TP，PCP 开启时可先跨 PCP | decode context | attention / MLA backend |
 | DP | 是 | 固定 PP/PCP/TP，沿 DP 维度 | request replica | scheduler、dp_utils、MoE EP |
 | EP | 否 | 固定 PP，合并 DP x PCP x TP | MoE experts | fused_moe all-to-all |
 | EPLB | 否 | 与 EP ranks 相同但独立 group | expert 负载平衡 | eplb |
@@ -1970,7 +1871,7 @@ code/vllm/vllm/model_executor/layers/logits_processor.py:75
 | MoE expert 权重 | EP shard + PP layer range |
 | request / scheduler state | DP replica-local |
 | KV cache | DP replica-local、PP stage-local、TP/CP rank-local |
-| block table / slot mapping | DP replica-local、本 rank执行态 |
+| block table / slot mapping | DP replica-local、本 rank 执行态 |
 | logits | PP last stage、TP gather 后完整 vocab |
 | sampling | PP last stage、DP replica-local |
 
@@ -1996,7 +1897,7 @@ ParallelConfig
 如果只记一句话：
 
 ```text
-vLLM 的组合并行不是把所有维度简单相乘：PP、TP、PCP 决定单个 DP replica 的 worker mesh；DP 复制这套 mesh；DCP 复用 TP rank；EP 在 PP stage 内重组 DP x PCP x TP rank 来服务 MoE experts。
+vLLM 的组合并行不是把所有维度简单相乘：PP、TP、PCP 决定单个 DP replica 的 worker mesh；DP 复制这套 mesh；DCP 复用已有 rank；EP 在 PP stage 内重组 DP x PCP x TP rank 来服务 MoE experts。
 ```
 
 最小心智模型：

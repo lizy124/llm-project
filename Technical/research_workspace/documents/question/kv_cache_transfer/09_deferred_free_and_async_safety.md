@@ -2,20 +2,20 @@
 
 源码位置：
 
-- `code/vllm/vllm/config/vllm.py`
-- `code/vllm/vllm/v1/core/sched/scheduler.py`
-- `code/vllm/vllm/v1/core/kv_cache_manager.py`
-- `code/vllm/vllm/v1/core/kv_cache_coordinator.py`
-- `code/vllm/vllm/v1/core/single_type_kv_cache_manager.py`
-- `code/vllm/vllm/v1/core/block_pool.py`
-- `code/vllm/vllm/v1/request.py`
-- `code/vllm/vllm/v1/outputs.py`
-- `code/vllm/vllm/distributed/kv_transfer/kv_connector/v1/base.py`
-- `code/vllm/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py`
-- `code/vllm/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py`
-- `code/vllm/vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_scheduler.py`
+- `vllm/config/vllm.py`
+- `vllm/v1/core/sched/scheduler.py`
+- `vllm/v1/core/kv_cache_manager.py`
+- `vllm/v1/core/kv_cache_coordinator.py`
+- `vllm/v1/core/single_type_kv_cache_manager.py`
+- `vllm/v1/core/block_pool.py`
+- `vllm/v1/request.py`
+- `vllm/v1/outputs.py`
+- `vllm/distributed/kv_transfer/kv_connector/v1/base.py`
+- `vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py`
+- `vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py`
+- `vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_scheduler.py`
 
-本文梳理 vLLM V1 中 deferred free 的安全语义：为什么异步调度 / pipeline parallel / KV consumer 场景下不能立即把 KV block 还给 `BlockPool`，`last_sched_seq / processed_step_seq / deferred_frees` 如何构成 step fence，KV block CoW copy 的 retained blocks 为什么也复用这套 fence，以及它和 KV connector delayed-free、offloading flush 的区别。
+本文梳理 vLLM V1 中 deferred free 的安全语义：为什么异步调度 / pipeline parallel / KV consumer 场景下不能立即把 KV block 还给 `BlockPool`，`last_sched_seq / processed_step_seq / deferred_frees` 如何构成 step fence，`deferred_loads` 如何用同一套 fence 推迟异步 load 的启动，KV block CoW copy 的 retained blocks 为什么也复用这套 fence，以及它和 KV connector delayed-free、offloading flush 的区别。
 
 ---
 
@@ -26,7 +26,7 @@
 主链路是：
 
 ```text
-启用条件：KV consumer + max_concurrent_batches > 1
+启用条件：KV consumer（或 connector 有 unordered load）+ max_concurrent_batches > 1
 
 schedule() 产生非空 step
   → sched_step_seq += 1
@@ -36,7 +36,7 @@ schedule() 产生非空 step
 request finished / preempted / finished_sending
   → _free_blocks() / _preempt_request()
   → _free_request_blocks(request)
-      → 如果 request.last_sched_seq <= processed_step_seq：立即 free
+      → _request_blocks_can_be_freed() 为真：立即 kv_cache_manager.free(request)
       → 否则：pop_blocks_for_free()，放入 deferred_frees
 
 update_from_output(scheduler_output, model_output)
@@ -44,6 +44,8 @@ update_from_output(scheduler_output, model_output)
   → processed_step_seq += 1
   → _drain_deferred_frees()
       → fence <= processed_step_seq 的 blocks 真正归还 BlockPool
+  → _drain_deferred_loads()
+      → fence <= processed_step_seq 的异步 load 才真正启动
 ```
 
 所以：
@@ -62,10 +64,10 @@ deferred free 保护的是“block 归还给 BlockPool 的时间”；
 defer_block_free 什么时候开启？
 max_concurrent_batches 和 async / PP 有什么关系？
 sched_step_seq / processed_step_seq / last_sched_seq 分别表示什么？
-deferred_frees 里保存什么？
+deferred_frees / deferred_loads 里保存什么？
 _free_request_blocks() 如何判断是否安全？
 CoW retained blocks 为什么也复用这套 fence？
-_drain_deferred_frees() 什么时候执行？
+_drain_deferred_frees() / _drain_deferred_loads() 什么时候执行？
 它和 finished_sending / WAITING_FOR_REMOTE_KVS / offloading flush 有什么区别？
 ```
 
@@ -115,7 +117,7 @@ request A 的 bookkeeping 先清掉；
 
 ### 4.1 多个 batch 可能同时 in-flight
 
-`max_concurrent_batches` 定义在：`code/vllm/vllm/config/vllm.py:493`
+`max_concurrent_batches` 定义在 `vllm/config/vllm.py` 的 `VllmConfig`：
 
 ```python
 @property
@@ -124,22 +126,16 @@ def max_concurrent_batches(self) -> int:
     # Async scheduling requires 2 concurrent batches to overlap.
     pp_size = self.parallel_config.pipeline_parallel_size
     if self.scheduler_config.async_scheduling:
-        if self.use_v2_model_runner:
-            return pp_size + 1
-        # V1 Model Runner does not fully support async scheduling with PP.
-        if pp_size <= 1:
-            return 2
+        return pp_size + self.scheduler_config.async_scheduling_depth - 1
     return pp_size
 ```
-
-位置：`code/vllm/vllm/config/vllm.py:493` 到 `code/vllm/vllm/config/vllm.py:503`
 
 含义：
 
 ```text
 PP：为了填满 pipeline，允许 PP-size 个 batch 在不同 stage 中重叠；
 async scheduling：为了 schedule / execute 重叠，至少需要 2 个 batch；
-V2 + async + PP：可能是 pp_size + 1。
+async scheduling 且 pipeline_parallel_size > 1 时，重叠深度进一步按 async_scheduling_depth 累加。
 ```
 
 只要 `max_concurrent_batches > 1`，Scheduler 就不能再假设：
@@ -154,15 +150,17 @@ Scheduler 初始化 connector 时有注释：
 
 ```python
 # With overlapping batches (async scheduling or PP), a step may
-# still be writing a freed request's KV blocks. A consumer KV
-# Connector can reallocate and fill those blocks via a load that
+# still be writing a freed request's KV blocks. A connector that
+# receives KV can reallocate and fill those blocks via a load that
 # isn't ordered against that write, so defer freeing them.
 multiple_inflight_batches = self.vllm_config.max_concurrent_batches > 1
-if multiple_inflight_batches and kv_transfer_config.is_kv_consumer:
+if multiple_inflight_batches and (
+    kv_transfer_config.is_kv_consumer or self.connector.has_unordered_loads
+):
     self.defer_block_free = True
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:147` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:153`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.__init__`
 
 这段注释已经把问题说清楚：
 
@@ -178,9 +176,11 @@ KV consumer 可能立刻把 block X 分给另一个请求并 load remote KV；
 
 ```text
 kv_transfer_config 存在；
-当前实例是 KV consumer；
+当前实例是 KV consumer，或 connector 的 has_unordered_loads 为真；
 max_concurrent_batches > 1。
 ```
+
+`has_unordered_loads` 的默认语义是“consumer 角色”，connector 可以覆盖它来表达“我会在未与 compute stream 对齐的情况下往 block 里写 KV”。
 
 ---
 
@@ -189,38 +189,51 @@ max_concurrent_batches > 1。
 Scheduler 初始化里：
 
 ```python
+self.recompute_kv_load_failures = True
 self.defer_block_free = False
+self.defer_async_loads = False
+...
 kv_transfer_config = self.vllm_config.kv_transfer_config
 if kv_transfer_config is not None:
     ...
     multiple_inflight_batches = self.vllm_config.max_concurrent_batches > 1
-    if multiple_inflight_batches and kv_transfer_config.is_kv_consumer:
+    if multiple_inflight_batches and (
+        kv_transfer_config.is_kv_consumer or self.connector.has_unordered_loads
+    ):
         self.defer_block_free = True
+    # HiSparse keeps reading a released page until the pool reuses it,
+    # so a load into a reused page must also wait for in-flight steps.
+    self.defer_async_loads = (
+        self.defer_block_free
+        and kv_cache_config.hisparse_host_num_blocks is not None
+    )
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:131` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:153`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.__init__`
 
 可以整理成表：
 
 | 场景 | `defer_block_free` |
 |---|---|
 | 没有 KV connector | False |
-| KV producer，但不是 consumer | False |
-| KV consumer，单 in-flight batch | False |
-| KV consumer，async scheduling / PP 导致多 in-flight batch | True |
+| KV producer，但 connector 的 `has_unordered_loads` 为 False | False |
+| KV consumer / unordered load，单 in-flight batch | False |
+| KV consumer / unordered load，async scheduling / PP 导致多 in-flight batch | True |
+
+`defer_async_loads` 是更窄的一档：只有开了 deferred free、并且 KV cache 配置了 HiSparse host blocks 时才为 True，它推迟的是“异步 load 的启动”，不是 block 归还。
 
 注意：
 
 ```text
 deferred free 不是所有 async scheduling 都开启；
-它专门保护 KV consumer 场景下 remote KV load 与旧 GPU write 的竞态。
+它专门保护“remote KV load 与旧 GPU write 可能写到同一 block”的竞态。
 ```
 
 ---
 
 ## 6. deferred free 的核心状态
 
-Scheduler 初始化时创建三个字段：
+Scheduler 初始化时创建这些字段：
 
 ```python
 # Counts of non-empty steps scheduled / processed. update_from_output
@@ -230,9 +243,11 @@ self.processed_step_seq = 0
 # FIFO of (fence_seq, blocks): blocks become safe to free once
 # processed_step_seq >= fence_seq.
 self.deferred_frees: deque[tuple[int, list[KVCacheBlock]]] = deque()
+# Request id -> (fence_seq, num_external_tokens, connector prefix cache
+# queries, hits): async KV loads started once processed_step_seq >=
+# fence_seq.
+self.deferred_loads: dict[str, tuple[int, int, int, int]] = {}
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:310` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:316`
 
 ### 6.1 `sched_step_seq`
 
@@ -265,11 +280,11 @@ update_from_output() 处理完某个非空 SchedulerOutput 后推进；
 
 ```python
 # Seq of the most recent step this request was scheduled in; fences
-deferred block freeing (see Scheduler._free_request_blocks).
+# deferred block freeing (see Scheduler._free_request_blocks).
 self.last_sched_seq = 0
 ```
 
-位置：`code/vllm/vllm/v1/request.py:163` 到 `code/vllm/vllm/v1/request.py:165`
+位置：`vllm/v1/request.py` 的 `Request`
 
 ### 6.4 `deferred_frees`
 
@@ -286,6 +301,16 @@ fence_seq：这些 blocks 最早可以归还的 step 序号；
 blocks：已经从 req_to_blocks 摘出来，但还没有 free_blocks() 的 KVCacheBlock 列表。
 ```
 
+### 6.5 `deferred_loads`
+
+保存：
+
+```text
+request_id -> (fence_seq, num_external_tokens, prefix_cache_queries, prefix_cache_hits)
+```
+
+它表示“这个请求的异步 load 已经分配了 blocks，但 load 还没提交”，必须等 fence 对应的 step 处理完才真正通知 connector 去 load，避免 load 写入与仍在 in-flight 的旧 step 抢同一批 page。
+
 ---
 
 ## 7. schedule() 如何建立 fence
@@ -300,8 +325,6 @@ blocks：已经从 req_to_blocks 摘出来，但还没有 free_blocks() 的 KVCa
 if self.defer_block_free and total_num_scheduled_tokens > 0:
     self.sched_step_seq += 1
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1177` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1180`
 
 关键点：
 
@@ -324,8 +347,6 @@ for req_id, num_scheduled_token in num_scheduled_tokens.items():
         request.last_sched_seq = self.sched_step_seq
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1226` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1232`
-
 这一步建立了 request 与 step fence 的关系：
 
 ```text
@@ -340,54 +361,98 @@ request.last_sched_seq > processed_step_seq
 
 于是进入 deferred free。
 
-### 7.3 CoW retained blocks 也使用同一套 fence
+### 7.3 异步 load 的启动也受同一套 fence 约束
 
-新 commit 中，Scheduler 在构造 `SchedulerOutput` 时会 drain KV cache manager 暂存的 CoW block copy：
+当 `defer_async_loads` 为真、且当前还有未处理完的非空 step 时，`schedule()` 不会立刻调用 `connector.update_state_after_alloc()`，而是先登记：
+
+```python
+defer_load = (
+    load_kv_async
+    and self.defer_async_loads
+    and self.sched_step_seq > self.processed_step_seq
+)
+if defer_load:
+    request.last_sched_seq = self.sched_step_seq
+    self.deferred_loads[request_id] = (
+        self.sched_step_seq,
+        num_external_computed_tokens,
+        connector_prefix_cache_queries,
+        connector_prefix_cache_hits,
+    )
+else:
+    self.connector.update_state_after_alloc(
+        request,
+        self.kv_cache_manager.get_blocks(request_id),
+        num_external_computed_tokens,
+    )
+```
+
+这样 load 目标 blocks 不会在旧 step 仍在写的时候就启动 remote load。
+
+### 7.4 CoW / checkpoint retained blocks 也使用同一套 fence
+
+Scheduler 在构造 `SchedulerOutput` 时会 drain KV cache manager 暂存的 CoW block copy 与 Mamba prefill checkpoint：
 
 ```python
 kv_cache_block_copies, cow_retained_blocks = (
     self.kv_cache_manager.take_kv_cache_block_copies()
 )
-if kv_cache_block_copies:
-    # The copies run with this step's execution; the first non-empty
-    # step at or after it gets seq `sched_step_seq + 1` (0-token steps
-    # do not advance the seq), and its completion implies the copies
-    # have run.
-    self._free_cow_retained_blocks(cow_retained_blocks, self.sched_step_seq + 1)
+mamba_prefill_checkpoints, checkpoint_retained_blocks = (
+    self.kv_cache_manager.take_mamba_prefill_checkpoints()
+)
+step_retained_blocks = cow_retained_blocks + checkpoint_retained_blocks
+if step_retained_blocks:
+    # The copies and checkpoints run with this step's execution; the
+    # first non-empty step at or after it gets seq `sched_step_seq + 1`
+    # (0-token steps do not advance the seq), and its completion implies
+    # they have run.
+    self._free_cow_retained_blocks(
+        step_retained_blocks, self.sched_step_seq + 1
+    )
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1124` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1132`
 
 `KVCacheManager.take_kv_cache_block_copies()` 会把 pending CoW copy 转成 `KVCacheBlockCopy(src_block_id, dst_block_id)`，同时返回 source / destination 两端 retained blocks：
 
-位置：`code/vllm/vllm/v1/core/kv_cache_manager.py:670` 到 `code/vllm/vllm/v1/core/kv_cache_manager.py:685`
+```python
+pending_copies: list[tuple[KVCacheBlock, KVCacheBlock]] = []
+for mgr in self.coordinator.single_type_managers:
+    pending_copies.extend(mgr.take_pending_cow_copies())
+copies = [
+    KVCacheBlockCopy(src_block_id=source_block.block_id, dst_block_id=cow_block.block_id)
+    for source_block, cow_block in pending_copies
+]
+retained_blocks = [block for pair in pending_copies for block in pair]
+```
 
-这条路径不是 request finished 的释放路径，而是为了保证 block copy 对应的 retained 引用至少保留到执行该 copy 的非空 step 完成。它复用 `deferred_frees` 队列和 `processed_step_seq` fence。
+位置：`vllm/v1/core/kv_cache_manager.py` 的 `KVCacheManager.take_kv_cache_block_copies`
+
+这条路径不是 request finished 的释放路径，而是为了保证 block copy / checkpoint 对应的 retained 引用至少保留到执行该 copy 的非空 step 完成。它复用 `deferred_frees` 队列和 `processed_step_seq` fence。
 
 ---
 
 ## 8. _free_request_blocks() 如何判断是否安全
 
-入口：`code/vllm/vllm/v1/core/sched/scheduler.py:2197`
+入口：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler._free_request_blocks`
 
 ```python
+def _request_blocks_can_be_freed(self, request: Request) -> bool:
+    # We must defer freeing blocks if an async kv connector may
+    # write to them immediately (not ordered with GPU stream).
+    return not self.defer_block_free or (
+        request.last_sched_seq <= self.processed_step_seq
+    )
+
 def _free_request_blocks(self, request: Request):
     """Free the request's KV blocks, deferring the return to the block
     pool when an in-flight GPU step may still write them.
     """
-    if not self.defer_block_free or (
-        # Last scheduled step already processed: no in-flight write remains
-        # (always the case for a normal finish), so free now.
-        request.last_sched_seq <= self.processed_step_seq
-    ):
+    if self._request_blocks_can_be_freed(request):
         self.kv_cache_manager.free(request)
         return
     blocks = self.kv_cache_manager.pop_blocks_for_free(request)
     if blocks:
         self.deferred_frees.append((self.sched_step_seq, blocks))
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2197` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2210`
 
 它有两条路径。
 
@@ -406,24 +471,33 @@ defer_block_free == False；
 self.kv_cache_manager.free(request)
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2206`
-
 `KVCacheManager.free()` 最终会释放 request blocks：
 
 ```python
 def free(self, request: Request) -> None:
-    self.coordinator.free(request.request_id)
+    self.coordinator.free(request)
 ```
 
-位置：`code/vllm/vllm/v1/core/kv_cache_manager.py:492` 到 `code/vllm/vllm/v1/core/kv_cache_manager.py:500`
+位置：`vllm/v1/core/kv_cache_manager.py` 的 `KVCacheManager.free`
+
+`KVCacheCoordinator.free()` 会对每个 single-type manager 先做“只在释放时才 cache”的收尾，再真正 free：
+
+```python
+for manager in self.single_type_managers:
+    manager.cache_blocks_on_free(request)
+    manager.free(request.request_id)
+```
+
+位置：`vllm/v1/core/kv_cache_coordinator.py` 的 `KVCacheCoordinator.free`
 
 `SingleTypeKVCacheManager.free()` 会：
 
 ```python
+# Free blocks in reverse order, so that the tail blocks are freed first.
 self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
 ```
 
-位置：`code/vllm/vllm/v1/core/single_type_kv_cache_manager.py:482` 到 `code/vllm/vllm/v1/core/single_type_kv_cache_manager.py:490`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py` 的 `SingleTypeKVCacheManager.free`
 
 ### 8.2 不安全路径：先 pop，后延迟归还
 
@@ -444,8 +518,6 @@ if blocks:
     self.deferred_frees.append((self.sched_step_seq, blocks))
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2208` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2210`
-
 `pop_blocks_for_free()` 的语义是：
 
 ```text
@@ -462,32 +534,34 @@ def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
     returning them to the block pool. The caller must eventually free
     them in reverse order (so that tail blocks are evicted first).
     """
-    return self.coordinator.pop_blocks_for_free(request.request_id)
+    return self.coordinator.pop_blocks_for_free(request)
 ```
 
-位置：`code/vllm/vllm/v1/core/kv_cache_manager.py:521` 到 `code/vllm/vllm/v1/core/kv_cache_manager.py:532`
+位置：`vllm/v1/core/kv_cache_manager.py` 的 `KVCacheManager.pop_blocks_for_free`
 
 `KVCacheCoordinator.pop_blocks_for_free()` 会跨所有 single-type manager 聚合 blocks：
 
 ```python
 blocks: list[KVCacheBlock] = []
 for manager in self.single_type_managers:
-    blocks.extend(manager.pop_blocks_for_free(request_id))
+    manager.cache_blocks_on_free(request)
+    blocks.extend(manager.pop_blocks_for_free(request.request_id))
 return blocks
 ```
 
-位置：`code/vllm/vllm/v1/core/kv_cache_coordinator.py:300` 到 `code/vllm/vllm/v1/core/kv_cache_coordinator.py:317`
+位置：`vllm/v1/core/kv_cache_coordinator.py` 的 `KVCacheCoordinator.pop_blocks_for_free`
 
 `SingleTypeKVCacheManager.pop_blocks_for_free()`：
 
 ```python
+# Default to [] in case a request is freed (aborted) before alloc.
 req_blocks = self.req_to_blocks.pop(request_id, [])
 self.num_cached_block.pop(request_id, None)
 self._partial_hit_reqs.pop(request_id, None)
-return req_blocks
+return trim_null_head(req_blocks)
 ```
 
-位置：`code/vllm/vllm/v1/core/single_type_kv_cache_manager.py:463` 到 `code/vllm/vllm/v1/core/single_type_kv_cache_manager.py:480`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py` 的 `SingleTypeKVCacheManager.pop_blocks_for_free`
 
 这就是 deferred free 的核心：
 
@@ -499,7 +573,7 @@ request 已经不再持有这些 blocks；
 
 ---
 
-## 9. _drain_deferred_frees() 什么时候释放
+## 9. _drain_deferred_frees() / _drain_deferred_loads() 什么时候释放
 
 ### 9.1 update_from_output 确认 GPU 写完成
 
@@ -511,16 +585,16 @@ request 已经不再持有这些 blocks；
 if self.defer_block_free and scheduler_output.total_num_scheduled_tokens > 0:
     self.processed_step_seq += 1
     self._drain_deferred_frees()
+    self._drain_deferred_loads()
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1565` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1569`
 
 含义：
 
 ```text
 只要某个非空 SchedulerOutput 的 ModelRunnerOutput 回来了，说明这个 step 的 GPU 写已经完成；
 processed_step_seq 前进；
-所有 fence <= processed_step_seq 的 deferred blocks 都可以归还。
+所有 fence <= processed_step_seq 的 deferred blocks 都可以归还；
+所有 fence <= processed_step_seq 的 deferred loads 都可以启动。
 ```
 
 ### 9.2 _drain_deferred_frees 按 FIFO drain
@@ -542,8 +616,6 @@ def _drain_deferred_frees(self):
         self.kv_cache_manager.block_pool.free_blocks(reversed(blocks))
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2223` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2236`
-
 这里有几个关键细节：
 
 ```text
@@ -554,43 +626,93 @@ def _drain_deferred_frees(self):
 5. request-free entry 不再经过 req_to_blocks，因为 request bookkeeping 已经在 pop_blocks_for_free() 中移除了。
 ```
 
+`_free_cow_retained_blocks()` 与 request-free 路径的入队顺序不同，注意不要混用：
+
+```python
+def _free_cow_retained_blocks(self, blocks, fence_seq: int) -> None:
+    if not self.defer_block_free or fence_seq <= self.processed_step_seq:
+        self.kv_cache_manager.block_pool.free_blocks(blocks)
+        return
+    self.deferred_frees.append((fence_seq, blocks[::-1]))
+```
+
+也就是说 retained blocks 入队时已经倒序存放，drain 时的 `reversed(blocks)` 把它还原成原始顺序；request-free blocks 以分配顺序入队，drain 时会尾块先归还。
+
+### 9.3 _drain_deferred_loads 启动被推迟的异步 load
+
+```python
+def _drain_deferred_loads(self) -> None:
+    """Start deferred async loads whose fence step has completed."""
+    for request_id, (fence, num_tokens, queries, hits) in list(
+        self.deferred_loads.items()
+    ):
+        if fence > self.processed_step_seq:
+            break
+        del self.deferred_loads[request_id]
+        assert self.connector is not None
+        request = self.requests[request_id]
+        self.connector.update_state_after_alloc(
+            request, self.kv_cache_manager.get_blocks(request_id), num_tokens
+        )
+        if self.connector_prefix_cache_stats is not None and queries != 0:
+            ...
+```
+
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler._drain_deferred_loads`
+
+它做两件事：
+
+```text
+1. 让 connector 真正开始 load（update_state_after_alloc）；
+2. 补记 connector prefix cache 统计。
+```
+
 ---
 
 ## 10. BlockPool.free_blocks 真正做什么
 
-入口：`code/vllm/vllm/v1/core/block_pool.py:719`
+入口：`vllm/v1/core/block_pool.py` 的 `BlockPool.free_blocks`
 
 ```python
-def free_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> None:
+def free_blocks(self, ordered_blocks, evict_first: bool = False) -> None:
 ```
 
 核心逻辑：
 
 ```python
-blocks_with_hash = []
-blocks_without_hash = []
 for block in ordered_blocks:
+    if block.is_null:  # never pooled; its ref_cnt is not maintained
+        continue
+    if block.pool is not None and block.pool is not self._weak_self:
+        pool = block.pool()
+        if pool is not None:
+            other_pools.setdefault(pool, []).append(block)
+        continue
     block.ref_cnt -= 1
-    if block.ref_cnt == 0 and not block.is_null:
-        if block.block_hash is None:
-            blocks_without_hash.append(block)
+    if block.ref_cnt == 0:
+        if block.block_hash is None or not self.enable_caching or evict_first:
+            # LIFO reuse of non-cached blocks for better GPU locality,
+            # and of cached ones when asked to evict them first.
+            blocks_to_evict_first.append(block)
         else:
-            blocks_with_hash.append(block)
+            # FIFO reuse of cached blocks for LRU eviction behavior.
+            blocks_to_evict_last.append(block)
 
-# Blocks without hash always get evicted first - prepend them last to the tail
-self.free_block_queue.prepend_n(blocks_without_hash)
-self.free_block_queue.append_n(blocks_with_hash)
+# Blocks to reuse first are prepended to the front of the free queue.
+self.free_block_queue.prepend_n(blocks_to_evict_first)
+# Blocks to reuse last are appended to the end of the free queue.
+self.free_block_queue.append_n(blocks_to_evict_last)
 ```
-
-位置：`code/vllm/vllm/v1/core/block_pool.py:727` 到 `code/vllm/vllm/v1/core/block_pool.py:740`
 
 这说明：
 
 ```text
 free_blocks 只是减少 ref_cnt；
-只有 ref_cnt 归零，且不是 null block，才进入 free queue；
-带 block_hash 的 cached blocks 会保留 hash，可作为 prefix cache eviction candidate；
-不带 hash 的 blocks 更优先被重新分配。
+null block 不参与 ref_cnt / free queue；
+归属其他 BlockPool（如 host 侧）的 block 会被转发给那个 pool；
+只有 ref_cnt 归零才进入 free queue；
+不带 hash（或关闭 caching、或要求 evict_first）的 blocks 放队首，优先复用；
+带 block_hash 的 cached blocks 放队尾，保留 hash 作为 prefix cache eviction candidate。
 ```
 
 因此 deferred free 延迟的是：
@@ -616,25 +738,31 @@ if stopped:
         kv_transfer_params = self._free_request(request)
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1760` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1766`
-
-`_free_request()` 中：
+`_free_request()` 中会先问 connector 要不要延迟，再决定是否立刻释放：
 
 ```python
+connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
+...
+if connector_delay_free_blocks:
+    self._kv_transfer_req_ids.add(request_id)
+delay_free_blocks |= connector_delay_free_blocks
 if not delay_free_blocks:
     self._free_blocks(request)
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2179` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2181`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler._free_request`
 
 `_free_blocks()` 会调用：
 
 ```python
-self._free_request_blocks(request)
-del self.requests[request.request_id]
+def _free_blocks(self, request: Request):
+    assert request.is_finished()
+    self._free_request_blocks(request)
+    del self.requests[request.request_id]
+    self._kv_transfer_req_ids.discard(request.request_id)
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2185` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2188`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler._free_blocks`
 
 ### 11.2 外部 abort / finish_requests
 
@@ -643,13 +771,21 @@ del self.requests[request.request_id]
 ```python
 request.status = finished_status
 self._free_request(request, delay_free_blocks=delay_free_blocks)
+if delay_free_blocks:
+    self._aborted_kv_loads.add(request.request_id)
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2151` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2152`
+如果请求正在 `WAITING_FOR_REMOTE_KVS`，可能会额外设置 `delay_free_blocks=True`：
 
-如果请求正在 `WAITING_FOR_REMOTE_KVS`，可能会额外设置 `delay_free_blocks=True`。
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2144` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2149`
+```python
+# A deferred load never started, so it will not report done.
+delay_free_blocks = (
+    self.deferred_loads.pop(request.request_id, None) is None
+    and request.request_id not in self.finished_recving_kv_req_ids
+)
+self.finished_recving_kv_req_ids.discard(request.request_id)
+self.failed_recving_kv_req_ids.discard(request.request_id)
+```
 
 ### 11.3 preemption
 
@@ -658,12 +794,13 @@ self._free_request(request, delay_free_blocks=delay_free_blocks)
 ```python
 self._free_request_blocks(request)
 self.encoder_cache_manager.free(request)
+self._pending_encoder_input_ids.pop(request.request_id, None)
 self._inflight_prefills.discard(request)
 request.status = RequestStatus.PREEMPTED
 request.num_computed_tokens = 0
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1191` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1213`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler._preempt_request`
 
 这说明 preemption 也会释放 request 当前 KV blocks。
 
@@ -680,16 +817,16 @@ for req_id in kv_connector_output.finished_sending or ():
     self._free_blocks(self.requests[req_id])
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2583` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2586`
-
 `finished_recving` 如果对应请求已经 finished，也会：
 
 ```python
-assert RequestStatus.is_finished(req.status)
-self._free_blocks(self.requests[req_id])
+else:
+    assert RequestStatus.is_finished(req.status)
+    self._aborted_kv_loads.discard(req_id)
+    self._free_blocks(self.requests[req_id])
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2580` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2582`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler._update_from_kv_xfer_finished`
 
 这意味着：
 
@@ -779,25 +916,32 @@ RequestStatus.WAITING_FOR_REMOTE_KVS
 
 ```python
 if load_kv_async:
+    # If loading async, allocate memory and put request
+    # into the WAITING_FOR_REMOTE_KV state.
     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
-    step_skipped_waiting.prepend_request(request)
+    self._kv_transfer_req_ids.add(request.request_id)
+    num_async_kv_loads += 1
+    ...
     request.num_computed_tokens = num_computed_tokens
-    self._inflight_prefills.add(request)
+    ...
+    self._reserve_parked(request)
+    self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
+    skip_request(request_queue)
     continue
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:986` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1006`
+请求会留在 `kv_holding_waiting` 这类“持有 KV blocks 的等待队列”里，而不是普通 waiting。
 
 如果这个请求在 remote KV load 完成前被 abort：
 
 ```python
 if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+    # A deferred load never started, so it will not report done.
     delay_free_blocks = (
-        request.request_id not in self.finished_recving_kv_req_ids
+        self.deferred_loads.pop(request.request_id, None) is None
+        and request.request_id not in self.finished_recving_kv_req_ids
     )
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2144` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2147`
 
 含义：
 
@@ -810,14 +954,17 @@ load 完成后：
 
 ```python
 for req_id in kv_connector_output.finished_recving or ():
+    ...
+    self._kv_transfer_req_ids.discard(req_id)
+    req = self.requests[req_id]
     if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
         self.finished_recving_kv_req_ids.add(req_id)
+        self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
     else:
         assert RequestStatus.is_finished(req.status)
+        self._aborted_kv_loads.discard(req_id)
         self._free_blocks(self.requests[req_id])
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2574` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2582`
 
 这里和 deferred free 的关系是：
 
@@ -839,35 +986,62 @@ _current_batch_jobs_to_flush
 jobs_to_flush
 ```
 
-`OffloadingConnectorScheduler.build_connector_meta()` 中：
+`OffloadingConnectorScheduler.build_connector_meta()` 中，先收集被抢占请求的未提交 job，再 fence 源 block 可能在本 step 被写的 store job：
 
 ```python
-# Flush jobs that contain re-allocated blocks.
+# Flush jobs for preempted requests.
+for req_id in scheduler_output.preempted_req_ids or ():
+    ...
+    jobs_to_flush = (
+        req_status.transfer_jobs - self._current_batch_load_jobs.keys()
+    )
+    ...
+    self._current_batch_jobs_to_flush.update(jobs_to_flush)
+
+# Fence stores whose source blocks may be written in this step.
 if (
     self._block_id_to_pending_jobs
     and not self._block_id_to_pending_jobs.keys().isdisjoint(
-        self._current_batch_allocated_block_ids
+        self._current_batch_write_candidate_block_ids
     )
 ):
-    self._current_batch_jobs_to_flush.update(
-        jid
-        for bid in self._current_batch_allocated_block_ids
-        if bid in self._block_id_to_pending_jobs
-        for jid in self._block_id_to_pending_jobs[bid]
-    )
 ```
 
-位置：`code/vllm/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:1107` 到 `code/vllm/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:1119`
+位置：`vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py` 的 `build_connector_meta`
 
-Worker 侧在 `handle_preemptions()` 中对 `jobs_to_flush` 调 `worker.wait(...)`。
+最终写进 metadata：
 
-位置：`code/vllm/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py:271` 到 `code/vllm/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py:279`
+```python
+meta = OffloadingConnectorMetadata(
+    load_jobs=self._current_batch_load_jobs,
+    store_jobs=store_jobs,
+    jobs_to_flush=self._current_batch_jobs_to_flush,
+    offloading_enabled=self._offloading_enabled,
+)
+```
+
+Worker 侧在 `handle_preemptions()` 中把 `jobs_to_flush` 从 `store_jobs` 取出、提交后 `wait()`：
+
+```python
+if kv_connector_metadata.jobs_to_flush:
+    for job_id in kv_connector_metadata.jobs_to_flush:
+        entry = kv_connector_metadata.store_jobs.pop(job_id, None)
+        ...
+        self._unsubmitted_store_jobs.append((job_id, entry.src_spec, entry.dst_spec))
+
+# Submit deferred stores from previous step (and jobs_to_flush above).
+...
+if kv_connector_metadata.jobs_to_flush:
+    self.worker.wait(kv_connector_metadata.jobs_to_flush)
+```
+
+位置：`vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py` 的 `handle_preemptions`
 
 这个机制解决的是：
 
 ```text
 某个 offload store job 还没完成；
-它依赖的 block 即将被重新分配；
+它依赖的 block 即将被重新分配 / 被本 step 写入；
 那就让 worker flush 对应 job，确保 store 完成后再复用。
 ```
 
@@ -890,16 +1064,16 @@ offloading flush：block 可能已经要被复用，但复用前强制完成依�
 if self.defer_block_free and scheduler_output.total_num_scheduled_tokens > 0:
     self.processed_step_seq += 1
     self._drain_deferred_frees()
+    self._drain_deferred_loads()
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1565` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1569`
 
 原因是：
 
 ```text
 拿到 model_runner_output，说明这个 scheduler_output 对应的 worker 执行已经结束；
 此时该 step 写过的 KV blocks 不会再被旧 step 写入；
-可以尽早归还满足 fence 的 blocks，增加本轮后续调度可用 block 数。
+可以尽早归还满足 fence 的 blocks，增加本轮后续调度可用 block 数；
+同时可以尽早启动被推迟的异步 load。
 ```
 
 注意：
@@ -915,8 +1089,6 @@ sched_step_seq / processed_step_seq 才能用简单单调计数作为 fence。
 update_from_output is called once per scheduled step in FIFO order, so these stay in sync.
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:310` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:312`
-
 ---
 
 ## 16. 为什么 append 的 fence 用 sched_step_seq
@@ -926,8 +1098,6 @@ update_from_output is called once per scheduled step in FIFO order, so these sta
 ```python
 self.deferred_frees.append((self.sched_step_seq, blocks))
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2208` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2210`
 
 直觉上可能会问：为什么不用 `request.last_sched_seq`？
 
@@ -947,8 +1117,6 @@ self.deferred_frees.append((self.sched_step_seq, blocks))
 ```text
 FIFO of (fence_seq, blocks): blocks become safe to free once processed_step_seq >= fence_seq.
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:314` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:316`
 
 ---
 
@@ -1042,6 +1210,25 @@ finished_sending 只是 connector transfer 完成；
 最终能否立刻归还 BlockPool，还要看 step fence。
 ```
 
+### 17.5 HiSparse + deferred async load
+
+```text
+defer_block_free = True，且配置了 HiSparse host blocks → defer_async_loads = True
+
+step 1 schedule 一个 async load 请求 R（load_kv_async=True）
+  → sched_step_seq=1 > processed_step_seq=0
+  → request R.last_sched_seq = 1
+  → deferred_loads[R] = (1, num_external_tokens, queries, hits)
+
+step 1 output returns:
+  processed_step_seq = 1
+  _drain_deferred_loads()
+  → connector.update_state_after_alloc(R, blocks, num_external_tokens)
+  → load 此时才真正开始
+```
+
+这避免 load 在旧 step 仍在读同一 page 时写入。
+
 ---
 
 ## 18. 容易疑惑的点
@@ -1053,9 +1240,8 @@ finished_sending 只是 connector transfer 完成；
 ```python
 self._free_request_blocks(request)
 del self.requests[request.request_id]
+self._kv_transfer_req_ids.discard(request.request_id)
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2185` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2188`
 
 即使 blocks 进入 `deferred_frees`，request 也会从 `self.requests` 删除。
 
@@ -1101,16 +1287,12 @@ if self.defer_block_free and total_num_scheduled_tokens > 0:
     self.sched_step_seq += 1
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1177` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1180`
-
 `update_from_output()` 里也只有非空 step 才：
 
 ```python
 if self.defer_block_free and scheduler_output.total_num_scheduled_tokens > 0:
     self.processed_step_seq += 1
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1565` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1569`
 
 因为 0-token step 不写 KV。
 
@@ -1128,13 +1310,11 @@ if self.defer_block_free and scheduler_output.total_num_scheduled_tokens > 0:
 
 ### 18.6 为什么 free 时要 reversed(blocks)？
 
-`KVCacheManager.free()` 注释：
+`SingleTypeKVCacheManager.free()` 的注释：
 
 ```text
-We free the blocks in reverse order so that the tail blocks are evicted first when caching is enabled.
+Free blocks in reverse order, so that the tail blocks are freed first.
 ```
-
-位置：`code/vllm/vllm/v1/core/kv_cache_manager.py:492` 到 `code/vllm/vllm/v1/core/kv_cache_manager.py:500`
 
 `_drain_deferred_frees()` 也保持同样规则：
 
@@ -1142,7 +1322,7 @@ We free the blocks in reverse order so that the tail blocks are evicted first wh
 self.kv_cache_manager.block_pool.free_blocks(reversed(blocks))
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2235` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2236`
+但 CoW / checkpoint retained blocks 是例外：它们入队时已经倒序（`blocks[::-1]`），drain 时的 `reversed()` 只是还原原始顺序。
 
 ### 18.7 has_requests 为什么还要看 finished requests / pending push work？
 
@@ -1152,11 +1332,14 @@ Scheduler 里：
 return (
     self.has_unfinished_requests()
     or self.has_finished_requests()
+    or bool(self.dropped_streaming_updates)
     or (self.connector is not None and self.connector.has_pending_push_work())
+    or (
+        self.ec_connector is not None
+        and self.ec_connector.has_pending_push_work()
+    )
 )
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2262` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2273`
 
 原因：
 
@@ -1175,20 +1358,22 @@ engine loop 必须继续 step，Worker 才能推进 transfer 并返回 finished_
 `deferred free` 主链路可以压缩成：
 
 ```text
-KV consumer + 多 in-flight batch
+KV consumer / unordered load + 多 in-flight batch
   → defer_block_free=True
   → schedule 非空 step 时 sched_step_seq++
   → scheduled request 记录 last_sched_seq
   → request finished / preempted / transfer done 时尝试 free
   → 如果 last_sched_seq 尚未 processed：
         pop_blocks_for_free()
-        deferred_frees.append((fence, blocks))
+        deferred_frees.append((sched_step_seq, blocks))
     否则：
         kv_cache_manager.free()
-  → 若本 step 携带 KV block CoW copy，retained source/destination blocks 也按 sched_step_seq + 1 建 fence
+  → 若本 step 携带 KV block CoW copy / Mamba prefill checkpoint，
+    retained blocks 也按 sched_step_seq + 1 建 fence
   → update_from_output 非空 step 时 processed_step_seq++
   → drain fence <= processed_step_seq 的 blocks
   → block_pool.free_blocks(reversed(blocks))
+  → drain fence <= processed_step_seq 的 deferred loads，通知 connector 启动 load
 ```
 
 最关键的边界是：

@@ -2,35 +2,35 @@
 
 源码位置：
 
-- `code/vllm/vllm/sampling_params.py`
-- `code/vllm/vllm/outputs.py`
-- `code/vllm/vllm/logprobs.py`
-- `code/vllm/vllm/v1/outputs.py`
-- `code/vllm/vllm/v1/engine/core.py`
-- `code/vllm/vllm/v1/engine/__init__.py`
-- `code/vllm/vllm/v1/engine/output_processor.py`
-- `code/vllm/vllm/v1/engine/logprobs.py`
-- `code/vllm/vllm/v1/core/sched/scheduler.py`
-- `code/vllm/vllm/v1/core/sched/output.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/v1/worker/gpu/model_runner.py`
-- `code/vllm/vllm/v1/worker/gpu/async_utils.py`
-- `code/vllm/vllm/v1/worker/gpu/structured_outputs.py`
-- `code/vllm/vllm/v1/worker/gpu/sample/sampler.py`
-- `code/vllm/vllm/v1/worker/gpu/sample/output.py`
-- `code/vllm/vllm/v1/worker/gpu/sample/logprob.py`
-- `code/vllm/vllm/v1/worker/gpu/sample/prompt_logprob.py`
-- `code/vllm/vllm/v1/worker/gpu/sample/logit_bias.py`
-- `code/vllm/vllm/v1/worker/gpu/sample/penalties.py`
-- `code/vllm/vllm/v1/worker/gpu/sample/bad_words.py`
-- `code/vllm/vllm/v1/worker/gpu/sample/min_p.py`
-- `code/vllm/vllm/v1/worker/gpu/sample/gumbel.py`
-- `code/vllm/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py`
-- `code/vllm/vllm/v1/sample/sampler.py`
-- `code/vllm/vllm/v1/sample/metadata.py`
-- `code/vllm/vllm/v1/sample/rejection_sampler.py`
-- `code/vllm/vllm/v1/sample/ops/topk_topp_sampler.py`
-- `code/vllm/vllm/v1/sample/ops/logprobs.py`
+- `vllm/sampling_params.py`
+- `vllm/outputs.py`
+- `vllm/logprobs.py`
+- `vllm/v1/outputs.py`
+- `vllm/v1/engine/core.py`
+- `vllm/v1/engine/__init__.py`
+- `vllm/v1/engine/output_processor.py`
+- `vllm/v1/engine/logprobs.py`
+- `vllm/v1/core/sched/scheduler.py`
+- `vllm/v1/core/sched/output.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/input_batch.py`
+- `vllm/v1/worker/gpu/states.py`
+- `vllm/v1/worker/gpu/model_states/interface.py`
+- `vllm/v1/worker/gpu/async_utils.py`
+- `vllm/v1/worker/gpu/structured_outputs.py`
+- `vllm/v1/worker/gpu/pool/pooling_runner.py`
+- `vllm/v1/worker/gpu/sample/sampler.py`
+- `vllm/v1/worker/gpu/sample/output.py`
+- `vllm/v1/worker/gpu/sample/states.py`
+- `vllm/v1/worker/gpu/sample/logprob.py`
+- `vllm/v1/worker/gpu/sample/prompt_logprob.py`
+- `vllm/v1/worker/gpu/sample/logit_bias.py`
+- `vllm/v1/worker/gpu/sample/penalties.py`
+- `vllm/v1/worker/gpu/sample/bad_words.py`
+- `vllm/v1/worker/gpu/sample/min_p.py`
+- `vllm/v1/worker/gpu/sample/gumbel.py`
+- `vllm/v1/worker/gpu/spec_decode/rejection_sampler.py`
+- `vllm/v1/sample/ops/topk_topp_sampler.py`
 
 本文按“先定边界，再走主链路，再拆关键阶段，最后总结接口和数据结构”的方式，梳理 vLLM V1 中 sampling 与 output 的关系。
 
@@ -56,7 +56,7 @@ hidden states / logits
 
 ```text
 1. Sampling / Output 在 vLLM 全链路中处于哪一段？
-2. SamplingParams 如何从用户参数变成 worker / sampler 可消费的 metadata 或 state？
+2. SamplingParams 如何从用户参数变成 worker / sampler 可消费的采样状态？
 3. logits、sample logprobs、prompt logprobs 分别在哪里计算？
 4. sampler 如何处理 temperature / top-k / top-p / min-p / penalties / seed？
 5. speculative decoding 如何改变采样、接受/拒绝和输出回收？
@@ -96,7 +96,7 @@ Sampling / Output 这段链路负责把模型内部计算结果变成上层可�
 可以压缩成：
 
 ```text
-ModelRunner / Sampler 负责“从 hidden states / logits 采样出 token 或 pooling output”；
+GPUModelRunner / Sampler 负责“从 hidden states / logits 采样出 token 或 pooling output”；
 Scheduler 负责“把 worker 输出消化回 request 状态机和资源账本”；
 OutputProcessor 负责“把内部 request 状态转换成用户可见输出”。
 ```
@@ -109,9 +109,9 @@ EngineCore.step()
   → Executor.execute_model()
   → GPUModelRunner.execute_model()
   → model forward
-  → compute_logits()
   → sample_tokens(grammar_output)
-  → Sampler / RejectionSampler
+      → compute_sample_logits()
+      → Sampler / RejectionSampler
   → ModelRunnerOutput
   → Scheduler.update_from_output()
   → EngineCoreOutput / EngineCoreOutputs
@@ -121,11 +121,11 @@ EngineCore.step()
 
 对应关键入口：
 
-- `code/vllm/vllm/v1/engine/core.py:488`
-- `code/vllm/vllm/v1/worker/gpu/model_runner.py:1129`
-- `code/vllm/vllm/v1/worker/gpu/model_runner.py:1373`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:1551`
-- `code/vllm/vllm/v1/engine/output_processor.py:584`
+- `EngineCore.step()`（`vllm/v1/engine/core.py`）
+- `GPUModelRunner.execute_model()`（`vllm/v1/worker/gpu/model_runner.py`）
+- `GPUModelRunner.sample_tokens()`（`vllm/v1/worker/gpu/model_runner.py`）
+- `Scheduler.update_from_output()`（`vllm/v1/core/sched/scheduler.py`）
+- `OutputProcessor.process_outputs()`（`vllm/v1/engine/output_processor.py`）
 
 一句话记忆：
 
@@ -143,10 +143,10 @@ Sampling 解决“选哪个 token”，Scheduler update 解决“这个 token �
 
 ```text
 输入：
-  hidden states / logits / InputBatch / sampling state / grammar bitmask / spec decode metadata
+  hidden states / InputBatch / 采样状态 / grammar bitmask / draft tokens
 
 输出：
-  sampled_token_ids / logprobs / prompt_logprobs / pooler_output / connector output / routed experts
+  sampled_token_ids / logprobs / prompt_logprobs / pooler_output / connector output
 ```
 
 它关心的是：
@@ -193,12 +193,12 @@ ModelRunner / Sampler 负责“把模型数值输出变成 Scheduler 能对账�
 它关心的是：
 
 ```text
-- 根据 req_id_to_index 找回每个 request 的输出；
+- 用 req_ids 找回每个 request 的输出；
 - sampled token 是否 append 到 request；
 - stop token / EOS / max tokens / repetition detection 是否触发；
 - spec decode accepted / rejected token 如何修正 num_computed_tokens；
 - structured output grammar 状态如何推进；
-- logprobs / prompt_logprobs 如何切成 request 级；
+- logprobs / prompt_logprobs 如何切成 request 级或打包成 client 级；
 - pooling output 如何使请求结束；
 - KV blocks / encoder cache / connector metadata 如何释放或更新；
 - 本轮哪些 request 需要产生 EngineCoreOutput。
@@ -269,16 +269,17 @@ OutputProcessor 负责“把内部 Engine 输出翻译成用户 API 输出”。
   → InputProcessor / EngineCoreRequest 保存请求参数
   → Scheduler 持有 request.sampling_params
   → SchedulerOutput 告诉 Worker 本轮跑哪些 token
-  → ModelRunner.add_requests() 把 SamplingParams 写入 sampler state
+  → ModelRunner.add_requests() 把 SamplingParams 写入采样状态
   → ModelRunner.execute_model()
       → prepare_inputs
       → prepare_attn
       → set_forward_context
       → model forward
       → hidden_states / IntermediateTensors
+      → 保存 ExecuteModelState
   → ModelRunner.sample_tokens(grammar_output)
       → hidden_states[input_batch.logits_indices]
-      → model.compute_logits()
+      → compute_sample_logits()
       → structured output grammar bitmask
       → Sampler 或 RejectionSampler
       → sampled_token_ids
@@ -291,7 +292,7 @@ OutputProcessor 负责“把内部 Engine 输出翻译成用户 API 输出”。
       → update num_computed_tokens
       → check stop
       → advance grammar
-      → slice logprobs
+      → 收集 sample logprobs 行 / packed_logprobs
       → free finished request resources
       → EngineCoreOutput / EngineCoreOutputs
   → OutputProcessor.process_outputs()
@@ -314,7 +315,7 @@ if model_output is None:
 engine_core_outputs = self.scheduler.update_from_output(scheduler_output, model_output)
 ```
 
-源码位置：`code/vllm/vllm/v1/engine/core.py:499` 到 `code/vllm/vllm/v1/engine/core.py:514`
+源码位置：`vllm/v1/engine/core.py` 中的 `EngineCore.step()`。
 
 这里的关键点是：
 
@@ -322,7 +323,8 @@ engine_core_outputs = self.scheduler.update_from_output(scheduler_output, model_
 execute_model 先完成 forward；
 grammar_output 在 Scheduler 侧生成；
 如果 execute_model 返回 None，则再显式调用 sample_tokens；
-Scheduler 最后消费 ModelRunnerOutput，而不是直接消费 logits 或 SamplerOutput。
+Scheduler 最后消费 ModelRunnerOutput，而不是直接消费 logits 或 SamplerOutput；
+update_from_output 返回 dict[client_index, EngineCoreOutputs]。
 ```
 
 ---
@@ -338,7 +340,7 @@ ModelRunner 已经持有：
 - hidden states / logits；
 - logits_indices；
 - request state GPU backing buffer；
-- sampler state；
+- sampler 采样状态；
 - speculator / rejection sampler；
 - prompt logprobs worker；
 - structured outputs worker；
@@ -385,7 +387,7 @@ OutputProcessor 更靠近 frontend，它持有 tokenizer 和 frontend RequestSta
 
 ### 5.1 SamplingParams 是用户采样参数的源头
 
-`SamplingParams` 定义在：`code/vllm/vllm/sampling_params.py:199`
+`SamplingParams` 定义在：`vllm/sampling_params.py`。
 
 核心字段包括：
 
@@ -402,7 +404,7 @@ stop / stop_token_ids
 ignore_eos
 max_tokens / min_tokens
 logprobs
-prompt_logprobs
+prompt_logprobs / prompt_logprob_token_ids / prompt_logprob_start
 logprob_token_ids
 detokenize / output_kind
 structured_outputs
@@ -411,13 +413,15 @@ allowed_token_ids
 bad_words
 routed_experts_prompt_start
 repetition_detection
+trace_decode_token_ids
+watermarking
 ```
 
 初始化后会做规范化和校验：
 
 ```text
 - seed == -1 → None；
-- stop / stop_token_ids / bad_words 的 None 归一化；
+- stop / stop_token_ids / bad_words 的 None 归一化与去重；
 - logprobs=True → 1；
 - prompt_logprobs=True → 1；
 - stop string 输出需要保留 buffer；
@@ -425,24 +429,27 @@ repetition_detection
 - 校验 top_p、top_k、min_p、penalty、max_tokens 等范围。
 ```
 
-源码位置：`code/vllm/vllm/sampling_params.py:448` 到 `code/vllm/vllm/sampling_params.py:553`
+源码符号：`SamplingParams.__post_init__()`、`SamplingParams._verify_args()`、`SamplingParams._verify_greedy_sampling()`。
 
 ### 5.2 新 GPU sampler 用 stateful 方式保存参数
 
-在新的 `code/vllm/vllm/v1/worker/gpu/model_runner.py` 路径中，新请求加入 batch 时：
+在 `vllm/v1/worker/gpu/model_runner.py` 路径中，新请求加入 batch 时：
 
 ```python
-self.sampler.add_request(req_index, prompt_len, new_req_data.sampling_params)
+self.req_states.add_request(...)
+self.sampler.add_request(req_index, new_req_data.sampling_params)
 self.prompt_logprobs_worker.add_request(req_id, req_index, new_req_data.sampling_params)
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu/model_runner.py:804` 到 `code/vllm/vllm/v1/worker/gpu/model_runner.py:812`
+源码位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.add_requests()`。
+
+之后调用 `apply_staged_writes()` 把 CPU 侧参数提交到设备。
 
 `Sampler.add_request()` 会把一个 `SamplingParams` 拆到多个状态对象：
 
 ```text
 SamplingStates：
-  temperature / top_p / top_k / min_p / seed / num_logprobs
+  temperature / top_p / top_k / min_p / seed / num_logprobs / draft_temperature
 
 PenaltiesState：
   repetition_penalty / frequency_penalty / presence_penalty
@@ -453,44 +460,43 @@ LogitBiasState：
 BadWordsState：
   bad_words token 序列状态
 
+ThinkingBudgetState：
+  thinking token 预算与强制结束
+
 LogprobTokenIdsState：
   用户指定 token ids 的 logprobs 请求
+
+TraceReplayState：
+  trace replay 强制 token（启用时）
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu/sample/sampler.py:56` 到 `code/vllm/vllm/v1/worker/gpu/sample/sampler.py:70`
+源码位置：`vllm/v1/worker/gpu/sample/sampler.py` 中的 `Sampler.add_request()`。
 
 一句话：
 
 ```text
-SamplingParams 是请求级配置，Sampler state 是 batch/GPU 可消费的运行时形态。
+SamplingParams 是请求级配置，sampler 状态是 batch/GPU 可消费的运行时形态。
 ```
 
-### 5.3 旧 SamplingMetadata 路径
+### 5.3 采样状态与 batch 视图的关系
 
-旧 `code/vllm/vllm/v1/sample/sampler.py` 路径使用 `SamplingMetadata`。
-
-`SamplingMetadata` 把每个请求的采样参数整理成一次 forward 可用的 batch 结构，包括：
+采样状态按 request state 槽位索引，`InputBatch` 只是本轮 batch 的视图：
 
 ```text
-temperature / top_p / top_k
-all_greedy / all_random
-generators
-max_num_logprobs
-penalties
-prompt_token_ids / output_token_ids
-min_tokens
-allowed_token_ids_mask
-bad_words_token_ids
-logitsprocs
-logprob_token_ids
-spec_token_ids
+InputBatch.idx_mapping：
+  batch 行 → request state idx
+InputBatch.expanded_idx_mapping：
+  logits 行 → request state idx（spec decode 时会展开）
+InputBatch.cu_num_logits：
+  每个 request 的 logits 行边界
+InputBatch.logits_indices：
+  本轮真正需要算 logits 的 token 位置
 ```
 
-它和新 GPU sampler 的关系是：
+因此：
 
 ```text
-旧路径：SamplingParams → SamplingMetadata → Sampler.forward()
-新路径：SamplingParams → sampler state → Sampler.__call__(logits, input_batch)
+SamplingParams → Sampler 采样状态 → Sampler.__call__(logits, input_batch)
 ```
 
 二者组织方式不同，但目标相同：
@@ -505,14 +511,14 @@ spec_token_ids
 
 ### 6.1 logits 从 hidden states 计算
 
-新的 GPU ModelRunner 中，采样前先取需要 logits 的 hidden states：
+GPU ModelRunner 中，采样前先取需要 logits 的 hidden states：
 
 ```python
 sample_hidden_states = hidden_states[input_batch.logits_indices]
-logits = self.model.compute_logits(sample_hidden_states)
+logits = self.model_state.compute_sample_logits(sample_hidden_states)
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu/model_runner.py:1069` 到 `code/vllm/vllm/v1/worker/gpu/model_runner.py:1070`
+源码位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.sample()`。
 
 这说明：
 
@@ -548,16 +554,21 @@ logprobs_mode
 新 GPU sampler 中，判断是否需要 logprobs 的位置是：
 
 ```python
-max_num_logprobs = self.sampling_states.max_num_logprobs(idx_mapping_np)
-max_per_req_token_ids = self.logprob_token_ids_state.max_num_token_ids(idx_mapping_np)
-return_logprobs = max_num_logprobs != NO_LOGPROBS or max_per_req_token_ids > 0
+logprobs_dims = self.get_logprobs_dims(idx_mapping_np)   # None 表示不需要
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu/sample/sampler.py:88` 到 `code/vllm/vllm/v1/worker/gpu/sample/sampler.py:92`
+其中：
 
-之后通过 `compute_topk_logprobs()` 只计算需要返回的部分。
+```text
+max_num_logprobs = self.sampling_states.max_num_logprobs(idx_mapping_np)
+max_per_req_token_ids = self.logprob_token_ids_state.max_num_token_ids(idx_mapping_np)
+```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu/sample/sampler.py:104` 到 `code/vllm/vllm/v1/worker/gpu/sample/sampler.py:118`
+源码位置：`vllm/v1/worker/gpu/sample/sampler.py` 中的 `Sampler.get_logprobs_dims()`。
+
+之后通过 `compute_topk_scores()` 只计算需要返回的部分。
+
+源码位置：`vllm/v1/worker/gpu/sample/logprob.py` 中的 `compute_topk_scores()`。
 
 ### 6.3 prompt logprobs 属于 prompt token
 
@@ -574,9 +585,15 @@ prompt_logprobs_dict = self.prompt_logprobs_worker.compute_prompt_logprobs(
     self.req_states.num_computed_tokens.gpu,
     self.req_states.prompt_len.np,
 )
+prompt_token_id_logprobs_dict = self.prompt_logprobs_worker.compute_prompt_token_id_logprobs(
+    self.model.compute_logits,
+    hidden_states,
+    input_batch,
+    self.req_states.prompt_len.np,
+)
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu/model_runner.py:1421` 到 `code/vllm/vllm/v1/worker/gpu/model_runner.py:1428`
+源码位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.sample_tokens()`。
 
 所以要区分：
 
@@ -594,15 +611,13 @@ prompt logprobs：
 
 ### 7.1 新 GPU sampler 的入口
 
-新 GPU sampler 定义在：`code/vllm/vllm/v1/worker/gpu/sample/sampler.py:30`
+新 GPU sampler 定义在：`vllm/v1/worker/gpu/sample/sampler.py`。
 
 入口：
 
 ```python
 def __call__(self, logits: torch.Tensor, input_batch: InputBatch) -> SamplerOutput:
 ```
-
-源码位置：`code/vllm/vllm/v1/worker/gpu/sample/sampler.py:72`
 
 它从 `InputBatch` 取出：
 
@@ -615,28 +630,28 @@ positions[input_batch.logits_indices]：当前 logits 对应位置；
 input_ids[input_batch.logits_indices]：当前 logits 对应输入 token。
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu/sample/sampler.py:77` 到 `code/vllm/vllm/v1/worker/gpu/sample/sampler.py:82`
+源码位置：`vllm/v1/worker/gpu/sample/sampler.py` 中的 `Sampler.__call__()`。
 
 ### 7.2 apply_sampling_params 的顺序
 
 真正修改 logits 的顺序在 `apply_sampling_params()` 中。
 
-源码位置：`code/vllm/vllm/v1/worker/gpu/sample/sampler.py:146`
+源码位置：`vllm/v1/worker/gpu/sample/sampler.py` 中的 `Sampler.apply_sampling_params()`。
 
 处理顺序是：
 
 ```text
 raw logits
-  → copy 成 FP32 processed logits
+  → copy 成 FP32 processed logits（仅在确实需要处理时）
   → logit_bias / allowed_token_ids / min_tokens
   → repetition / frequency / presence penalties
   → bad words mask
+  → 自定义 logits processors
+  → thinking budget（强制结束标记最后写）
   → temperature
   → min_p
   → top_k / top_p
 ```
-
-对应源码位置：`code/vllm/vllm/v1/worker/gpu/sample/sampler.py:156` 到 `code/vllm/vllm/v1/worker/gpu/sample/sampler.py:196`
 
 这个顺序可以理解为：
 
@@ -648,23 +663,23 @@ temperature / min_p / top-k / top-p 最后塑造随机采样分布。
 
 ### 7.3 sample 的最终选择
 
-新 GPU sampler 的 `sample()` 先处理除 top-k/top-p 以外的参数，再选择 FlashInfer 或原生路径：
+新 GPU sampler 的 `sample()` 先处理除 top-k/top-p 以外的参数，再决定是否使用融合采样器：
 
 ```text
 processed_logits = apply_sampling_params(..., skip_top_k_top_p=True)
   → get_top_k_top_p()
-  → 如果满足条件，使用 flashinfer_sample()
+  → fused_sampler_eligible 且平台支持时，使用 flashinfer_sample() 或 xpu_sample()
   → 否则 apply_top_k_top_p() + gumbel_sample()
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu/sample/sampler.py:198` 到 `code/vllm/vllm/v1/worker/gpu/sample/sampler.py:244`
+源码位置：`vllm/v1/worker/gpu/sample/sampler.py` 中的 `Sampler.sample()`、`Sampler._sample_random()`。
 
 关键判断：
 
 ```text
-FlashInfer 路径不适合以下情况：
+融合采样器不适合以下情况：
 - 没有 top_k/top_p；
-- 需要 processed_logprobs；
+- 需要 processed logprobs；
 - batch 中有 greedy request；
 - batch 中有显式 per-request seed。
 ```
@@ -681,18 +696,7 @@ temperature > 0：
   加 gumbel noise，再 argmax，相当于按分布随机采样。
 ```
 
-旧 `code/vllm/vllm/v1/sample/sampler.py` 路径则更显式：
-
-```text
-1. 如果不是 all_random，先 greedy argmax；
-2. 如果 all_greedy，直接返回；
-3. 否则应用 temperature；
-4. 应用 min_p / top_k / top_p；
-5. 随机采样；
-6. 对 batch 中 greedy 行和 random 行做混合。
-```
-
-源码位置：`code/vllm/vllm/v1/sample/sampler.py:243` 到 `code/vllm/vllm/v1/sample/sampler.py:302`
+源码位置：`vllm/v1/worker/gpu/sample/gumbel.py` 中的 `gumbel_sample()`；温度缩放由 `SamplingStates.apply_temperature()` 完成。
 
 ---
 
@@ -708,7 +712,7 @@ Scheduler 在执行结果返回前，先根据本轮 `SchedulerOutput` 生成 gr
 grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
 ```
 
-源码位置：`code/vllm/vllm/v1/engine/core.py:501`
+源码位置：`vllm/v1/engine/core.py` 中的 `EngineCore.step()`。
 
 `Scheduler.get_grammar_bitmask()` 会：
 
@@ -719,14 +723,14 @@ grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
 4. 返回 GrammarOutput(structured_output_request_ids, bitmask)。
 ```
 
-源码位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1527` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1549`
+源码位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.get_grammar_bitmask()`。
 
 ### 8.2 bitmask 在采样前应用
 
-新 GPU ModelRunner 中：
+GPU ModelRunner 中：
 
 ```python
-if grammar_output is not None:
+if grammar_output is not None and logits.shape[0] > 0:
     self.structured_outputs_worker.apply_grammar_bitmask(
         logits,
         input_batch,
@@ -735,16 +739,16 @@ if grammar_output is not None:
     )
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu/model_runner.py:1071` 到 `code/vllm/vllm/v1/worker/gpu/model_runner.py:1079`
+源码位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.sample()`。
 
-`StructuredOutputsWorker.apply_grammar_bitmask()` 会把 CPU bitmask 异步复制到 GPU，再把不允许的 token logits 写成 `-inf`。
+`StructuredOutputsWorker.apply_grammar_bitmask()` 会把 CPU bitmask 复制到 GPU，再把不允许的 token logits 写成 `-inf`。
 
-源码位置：`code/vllm/vllm/v1/worker/gpu/structured_outputs.py:23` 到 `code/vllm/vllm/v1/worker/gpu/structured_outputs.py:80`
+源码位置：`vllm/v1/worker/gpu/structured_outputs.py`。
 
 因此顺序是：
 
 ```text
-compute_logits()
+compute_sample_logits()
   → grammar bitmask 屏蔽非法 token
   → sampler 内部 allowed_token_ids / bad_words / penalties / top-k / top-p
   → sampled_token_ids
@@ -758,11 +762,10 @@ Worker 只负责“按 bitmask 采样”。
 
 ```text
 new_token_ids
-  → structured_output_manager.should_advance(request)
-  → grammar.accept_tokens(req_id, new_token_ids)
+  → structured_output_manager.accept_tokens(request, new_token_ids)
 ```
 
-源码位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1693` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1717`
+源码位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.update_from_output()`。
 
 也就是说：
 
@@ -779,10 +782,12 @@ Spec decode 会让“一轮一个请求输出几个 token”变得不固定。
 
 ### 9.1 普通 sampler 和 rejection sampler 的分叉
 
-新 GPU ModelRunner 中：
+GPU ModelRunner 中：
 
 ```python
-if input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
+if input_batch.num_reqs == 0:
+    sampler_output = None
+elif input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
     sampler_output = self.sampler(logits, input_batch)
 else:
     sampler_output = self.rejection_sampler(
@@ -792,7 +797,7 @@ else:
     )
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu/model_runner.py:1081` 到 `code/vllm/vllm/v1/worker/gpu/model_runner.py:1093`
+源码位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.sample()`。
 
 含义是：
 
@@ -804,7 +809,7 @@ spec decode：
   target logits 用于验证 draft tokens，接受一部分，拒绝后可能重采 recovered token，还可能补 bonus token。
 ```
 
-旧 `RejectionSampler` 的注释把术语说得很清楚：
+相关术语：
 
 ```text
 accepted tokens：按 draft / target 概率关系被接受的 token；
@@ -813,7 +818,7 @@ bonus tokens：全部 draft 接受后额外补的 token；
 output tokens = accepted + recovered + bonus。
 ```
 
-源码位置：`code/vllm/vllm/v1/sample/rejection_sampler.py:37` 到 `code/vllm/vllm/v1/sample/rejection_sampler.py:58`
+源码位置：`vllm/v1/worker/gpu/spec_decode/rejection_sampler.py` 中的 `RejectionSampler`。
 
 ### 9.2 Scheduler 修正 accepted / rejected 状态
 
@@ -829,7 +834,7 @@ scheduled_spec_token_ids
   → 记录 spec decoding stats
 ```
 
-源码位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1637` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1668`
+源码位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.update_from_output()`。
 
 这解释了为什么 `ModelRunnerOutput.sampled_token_ids` 是 `list[list[int]]`：
 
@@ -851,7 +856,10 @@ current sampled tokens / hidden states
   → 下一轮 SchedulerOutput.scheduled_spec_decode_tokens
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu/model_runner.py:1481` 到 `code/vllm/vllm/v1/worker/gpu/model_runner.py:1498`
+源码位置：
+
+- `vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.sample_tokens()`
+- `vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.update_draft_token_ids()`
 
 这部分不是用户输出本身，而是下一轮 spec decode 的输入准备。
 
@@ -861,7 +869,7 @@ current sampled tokens / hidden states
 
 `ModelRunnerOutput` 是 Worker / ModelRunner 返回给 Scheduler 的 batch 级内部协议对象。
 
-源码位置：`code/vllm/vllm/v1/outputs.py:234`
+源码位置：`vllm/v1/outputs.py` 中的 `ModelRunnerOutput`。
 
 它的设计目标是：
 
@@ -876,10 +884,7 @@ current sampled tokens / hidden states
 
 ```text
 req_ids：
-  当前 batch 中 request id 的顺序。
-
-req_id_to_index：
-  request id → batch index。
+  当前 batch 中 request id 的顺序（Scheduler 用它建立 req_id → batch index 映射）。
 
 sampled_token_ids：
   list[list[int]]，每个 request 本轮生成的 token ids。
@@ -890,14 +895,14 @@ logprobs：
 prompt_logprobs_dict：
   req_id → LogprobsTensors | None，prompt token 的 logprobs。
 
+prompt_token_id_logprobs_dict：
+  req_id → 固定 token id 的 prompt 打分张量。
+
 pooler_output：
   pooling / embedding / classification / reward 等非 generation 输出。
 
-kv_connector_output：
-  KV transfer / connector 输出。
-
-ec_connector_output：
-  encoder cache / multimodal connector 输出。
+kv_connector_output / ec_connector_output / aux_output_connector_output：
+  KV transfer / encoder cache / aux output connector 输出。
 
 num_nans_in_logits：
   logits NaN 统计。
@@ -905,11 +910,12 @@ num_nans_in_logits：
 cudagraph_stats：
   CUDA graph 执行统计。
 
-routed_experts：
-  MoE routed experts 信息。
-```
+num_drafted_tokens_per_req / num_verified_tokens_per_req：
+  spec decode 的 draft / verified 计数。
 
-源码位置：`code/vllm/vllm/v1/outputs.py:235` 到 `code/vllm/vllm/v1/outputs.py:286`
+sampling_masks：
+  --return-sampling-mask 时的采样支持集。
+```
 
 它有两个重要特点：
 
@@ -918,9 +924,9 @@ routed_experts：
 Scheduler 使用：
 
 ```text
-req_id_to_index[req_id]
+req_ids[index]
   → sampled_token_ids[index]
-  → logprobs.slice_request(index, num_tokens)
+  → logprobs.gather_requests([(output_idx, index, num_tokens)], ...)
   → prompt_logprobs_dict[req_id]
   → pooler_output[index]
 ```
@@ -960,7 +966,6 @@ logprobs_tensors
 prompt_logprobs_tensors
 num_nans
 pooler_output
-routed_experts
 ```
 
 如果每轮都在主流上同步拷贝，会阻塞后续计算。
@@ -974,10 +979,15 @@ async_output = AsyncOutput(
     num_sampled_tokens=num_sampled,
     main_stream=self.main_stream,
     copy_stream=self.output_copy_stream,
+    check_ep_fault=self.check_ep_fault,
+    pending_aux_output=pending_aux_output,
+    num_drafted_tokens_per_req=num_drafted_tokens_per_req,
+    num_verified_tokens_per_req=num_verified_tokens_per_req,
+    take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
 )
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu/model_runner.py:1440` 到 `code/vllm/vllm/v1/worker/gpu/model_runner.py:1447`
+源码位置：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.sample_tokens()`。
 
 `AsyncOutput` 做的事情：
 
@@ -995,7 +1005,7 @@ get_output()：
   回填 ModelRunnerOutput。
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu/async_utils.py:12` 到 `code/vllm/vllm/v1/worker/gpu/async_utils.py:70`
+源码位置：`vllm/v1/worker/gpu/async_utils.py` 中的 `AsyncOutput`；pooling 侧对应 `AsyncPoolingOutput`。
 
 一句话：
 
@@ -1009,7 +1019,7 @@ AsyncOutput 不是新的语义层，它只是让 GPU→CPU 输出拷贝和后续
 
 `Scheduler.update_from_output()` 是 worker 输出进入 request 状态机的入口。
 
-源码位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1551`
+源码位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.update_from_output()`。
 
 输入：
 
@@ -1025,57 +1035,74 @@ model_runner_output：
 
 ```text
 1. 取出 sampled_token_ids / logprobs / prompt_logprobs / pooler_output；
-2. 处理 KV load failure 和 routed experts；
+2. 处理 KV load failure 和 connector 输出；
 3. 遍历本轮 num_scheduled_tokens；
-4. 用 req_id_to_index 找到 request 对应输出；
+4. 用 model_runner_output.req_ids 建立的映射找到 request 对应输出；
 5. 如果有 spec decode，计算 accepted / rejected 并修正状态；
 6. 释放本轮用完的 encoder inputs；
 7. append generated tokens 并 check_stop；
 8. pooling output 直接标记 request stopped；
 9. 推进 structured output grammar；
 10. stopped 时计算 finish_reason 并释放 request 资源；
-11. 切分 sample logprobs；
+11. 记录 sample logprobs 的行区间；
 12. 取 prompt_logprobs；
 13. 构造 EngineCoreOutput；
 14. 更新 KV connector 状态和 KV events；
-15. 按 client_index 构造 EngineCoreOutputs。
+15. 按 client_index 构造 EngineCoreOutputs；
+16. 用 logprobs.gather_requests() 生成 EngineCoreOutputs.packed_logprobs。
 ```
 
-关键源码位置：
+关键源码符号：
 
-- 遍历 scheduled requests：`code/vllm/vllm/v1/core/sched/scheduler.py:1614`
-- 查找 request 输出 index：`code/vllm/vllm/v1/core/sched/scheduler.py:1632`
-- spec decode 修正：`code/vllm/vllm/v1/core/sched/scheduler.py:1637`
-- append token / stop check：`code/vllm/vllm/v1/core/sched/scheduler.py:1683`
-- grammar advance：`code/vllm/vllm/v1/core/sched/scheduler.py:1693`
-- logprobs slice：`code/vllm/vllm/v1/core/sched/scheduler.py:1773`
-- EngineCoreOutput 构造：`code/vllm/vllm/v1/core/sched/scheduler.py:1793`
-- EngineCoreOutputs 构造：`code/vllm/vllm/v1/core/sched/scheduler.py:1876`
+- `Scheduler.update_from_output()`
+- `Scheduler._update_request_with_output()`
+- `Scheduler._handle_stopped_request()`
+- `Scheduler._free_request()`
+- `StructuredOutputManager.accept_tokens()`
+- `LogprobsLists.gather_requests()`
 
 `EngineCoreOutput` 是 request 级内部输出。
 
-源码位置：`code/vllm/vllm/v1/engine/__init__.py:175`
+源码位置：`vllm/v1/engine/__init__.py` 中的 `EngineCoreOutput`。
 
 主要字段：
 
 ```text
 request_id
 new_token_ids
-new_logprobs
 new_prompt_logprobs_tensors
+prompt_token_id_logprobs
 pooling_output
 finish_reason
 stop_reason
 events
 kv_transfer_params
+ec_transfer_params
 prefill_stats
 routed_experts
 num_nans_in_logits
+new_sampling_mask
+spec_decode_metrics
+error
+watermarking
+aux_objects
 ```
 
 `EngineCoreOutputs` 是按 client 分组的一批输出。
 
-源码位置：`code/vllm/vllm/v1/engine/__init__.py:220`
+源码位置：`vllm/v1/engine/__init__.py` 中的 `EngineCoreOutputs`。
+
+```text
+engine_index
+outputs: list[EngineCoreOutput]
+scheduler_stats
+finished_requests
+timestamp
+weight_version
+packed_logprobs
+```
+
+注意 sample logprobs 不在 `EngineCoreOutput` 上，而是在 `EngineCoreOutputs.packed_logprobs` 中以 client 级 batch 传递。
 
 一句话：
 
@@ -1089,24 +1116,24 @@ ModelRunnerOutput 是 batch 级执行结果，EngineCoreOutput 是 request 级�
 
 `OutputProcessor` 是内部输出到用户输出的最后一层适配器。
 
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:424`
+源码位置：`vllm/v1/engine/output_processor.py`。
 
-主入口：`code/vllm/vllm/v1/engine/output_processor.py:584`
+主入口：`OutputProcessor.process_outputs()`。
 
 它的核心流程是：
 
 ```text
-OutputProcessor.process_outputs(engine_core_outputs)
+OutputProcessor.process_outputs(engine_core_outputs, ..., packed_logprobs)
   → 遍历每个 EngineCoreOutput
   → 找到 frontend RequestState
   → 更新 stats
   → 如果是 generation：
        detokenizer.update(new_token_ids, ...)
        检查 stop string
-       logprobs_processor.update_from_output(...)
+       logprobs_processor.update_from_output(output, packed_logprobs, output_idx)
        make_request_output(...)
   → 如果是 pooling：
-       make_pooling_request_output(...)
+       make_request_output(...) 内部走 pooling 分支
   → 如果是 AsyncLLM：
        request_output 放入 per-request queue
   → 如果是 LLMEngine：
@@ -1114,24 +1141,22 @@ OutputProcessor.process_outputs(engine_core_outputs)
   → finished 后清理 RequestState
 ```
 
-关键源码位置：
+关键源码符号：
 
-- 取 request state：`code/vllm/vllm/v1/engine/output_processor.py:615`
-- detokenize：`code/vllm/vllm/v1/engine/output_processor.py:648`
-- stop string check：`code/vllm/vllm/v1/engine/output_processor.py:651`
-- logprobs update：`code/vllm/vllm/v1/engine/output_processor.py:657`
-- make request output：`code/vllm/vllm/v1/engine/output_processor.py:659`
-- AsyncLLM queue：`code/vllm/vllm/v1/engine/output_processor.py:668`
-- LLMEngine return list：`code/vllm/vllm/v1/engine/output_processor.py:676`
-- finish cleanup：`code/vllm/vllm/v1/engine/output_processor.py:678`
+- `OutputProcessor.process_outputs()`
+- `RequestState.make_request_output()`
+- `RequestState._new_completion_output()`
+- `RequestState._new_request_output()`
+- `RequestState._new_pooling_output()`
+- `LogprobsProcessor.update_from_output()`
 
 ### 13.1 RequestOutput / CompletionOutput
 
-用户可见 generation 输出定义在 `code/vllm/vllm/outputs.py`。
+用户可见 generation 输出定义在 `vllm/outputs.py`。
 
 `CompletionOutput` 表示一个 completion 分支。
 
-源码位置：`code/vllm/vllm/outputs.py:21`
+源码位置：`vllm/outputs.py` 中的 `CompletionOutput`。
 
 主要字段：
 
@@ -1142,14 +1167,17 @@ token_ids
 cumulative_logprob
 logprobs
 routed_experts
+sampling_mask
 finish_reason
 stop_reason
 lora_request
+spec_decode_metrics
+weight_versions
 ```
 
 `RequestOutput` 表示一个用户请求。
 
-源码位置：`code/vllm/vllm/outputs.py:85`
+源码位置：`vllm/outputs.py` 中的 `RequestOutput`。
 
 主要字段：
 
@@ -1158,6 +1186,7 @@ request_id
 prompt
 prompt_token_ids
 prompt_logprobs
+prompt_token_id_logprobs
 outputs: list[CompletionOutput]
 finished
 metrics
@@ -1166,6 +1195,7 @@ encoder_prompt
 encoder_prompt_token_ids
 num_cached_tokens
 kv_transfer_params
+ec_transfer_params
 ```
 
 ### 13.2 output_kind 如何影响 streaming
@@ -1188,11 +1218,11 @@ CUMULATIVE：
   返回累计 token / text。
 ```
 
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:272` 到 `code/vllm/vllm/v1/engine/output_processor.py:319`
+源码位置：`vllm/v1/engine/output_processor.py` 中的 `RequestState.make_request_output()`。
 
 `RequestOutput.add()` 还支持把后续增量输出合并到已有输出中。
 
-源码位置：`code/vllm/vllm/outputs.py:145`
+源码位置：`vllm/outputs.py` 中的 `RequestOutput.add()`。
 
 ---
 
@@ -1203,7 +1233,8 @@ CUMULATIVE：
 ```text
 model forward
   → hidden_states
-  → compute_logits(hidden_states[logits_indices])
+  → hidden_states[input_batch.logits_indices]
+  → compute_sample_logits()
   → grammar bitmask
   → Sampler / RejectionSampler
   → sampled_token_ids / logprobs
@@ -1228,7 +1259,8 @@ model forward
 ```text
 model forward
   → hidden_states
-  → pooler / pooling runner
+  → GPUModelRunner.pool()
+  → PoolingRunner.pool(hidden_states, input_batch, req_states)
   → pooler_output
   → ModelRunnerOutput.pooler_output
   → Scheduler 标记 request stopped
@@ -1236,9 +1268,9 @@ model forward
   → 上层可转换为 EmbeddingRequestOutput / ClassificationRequestOutput / ScoringRequestOutput 等
 ```
 
-用户可见的 pooling 基类在：`code/vllm/vllm/outputs.py:208`
+用户可见的 pooling 基类在：`vllm/outputs.py` 中的 `PoolingRequestOutput`、`PoolingOutput`。
 
-embedding 输出在：`code/vllm/vllm/outputs.py:271`
+embedding 输出在：`vllm/outputs.py` 中的 `EmbeddingOutput`、`EmbeddingRequestOutput`。
 
 特点：
 
@@ -1258,6 +1290,7 @@ model forward
   → IntermediateTensors
   → 发给下一 PP stage
   → sample_tokens 阶段接收最后 rank 广播的 sampled tokens 并更新本地状态
+  → 只返回携带 KV / EC 输出的 ModelRunnerOutput
 ```
 
 最后 PP rank：
@@ -1295,11 +1328,13 @@ logits 的每一行属于哪个 request；
 prefill / decode / spec decode 的边界在哪里。
 ```
 
+源码位置：`vllm/v1/worker/gpu/input_batch.py`。
+
 ### 15.3 `SamplerOutput`
 
 worker 内部采样结果，偏 GPU tensor 形态。
 
-新 GPU sampler 输出定义在：`code/vllm/vllm/v1/worker/gpu/sample/output.py:10`
+新 GPU sampler 输出定义在：`vllm/v1/worker/gpu/sample/output.py`。
 
 ```text
 sampled_token_ids
@@ -1307,6 +1342,7 @@ logprobs_tensors
 num_nans
 num_sampled
 num_rejected
+sampling_mask_tensors
 ```
 
 ### 15.4 `ModelRunnerOutput`
@@ -1315,16 +1351,19 @@ Worker → Scheduler 的 batch 级协议对象。
 
 ```text
 req_ids
-req_id_to_index
 sampled_token_ids
 logprobs
 prompt_logprobs_dict
+prompt_token_id_logprobs_dict
 pooler_output
 kv_connector_output
 ec_connector_output
+aux_output_connector_output
 num_nans_in_logits
 cudagraph_stats
-routed_experts
+num_drafted_tokens_per_req
+num_verified_tokens_per_req
+sampling_masks
 ```
 
 ### 15.5 `EngineCoreOutput`
@@ -1334,8 +1373,8 @@ Scheduler → OutputProcessor 的 request 级协议对象。
 ```text
 request_id
 new_token_ids
-new_logprobs
 new_prompt_logprobs_tensors
+prompt_token_id_logprobs
 pooling_output
 finish_reason
 stop_reason
@@ -1353,6 +1392,8 @@ outputs: list[EngineCoreOutput]
 scheduler_stats
 finished_requests
 timestamp
+weight_version
+packed_logprobs
 ```
 
 ### 15.7 `CompletionOutput`
@@ -1378,6 +1419,7 @@ request_id
 prompt
 prompt_token_ids
 prompt_logprobs
+prompt_token_id_logprobs
 outputs: list[CompletionOutput]
 finished
 metrics
@@ -1419,6 +1461,7 @@ finished
 它还处理：
 
 ```text
+logits 计算
 grammar bitmask
 spec decode
 prompt logprobs
@@ -1525,7 +1568,7 @@ sampling_and_output_overview.md：
 Sampling / Output 是 vLLM 推理链路的“后半段闭环”：
 
 ```text
-ModelRunner / Sampler 把模型结果变成 sampled tokens 或 pooling output，
+GPUModelRunner / Sampler 把模型结果变成 sampled tokens 或 pooling output，
 Scheduler 把这些内部结果写回 request 状态机并释放资源，
 OutputProcessor 把 request 状态变成用户可见输出。
 ```
@@ -1534,7 +1577,7 @@ OutputProcessor 把 request 状态变成用户可见输出。
 
 ```text
 hidden_states
-  → compute_logits
+  → compute_sample_logits
   → grammar bitmask
   → Sampler / RejectionSampler
   → SamplerOutput

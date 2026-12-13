@@ -2,18 +2,20 @@
 
 源码位置：
 
-- `code/vllm/vllm/config/lora.py`
-- `code/vllm/vllm/lora/layers/base_linear.py`
-- `code/vllm/vllm/lora/layers/column_parallel_linear.py`
-- `code/vllm/vllm/lora/layers/row_parallel_linear.py`
-- `code/vllm/vllm/lora/layers/fused_moe.py`
-- `code/vllm/vllm/lora/layers/utils.py`
-- `code/vllm/vllm/lora/lora_model.py`
-- `code/vllm/vllm/lora/lora_weights.py`
-- `code/vllm/vllm/lora/model_manager.py`
-- `code/vllm/vllm/model_executor/layers/linear.py`
-- `code/vllm/vllm/model_executor/layers/quantization/`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
+- `vllm/config/lora.py`
+- `vllm/lora/layers/base_linear.py`
+- `vllm/lora/layers/column_parallel_linear.py`
+- `vllm/lora/layers/row_parallel_linear.py`
+- `vllm/lora/layers/fused_moe.py`
+- `vllm/lora/layers/utils.py`
+- `vllm/lora/lora_model.py`
+- `vllm/lora/lora_weights.py`
+- `vllm/lora/model_manager.py`
+- `vllm/model_executor/layers/linear.py`
+- `vllm/model_executor/layers/quantization/`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/lora_utils.py`
+- `vllm/v1/worker/lora_model_runner_mixin.py`
 
 本问题关注：量化 base model 与 LoRA adapter 同时启用时，权重存储、layer 包装、forward 顺序、dtype、kernel、CUDA graph 和兼容边界如何处理。
 
@@ -36,7 +38,7 @@ quantized base model load
   → LinearBase.quant_method = AWQ / GPTQ / FP8 / compressed tensors / ...
   → LoRAModelManager 把支持 LoRA 的 LinearBase 替换成 LoRA wrapper
   → LoRA wrapper.forward()
-      → base_layer.quant_method.apply(base_layer, x, bias)
+      → _get_quant_method().apply(base_layer, x, bias)
       → punica_wrapper.add_lora_linear / add_shrink / add_expand
       → output += LoRA delta
   → 后续 layer / logits / sampling
@@ -50,6 +52,8 @@ LoRA 负责 adapter delta 怎么叠加；
 两者在 LoRA-wrapped layer 的 forward 中汇合。
 ```
 
+MoE 是一个例外：`FusedMoEWithLoRA` 不只是“外面加一层”，它会把 base 的 MoE quant method 换成 `FusedMoEModularMethod`，并要求 experts kernel 支持 LoRA。
+
 ---
 
 ## 2. base model 量化发生在哪里
@@ -59,39 +63,45 @@ vLLM 的 Linear 层通过 `LinearBase.quant_method` 抽象具体执行方式。
 `LinearBase.__init__()` 中：
 
 ```python
+self.quant_method: QuantizeMethodBase
 if quant_config is None:
     self.quant_method = UnquantizedLinearMethod()
-elif quant_method := quant_config.get_quant_method(self, prefix=prefix):
+elif quant_method := resolve_quant_method(quant_config, self, prefix=prefix):
     self.quant_method = quant_method
 else:
     raise ValueError("All linear layers should support quant method.")
 ```
 
-位置：`linear.py:242` 到 `linear.py:275`
+`resolve_quant_method()` 位于 `vllm/model_executor/layers/quantization/base_config.py`，它负责把 checkpoint 量化方法和可选的 online quantization 组合起来，最后返回实际使用的 `QuantizeMethodBase`。
 
 `LinearMethodBase.apply()` 是量化 / 非量化 Linear 的统一执行入口：
 
 ```python
-def apply(self, layer, x, bias=None) -> torch.Tensor:
+def apply(
+    self,
+    layer: torch.nn.Module,
+    x: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
     raise NotImplementedError
 ```
-
-位置：`linear.py:138` 到 `linear.py:176`
 
 非量化只是其中一种方法：
 
 ```python
 class UnquantizedLinearMethod(LinearMethodBase):
-    def apply(...):
-        return dispatch_unquantized_gemm()(layer, x, layer.weight, bias)
+    def apply(self, layer, x, bias=None):
+        if envs.VLLM_BATCH_INVARIANT and (...):
+            return linear_batch_invariant(x, layer.weight, bias)
+        return self._gemm_impl(layer, x, layer.weight, bias)
 ```
 
-位置：`linear.py:179` 到 `linear.py:225`
+`self._gemm_impl` 在 `UnquantizedLinearMethod.__init__()` 中由 `dispatch_unquantized_gemm(linear_backend)` 选择。
 
 量化方法则在：
 
 ```text
-code/vllm/vllm/model_executor/layers/quantization/
+vllm/model_executor/layers/quantization/
 ```
 
 例如 AWQ、GPTQ、FP8、Marlin、compressed tensors 等，都会通过对应 `quant_method.apply()` 被调用。
@@ -100,7 +110,7 @@ code/vllm/vllm/model_executor/layers/quantization/
 
 ## 3. LoRA layer 如何包住量化 Linear
 
-LoRA 不替换 `quant_method`。它把原来的 `LinearBase` 包在 LoRA wrapper 的 `base_layer` 里。
+对普通 Linear，LoRA 不替换 `quant_method`。它把原来的 `LinearBase` 包在 LoRA wrapper 的 `base_layer` 里。
 
 `BaseLinearLayerWithLoRA.__init__()`：
 
@@ -112,7 +122,13 @@ self.tp_rank = self.base_layer.tp_rank
 self.device = _get_lora_device(self.base_layer)
 ```
 
-位置：`base_linear.py:69` 到 `base_linear.py:80`
+`BaseLinearLayerWithLoRA` 还声明：
+
+```python
+requires_unquantized_input = True
+```
+
+含义是：adapter 分支需要原始（未量化）activation，base layer 是否消费预量化 activation 不影响 LoRA 分支。
 
 这说明：
 
@@ -125,18 +141,23 @@ LoRA wrapper 只是在外面加一层 adapter delta 逻辑。
 `LoRAModelManager._create_lora_modules()` 负责替换 module：
 
 ```python
-new_module = replace_submodule(
-    self.model,
-    module_name,
-    from_layer(...),
+new_module = replace_submodule(self.model, module_name, new_module)
+```
+
+`from_layer()` 会选择合适的 LoRA wrapper。
+
+MoE 例外：`FusedMoEWithLoRA.__init__()` 会：
+
+```python
+routed_experts._ensure_moe_quant_config_init()
+...
+self._moe_kernel = moe_kernel
+self.base_layer._replace_quant_method(
+    FusedMoEModularMethod(self.base_layer._quant_method, moe_kernel)
 )
 ```
 
-位置：`model_manager.py:375` 到 `model_manager.py:502`
-
-`from_layer()` 会选择合适的 LoRA wrapper：
-
-位置：`utils.py:106` 到 `utils.py:124`
+也就是说，MoE LoRA 会把 base quant method 包装成 modular method，让 LoRA kernel 和量化 experts kernel 协同执行。
 
 ---
 
@@ -147,11 +168,10 @@ new_module = replace_submodule(
 `BaseLinearLayerWithLoRA._apply_sync()`：
 
 ```python
-output = self.base_layer.quant_method.apply(self.base_layer, x, bias)
+apply = partial(self._get_quant_method().apply, self.base_layer, bias=bias)
+output = apply_flattened(apply, x)
 return self._apply_lora_to_output(x, output)
 ```
-
-位置：`base_linear.py:195` 到 `base_linear.py:199`
 
 `_apply_lora_to_output()`：
 
@@ -164,8 +184,6 @@ if not current_platform.can_update_inplace():
 return output
 ```
 
-位置：`base_linear.py:206` 到 `base_linear.py:229`
-
 所以执行顺序明确是：
 
 ```text
@@ -176,43 +194,40 @@ x
   → final output
 ```
 
+`ReplicatedLinearWithLoRA` 是另一个分支：它的 `apply()` 直接调用 `_apply_base_forward(x)`，即先走 `self.base_layer(x)`，让 `GateLinear` 等子类的自定义 forward / 输出 dtype 生效，再加 LoRA delta。
+
 ### 4.2 ColumnParallelLinear LoRA
 
 Column parallel 的通用 `_mcp_apply()` 也是先调用量化 base：
 
 ```python
-output = layer.base_layer.quant_method.apply(layer.base_layer, x, bias)
+output = layer._get_quant_method().apply(layer.base_layer, x, bias)
 ```
-
-位置：`column_parallel_linear.py:24` 到 `column_parallel_linear.py:40`
 
 然后执行 LoRA shrink / all-gather / expand：
 
 ```python
-shrunk_buffers = layer.punica_wrapper.add_shrink(...)
+shrunk_buffers = layer.punica_wrapper.add_shrink(buffers, x, layer.lora_a_stacked, 1.0)
 buffers = tensor_model_parallel_all_gather(buffers)
-lora_output = layer.punica_wrapper.add_expand(output, buffers, ...)
+lora_output = layer.punica_wrapper.add_expand(
+    output, buffers, layer.lora_b_stacked, layer.output_slices,
+    offset_start=0, add_input=True,
+)
 ```
-
-位置：`column_parallel_linear.py:41` 到 `column_parallel_linear.py:80`
 
 ### 4.3 RowParallelLinear fully-sharded LoRA
 
 Fully sharded row parallel 路径同样先算 base：
 
 ```python
-output = self.base_layer.quant_method.apply(self.base_layer, x, bias)
+output = self._get_quant_method().apply(self.base_layer, x, bias)
 ```
-
-位置：`row_parallel_linear.py:118` 到 `row_parallel_linear.py:120`
 
 然后：
 
 ```text
 add_shrink → all_reduce buffer → add_expand → output
 ```
-
-位置：`row_parallel_linear.py:121` 到 `row_parallel_linear.py:159`
 
 ---
 
@@ -225,12 +240,17 @@ add_shrink → all_reduce buffer → add_expand → output
 LoRA 工具函数 `_get_lora_device()` 为了找 LoRA tensor 应放在哪个设备，会识别多种 base layer 权重属性：
 
 ```python
+if hasattr(base_layer, "routed_experts"):
+    base_layer = base_layer.routed_experts
+
 if hasattr(base_layer, "weight"):
     return base_layer.weight.device
 elif hasattr(base_layer, "weight_packed"):
     return base_layer.weight_packed.device
 elif hasattr(base_layer, "qweight"):
     return base_layer.qweight.device
+elif hasattr(base_layer, "ark_linear"):
+    return base_layer.ark_linear.qweight.device
 elif hasattr(base_layer, "w2_weight"):
     return base_layer.w2_weight.device
 elif hasattr(base_layer, "w2_weight_packed"):
@@ -241,11 +261,12 @@ else:
     raise ValueError(...)
 ```
 
-位置：`utils.py:45` 到 `utils.py:70`
-
 对应关系：
 
 ```text
+routed_experts：
+  MoERunner 内部的 routed experts 子层，先下钻再取设备。
+
 weight：
   非量化 Linear。
 
@@ -254,6 +275,9 @@ weight_packed：
 
 qweight：
   GPTQ / AWQ 类量化权重。
+
+ark_linear：
+  INC WNA16（AutoRound）权重。
 
 w2_weight / w2_weight_packed / w2_qweight：
   MoE 层对应的非量化 / packed / quantized 权重。
@@ -268,15 +292,23 @@ LoRA wrapper 初始化时预分配 LoRA slot。
 普通 Linear：
 
 ```python
-self.lora_a_stacked = tuple(torch.zeros(max_loras, 1, ..., dtype=lora_config.lora_dtype, device=self.device))
-self.lora_b_stacked = tuple(torch.zeros(max_loras, 1, ..., dtype=lora_config.lora_dtype, device=self.device))
+self.lora_a_stacked = tuple(
+    torch.zeros(
+        max_loras, 1, lora_a_out_size, self.input_size,
+        dtype=lora_config.lora_dtype, device=self.device,
+    )
+    for _ in range(self.n_slices)
+)
+self.lora_b_stacked = tuple(
+    torch.zeros(
+        max_loras, 1, lora_b_out_size, lora_config.max_lora_rank,
+        dtype=lora_config.lora_dtype, device=self.device,
+    )
+    for _ in range(self.n_slices)
+)
 ```
 
-位置：`base_linear.py:99` 到 `base_linear.py:150`
-
-Column parallel：
-
-位置：`column_parallel_linear.py:205` 到 `column_parallel_linear.py:244`
+Column parallel 与 Merged column parallel 会按 `n_slices` / `output_slices` 建多个 stacked tensor。
 
 这些 stacked tensor 的含义是：
 
@@ -290,11 +322,13 @@ device：跟随 base layer 设备。
 adapter 激活时，权重会被 copy 进去：
 
 ```python
-self.lora_a_stacked[...][index, ...].copy_(lora_a, non_blocking=True)
-self.lora_b_stacked[...][index, ...].copy_(lora_b, non_blocking=True)
+self.lora_a_stacked[0][index, 0, : lora_a.shape[0], : lora_a.shape[1]].copy_(
+    lora_a, non_blocking=True
+)
+self.lora_b_stacked[0][index, 0, : lora_b.shape[0], : lora_b.shape[1]].copy_(
+    lora_b, non_blocking=True
+)
 ```
-
-位置：`base_linear.py:157` 到 `base_linear.py:183`，`column_parallel_linear.py:300` 到 `column_parallel_linear.py:326`
 
 ---
 
@@ -306,8 +340,6 @@ self.lora_b_stacked[...][index, ...].copy_(lora_b, non_blocking=True)
 lora_dtype: torch.dtype | LoRADType = "auto"
 ```
 
-位置：`config/lora.py:46` 到 `config/lora.py:47`
-
 `verify_with_model_config()`：
 
 ```python
@@ -317,8 +349,6 @@ elif isinstance(self.lora_dtype, str):
     self.lora_dtype = getattr(torch, self.lora_dtype)
 ```
 
-位置：`config/lora.py:127` 到 `config/lora.py:131`
-
 加载 checkpoint tensor 时：
 
 ```python
@@ -326,15 +356,11 @@ loras[module_name].lora_a = tensor.to(device=device, dtype=dtype)
 loras[module_name].lora_b = tensor.to(device=device, dtype=dtype)
 ```
 
-位置：`lora_model.py:155` 到 `lora_model.py:162`
-
 预分配 slot 时：
 
 ```python
 dtype=lora_config.lora_dtype
 ```
-
-位置：`base_linear.py:128` 到 `base_linear.py:149`
 
 所以通常情况是：
 
@@ -356,16 +382,12 @@ LoRA A/B 通常是 fp16 或 bf16；
 checkpoint tensor → tensor.to(dtype=LoRAConfig.lora_dtype) → lora_a/lora_b
 ```
 
-位置：`lora_model.py:117` 到 `lora_model.py:164`
-
 `LoRALayerWeights` 保存的是普通 tensor：
 
 ```python
 lora_a: torch.Tensor
 lora_b: torch.Tensor
 ```
-
-位置：`lora_weights.py:13` 到 `lora_weights.py:35`
 
 执行时 LoRA delta 通过 punica wrapper 的 LoRA kernel 计算。
 
@@ -390,16 +412,24 @@ LoRA adapter quantization：
 
 ## 8. 哪些量化 Linear 可以和 LoRA 共存
 
-LoRA wrapper 能否包住一个 layer，主要看两件事：
+LoRA wrapper 能否包住一个 layer，主要看三件事：
 
 ```text
 1. 这个 layer 类型是否是 vLLM LoRA wrapper 支持的类型；
-2. 这个 base layer 是否有可用 quant_method.apply() 和可识别的权重设备属性。
+2. 这个 base layer 是否有可用 quant_method.apply() 和可识别的权重设备属性；
+3. 对 MoE，experts kernel 是否声明 supports_lora()。
 ```
 
 `_all_lora_classes` 包含：
 
 ```text
+DeepseekV4CompressorKVScoreWithLoRA
+DeepseekV4GroupedWoAWithLoRA
+Step5FusedQKVIndexerWithLoRA
+Step5SparseIndexerWWithLoRA
+Glm5NextIndexerWkWeightsWithLoRA
+MLAKVBProjWithLoRA
+MLAKVBProjWithShardedLoRA
 VocabParallelEmbeddingWithLoRA
 ColumnParallelLinearWithLoRA
 MergedColumnParallelLinearWithLoRA
@@ -408,14 +438,19 @@ MergedQKVParallelLinearWithLoRA
 RowParallelLinearWithLoRA
 ReplicatedLinearWithLoRA
 LogitsProcessorWithLoRA
-... fully sharded variants
+ColumnParallelLinearWithShardedLoRA
+QKVParallelLinearWithShardedLoRA
+MergedColumnParallelLinearWithShardedLoRA
+MergedColumnParallelLinearVariableSliceWithLoRA
+MergedQKVParallelLinearWithShardedLoRA
+RowParallelLinearWithShardedLoRA
 FusedMoEWithLoRA
 FusedMoE3DWithLoRA
 ```
 
-位置：`utils.py:76` 到 `utils.py:95`
+分类头 wrapper（`ClassificationHeadWithLoRA`、`TokenClassificationHeadWithLoRA`）不在这个元组里，由 `from_layer_classification()` 单独创建。
 
-这些 wrapper 判断的是 `ColumnParallelLinear`、`RowParallelLinear`、`QKVParallelLinear`、`MoERunner` 等 vLLM layer 类型，而不是某个量化算法名。
+这些 wrapper 判断的是 `ColumnParallelLinear`、`RowParallelLinear`、`QKVParallelLinear`、`MoERunner`、`VocabParallelEmbedding` 等 vLLM layer 类型，而不是某个量化算法名。
 
 因为量化被封装在：
 
@@ -425,33 +460,39 @@ base_layer.quant_method.apply()
 
 只要量化 backend 实现了这个接口，并且 layer 类型能被 LoRA wrapper 替换，就可以走 LoRA + 量化组合。
 
+MoE 还多一层门槛：`FusedMoEWithLoRA` 断言
+
+```text
+routed_experts.quant_method.is_monolithic 为 False；
+quant_method.supports_internal_mk 为 True；
+moe_kernel.supports_lora() 为 True。
+```
+
+不满足时会直接报错，提示换 `moe_backend='triton'` / `'auto'`，或给量化 experts 类混入 `LoRAExpertsMixin`。
+
 ---
 
 ## 9. WEIGHT_LOADER_V2_SUPPORTED 和 LoRA 的关系
 
-`linear.py` 中列出支持 weight_loader_v2 的 LinearMethod：
+`vllm/model_executor/layers/linear.py` 中列出支持 weight_loader_v2 的 LinearMethod：
 
 ```python
 WEIGHT_LOADER_V2_SUPPORTED = [
     "UnquantizedLinearMethod",
     "CompressedTensorsLinearMethod",
     "CompressedTensorsLinearTransformMethod",
-    "AWQMarlinLinearMethod",
-    "AWQLinearMethod",
+    "HummingNvFP4HadamardLinearMethod",
+    "AutoAWQMarlinLinearMethod",
+    "AutoAWQLinearMethod",
     "AutoGPTQLinearMethod",
     "Fp8LinearMethod",
     "FBGEMMFp8LinearMethod",
-    "ModelOptFp8LinearMethod",
-    "ModelOptFp8PcPtLinearMethod",
-    "ModelOptFp8PbWoLinearMethod",
     "QuarkLinearMethod",
-    "ModelOptNvFp4LinearMethod",
-    "ModelOptNvFp4W4A16LinearMethod",
     "HummingLinearMethod",
 ]
 ```
 
-位置：`linear.py:45` 到 `linear.py:61`
+同一个文件还提供 `register_weight_loader_v2_supported_method(cls)` 装饰器，ModelOpt 系列方法通过它自注册。
 
 这说明 vLLM 的 base model 权重加载层面知道很多量化 LinearMethod。
 
@@ -461,7 +502,8 @@ WEIGHT_LOADER_V2_SUPPORTED = [
 - 最终 layer 是不是 LoRA wrapper 支持的 Linear/MoE/Embedding/LM head 类型；
 - quant_method.apply() 能否返回可加 LoRA delta 的 output；
 - LoRA wrapper 能否找到 base layer device；
-- 对应平台是否支持 LoRA kernel。
+- 对应平台是否支持 LoRA kernel；
+- MoE experts kernel 是否 supports_lora()。
 ```
 
 ---
@@ -488,8 +530,6 @@ if original_shape is not None:
     output = output.reshape(original_shape)
 ```
 
-位置：`base_linear.py:206` 到 `base_linear.py:229`
-
 原因是 punica 通常按二维 token 矩阵处理：
 
 ```text
@@ -514,15 +554,13 @@ LoRA 权重对象中保存 scaling：
 self.scaling = self.lora_alpha / self.rank
 ```
 
-位置：`lora_weights.py:31` 到 `lora_weights.py:35`
-
 如果是 rsLoRA，`PEFTHelper` 会使用：
 
 ```text
 lora_alpha / sqrt(r)
 ```
 
-位置：`peft_helper.py:53` 到 `peft_helper.py:59`
+如果 adapter 带 `rank_pattern` / `alpha_pattern`，`LoRALayerWeights.from_config()` 会按 module 解析出各自的 rank 和 scaling。
 
 `LoRALayerWeights.optimize()` 会把 scaling 合并进 `lora_b`：
 
@@ -531,11 +569,7 @@ self.lora_b *= self.scaling
 self.scaling = 1
 ```
 
-位置：`lora_weights.py:36` 到 `lora_weights.py:42`
-
-`PackedLoRALayerWeights.optimize()` 对 packed 子 LoRA 也做类似处理：
-
-位置：`lora_weights.py:230` 到 `lora_weights.py:237`
+`PackedLoRALayerWeights.optimize()` 对 packed 子 LoRA 也做类似处理。
 
 `LoRAModelManager._create_merged_loras_inplace()` 会对 lora 权重调用 optimize：
 
@@ -543,8 +577,6 @@ self.scaling = 1
 for lora in lora_model.loras.values():
     lora.optimize()
 ```
-
-位置：`model_manager.py:773` 到 `model_manager.py:775`
 
 这意味着执行时 LoRA kernel 通常不再单独处理原始 alpha/r scaling，而是使用已经合并过 scaling 的 `lora_b`。
 
@@ -558,31 +590,38 @@ for lora in lora_model.loras.values():
 fully_sharded_loras: bool = False
 ```
 
-位置：`config/lora.py:38` 到 `config/lora.py:42`
-
 这个参数不是 base model 量化参数，而是 LoRA delta 的并行策略。
 
 例如普通 Linear 创建 LoRA 权重时：
 
 ```python
-lora_a_out_size = max_lora_rank
-# 或 fully_sharded 时 divide(max_lora_rank, tp_size)
+lora_a_out_size = (
+    lora_config.max_lora_rank
+    if not lora_config.fully_sharded_loras
+    else divide(lora_config.max_lora_rank, self.tp_size)
+)
+lora_b_out_size = self.output_size
 ```
 
-位置：`base_linear.py:99` 到 `base_linear.py:150`
+RowParallel fully sharded 还会切 `lora_b`。
 
-RowParallel fully sharded 还会切 `lora_b`：
+MoE 还引入 `max_expert_lora_rank`：
 
-位置：`row_parallel_linear.py:101` 到 `row_parallel_linear.py:177`
+```python
+max_expert_lora_rank: int | None = None
+```
+
+它限制 routed MoE expert 的 slot rank，必须不超过 `max_lora_rank`；dense 和 attention 层仍用 `max_lora_rank`。如果开启 fully_sharded_loras，该 rank 还必须能被 MoE TP size 整除。
 
 所以：
 
 ```text
 base quantization 决定 base_layer.quant_method；
-fully_sharded_loras 决定 LoRA delta 在 TP 下如何分摊。
+fully_sharded_loras 决定 LoRA delta 在 TP 下如何分摊；
+max_expert_lora_rank 单独限制 MoE expert slot。
 ```
 
-二者是两个不同维度。
+三者是不同维度。
 
 ---
 
@@ -598,30 +637,39 @@ LoRA 会影响 CUDA graph 捕获，因为 active LoRA 数量和 mapping 会影�
 可能提升变动 LoRA 使用模式的性能，但增加启动时间和内存。
 ```
 
-位置：`config/lora.py:67` 到 `config/lora.py:73`
+注意：该字段的说明明确写了 “Only takes effect when cudagraph_specialize_lora is True”。
 
-`get_captured_lora_counts()`：
+捕获 case 的单一来源是 `vllm/lora/utils.py` 的 `get_captured_lora_counts()`：
 
 ```python
 if not specialize:
     return [max_loras + 1]
-return [n for n in range(1, max_loras + 2) if power_of_2_or_max]
+return [
+    n for n in range(1, max_loras + 2) if (n & (n - 1)) == 0 or n == max_loras + 1
+]
 ```
 
-位置：`utils.py:49` 到 `utils.py:64`
+GPU 侧再包装成 capture cases：`vllm/v1/worker/gpu/lora_utils.py` 的 `get_lora_capture_cases()` 根据 `cudagraph_specialize_lora`、`specialize_active_lora` 返回 `[0] + [c for c in captured if c > 0]` 或 `[0, max_loras + 1]`。
 
-`GPUModelRunner` 在 batch descriptor 中也会计算 LoRA 状态：
+`GPUModelRunner` 在构造时建立 `LoraState`，并在 `prepare_inputs()` 中根据当前 batch 计算 LoRA 状态：
 
 ```python
-num_active_loras = len(self.input_batch.lora_id_to_lora_request)
-has_lora = num_active_loras > 0
+lora_inputs = self.lora_state.make_lora_inputs(
+    input_batch.req_ids,
+    input_batch.idx_mapping_np,
+    input_batch.num_scheduled_tokens,
+    np.diff(input_batch.cu_num_logits_np),
+)
+self._set_active_loras(*lora_inputs)
 ```
-
-位置：`gpu_model_runner.py:3845` 到 `gpu_model_runner.py:3851`
 
 profiling / dummy run 时会创建 dummy LoRA，保证图捕获和内存评估覆盖 LoRA 路径：
 
-位置：`lora_model_runner_mixin.py:93` 到 `lora_model_runner_mixin.py:268`，`gpu_model_runner.py:5878` 到 `gpu_model_runner.py:5884`
+```text
+vllm/v1/worker/lora_model_runner_mixin.py 的 maybe_dummy_run_with_lora()
+vllm/v1/worker/gpu/model_runner.py 的 dummy run 调用
+vllm/v1/worker/gpu/lora_utils.py 的 create_lora_capture_hook()
+```
 
 ---
 
@@ -633,7 +681,7 @@ LoRA 支持一个可选的双流执行模式：
 VLLM_LORA_ENABLE_DUAL_STREAM
 ```
 
-`LoRAConfig` 校验：
+`LoRAConfig._validate_lora_config()` 校验：
 
 ```python
 if envs.VLLM_LORA_ENABLE_DUAL_STREAM and not current_platform.is_cuda_alike():
@@ -643,28 +691,22 @@ if envs.VLLM_LORA_ENABLE_DUAL_STREAM and self.fully_sharded_loras:
     envs.VLLM_LORA_ENABLE_DUAL_STREAM = False
 ```
 
-位置：`config/lora.py:117` 到 `config/lora.py:124`
-
 `BaseLinearLayerWithLoRA.apply()` 中：
 
 ```python
 if self._enable_aux_cuda_stream and is_forward_context_available():
-    return torch.ops.vllm.lora_linear_async(...)
+    return torch.ops.vllm.lora_linear_async(self.layer_name, output_size, x, bias)
 else:
     return self._apply_sync(x, bias)
 ```
 
-位置：`base_linear.py:185` 到 `base_linear.py:193`
-
 异步路径中，base layer 和 LoRA delta 可并行执行：
 
 ```text
-base_fn：base_layer.quant_method.apply(...)
+base_fn：quant_method.apply(...)
 lora_fn：punica_wrapper.add_lora_linear(..., add_inputs=False)
 output.add_(lora_result)
 ```
-
-位置：`base_linear.py:231` 到 `base_linear.py:295`
 
 这仍然不改变语义：
 
@@ -673,6 +715,8 @@ final output = base output + LoRA delta
 ```
 
 只是尝试让两部分计算重叠。
+
+MoE 也有双流路径：`FusedMoEWithLoRA._build_lora_context()` 在非 fully sharded 且 aux stream 可用时，把 `aux_stream` / `events` 放进 `MoELoRAContext`。
 
 ---
 
@@ -685,17 +729,14 @@ FusedMoEWithLoRA
 FusedMoE3DWithLoRA
 ```
 
-位置：`utils.py:93` 到 `utils.py:95`
-
 `_get_lora_device()` 识别 MoE 权重属性：
 
 ```text
+routed_experts
 w2_weight
 w2_weight_packed
 w2_qweight
 ```
-
-位置：`utils.py:60` 到 `utils.py:68`
 
 MoE LoRA kernel config 中有一条重要注释：
 
@@ -704,7 +745,7 @@ LoRA shrink/expand operates on bf16/fp16 adapters regardless of the
 base MoE weight's block-wise quantization.
 ```
 
-位置：`utils.py:101` 到 `utils.py:129`
+对应实现是 `try_get_optimal_moe_lora_config()`，它在查 MoE kernel config 时不把 base MoE 的 `block_shape` 当作 LoRA shrink/expand 的配置因素。
 
 含义是：
 
@@ -714,6 +755,24 @@ LoRA A/B delta 仍按 LoRA dtype 执行；
 LoRA kernel 配置不把 base MoE 的 block_shape 当作 LoRA shrink/expand 的配置因素。
 ```
 
+当前 MoE LoRA 还要求走 modular kernel：
+
+```text
+1. RoutedExperts._ensure_moe_quant_config_init() 确保 moe_quant_config 已构造；
+2. quant_method.supports_internal_mk 必须为 True；
+3. moe_kernel.impl 必须是 FusedMoEKernelModularImpl；
+4. fused_experts 必须混入 LoRAExpertsMixin，从而 supports_lora() 为 True。
+```
+
+旧式 modular kernel、monolithic kernel、MegaMoE backend 都不支持 LoRA：
+
+```text
+FusedMoEWithLoRA 初始化时报 "Old-style modular kernel not supported."
+LoRAConfig.verify_with_kernel_config() 拒绝 MEGA_MOE_BACKENDS / aiter_mega_moe。
+```
+
+另外 `LoRAConfig.verify_with_parallel_config()` 明确禁止 LoRA 与 EPLB 同时使用，因为 EPLB 会移动 expert，而 LoRA 权重不会随 expert rebalance 迁移。
+
 ---
 
 ## 16. 性能和显存开销在哪里
@@ -722,7 +781,7 @@ LoRA kernel 配置不把 base MoE 的 block_shape 当作 LoRA shrink/expand 的�
 
 ```text
 1. 每个 LoRA-wrapped layer 预分配 lora_a_stacked / lora_b_stacked；
-2. 大小与 max_loras、max_lora_rank、target modules、hidden sizes 有关；
+2. 大小与 max_loras、max_lora_rank、max_expert_lora_rank、target modules、hidden sizes 有关；
 3. 每轮 forward 额外执行 LoRA shrink / expand 或 add_lora_linear；
 4. batch 内 active LoRA 数会影响 LoRA kernel metadata / graph capture；
 5. CPU cache 还保存已注册 adapter 的 LoRAModel 权重。
@@ -737,6 +796,9 @@ max_loras：
 max_lora_rank：
   每个 LoRA slot 的最大 rank，直接影响 A/B buffer 宽度。
 
+max_expert_lora_rank：
+  单独限制 routed MoE expert 的 slot rank，默认跟随 max_lora_rank。
+
 max_cpu_loras：
   CPU 侧最多缓存多少 LoRAModel。
 
@@ -746,8 +808,6 @@ target_modules：
 specialize_active_lora：
   可能提升运行性能，但增加图捕获数量和启动/内存成本。
 ```
-
-位置：`config/lora.py:34` 到 `config/lora.py:79`
 
 ---
 
@@ -769,7 +829,8 @@ base model 的权重由 quantization backend 管理；LoRA A/B 由 `LoRAConfig.l
 - 最终 layer 类型是否能被 LoRA wrapper 替换；
 - wrapper 是否能找到 base layer device；
 - quant_method.apply() 输出是否能被 LoRA delta 原地或非原地相加；
-- 平台是否支持对应 LoRA kernel。
+- 平台是否支持对应 LoRA kernel；
+- MoE experts kernel 是否 supports_lora()。
 ```
 
 ### 17.3 LoRA 会不会反量化 base weight 再相加？
@@ -788,7 +849,7 @@ base_layer.quant_method.apply(...)
 
 不是。
 
-`max_lora_rank` 会影响：
+`max_lora_rank` / `max_expert_lora_rank` 会影响：
 
 ```text
 - LoRA slot 预分配大小；
@@ -823,10 +884,8 @@ VllmConfig.lora_config 是否为 None
 
 ```python
 if self.lora_config:
-    self.model = self.load_lora_model(...)
+    self.model = self.load_lora_model(self.model, self.vllm_config, self.device)
 ```
-
-位置：`gpu_model_runner.py:5167` 到 `gpu_model_runner.py:5170`
 
 ### 18.2 确认 base layer 是否量化
 
@@ -837,8 +896,6 @@ base_layer.quant_method
 base_layer.quant_config
 ```
 
-位置：`linear.py:242` 到 `linear.py:275`
-
 ### 18.3 确认 LoRA 是否包住了 layer
 
 看 LoRAModelManager：
@@ -846,8 +903,6 @@ base_layer.quant_config
 ```text
 self.modules: dict[str, BaseLayerWithLoRA]
 ```
-
-位置：`model_manager.py:106` 到 `model_manager.py:108`
 
 ### 18.4 确认 adapter 是否 active
 
@@ -858,19 +913,15 @@ lora_index_to_id
 _active_adapters
 ```
 
-位置：`model_manager.py:94` 到 `model_manager.py:104`
-
 ### 18.5 确认 token 使用哪个 LoRA
 
-看 `InputBatch.make_lora_inputs()` 生成的：
+看 `vllm/v1/worker/gpu/lora_utils.py` 中 `LoraState.make_lora_inputs()` 生成的：
 
 ```text
 prompt_lora_mapping
 token_lora_mapping
 active_lora_requests
 ```
-
-位置：`gpu_input_batch.py:976` 到 `gpu_input_batch.py:999`
 
 ---
 

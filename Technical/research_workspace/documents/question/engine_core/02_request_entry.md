@@ -1,6 +1,6 @@
 # 02. 请求如何进入 EngineCore？
 
-源码位置：`vllm/vllm/v1/engine/core.py`
+源码位置：`vllm/v1/engine/core.py`
 
 本问题关注：外部请求如何进入 EngineCore，EngineCore 如何把请求交给 Scheduler，以及 abort / finish request 等控制请求如何传入内部执行流。
 
@@ -19,7 +19,7 @@
   → Request.from_engine_core_request()
   → EngineCore.add_request()
   → Scheduler.add_request()
-  → Scheduler waiting / skipped_waiting 队列
+  → Scheduler waiting / deferred_waiting / kv_holding_waiting / async_kv_waiting
 ```
 
 一句话：
@@ -50,10 +50,13 @@ InputProcessor
 `EngineCoreRequest` 定义在：
 
 ```python
-class EngineCoreRequest(msgspec.Struct, ...):
+class EngineCoreRequest(
+    msgspec.Struct,
+    array_like=True,
+    omit_defaults=True,
+    gc=False,
+):
 ```
-
-位置：`vllm/vllm/v1/engine/__init__.py:88`
 
 它是外层 Engine 交给 EngineCore 的请求对象。
 
@@ -61,7 +64,7 @@ class EngineCoreRequest(msgspec.Struct, ...):
 
 ```python
 request_id: str
-prompt_token_ids: list[int] | None
+prompt_token_ids: np.ndarray | None
 mm_features: list[MultiModalFeatureSpec] | None
 sampling_params: SamplingParams | None
 pooling_params: PoolingParams | None
@@ -80,9 +83,10 @@ external_req_id: str | None = None
 reasoning_ended: bool | None = None
 reasoning_parser_kwargs: dict[str, Any] | None = None
 abort_immediately: bool = False
+session_id: str | None = None
+kv_hints: KvHintsEnvelope | None = None
+block_hashes: list[bytes] | None = None
 ```
-
-位置：`vllm/vllm/v1/engine/__init__.py:94` 到 `vllm/vllm/v1/engine/__init__.py:137`
 
 可以理解为：
 
@@ -93,7 +97,7 @@ EngineCoreRequest 是跨 Engine / EngineCore 边界传输的请求结构。
 它已经包含：
 
 ```text
-tokenized prompt
+tokenized prompt（跨进程时是 int32 ndarray，可带外传输）
 sampling / pooling 参数
 LoRA 信息
 多模态特征
@@ -102,19 +106,22 @@ client_index
 DP wave 信息
 streaming / resumable 标记
 trace headers
+session / kv hints
+前端预先算好的 block hashes
 ```
 
 ### 2.2 `Request`：Scheduler 使用的内部请求对象
 
 EngineCore 真正交给 Scheduler 的不是 `EngineCoreRequest`，而是内部 `Request`。
 
-转换发生在：
+转换发生在 `preprocess_add_request()`：
 
 ```python
-req = Request.from_engine_core_request(request, self.request_block_hasher)
+frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)
+req = Request.from_engine_core_request(
+    request, self.request_block_hasher, frontend_hashes
+)
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:878`
 
 所以对象关系是：
 
@@ -131,6 +138,7 @@ Scheduler：Request
 ```text
 Request.status
 num_computed_tokens
+num_in_flight_tokens
 num_output_placeholders
 spec_token_ids
 block_hashes
@@ -147,14 +155,6 @@ structured_output_request
 
 同步路径中，请求从 `LLMEngine.add_request()` 进入。
 
-入口位置：
-
-```python
-def add_request(...):
-```
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:218`
-
 ### 3.1 外部输入先经过 InputProcessor
 
 如果用户传入的不是 `EngineCoreRequest`，`LLMEngine` 会调用：
@@ -170,10 +170,10 @@ request = self.input_processor.process_inputs(
     tokenization_kwargs=tokenization_kwargs,
     trace_headers=trace_headers,
     priority=priority,
+    session_id=session_id,
+    kv_hints=kv_hints,
 )
 ```
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:250` 到 `vllm/vllm/v1/engine/llm_engine.py:260`
 
 这一步负责把外部输入转换成 EngineCore 可以接收的结构。
 
@@ -185,17 +185,16 @@ sampling_params / pooling_params 处理
 多模态输入处理
 LoRA 信息挂载
 arrival_time / priority / trace headers 写入
+session / kv hints 写入
 ```
 
-### 3.2 assign_request_id
+### 3.2 校验与 assign_request_id
 
-处理后会调用：
+处理后会先做同步校验（LoRA prompt logprobs、注册 LoRA），再调用：
 
 ```python
 self.input_processor.assign_request_id(request)
 ```
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:263`
 
 它会处理内部 request id 和外部 request id 的关系。
 
@@ -208,8 +207,6 @@ self.input_processor.assign_request_id(request)
 # Used in outputs and to support abort(req_id, internal=False).
 external_req_id: str | None = None
 ```
-
-位置：`vllm/vllm/v1/engine/__init__.py:124` 到 `vllm/vllm/v1/engine/__init__.py:128`
 
 可以理解为：
 
@@ -226,8 +223,6 @@ OutputProcessor / abort 需要知道二者关系。
 self.output_processor.add_request(request, prompt_text, None, 0)
 self.engine_core.add_request(request)
 ```
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:274` 到 `vllm/vllm/v1/engine/llm_engine.py:276`
 
 这里有两个动作：
 
@@ -256,11 +251,12 @@ for idx in range(n):
     child_request = request if idx == n - 1 else copy(request)
     child_request.request_id = request_id
     child_request.sampling_params = child_params
-    self.output_processor.add_request(child_request, prompt_text, parent_req, idx)
+
+    self.output_processor.add_request(
+        child_request, prompt_text, parent_req, idx
+    )
     self.engine_core.add_request(child_request)
 ```
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:279` 到 `vllm/vllm/v1/engine/llm_engine.py:292`
 
 也就是说：
 
@@ -279,25 +275,23 @@ for idx in range(n):
 
 异步路径中，请求从 `AsyncLLM.add_request()` 进入。
 
-入口位置：
-
-```python
-async def add_request(...):
-```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:280`
-
 ### 5.1 普通异步请求
 
-如果不是 streaming input，逻辑和同步类似：
+如果不是 streaming input，逻辑和同步类似：raw prompt 走 `process_inputs_async()`，已经 tokenize 的输入走 `process_inputs()`：
 
 ```python
 request = self.input_processor.process_inputs(...)
-...
-self.input_processor.assign_request_id(request)
-```
+# 或
+request = await self.input_processor.process_inputs_async(...)
 
-位置：`vllm/vllm/v1/engine/async_llm.py:349` 到 `vllm/vllm/v1/engine/async_llm.py:368`
+if reasoning_ended is not None:
+    request.reasoning_ended = reasoning_ended
+if reasoning_parser_kwargs is not None:
+    request.reasoning_parser_kwargs = reasoning_parser_kwargs
+
+self.input_processor.assign_request_id(request)
+self._run_output_handler()
+```
 
 然后创建输出收集器：
 
@@ -305,30 +299,32 @@ self.input_processor.assign_request_id(request)
 queue = RequestOutputCollector(params.output_kind, request.request_id)
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:376`
-
-再调用 `_add_request()`：
+再根据是否 pooling 或 `n == 1` 调用 `_add_request()`：
 
 ```python
-await self._add_request(request, prompt_text, None, 0, queue)
+if is_pooling or params.n == 1:
+    await self._add_request(request, prompt_text, None, 0, queue)
+    return queue
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:381` 到 `vllm/vllm/v1/engine/async_llm.py:383`
 
 `_add_request()` 内部：
 
 ```python
+if parent_req is None and not self.output_processor.has_request(
+    request.request_id
+):
+    self.check_admission(request_id=request.request_id)
+
 self.output_processor.add_request(request, prompt, parent_req, index, queue)
 await self.engine_core.add_request_async(request)
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:408` 到 `vllm/vllm/v1/engine/async_llm.py:412`
 
 所以异步普通请求主线是：
 
 ```text
 AsyncLLM.add_request()
-  → InputProcessor.process_inputs()
+  → InputProcessor.process_inputs() / process_inputs_async()
+  → InputProcessor.assign_request_id()
   → RequestOutputCollector
   → OutputProcessor.add_request()
   → EngineCoreClient.add_request_async()
@@ -340,15 +336,27 @@ AsyncLLM.add_request()
 
 ```python
 parent_request = ParentRequest(request)
+child_requests: list[EngineCoreRequest] = []
 for idx in range(parent_params.n):
     request_id, child_params = parent_request.get_child_info(idx)
     child_request = request if idx == parent_params.n - 1 else copy(request)
     child_request.request_id = request_id
     child_request.sampling_params = child_params
-    await self._add_request(child_request, prompt_text, parent_request, idx, queue)
-```
+    child_requests.append(child_request)
 
-位置：`vllm/vllm/v1/engine/async_llm.py:388` 到 `vllm/vllm/v1/engine/async_llm.py:397`
+self.check_admission(parent_params.n, parent_request.request_id)
+try:
+    for idx, child_request in enumerate(child_requests):
+        self.output_processor.add_request(
+            child_request, prompt_text, parent_request, idx, queue
+        )
+
+    for child_request in child_requests:
+        await self.engine_core.add_request_async(child_request)
+except BaseException:
+    await self.abort(parent_request.request_id, internal=True)
+    raise
+```
 
 和同步路径一样：
 
@@ -371,8 +379,6 @@ SyncMPClient：同步多进程 EngineCore。
 AsyncMPClient：异步多进程 EngineCore。
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:71` 到 `vllm/vllm/v1/engine/core_client.py:80`
-
 ### 6.1 InprocClient：直接预处理并 add_request
 
 同进程模式下：
@@ -381,8 +387,6 @@ AsyncMPClient：异步多进程 EngineCore。
 req, request_wave = self.engine_core.preprocess_add_request(request)
 self.engine_core.add_request(req, request_wave)
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:297` 到 `vllm/vllm/v1/engine/core_client.py:299`
 
 这表示：
 
@@ -400,12 +404,12 @@ EngineCoreRequest
 多进程同步模式下：
 
 ```python
-self._send_input(EngineCoreRequestType.ADD, request)
+if self.is_dp:
+    self.engines_running = True
+self._send_input(EngineCoreRequestType.ADD, _with_packed_prompt(request))
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:886` 到 `vllm/vllm/v1/engine/core_client.py:889`
-
-也就是说，前端进程把 `EngineCoreRequest` 序列化后通过 ZMQ 发给后台 EngineCoreProc。
+也就是说，前端进程把 `EngineCoreRequest` 序列化后通过 ZMQ 发给后台 EngineCoreProc。`_with_packed_prompt()` 会把长 prompt token ids 转成 int32 ndarray 走带外帧。
 
 ### 6.3 AsyncMPClient：异步发送 ADD
 
@@ -413,19 +417,15 @@ self._send_input(EngineCoreRequestType.ADD, request)
 
 ```python
 request.client_index = self.client_index
-await self._send_input(EngineCoreRequestType.ADD, request)
+await self._send_input(EngineCoreRequestType.ADD, _with_packed_prompt(request))
 self._ensure_output_queue_task()
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:1121` 到 `vllm/vllm/v1/engine/core_client.py:1124`
 
 这里额外设置了：
 
 ```python
 request.client_index = self.client_index
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:1122`
 
 作用是：
 
@@ -448,20 +448,22 @@ if request_type == EngineCoreRequestType.ADD:
     req: EngineCoreRequest = add_request_decoder.decode(data_frames)
     try:
         request = self.preprocess_add_request(req)
+    except MultiModalCacheMissError as e:
+        self._handle_mm_cache_miss(req, e)
+        continue
+    except VLLMValidationError as e:
+        self._handle_request_validation_error(req, e)
+        continue
     except Exception:
         self._handle_request_preproc_error(req)
         continue
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:1578` 到 `vllm/vllm/v1/engine/core.py:1584`
 
 然后放入 input queue：
 
 ```python
 self.input_queue.put_nowait((request_type, request))
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:1595` 到 `vllm/vllm/v1/engine/core.py:1596`
 
 注意：
 
@@ -477,8 +479,6 @@ This function could be directly used in input processing thread to allow
 request initialization running in parallel with Model forward
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:864` 到 `vllm/vllm/v1/engine/core.py:869`
-
 ### 7.2 busy loop 从 input_queue 取请求
 
 EngineCoreProc 的 busy loop 会调用 `_process_input_queue()`：
@@ -488,21 +488,19 @@ req = self.input_queue.get(block=block)
 self._handle_client_request(*req)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:1294` 到 `vllm/vllm/v1/engine/core.py:1296`
-
 对于 ADD 请求：
 
 ```python
 elif request_type == EngineCoreRequestType.ADD:
     req, request_wave = request
-    if self._reject_add_in_shutdown(req):
+    if self._reject_add_in_shutdown(req) or self._reject_add_while_paused(req):
         return
     self.add_request(req, request_wave)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:1388` 到 `vllm/vllm/v1/engine/core.py:1392`
-
 这里的 `req` 已经是内部 `Request`，不是原始 `EngineCoreRequest`。
+
+`_reject_add_in_shutdown()` 在 shutdown 后直接给该 client 回 abort 输出；`_reject_add_while_paused()` 在暂停期间拒绝新请求并返回可重试错误，但 KV cleanup marker、streaming 会话后续输入和带 `kv_transfer_params` 的请求会被放行。
 
 ---
 
@@ -514,9 +512,7 @@ elif request_type == EngineCoreRequestType.ADD:
 def preprocess_add_request(self, request: EngineCoreRequest) -> tuple[Request, int]:
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:864`
-
-它主要做三件事。
+它主要做几件事。
 
 ### 8.1 多模态 mm receiver cache 处理
 
@@ -529,8 +525,6 @@ if self.mm_receiver_cache is not None and request.mm_features:
     )
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:873` 到 `vllm/vllm/v1/engine/core.py:876`
-
 作用是：
 
 ```text
@@ -538,27 +532,41 @@ if self.mm_receiver_cache is not None and request.mm_features:
 避免跨进程 / tensor IPC 场景下重复传输或引用丢失。
 ```
 
-### 8.2 EngineCoreRequest 转 Request
+### 8.2 参数校验与 watermark
+
+如果启用了 LoRA，会校验 prompt logprobs：
+
+```python
+lora_config = self.vllm_config.lora_config
+params = request.sampling_params
+if lora_config is not None and params is not None:
+    lora_config.validate_prompt_logprobs(params)
+```
+
+如果启用了 watermark 且采样可被水印（非 greedy、非 trace replay），会打开 `params.watermarking`；如果前端曾显式关闭则给出告警。
+
+### 8.3 EngineCoreRequest 转 Request
 
 核心转换：
 
 ```python
-req = Request.from_engine_core_request(request, self.request_block_hasher)
+frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)
+req = Request.from_engine_core_request(
+    request, self.request_block_hasher, frontend_hashes
+)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:878`
-
-这一步会把外层请求对象转成 Scheduler 使用的内部请求对象。
+这一步会把外层请求对象转成 Scheduler 使用的内部请求对象，并把前端预先算好的 block hashes 一并带入。
 
 其中 `request_block_hasher` 来自 EngineCore 初始化：
 
 ```python
 self.request_block_hasher = get_request_block_hasher(
-    hash_block_size, caching_hash_fn
+    hash_block_size,
+    caching_hash_fn,
+    vllm_config.num_hash_lookahead_tokens,
 )
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:217` 到 `vllm/vllm/v1/engine/core.py:219`
 
 它只在启用 prefix caching 或 KV connector 时创建：
 
@@ -566,15 +574,13 @@ self.request_block_hasher = get_request_block_hasher(
 if vllm_config.cache_config.enable_prefix_caching or kv_connector is not None:
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:210` 到 `vllm/vllm/v1/engine/core.py:211`
-
 作用是：
 
 ```text
 给请求生成 block_hashes，供 prefix cache / external KV cache 查询使用。
 ```
 
-### 8.3 structured output grammar 初始化
+### 8.4 structured output grammar 初始化
 
 如果请求使用结构化输出：
 
@@ -583,24 +589,21 @@ if req.use_structured_output:
     self.structured_output_manager.grammar_init(req)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:879` 到 `vllm/vllm/v1/engine/core.py:885`
-
 注释说明：
 
 ```python
-# grammar_init is only invoked in input processing thread.
-# For structured_output_manager, each request is independent and
+# Note on thread safety: no race condition.
+# `grammar_init` is only invoked in input processing thread. For
+# `structured_output_manager`, each request is independent and
 # grammar compilation is async. Scheduler always checks grammar
 # compilation status before scheduling request.
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:880` 到 `vllm/vllm/v1/engine/core.py:884`
 
 也就是说：
 
 ```text
 grammar 初始化可以异步进行；
-请求进入 Scheduler 后，如果 grammar 还没 ready，Scheduler 会把它放入 skipped_waiting，
+请求进入 Scheduler 后，如果 grammar 还没 ready，Scheduler 会把它放入 deferred_waiting，
 状态是 WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR。
 ```
 
@@ -609,8 +612,6 @@ grammar 初始化可以异步进行；
 ```python
 return req, request.current_wave
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:886`
 
 `current_wave` 用于 DP wave 相关调度。
 
@@ -624,18 +625,16 @@ return req, request.current_wave
 def add_request(self, request: Request, request_wave: int = 0):
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:372`
-
 ### 9.1 request_id 类型检查
 
 先检查 request id：
 
 ```python
 if not isinstance(request.request_id, str):
-    raise TypeError(...)
+    raise TypeError(
+        f"request_id must be a string, got {type(request.request_id)}"
+    )
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:378` 到 `vllm/vllm/v1/engine/core.py:382`
 
 ### 9.2 pooling task 支持检查
 
@@ -648,10 +647,11 @@ if pooling_params := request.pooling_params:
     ]
 
     if pooling_params.task not in supported_pooling_tasks:
-        raise ValueError(...)
+        raise ValueError(
+            f"Unsupported task: {pooling_params.task!r} "
+            f"Supported tasks: {supported_pooling_tasks}"
+        )
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:384` 到 `vllm/vllm/v1/engine/core.py:393`
 
 这说明 EngineCore 会在入 Scheduler 前做一些模型能力校验。
 
@@ -663,19 +663,24 @@ if pooling_params := request.pooling_params:
 if request.kv_transfer_params is not None and (
     not self.scheduler.get_kv_connector()
 ):
-    logger.warning(...)
+    logger.warning(
+        "Got kv_transfer_params, but no KVConnector found. "
+        "Disabling KVTransfer for this request."
+    )
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:395` 到 `vllm/vllm/v1/engine/core.py:401`
 
 如果请求带了 EC transfer params，但 Scheduler 没有 EC connector，也会告警：
 
 ```python
-if request.ec_transfer_params is not None and self.scheduler.get_ec_connector() is None:
-    logger.warning(...)
+if (
+    request.ec_transfer_params is not None
+    and self.scheduler.get_ec_connector() is None
+):
+    logger.warning(
+        "Got ec_transfer_params, but no ECConnector found. "
+        "Disabling ECTransfer for this request."
+    )
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:403` 到 `vllm/vllm/v1/engine/core.py:410`
 
 这说明 EngineCore 会检查请求携带的 KV / EC transfer 信息是否能被当前 Scheduler / Connector 支持。
 
@@ -687,46 +692,18 @@ if request.ec_transfer_params is not None and self.scheduler.get_ec_connector() 
 self.scheduler.add_request(request)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:412`
-
 从这里开始，请求就进入 Scheduler 的请求状态管理。
-
-Scheduler 内部会把请求放入：
-
-```text
-self.requests
-self.waiting 或 self.skipped_waiting
-```
-
-这个后续由 Scheduler 文档展开。
 
 ### 9.5 abort_immediately 特殊路径
 
-如果请求设置了：
-
-```python
-abort_immediately: bool = False
-```
-
-位置：`vllm/vllm/v1/engine/__init__.py:133` 到 `vllm/vllm/v1/engine/__init__.py:137`
-
-EngineCore.add_request() 在加进 Scheduler 后会立即 abort：
+如果请求设置了 `abort_immediately=True`，EngineCore.add_request() 在加进 Scheduler 后会立即 abort：
 
 ```python
 if request.abort_immediately:
+    # Immediately abort so the connector's request_finished hook runs
+    # to free any pre-admission KV-transfer resources.
     self.abort_requests([request.request_id])
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:413` 到 `vllm/vllm/v1/engine/core.py:416`
-
-注释解释：
-
-```python
-# Immediately abort so the connector's request_finished hook runs
-# to free any pre-admission KV-transfer resources.
-```
-
-位置：`vllm/vllm/v1/engine/core.py:414` 到 `vllm/vllm/v1/engine/core.py:416`
 
 这种请求不是为了正常生成，而是为了走标准 request_finished 清理路径，释放 KV transfer 相关资源。
 
@@ -742,33 +719,50 @@ self.scheduler.add_request(request)
 
 后续具体入队由 Scheduler 管。
 
-Scheduler.add_request() 的入口：
+`Scheduler.add_request()` 会先看 request id 是否已存在：
 
 ```python
-def add_request(self, request: Request) -> None:
+existing = self.requests.get(request.request_id)
+if existing is not None:
+    update = StreamingUpdate.from_request(request)
+    if existing.status != RequestStatus.WAITING_FOR_STREAMING_REQ:
+        assert existing.streaming_queue is not None, "duplicate request id"
+        existing.streaming_queue.append(update)
+    elif update is not None:
+        self._update_request_as_session(existing, update)
+    else:
+        self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+else:
+    if request.resumable:
+        request.streaming_queue = deque()
+    if self.connector is not None:
+        self.connector.on_new_request(request)
+    self._enqueue_waiting_request(request)
+    self.requests[request.request_id] = request
+    ...
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:2069`
+普通全新请求会经过 `_enqueue_waiting_request(request)`，再登记到 `self.requests`。
 
-普通全新请求会：
-
-```python
-self._enqueue_waiting_request(request)
-self.requests[request.request_id] = request
-```
-
-位置：`vllm/vllm/v1/core/sched/scheduler.py:2086` 到 `vllm/vllm/v1/core/sched/scheduler.py:2087`
-
-`_enqueue_waiting_request()` 根据请求状态选择队列：
+`_enqueue_waiting_request()` 根据请求状态和是否持有 KV block 选择队列：
 
 ```python
 if self._is_blocked_waiting_status(request.status):
-    self.skipped_waiting.add_request(request)
+    self.deferred_waiting.add(request)
+if self._holds_kv_blocks(request):
+    self.kv_holding_waiting.add_request(request)
+elif (
+    self.connector is not None
+    and (
+        self.scheduler_config.max_num_inflight_kv_loads
+        or self.scheduler_config.max_async_kv_loads_per_step
+    )
+    and self.connector.may_load_async(request)
+):
+    self.async_kv_waiting.add_request(request)
 else:
     self.waiting.add_request(request)
 ```
-
-位置：`vllm/vllm/v1/core/sched/scheduler.py:1918` 到 `vllm/vllm/v1/core/sched/scheduler.py:1922`
 
 所以请求进入 Scheduler 后可能在：
 
@@ -776,8 +770,14 @@ else:
 普通请求：
   self.waiting
 
+持有 KV block 的等待请求：
+  self.kv_holding_waiting
+
+可异步加载 KV 的等待请求：
+  self.async_kv_waiting
+
 blocked waiting 请求：
-  self.skipped_waiting
+  self.deferred_waiting
 
 所有 Scheduler 仍持有的请求：
   self.requests
@@ -807,8 +807,6 @@ def abort_request(self, request_ids: list[str], internal: bool = False) -> None:
     self.engine_core.abort_requests(request_ids)
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:212` 到 `vllm/vllm/v1/engine/llm_engine.py:216`
-
 也就是说先让 OutputProcessor 清理外层状态，再通知 EngineCore。
 
 ### 11.2 异步 AsyncLLM abort
@@ -820,63 +818,50 @@ all_request_ids = self.output_processor.abort_requests(request_ids, internal)
 await self.engine_core.abort_requests_async(all_request_ids)
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:717` 到 `vllm/vllm/v1/engine/async_llm.py:718`
-
 如果用户取消 async generator，也会调用 abort：
 
 ```python
-await self.abort(q.request_id, internal=True)
+await self.abort(request_id, internal=True)
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:591` 到 `vllm/vllm/v1/engine/async_llm.py:593`
 
 ### 11.3 InprocClient abort
 
 同进程 client 直接调用：
 
 ```python
-self.engine_core.abort_requests(request_ids)
+if len(request_ids) > 0:
+    self.engine_core.abort_requests(request_ids)
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:301` 到 `vllm/vllm/v1/engine/core_client.py:303`
 
 ### 11.4 MPClient abort
 
 多进程同步路径通过 input socket 发 ABORT：
 
 ```python
-self._send_input(EngineCoreRequestType.ABORT, request_ids)
+if request_ids and not self.resources.engine_dead:
+    self._send_input(EngineCoreRequestType.ABORT, request_ids)
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:891` 到 `vllm/vllm/v1/engine/core_client.py:893`
 
 异步路径类似：
 
 ```python
-await self._send_input(EngineCoreRequestType.ABORT, request_ids)
+if request_ids and not self.resources.engine_dead:
+    await self._send_input(EngineCoreRequestType.ABORT, request_ids)
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:1126` 到 `vllm/vllm/v1/engine/core_client.py:1128`
 
 后台 input socket 线程收到 ABORT 后，除了放入 input_queue，还会放入 aborts_queue：
 
 ```python
 if request_type == EngineCoreRequestType.ABORT:
+    # Aborts are added to *both* queues, allows us to eagerly
+    # process aborts while also ensuring ordering in the input
+    # queue to avoid leaking requests. This is ok because
+    # aborting in the scheduler is idempotent.
     self.aborts_queue.put_nowait(request)
+
+# Push to input queue for core busy loop.
+self.input_queue.put_nowait((request_type, request))
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:1588` 到 `vllm/vllm/v1/engine/core.py:1594`
-
-注释说明：
-
-```python
-# Aborts are added to *both* queues, allows us to eagerly
-# process aborts while also ensuring ordering in the input
-# queue to avoid leaking requests. This is ok because
-# aborting in the scheduler is idempotent.
-```
-
-位置：`vllm/vllm/v1/engine/core.py:1588` 到 `vllm/vllm/v1/engine/core.py:1593`
 
 ### 11.5 EngineCore.abort_requests()
 
@@ -884,17 +869,16 @@ EngineCore 的 abort 入口是：
 
 ```python
 def abort_requests(self, request_ids: list[str]):
+    """Abort requests from the scheduler."""
     self.scheduler.finish_requests(request_ids, RequestStatus.FINISHED_ABORTED)
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:418` 到 `vllm/vllm/v1/engine/core.py:424`
 
 所以 EngineCore 自己不实现复杂取消逻辑，而是交给 Scheduler：
 
 ```text
 EngineCore.abort_requests()
   → Scheduler.finish_requests(..., FINISHED_ABORTED)
-  → Scheduler 从 running / waiting / skipped_waiting 移除请求
+  → Scheduler 从 running / waiting / 各等待队列移除请求
   → 释放资源或延迟释放
   → 后续返回 abort output
 ```
@@ -910,19 +894,19 @@ engine_core_outputs = self.scheduler.update_from_output(
 )
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:510` 到 `vllm/vllm/v1/engine/core.py:515`
-
-`_process_aborts_queue()` 会批量合并 abort ids：
+`_process_aborts_queue()` 会批量合并 abort ids，只有队列非空时才真正 abort：
 
 ```python
-request_ids = []
-while not self.aborts_queue.empty():
-    ids = self.aborts_queue.get_nowait()
-    request_ids.extend((ids,) if isinstance(ids, str) else ids)
-self.abort_requests(request_ids)
+def _process_aborts_queue(self):
+    if not self.aborts_queue.empty():
+        request_ids = []
+        while not self.aborts_queue.empty():
+            ids = self.aborts_queue.get_nowait()
+            # Should be a list here, but also handle string just in case.
+            request_ids.extend((ids,) if isinstance(ids, str) else ids)
+        # More efficient to abort all as a single batch.
+        self.abort_requests(request_ids)
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:643` 到 `vllm/vllm/v1/engine/core.py:651`
 
 作用是：
 
@@ -940,14 +924,7 @@ streaming input 主要出现在异步路径。
 
 ### 12.1 AsyncLLM 检测 AsyncGenerator 输入
 
-如果 prompt 是 `AsyncGenerator`：
-
-```python
-if isinstance(prompt, AsyncGenerator):
-    return await self._add_streaming_input_request(...)
-```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:316` 到 `vllm/vllm/v1/engine/async_llm.py:331`
+如果 prompt 是 `AsyncGenerator`，`AsyncLLM.add_request()` 会转向 `_add_streaming_input_request()`。
 
 ### 12.2 streaming input 先创建 final request
 
@@ -960,18 +937,13 @@ final_req = self.input_processor.process_inputs(
     params=sampling_params,
     **inputs,
 )
-```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:445` 到 `vllm/vllm/v1/engine/async_llm.py:452`
-
-然后：
-
-```python
 self.input_processor.assign_request_id(final_req)
 internal_req_id = final_req.request_id
-```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:453` 到 `vllm/vllm/v1/engine/async_llm.py:454`
+queue = StreamingInputOutputCollector(
+    sampling_params.output_kind, internal_req_id
+)
+```
 
 这说明 streaming 内部会使用一个 internal request id 来维持同一 session。
 
@@ -992,8 +964,6 @@ req.external_req_id = request_id
 await self._add_request(req, prompt_text, None, 0, queue)
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:468` 到 `vllm/vllm/v1/engine/async_llm.py:483`
-
 关键点：
 
 ```text
@@ -1010,8 +980,6 @@ external_req_id 保存用户看到的 request_id。
 await self._add_request(final_req, None, None, 0, queue)
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:491` 到 `vllm/vllm/v1/engine/async_llm.py:495`
-
 这个 final request 告诉 EngineCore / Scheduler：
 
 ```text
@@ -1022,15 +990,13 @@ await self._add_request(final_req, None, None, 0, queue)
 
 EngineCore 仍然只是把请求交给 Scheduler。
 
-Scheduler.add_request() 中会检查 request id 是否已存在：
+`Scheduler.add_request()` 中会检查 request id 是否已存在：
 
 ```python
 existing = self.requests.get(request.request_id)
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:2070`
-
-如果已存在，表示这是同一 streaming session 的后续输入。Scheduler 会用 `StreamingUpdate.from_request()` 构造更新：已有请求还没停在 `WAITING_FOR_STREAMING_REQ` 时，把 update 追加到 `existing.streaming_queue`；已有请求已经在等待新输入且 update 非空时，立即 `_update_request_as_session()`；final request 则结束该 streaming session。
+如果已存在，表示这是同一 streaming session 的后续输入。Scheduler 会用 `StreamingUpdate.from_request()` 构造更新：已有请求还没停在 `WAITING_FOR_STREAMING_REQ` 时，把 update 追加到 `existing.streaming_queue`；已有请求已经在等待新输入且 update 非空时，立即 `_update_request_as_session()`；update 为 None 的 final request 则结束该 streaming session。
 
 所以 streaming 请求入口主线是：
 
@@ -1052,10 +1018,14 @@ AsyncGenerator input
 异步 Engine 里还有一个特殊入口：
 
 ```python
-async def notify_kv_transfer_request_rejected(...):
+async def notify_kv_transfer_request_rejected(
+    self,
+    request_id: str,
+    kv_transfer_params: dict[str, Any],
+    *,
+    data_parallel_rank: int | None = None,
+) -> None:
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:723`
 
 它会构造一个带 `abort_immediately=True` 的 `EngineCoreRequest`：
 
@@ -1063,13 +1033,21 @@ async def notify_kv_transfer_request_rejected(...):
 request = EngineCoreRequest(
     request_id=request_id,
     prompt_token_ids=[0],
-    ...
+    mm_features=None,
+    sampling_params=SamplingParams(
+        max_tokens=1,
+        extra_args={"kv_transfer_params": dict(kv_transfer_params)},
+        watermarking=False,
+    ),
+    pooling_params=None,
+    arrival_time=time.time(),
+    lora_request=None,
+    cache_salt=None,
+    data_parallel_rank=data_parallel_rank,
     abort_immediately=True,
 )
 await self.engine_core.add_request_async(request)
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:733` 到 `vllm/vllm/v1/engine/async_llm.py:748`
 
 注释说明：
 
@@ -1077,8 +1055,6 @@ await self.engine_core.add_request_async(request)
 # Submit a pre-aborted request so the connector's request_finished
 # hook runs to free any pre-admission KV-transfer resources
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:730` 到 `vllm/vllm/v1/engine/async_llm.py:732`
 
 这类请求的目的不是执行模型，而是进入标准 Scheduler / connector 清理路径。
 
@@ -1106,14 +1082,14 @@ LLMEngine.add_request()
        EngineCore._handle_client_request(ADD)
        EngineCore.add_request()
   → Scheduler.add_request()
-  → waiting / skipped_waiting
+  → waiting / deferred_waiting / kv_holding_waiting / async_kv_waiting
 ```
 
 ### 14.2 异步普通请求
 
 ```text
 AsyncLLM.add_request()
-  → InputProcessor.process_inputs()
+  → InputProcessor.process_inputs() / process_inputs_async()
   → EngineCoreRequest
   → InputProcessor.assign_request_id()
   → RequestOutputCollector
@@ -1182,8 +1158,6 @@ Request 是 Scheduler 使用的内部状态对象。
 Request.from_engine_core_request(...)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:878`
-
 ### 15.2 请求是不是直接进入 Scheduler？
 
 从外层看不是直接进入。
@@ -1246,7 +1220,7 @@ Scheduler.add_request() 发现 request id 已存在后，会更新已有 session
 然后通过 EngineCoreClient 把 EngineCoreRequest 送入 EngineCore。
 
 EngineCore 会在 preprocess_add_request() 中把 EngineCoreRequest 转成内部 Request，
-处理多模态 receiver cache、block hash、structured output grammar 初始化等，
+处理多模态 receiver cache、prompt 参数校验、block hash、structured output grammar 初始化等，
 最后由 EngineCore.add_request() 调用 Scheduler.add_request()，
 让 Scheduler 接管请求队列和调度状态。
 ```
@@ -1258,7 +1232,7 @@ EngineCore 会在 preprocess_add_request() 中把 EngineCoreRequest 转成内部
   → EngineCoreRequest
   → Request
   → Scheduler.add_request()
-  → waiting / skipped_waiting
+  → waiting / deferred_waiting / kv_holding_waiting / async_kv_waiting
 ```
 
 abort 入口则是：

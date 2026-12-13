@@ -2,17 +2,18 @@
 
 源码位置：
 
-- `code/vllm/vllm/v1/sample/rejection_sampler.py`
-- `code/vllm/vllm/v1/sample/sampler.py`
-- `code/vllm/vllm/v1/sample/metadata.py`
-- `code/vllm/vllm/v1/spec_decode/metadata.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/v1/outputs.py`
-- `code/vllm/vllm/v1/core/sched/scheduler.py`
-- `code/vllm/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py`
-- `code/vllm/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py`
+- `vllm/v1/worker/gpu/spec_decode/rejection_sampler.py`
+- `vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py`
+- `vllm/v1/worker/gpu/spec_decode/draft_logits.py`
+- `vllm/v1/worker/gpu/sample/sampler.py`
+- `vllm/v1/worker/gpu/sample/output.py`
+- `vllm/v1/worker/gpu/input_batch.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/async_utils.py`
+- `vllm/v1/outputs.py`
+- `vllm/v1/core/sched/scheduler.py`
 
-本问题关注：target model 已经计算出 spec decode 所需 logits 后，`GPUModelRunner._sample()` 如何进入 `RejectionSampler`；`RejectionSampler` 如何拆分 target logits / bonus logits，如何用 target 分布验证 draft tokens，如何在拒绝时采样 recovered token，如何在全接受时追加 bonus token，以及最终如何把 `[batch_size, max_spec_len + 1]` 的 padded 输出变成 Scheduler 能回收的 token 列表。
+本问题关注：target model 已经算出 spec decode 所需 logits 后，`GPUModelRunner.sample()` 如何进入 `RejectionSampler`；`RejectionSampler` 如何在一次 kernel 里完成 draft 验证、拒绝后重采样、全接受后补 bonus，以及 `[num_reqs, num_speculative_steps + 1]` 的 padded 输出如何变成 Scheduler 能回收的 token 列表。
 
 ---
 
@@ -24,11 +25,10 @@
 
 ```text
 给定：
-  draft token ids
-  draft probabilities（可选）
-  target model logits
-  bonus logits
-  sampling params
+  input_batch 的行布局（logits_indices / cu_num_logits / expanded_*）
+  target logits（已按采样参数处理）
+  draft logits（可选，probabilistic draft 才有）
+  draft token ids（从 input_ids 按行布局取）
 
 输出：
   每个请求最终真正生成的 token 序列：
@@ -42,7 +42,7 @@
 ```text
 从左到右验证 draft tokens：
   - 接受：继续看下一个 draft token；
-  - 拒绝：停止后续 draft，采样一个 recovered token；
+  - 拒绝：停止后续 draft，改采一个 recovered token；
   - 全部接受：追加一个 bonus token。
 ```
 
@@ -54,20 +54,21 @@
 
 ```text
 GPUModelRunner.execute_model()
-  → _prepare_inputs()
-      → SpecDecodeMetadata
-      → logits_indices
-  → hidden_states[logits_indices]
-  → model.compute_logits(sample_hidden_states)
-  → ExecuteModelState(logits, spec_decode_metadata, ...)
+  → gather_batch_req_state()
+  → prepare_inputs()
+      → logits_indices / cu_num_logits / expanded_*
+      → InputBatch
+  → hidden_states[input_batch.logits_indices]
+  → model_state.compute_sample_logits(sample_hidden_states)
+  → ExecuteModelState(input_batch, hidden_states, ...)
 
 GPUModelRunner.sample_tokens()
-  → _sample(logits, spec_decode_metadata)
-      → RejectionSampler.forward(...)
-      → SamplerOutput(sampled_token_ids, logprobs_tensors)
-  → _bookkeeping_sync()
-      → RejectionSampler.parse_output()
-      → valid_sampled_token_ids
+  → sample(hidden_states, input_batch, grammar_output)
+      → RejectionSampler(logits, input_batch, draft_logits)
+      → SamplerOutput(sampled_token_ids, num_sampled, num_rejected, logprobs_tensors)
+  → AsyncOutput(...)
+  → postprocess_sampled()
+  → speculator.propose()
   → ModelRunnerOutput
 
 Scheduler.update_from_output()
@@ -76,728 +77,615 @@ Scheduler.update_from_output()
   → append output tokens
 ```
 
-入口在：`gpu_model_runner.py:3623`
+入口在：`vllm/v1/worker/gpu/model_runner.py` 中的 `GPUModelRunner.sample`。
 
 ```python
-def _sample(
-    self,
-    logits: torch.Tensor | None,
-    spec_decode_metadata: SpecDecodeMetadata | None,
-) -> SamplerOutput:
+        sampler_output: SamplerOutput | None
+        if input_batch.num_reqs == 0:
+            sampler_output = None
+        elif input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
+            assert self.sampler is not None
+            sampler_output = self.sampler(logits, input_batch)
+        else:
+            # Rejection sampling for spec decoding.
+            assert self.rejection_sampler is not None
+            assert self.speculator is not None
+            sampler_output = self.rejection_sampler(
+                logits,
+                input_batch,
+                # Draft logits are needed for probabilistic rejection sampling.
+                self.speculator.draft_logits,
+            )
 ```
 
 ---
 
 ## 3. 普通 Sampler 和 RejectionSampler 的分流
 
-`_sample()` 先取 `SamplingMetadata`：
+`sample()` 先算 logits：
 
 ```python
-sampling_metadata = self.input_batch.sampling_metadata
-self.input_batch.update_async_output_token_ids()
+        sample_hidden_states = hidden_states[input_batch.logits_indices]
+        logits = self.model_state.compute_sample_logits(sample_hidden_states)
 ```
 
-位置：`gpu_model_runner.py:3629` 到 `gpu_model_runner.py:3632`
-
-如果没有 spec decode metadata，直接走普通 sampler：
-
-```python
-if spec_decode_metadata is None:
-    return self.sampler(
-        logits=logits,
-        sampling_metadata=sampling_metadata,
-    )
-```
-
-位置：`gpu_model_runner.py:3633` 到 `gpu_model_runner.py:3637`
-
-如果有 spec decode metadata：
-
-```python
-draft_probs = self._get_spec_decode_draft_probs(spec_decode_metadata)
-sampler_output = self.rejection_sampler(
-    spec_decode_metadata,
-    draft_probs,
-    logits,
-    sampling_metadata,
-)
-```
-
-位置：`gpu_model_runner.py:3645` 到 `gpu_model_runner.py:3651`
-
-所以分流可以记成：
+然后按“batch 级 draft 数”分流：
 
 ```text
-spec_decode_metadata is None
+input_batch.num_draft_tokens == 0
   → Sampler
 
-spec_decode_metadata exists
+input_batch.num_draft_tokens > 0
   → RejectionSampler
 ```
+
+注意分流看的是 `input_batch.num_draft_tokens`，即整个 batch 的 draft 总数。
+因此 mixed batch 中只要有一个请求带 draft，整批都走 `RejectionSampler`，
+无 draft 的请求按“只有 bonus 行”处理。
 
 ---
 
 ## 4. RejectionSampler 初始化在哪里
 
-`GPUModelRunner` 初始化 speculative decoding 时会创建：
+`GPUModelRunner.load_model()` 中，在 last PP rank 且非 pooling 模型时创建：
 
 ```python
-self.rejection_sampler = RejectionSampler(
-    self.sampler, self.speculative_config, self.device
-)
+            if custom:
+                assert draft_logits is None or draft_logits.row_mapping is None, (
+                    "A custom rejection sampler cannot read batch-sharded draft logits"
+                )
+                self.vllm_config._check_supports_watermarking(custom_sampler=True)
+                self.sampler, self.rejection_sampler = custom
+            elif self.speculative_config is not None:
+                self.rejection_sampler = RejectionSampler(
+                    self.sampler,
+                    self.speculative_config,
+                    self.device,
+                    watermark_key=speculative_target_watermark_key(
+                        self.vllm_config.watermark_config
+                    ),
+                )
 ```
-
-位置：`gpu_model_runner.py:648` 到 `gpu_model_runner.py:652`
 
 `RejectionSampler` 持有普通 `Sampler`：
 
 ```python
-self.sampler = sampler
+class RejectionSampler:
+    def __init__(
+        self,
+        sampler: Sampler,
+        spec_config: SpeculativeConfig,
+        device: torch.device,
+        *,
+        watermark_key: int | None = None,
+    ):
+        self.sampler = sampler
 ```
-
-位置：`rejection_sampler.py:60` 到 `rejection_sampler.py:67`
 
 它复用普通 sampler 来做：
 
 ```text
-bonus token sampling
-logprobs 计算
-top-k / top-p / temperature 等采样约束
+logits processors / penalties / bad words / thinking budget
+temperature / min_p / top-k / top-p
+logprobs 收集
+Gumbel 采样
 ```
 
 ---
 
 ## 5. RejectionSampler 的术语定义
 
-源码 docstring 对术语说明很明确：`rejection_sampler.py:37`
+`rejection_sampler_utils.py` 的 kernel 注释把术语写得很清楚：
 
 ```text
 accepted tokens：
-  基于 draft 和 target 概率关系被接受的 draft tokens。
+  被接受的 draft tokens。
 
 recovered tokens：
-  draft 被拒绝后，从修正分布采样出来的替代 token。
+  draft 被拒绝后，从 residual distribution 采样出来的替代 token。
 
 bonus tokens：
   如果所有 draft tokens 都接受，在末尾额外追加的 target token。
 
 output tokens：
-  最终输出 token = accepted tokens + recovered tokens + bonus tokens。
+  最终输出 token = accepted tokens + recovered token 或 bonus token。
 ```
 
-位置：`rejection_sampler.py:37` 到 `rejection_sampler.py:58`
+一句话区分：
+
+```text
+recovered：拒绝时用，位置是被拒绝的那一步；
+bonus：全接受时用，位置是 draft 之后的一步。
+```
 
 ---
 
-## 6. RejectionSampler.forward() 的输入
+## 6. RejectionSampler.__call__() 的输入
 
-入口：`rejection_sampler.py:88`
+入口：`vllm/v1/worker/gpu/spec_decode/rejection_sampler.py` 中的 `RejectionSampler.__call__`。
 
 ```python
-def forward(
-    self,
-    metadata: SpecDecodeMetadata,
-    draft_probs: torch.Tensor | None,
-    logits: torch.Tensor,
-    sampling_metadata: SamplingMetadata,
-) -> SamplerOutput:
+    def __call__(
+        self,
+        logits: torch.Tensor,
+        input_batch: InputBatch,
+        draft_logits: DraftLogitsCache | None = None,
+    ) -> SamplerOutput:
 ```
-
-位置：`rejection_sampler.py:88` 到 `rejection_sampler.py:96`
 
 输入含义：
 
 | 参数 | 含义 |
 |---|---|
-| `metadata` | `SpecDecodeMetadata`，描述 draft / target / bonus logits 行布局 |
-| `draft_probs` | draft model 对 draft tokens 的概率分布，可为 `None` |
-| `logits` | target model 的 logits，形状是 `[num_tokens + batch_size, vocab_size]` |
-| `sampling_metadata` | temperature / top-k / top-p / penalties / bad words / logprobs 等采样配置 |
+| `logits` | target model 的 logits，形状 `[total_num_logits, vocab_size]` |
+| `input_batch` | 行布局：`logits_indices` / `cu_num_logits` / `expanded_*` / `input_ids` / `positions` |
+| `draft_logits` | drafter 缓存的 pre-temperature draft logits，可为 `None` |
 
 其中：
 
 ```text
-num_tokens = total draft token 数
-batch_size = 当前 batch 请求数
+total_num_logits = sum(draft_len) + num_reqs * num_bonus_tokens
+num_bonus_tokens  = model_state.num_new_sampled_tokens_per_step（通常 1）
 ```
 
 ---
 
-## 7. RejectionSampler.forward() 的主流程
+## 7. RejectionSampler.__call__() 的主流程
 
 源码主流程：
 
 ```text
-1. 检查 max_spec_len；
-2. 从 logits 中取 bonus_logits；
-3. 用普通 Sampler 先采样 bonus_token_ids；
-4. 从 logits 中取 target_logits；
-5. 对 target_logits 应用 logits processors / penalties / allowed tokens / bad words；
-6. 对 target_logits 应用 temperature / top-k / top-p；
-7. 调用 rejection_sample() 进行接受 / 拒绝判定；
-8. 如需 logprobs，调用 _get_logprobs_tensors()；
-9. 返回 SamplerOutput。
+1. 统计 logits 里的 NaN（可选）；
+2. 按行布局从 input_ids 取出每个 logits 行对应的 token 和 position；
+3. 计算 logprobs 需求（num_logprobs / max_per_req_token_ids）；
+4. 按 1GB 上限切 chunk；
+5. 每个 chunk：应用采样参数 → rejection_sample()；
+6. 合并 chunk 的 sampled / num_sampled / logprobs / sampling mask；
+7. 由 num_sampled 推出 num_rejected；
+8. 返回 SamplerOutput。
 ```
-
-对应源码位置：`rejection_sampler.py:119` 到 `rejection_sampler.py:197`
-
----
-
-## 8. 第一步：检查 max_spec_len
-
-```python
-assert metadata.max_spec_len <= MAX_SPEC_LEN
-```
-
-位置：`rejection_sampler.py:119`
-
-常量：
-
-```python
-MAX_SPEC_LEN = 128
-```
-
-位置：`rejection_sampler.py:32` 到 `rejection_sampler.py:34`
-
-含义：
-
-```text
-单请求单步最多支持 128 个 speculative draft tokens。
-```
-
-这是 kernel 侧为了固定循环 / 避免过度动态化设置的上限。
-
----
-
-## 9. 第二步：取 bonus logits 并采样 bonus token
-
-`metadata.bonus_logits_indices` 指向 logits 中每个请求的 bonus row：
-
-```python
-bonus_logits_indices = metadata.bonus_logits_indices
-bonus_logits = logits[bonus_logits_indices]
-```
-
-位置：`rejection_sampler.py:121` 到 `rejection_sampler.py:129`
-
-然后调用普通 sampler：
-
-```python
-bonus_sampler_output = self.sampler(
-    logits=bonus_logits,
-    sampling_metadata=replace(
-        sampling_metadata,
-        max_num_logprobs=-1,
-    ),
-    predict_bonus_token=True,
-    logprobs_mode_override="processed_logits"
-    if self.is_processed_logprobs_mode
-    else "raw_logits",
-)
-bonus_token_ids = bonus_sampler_output.sampled_token_ids
-```
-
-位置：`rejection_sampler.py:130` 到 `rejection_sampler.py:143`
-
-为什么先采样 bonus？
-
-```text
-如果某个请求所有 draft tokens 都被接受，
-RejectionSampler 直接把这个 bonus token 放到输出末尾。
-```
-
-为什么 bonus 用普通 Sampler？
-
-```text
-bonus token 只来自 target model，
-不需要和 draft_probs 做接受率判断；
-而且普通 sampler 已经实现了 top-p / top-k / temperature / logits processors 等逻辑。
-```
-
----
-
-## 10. 第三步：取 target logits
-
-`metadata.target_logits_indices` 指向 logits 中用于验证 draft tokens 的 rows：
-
-```python
-target_logits_indices = metadata.target_logits_indices
-raw_target_logits = logits[target_logits_indices]
-raw_target_logits = raw_target_logits.to(torch.float32)
-```
-
-位置：`rejection_sampler.py:121` 到 `rejection_sampler.py:150`
-
-这里的对应关系是：
-
-```text
-raw_target_logits[j]
-  用来验证
-metadata.draft_token_ids[j]
-```
-
-也就是说：
-
-```text
-target logits 行数 == draft token 总数
-```
-
-`rejection_sample()` 后面会 assert：
-
-```python
-num_tokens = draft_token_ids.shape[0]
-vocab_size = target_logits.shape[-1]
-assert target_logits.shape == (num_tokens, vocab_size)
-```
-
-位置：`rejection_sampler.py:418` 到 `rejection_sampler.py:425`
-
----
-
-## 11. 为什么要 clone target logits
 
 源码：
 
 ```python
-target_logits = raw_target_logits
-if not self.is_processed_logprobs_mode:
-    target_logits = target_logits.clone()
+    def __call__(
+        self,
+        logits: torch.Tensor,
+        input_batch: InputBatch,
+        draft_logits: DraftLogitsCache | None = None,
+    ) -> SamplerOutput:
+        num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
+
+        draft_sampled, pos = gather_draft_sampled(...)
+
+        logprobs_dims = self.sampler.get_logprobs_dims(input_batch.idx_mapping_np)
+        chunk_logit_limit = get_max_chunk_logits(logits.shape[1])
+        (sampled, num_sampled, logprobs_tensors, sampling_mask_tensors) = (
+            self._verify_in_chunks(...)
+        )
+
+        num_sampled, num_rejected = get_num_sampled_and_rejected(...)
+
+        return SamplerOutput(
+            sampled_token_ids=sampled,
+            logprobs_tensors=logprobs_tensors,
+            num_nans=num_nans,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+            sampling_mask_tensors=sampling_mask_tensors,
+        )
 ```
-
-位置：`rejection_sampler.py:151` 到 `rejection_sampler.py:156`
-
-原因：
-
-```text
-apply_logits_processors() 会原地修改 logits；
-如果 logprobs 模式需要 raw logits / raw logprobs，
-就不能把 raw_target_logits 覆盖掉。
-```
-
-所以在非 processed logprobs 模式下会 clone 一份。
 
 ---
 
-## 12. 第四步：应用 logits processors
+## 8. 第一步：按行布局取每个 logits 行的 token 和 position
 
 ```python
-target_logits = self.apply_logits_processors(
-    target_logits, sampling_metadata, metadata
-)
+        draft_sampled, pos = gather_draft_sampled(
+            input_batch.input_ids,
+            input_batch.positions,
+            input_batch.logits_indices,
+            input_batch.expanded_idx_mapping,
+            input_batch.expanded_local_pos,
+            self.sampler.req_states.prefill_len.gpu,
+        )
 ```
 
-位置：`rejection_sampler.py:157` 到 `rejection_sampler.py:159`
+`gather_draft_sampled()` 的注释说明了返回值：
 
-这一步处理：
+```python
+    """Gather the input token and position of each logits row.
+
+    Draft rows of requests that have not yet sampled past their prefill are
+    set to -1 so that the rejection kernels reject them.
+    """
+```
+
+kernel 里：
+
+```python
+    token_idx = tl.load(logits_indices_ptr + block, mask=mask)
+    token_id = tl.load(input_ids_ptr + token_idx, mask=mask)
+    pos = tl.load(positions_ptr + token_idx, mask=mask)
+    ...
+    is_placeholder = (local_pos > 0) & (pos - local_pos < prefill_len)
+    token_id = tl.where(is_placeholder, -1, token_id)
+```
+
+所以：
 
 ```text
-allowed_token_ids
-bad_words
-presence / frequency / repetition penalties
-MinTokensLogitsProcessor
-thinking budget
+draft_sampled[row] = 该 logits 行位置上的 token id（-1 表示占位 draft）
+pos[row]           = 该 token 在请求序列中的位置，作为采样随机数种子的一部分
 ```
 
-注意：这里只对 target verification logits 做处理。
-
-bonus token 的 logits processors 已经由普通 `Sampler` 在采样 bonus 时处理。
+注意 `-1` 是“没有 draft token”的哨兵，不是独立的常量枚举。
 
 ---
 
-## 13. penalties 为什么要展开到 draft-token 级别
+## 9. 第二步：切 chunk
+
+chunk 的目的只有一个：限制 FP32 target logits buffer 的大小。
+
+```python
+# Cap on the FP32 target-logits buffer materialized by apply_sampling_params.
+MAX_CHUNK_BYTES = 2**30  # 1GB
+_FP32_BYTES = 4
+
+
+def get_max_chunk_logits(vocab_size: int) -> int:
+    """Largest number of logits rows one verification chunk may hold."""
+    if vocab_size == 0:
+        return 1
+    return max(1, MAX_CHUNK_BYTES // (vocab_size * _FP32_BYTES))
+```
+
+切分按请求整体进行，不会把一个请求的 logits 行拆开：
+
+```python
+def _iter_request_chunks(
+    cu_num_logits: np.ndarray, max_chunk_logits: int
+) -> Iterator[tuple[int, int]]:
+    """Yield maximally packed request ranges without splitting requests."""
+```
+
+如果整批都能装进一个 chunk：
+
+```python
+        if logits.shape[0] <= max_chunk_logits:
+            # One chunk covers the batch.
+            request_chunks: Iterable[tuple[int, int]] = ((0, num_reqs),)
+        else:
+            assert not self.enable_adaptive_verification
+            request_chunks = _iter_request_chunks(cu_num_logits_np, max_chunk_logits)
+```
+
+---
+
+## 10. 第三步：应用采样参数
+
+每个 chunk 先调用 `_verify()`：
+
+```python
+        processed_logits = self.sampler.apply_sampling_params(
+            logits,
+            expanded_idx_mapping,
+            idx_mapping,
+            idx_mapping_np,
+            pos,
+            draft_sampled,
+            expanded_local_pos,
+            seq_lens_upper_bound_np,
+        )
+```
+
+`Sampler.apply_sampling_params()` 按顺序做：
+
+```text
+1. logits processors（logit bias / penalties / bad words / 自定义）
+2. thinking budget（强制结束标记，最后做，避免被缩放削弱）
+3. temperature
+4. min_p
+5. top_k / top_p
+```
+
+源码：
+
+```python
+        for processor in self.logits_processors:
+            logits = processor.apply(logits, ctx)
+
+        # Forcing runs last so no stage can overwrite the forced end marker
+        # or weaken it by scaling.
+        self.thinking_budget_state.apply(logits, ctx)
+
+        self.sampling_states.apply_temperature(
+            logits, expanded_idx_mapping, idx_mapping_np
+        )
+        self.sampling_states.apply_min_p(logits, expanded_idx_mapping, idx_mapping_np)
+
+        if skip_top_k_top_p:
+            return logits
+
+        return self.sampling_states.apply_top_k_top_p(
+            logits, expanded_idx_mapping, idx_mapping_np
+        )
+```
+
+关键点：**bonus 行和 draft 行用同一套处理**，不存在“bonus 先单独采样”这一步。
+
+---
+
+## 11. 为什么采样参数要按行展开
 
 在普通 decode 中，采样参数是 request 级的。
 
-但 spec decode 中，target logits 是 draft-token 级 flatten 后的：
+但 spec decode 中，logits 是行级 flatten 的：
 
 ```text
-req0 draft0
-req0 draft1
-req0 draft2
-req2 draft0
-req2 draft1
+req0 行0（验证 draft0）
+req0 行1（验证 draft1）
+req0 行2（bonus）
+req2 行0（验证 draft0）
 ...
 ```
 
-所以 `apply_logits_processors()` 会构造 `repeat_indices`：
+所以 `apply_sampling_params()` 依赖 `expanded_idx_mapping` 把参数映射到行：
 
 ```python
-num_requests = len(metadata.num_draft_tokens)
-num_draft_tokens = torch.tensor(metadata.num_draft_tokens, device="cpu")
-original_indices = torch.arange(num_requests, device="cpu")
-repeat_indices_cpu = original_indices.repeat_interleave(num_draft_tokens)
-repeat_indices = repeat_indices_cpu.to(device=logits.device, non_blocking=True)
+        ctx = LogitsContext(
+            expanded_idx_mapping=expanded_idx_mapping,
+            idx_mapping=idx_mapping,
+            idx_mapping_np=idx_mapping_np,
+            expanded_local_pos=expanded_local_pos,
+            input_ids=input_ids,
+            pos=pos,
+            seq_lens_upper_bound_np=seq_lens_upper_bound_np,
+        )
 ```
 
-位置：`rejection_sampler.py:305` 到 `rejection_sampler.py:319`
-
-例子：
-
-```text
-num_draft_tokens = [3, 0, 2]
-repeat_indices = [0, 0, 0, 2, 2]
-```
-
-这样 penalties / allowed_token_ids 才能按正确请求扩展到每个 draft verification row。
+`expanded_idx_mapping[row]` 得到的是 request state 槽位，
+`idx_mapping_np` 是 batch 行 → request state 槽位的 CPU 数组，
+两者配合完成“请求级参数 → 行级 logits”。
 
 ---
 
-## 14. 为什么 bad_words / penalties 要合并 spec tokens
+## 12. 为什么 penalties / bad words 的上下文会随 draft 行递进
 
-如果需要 penalties、bad words 或 thinking budget：
-
-```python
-output_token_ids = self._combine_outputs_with_spec_tokens(
-    output_token_ids,
-    sampling_metadata.spec_token_ids,
-)
-```
-
-位置：`rejection_sampler.py:298` 到 `rejection_sampler.py:303`
-
-`_combine_outputs_with_spec_tokens()`：
+penalties / bad words 需要“已经生成的 token 序列”。在 spec decode 中它直接取行级 token：
 
 ```python
-for out, spec in zip(output_token_ids, spec_token_ids):
-    if len(spec) == 0:
-        continue
-    result.append(out)
-    for i in range(len(spec) - 1):
-        result.append([*result[-1], spec[i]])
+        pos = input_batch.positions[input_batch.logits_indices]
+        input_ids = input_batch.input_ids[input_batch.logits_indices]
 ```
 
-位置：`rejection_sampler.py:376` 到 `rejection_sampler.py:391`
-
-含义：
+因为 `combine_sampled_and_draft_tokens()` 已经把本轮 draft tokens 写进了 `input_ids`：
 
 ```text
-验证第 1 个 draft：上下文是原 output；
-验证第 2 个 draft：上下文应包含第 1 个 draft；
-验证第 3 个 draft：上下文应包含前 2 个 draft。
+row 0 的上下文：原 output
+row 1 的上下文：原 output + draft[0]
+row 2 的上下文：原 output + draft[0] + draft[1]
 ```
 
-因此，penalties / bad words 的上下文不是固定的，而是随 draft 位置逐步增加。
+因此 penalties / bad words 的上下文不是固定的，而是随 draft 位置逐步增加。
 
 ---
 
-## 15. 第五步：应用 sampling constraints
+## 13. 第四步：调用 rejection_sample()
 
 ```python
-target_logits = apply_sampling_constraints(
-    target_logits,
-    metadata.cu_num_draft_tokens,
-    sampling_metadata,
-)
+        sampled, num_sampled = rejection_sample(
+            processed_logits,
+            draft_logits,
+            draft_sampled,
+            cu_num_logits,
+            pos,
+            idx_mapping,
+            expanded_idx_mapping,
+            expanded_local_pos,
+            self.sampler.sampling_states.temperature.gpu,
+            self.sampler.sampling_states.seeds.gpu,
+            self.num_speculative_steps,
+            self.synthetic_conditional_rates,
+            draft_temperature=self.sampler.sampling_states.draft_temperature.gpu,
+            use_fp64=self.sampler.use_fp64_gumbel,
+            use_block_verification=self.use_block_verification,
+            fly_window_size=self.fly_window_size,
+            fly_entropy_threshold=self.fly_entropy_threshold,
+            fly_entropy_top_k=self.fly_entropy_top_k,
+            skip_masked_vocab_blocks=bool(
+                np.any(self.sampler.may_mask_logits[idx_mapping_np])
+            ),
+            **self._watermarking_kwargs(
+                draft_sampled, expanded_idx_mapping, expanded_local_pos
+            ),
+        )
 ```
 
-位置：`rejection_sampler.py:163` 到 `rejection_sampler.py:167`
-
-`apply_sampling_constraints()` 做：
+`rejection_sample()` 是 `vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py` 的入口函数，
+内部依次启动四组 kernel：
 
 ```text
-temperature
-top_k
-top_p
-```
-
-入口：`rejection_sampler.py:510`
-
-如果所有请求都是 greedy：
-
-```python
-if sampling_metadata.all_greedy:
-    return logits
-```
-
-位置：`rejection_sampler.py:531` 到 `rejection_sampler.py:534`
-
-非 greedy 时，会把 request 级参数扩展到 draft-token 级：
-
-```python
-temperature = expand_batch_to_tokens(
-    sampling_metadata.temperature,
-    cu_num_draft_tokens,
-    num_tokens,
-    replace_from=GREEDY_TEMPERATURE,
-    replace_to=1,
-)
-```
-
-位置：`rejection_sampler.py:536` 到 `rejection_sampler.py:545`
-
-`top_k` / `top_p` 也类似展开：`rejection_sampler.py:547` 到 `rejection_sampler.py:565`
-
----
-
-## 16. expand_batch_to_tokens() 是什么
-
-入口：`rejection_sampler.py:568`
-
-它把 batch 级 tensor 展开成 token 级 tensor。
-
-注释例子：
-
-```text
-x = [a, b, c]
-cu_num_tokens = [2, 5, 6]
-num_tokens = 6
-expanded_x = [a, a, b, b, b, c]
-```
-
-位置：`rejection_sampler.py:575` 到 `rejection_sampler.py:580`
-
-在 spec decode 里，这用于：
-
-```text
-每个 draft verification row 都拿到所属 request 的 temperature / top_k / top_p。
+_compute_local_logits_stats_kernel   每 vocab block 的 target argmax / max / sumexp
+_（可选）_compute_cumulative_log_p_kernel / _compute_local_residual_mass_kernel  block verification 预计算
+_rejection_kernel                    从左到右逐个 draft 判定
+_resample_kernel                     为“第一个未接受位置”重采样
+_insert_resampled_kernel             把重采样结果写回输出行
 ```
 
 ---
 
-## 17. 第六步：调用 rejection_sample()
+## 14. rejection_sample() 的输入形状
 
 ```python
-output_token_ids = rejection_sample(
-    metadata.draft_token_ids,
-    metadata.num_draft_tokens,
-    metadata.max_spec_len,
-    metadata.cu_num_draft_tokens,
-    draft_probs,
-    target_logits,
-    bonus_token_ids,
-    sampling_metadata,
-    synthetic_mode=self.synthetic_mode,
-    synthetic_conditional_rates=self.synthetic_conditional_rates,
-    use_fp64_gumbel=self.use_fp64_gumbel,
-)
+    # [num_logits, V]
+    target_logits: torch.Tensor,
+    draft_logits_cache: DraftLogitsCache | None,
+    # [num_logits]
+    draft_sampled: torch.Tensor,
+    # [num_reqs + 1]
+    cu_num_logits: torch.Tensor,
+    # [num_logits]
+    pos: torch.Tensor,
+    # [num_reqs]
+    idx_mapping: torch.Tensor,
+    # [num_logits]
+    expanded_idx_mapping: torch.Tensor,
+    # [num_logits]
+    expanded_local_pos: torch.Tensor,
+    # [max_num_reqs]
+    temperature: torch.Tensor,
+    # [max_num_reqs]
+    seed: torch.Tensor,
+    num_speculative_steps: int,
 ```
 
-位置：`rejection_sampler.py:169` 到 `rejection_sampler.py:181`
-
-`rejection_sample()` 是实际接受 / 拒绝判定入口。
-
-位置：`rejection_sampler.py:394`
-
----
-
-## 18. rejection_sample() 的输入形状
+断言：
 
 ```python
-draft_token_ids: torch.Tensor        # [num_tokens]
-num_draft_tokens: list[int]          # [batch_size]
-cu_num_draft_tokens: torch.Tensor    # [batch_size]
-draft_probs: torch.Tensor | None     # [num_tokens, vocab_size]
-target_logits: torch.Tensor          # [num_tokens, vocab_size]
-bonus_token_ids: torch.Tensor        # [batch_size, 1]
+    assert target_logits.ndim == 2 and target_logits.stride(-1) == 1
+    if draft_temperature is None:
+        draft_temperature = temperature
+    assert draft_temperature.shape == temperature.shape
+    num_reqs = cu_num_logits.shape[0] - 1
+    num_logits, vocab_size = target_logits.shape
 ```
-
-位置：`rejection_sampler.py:394` 到 `rejection_sampler.py:412`
 
 其中：
 
 ```text
-num_tokens = sum(num_draft_tokens)
+num_logits = sum(num_draft_tokens_per_req) + num_reqs * num_bonus_tokens
 ```
-
-它会检查：
-
-```python
-assert draft_token_ids.ndim == 1
-assert draft_probs is None or draft_probs.ndim == 2
-assert cu_num_draft_tokens.ndim == 1
-assert target_logits.ndim == 2
-assert target_logits.shape == (num_tokens, vocab_size)
-```
-
-位置：`rejection_sampler.py:413` 到 `rejection_sampler.py:425`
 
 ---
 
-## 19. 输出 buffer 的形状
-
-`rejection_sample()` 先创建输出矩阵：
+## 15. 输出 buffer 的形状
 
 ```python
-output_token_ids = torch.full(
-    (batch_size, max_spec_len + 1),
-    PLACEHOLDER_TOKEN_ID,
-    dtype=torch.int32,
-    device=device,
-)
+    # Sample up until the first rejected/bonus token, and store
+    # the step.
+    sampled = draft_sampled.new_empty(
+        num_reqs, num_speculative_steps + 1, dtype=torch.int64
+    )
+    num_sampled = sampled.new_empty(num_reqs, dtype=torch.int32)
 ```
-
-位置：`rejection_sampler.py:427` 到 `rejection_sampler.py:433`
-
-`PLACEHOLDER_TOKEN_ID` 是：
-
-```python
-PLACEHOLDER_TOKEN_ID = -1
-```
-
-位置：`rejection_sampler.py:30`
 
 含义：
 
 ```text
-每个请求最多输出 max_spec_len + 1 个 token。
+每个请求最多输出 num_speculative_steps + 1 个 token。
 
-真实 token id：
-  accepted / recovered / bonus。
+sampled[req, 0 : num_sampled[req]]：
+  accepted prefix + recovered 或 bonus token。
 
--1：
-  padding 或 rejected 后不再使用的位置。
+sampled[req, num_sampled[req] :]：
+  不参与输出，后续裁剪掉。
 ```
+
+注意这里没有 “-1 padding + 过滤” 的设计：**有效长度由 `num_sampled` 直接给出**。
 
 ---
 
-## 20. greedy 和 random 请求如何分开处理
+## 16. greedy 和 random 请求如何分开处理
 
-`rejection_sample()` 会根据 sampling metadata 判断请求类型：
+判定发生在 kernel 内部，用 temperature 是否为 0 区分：
 
 ```python
-if sampling_metadata.all_greedy:
-    is_greedy = None
-else:
-    is_greedy = sampling_metadata.temperature == GREEDY_TEMPERATURE
+    temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
+    draft_temp = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
+    is_greedy = temp == 0.0
 ```
-
-位置：`rejection_sampler.py:435` 到 `rejection_sampler.py:438`
 
 然后：
 
 ```text
-非 all_random：
-  先跑 greedy kernel。
+is_greedy：
+  draft token == target argmax 才接受；
+  拒绝时直接把 target argmax 放进输出行，不需要重采样。
 
-如果 all_greedy：
-  greedy kernel 结束后直接返回。
-
-否则：
-  继续计算 target_probs / recovered_token_ids，
-  再跑 random kernel 处理非 greedy 请求。
+非 greedy：
+  按 p(x) / q(x) 概率比接受；
+  拒绝时从 residual distribution 重采样。
 ```
 
-对应源码：`rejection_sampler.py:453` 到 `rejection_sampler.py:507`
-
-这样 mixed batch 可以同时包含 greedy 和 random 请求。
+同一个 kernel 用 `if is_greedy: ... elif USE_BLOCK_VERIFICATION: ... else: ...` 分支处理三类请求，
+所以 mixed batch 可以同时包含 greedy 和 random 请求。
 
 ---
 
-## 21. greedy acceptance 规则
-
-`rejection_greedy_sample_kernel` 入口：`rejection_sampler.py:715`
-
-对 greedy 请求，每个 draft token 的判定是：
+## 17. greedy acceptance 规则
 
 ```python
-target_argmax = target_logits.argmax(dim=-1)
+            if is_greedy:
+                # Greedy sampling. Accept IFF draft matches target argmax.
+                # NOTE: Target argmax is stored directly so that resampling
+                # can be skipped upon rejection.
+                target_argmax = _compute_global_target_argmax(
+                    target_local_max_ptr,
+                    target_local_max_stride,
+                    target_local_argmax_ptr,
+                    target_local_argmax_stride,
+                    logit_idx,
+                    vocab_num_blocks,
+                    PADDED_VOCAB_NUM_BLOCKS,
+                )
+                if SYNTHETIC_MODE:
+                    rate = tl.load(synthetic_conditional_rates_ptr + i)
+                    accepted = u < rate
+                else:
+                    accepted = target_argmax == draft_sampled
+                accepted &= is_valid_draft
 ```
 
-位置：`rejection_sampler.py:453` 到 `rejection_sampler.py:456`
-
-kernel 内：
+以及写回：
 
 ```python
-draft_token_id = tl.load(draft_token_ids_ptr + start_idx + pos)
-target_argmax_id = tl.load(target_argmax_ptr + start_idx + pos).to(tl.int32)
-token_id = target_argmax_id
-rejected = draft_token_id != target_argmax_id
+                    tl.store(
+                        sampled_ptr + req_idx * sampled_stride + i,
+                        target_argmax if is_greedy and not accepted else draft_sampled,
+                    )
 ```
-
-位置：`rejection_sampler.py:740` 到 `rejection_sampler.py:756`
 
 含义：
 
 ```text
-如果 draft token == target argmax：接受。
-如果 draft token != target argmax：拒绝，并输出 target argmax 作为 recovered / replacement token。
+如果 draft token == target argmax：接受，写回 draft token。
+如果 draft token != target argmax：拒绝，写回 target argmax 作为 recovered token。
 ```
 
-greedy 场景不需要概率比，也不需要从 residual distribution 随机采样。
+greedy 场景不需要概率比，也不需要从 residual distribution 随机采样：
+重采样 kernel 对 greedy 非 bonus 行直接 return：
+
+```python
+    if temp == 0.0 and not is_bonus:
+        # Greedy + non-bonus token. No resampling needed because
+        # the target argmax is already in the sampled tensor.
+        return
+```
 
 ---
 
-## 22. greedy 全接受时如何追加 bonus
+## 18. random acceptance 规则
 
-kernel 末尾：
-
-```python
-if not rejected:
-    bonus_token_id = tl.load(bonus_token_ids_ptr + req_idx)
-    tl.store(
-        output_token_ids_ptr + req_idx * (max_spec_len + 1) + num_draft_tokens,
-        bonus_token_id,
-    )
-```
-
-位置：`rejection_sampler.py:758` 到 `rejection_sampler.py:764`
-
-含义：
-
-```text
-只有所有 draft tokens 都 accepted，才追加 bonus token。
-```
-
-如果中间某个 draft 被拒绝，后续 draft 不再处理，bonus 也不会追加。
-
----
-
-## 23. random acceptance 需要 uniform_probs
-
-非 greedy 请求需要随机数：
+非 greedy 请求先算 target / draft 的 log 概率：
 
 ```python
-uniform_probs = generate_uniform_probs(
-    num_tokens,
-    num_draft_tokens,
-    sampling_metadata.generators,
-    device,
-)
+                target_logprob, draft_logprob, step_target_lse, step_draft_lse = (
+                    _compute_global_logprobs_and_logsumexp(...)
+                )
 ```
 
-位置：`rejection_sampler.py:440` 到 `rejection_sampler.py:451`
-
-`generate_uniform_probs()` 定义在：`rejection_sampler.py:608`
-
-它会为每个 draft token 生成 `[0, 1)` 的随机数。
-
-如果请求有自己的 `torch.Generator`，会用它保证可复现：
+再做概率比检验：
 
 ```python
-for i, generator in sampling_metadata.generators.items():
-    if num_draft_tokens[i] > 0:
-        uniform_probs[start_idx:end_idx].uniform_(generator=generator)
+                if SYNTHETIC_MODE:
+                    rate = tl.load(synthetic_conditional_rates_ptr + i)
+                    accepted = u < rate
+                else:
+                    # Probability ratio test: p(x) > u * q(x)
+                    # Equivalent log form: log_p(x) > log(u) + log_q(x)
+                    accepted = target_logprob > tl.log(u) + draft_logprob
 ```
-
-位置：`rejection_sampler.py:649` 到 `rejection_sampler.py:659`
-
----
-
-## 24. random acceptance 规则
-
-`rejection_random_sample_kernel` 入口：`rejection_sampler.py:769`
-
-对每个 draft token：
-
-```python
-draft_prob = q(x)
-target_prob = p(x)
-uniform_prob = u
-accepted = draft_prob > 0 and target_prob / draft_prob >= uniform_prob
-```
-
-源码：
-
-```python
-if NO_DRAFT_PROBS:
-    draft_prob = 1
-else:
-    draft_prob = tl.load(... draft_probs ...)
-target_prob = tl.load(... target_probs ...)
-accepted = draft_prob > 0 and target_prob / draft_prob >= uniform_prob
-```
-
-位置：`rejection_sampler.py:796` 到 `rejection_sampler.py:817`
 
 数学上就是：
 
@@ -814,125 +702,125 @@ q(x)：draft model 对 draft token x 的概率
 
 ---
 
-## 25. draft_probs 为 None 时是什么意思
+## 19. draft logits 为 None 时是什么意思
 
-`draft_probs` 可以为 `None`。
-
-注释说明：
-
-```text
-Can be None if probabilities are not provided,
-which is the case for ngram spec decode.
-```
-
-位置：`rejection_sampler.py:101` 到 `rejection_sampler.py:104`
-
-如果 `NO_DRAFT_PROBS=True`：
+`draft_logits_cache` 可以为 `None`。此时：
 
 ```python
-draft_prob = 1
+    else:
+        # One-hot draft: q(token) = 1, log_q = 0.
+        draft_log_prob = 0.0
+        draft_lse = 0.0
 ```
-
-位置：`rejection_sampler.py:803` 到 `rejection_sampler.py:806`
 
 这等价于 one-hot draft proposal：
 
 ```text
-draft proposer 只给 token，不给完整概率分布；
-接受率按 target_prob / 1 判断；
-拒绝后的 recovered distribution 会把 rejected draft token 排除。
+draft proposer 只给 token、不给完整概率分布；
+接受率按 p(x) / 1 判断；
+拒绝后的 residual 分布会把 rejected draft token 排除。
 ```
 
-这通常用于 ngram / prompt lookup 类 proposer。
+对应场景：贪心 draft（例如 `draft_sample_method="greedy"` 的 speculator），
+以及不提供分布的一类 proposer。
 
 ---
 
-## 26. random 拒绝后输出 recovered token
+## 20. random 拒绝后输出 recovered token
 
-random kernel 中：
+rejection kernel 先把接受前缀和“目标 argmax / draft token”写进输出行，
+接受长度记录在 `accepted_length`：
 
 ```python
-if accepted:
-    token_id = draft_token_id
-else:
-    rejected = True
-    token_id = tl.load(recovered_token_ids_ptr + start_idx + pos)
+    tl.store(rejected_steps_ptr + req_idx, accepted_length)
 ```
 
-位置：`rejection_sampler.py:818` 到 `rejection_sampler.py:825`
+之后 `_resample_kernel` 用 `resample_idx = accepted_length` 决定重采样哪一行：
+
+```python
+    req_idx = tl.program_id(0)
+    resample_idx = tl.load(rejected_step_ptr + req_idx)
+    start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
+    end_idx = tl.load(cu_num_logits_ptr + req_idx + 1)
+    resample_token_idx = start_idx + resample_idx
+```
+
+最后 `_insert_resampled_kernel` 把它写到 `num_sampled` 位置：
+
+```python
+    # Increment the number of sampled tokens.
+    tl.store(num_sampled_ptr + req_idx, num_sampled + 1)
+    ...
+    tl.store(
+        sampled_ptr + req_idx * sampled_stride + num_sampled,
+        resampled,
+    )
+```
 
 含义：
 
 ```text
-第一个 rejected 位置输出 recovered token。
-后续 draft token 位置保持 -1。
+第一个未接受位置输出 recovered token；
+后续位置不再使用；
 bonus token 不追加。
 ```
 
 ---
 
-## 27. recovered token 从哪里来
+## 21. recovered token 从哪里来
 
-在 random kernel 前，会先计算 `target_probs`：
-
-```python
-target_probs = target_logits.softmax(dim=-1, dtype=torch.float32)
-```
-
-位置：`rejection_sampler.py:471` 到 `rejection_sampler.py:473`
-
-然后调用：
+`rejection_sample()` 先为每行算出 target 的 vocab 统计量：
 
 ```python
-recovered_token_ids = sample_recovered_tokens(
-    max_spec_len,
-    num_draft_tokens,
-    cu_num_draft_tokens,
-    draft_token_ids,
-    draft_probs,
-    target_probs,
-    sampling_metadata,
-    device,
-    use_fp64_gumbel,
-)
+    target_local_argmax = target_logits.new_empty(
+        num_logits, vocab_num_blocks, dtype=torch.int64
+    )
+    target_local_max = target_logits.new_empty(
+        num_logits, vocab_num_blocks, dtype=torch.float32
+    )
+    target_local_sumexp = target_logits.new_empty(
+        num_logits, vocab_num_blocks, dtype=torch.float32
+    )
 ```
 
-位置：`rejection_sampler.py:475` 到 `rejection_sampler.py:487`
+然后 `_resample_kernel` 按 vocab block 并行计算 residual 并对每个 block 采样一个候选：
 
-`sample_recovered_tokens()` 定义在：`rejection_sampler.py:663`
+```python
+    resampled_local_argmax = target_logits.new_empty(
+        num_reqs, resample_num_blocks, dtype=torch.int64
+    )
+    resampled_local_max = target_logits.new_empty(
+        num_reqs,
+        resample_num_blocks,
+        dtype=torch.float64 if use_fp64 else torch.float32,
+    )
+```
 
-它为每个 draft 位置预先采样一个 recovered token。
+这是“两阶段 argmax”：每个 block 采一个候选，再在 block 之间取最大值，
+等价于在整个词表上做一次 Gumbel-max 采样。
 
 ---
 
-## 28. recovered distribution 是什么
+## 22. recovered distribution 是什么
 
-`sample_recovered_tokens_kernel` 定义在：`rejection_sampler.py:860`
+`_resample_kernel` 按三类情况取 residual logits。
 
-如果没有 draft_probs：
-
-```python
-prob = target_probs[v]
-mask=(vocab_mask & (vocab_offset != draft_token_id))
-```
-
-位置：`rejection_sampler.py:885` 到 `rejection_sampler.py:902`
-
-含义：
-
-```text
-从 target distribution 中采样，但排除 rejected draft token。
-```
-
-如果有 draft_probs：
+### 22.1 有 draft logits：residual sampling
 
 ```python
-prob = tl.maximum(target_prob - draft_prob, 0.0)
+        # Compute the residual:
+        #   r(x) = max(p(x) - q(x), 0)
+        # Gumbel sampling needs logits, so we compute it in log space:
+        #   log(r(x)) = log(max(exp(log_p(x)) - exp(log_q(x)), 0))
+        ratio = tl.exp(draft_log_probs - target_log_probs)
+        residual_logits = tl.where(
+            ratio < 1.0,
+            target_log_probs + tldevice.log1p(-ratio),
+            float("-inf"),
+        ).to(tl.float32)
 ```
 
-位置：`rejection_sampler.py:903` 到 `rejection_sampler.py:916`
-
-也就是从 residual distribution 采样：
+也就是：
 
 ```text
 max(p(x) - q(x), 0)
@@ -940,62 +828,102 @@ max(p(x) - q(x), 0)
 
 这是 speculative decoding 论文中的修正分布，用来保证最终分布仍等价于 target model。
 
+### 22.2 没有 draft logits：one-hot 修正
+
+```python
+    else:
+        # One-hot draft. The residual is just the target distribution with
+        # the rejected draft token probability zeroed out.
+        residual_logits = tl.where(
+            block != rejected_draft_token,
+            target_logits,
+            float("-inf"),
+        ).to(tl.float32)
+```
+
+也就是：
+
+```text
+从 target distribution 中采样，但把 rejected draft token 的概率置零。
+```
+
+### 22.3 bonus / 占位行：直接用 target
+
+```python
+    if is_bonus or not is_valid_rejected_draft:
+        # Bonus token (no rejections) or -1 placeholder token. In either case,
+        # directly use the target logits.
+        residual_logits = target_logits
+```
+
 ---
 
-## 29. recovered sampling 如何实现
+## 23. recovered sampling 如何实现
 
-kernel 里会构造 Gumbel-max 风格采样：
-
-```python
-q = torch.empty((batch_size, vocab_size), ...)
-q.exponential_()
-inv_q = q.reciprocal()
-```
-
-位置：`rejection_sampler.py:678` 到 `rejection_sampler.py:696`
-
-然后在 kernel 中：
+`_resample_kernel` 每个 block 用带种子的 Gumbel-max 采样：
 
 ```python
-score = prob * inv_q
-local_max, local_id = tl.max(score, axis=0, return_indices=True)
+        value, idx = _seeded_resample_argmax(
+            residual_logits,
+            block,
+            target_mask,
+            resample_token_idx,
+            expanded_idx_mapping_ptr,
+            temp_ptr,
+            seed_ptr,
+            pos_ptr,
+            vocab_size,
+            USE_FP64=USE_FP64,
+        )
 ```
 
-位置：`rejection_sampler.py:918` 到 `rejection_sampler.py:935`
+`_seeded_resample_argmax` 用请求 seed 和 token position 生成随机数，
+因此同一请求的同一个位置可以复现。
 
-最终写入：
+`_insert_resampled_kernel` 在 block 之间取最大：
 
 ```python
-tl.store(output_token_ids_ptr + token_idx, recovered_id)
+    resampled_max_block_idx = tl.argmax(resampled_local_max, axis=0)
+    resampled = tl.load(
+        resampled_local_argmax_ptr
+        + req_idx * resampled_local_argmax_stride
+        + resampled_max_block_idx,
+    )
 ```
-
-位置：`rejection_sampler.py:936` 到 `rejection_sampler.py:937`
 
 直观理解：
 
 ```text
 对 residual distribution 做一次随机采样，
-为每个可能 rejected 的位置提前准备 recovered token。
+为“第一个未接受位置”准备 recovered token。
 ```
 
-真正是否使用 recovered token，由 `rejection_random_sample_kernel` 的 accepted 判断决定。
+真正是否使用 recovered token，由 `_rejection_kernel` 的 accepted 判断决定。
 
 ---
 
-## 30. random 全接受时如何追加 bonus
+## 24. 全接受时如何追加 bonus
 
-和 greedy kernel 一样，random kernel 末尾也会：
+全接受时 `accepted_length == num_draft_tokens`，`resample_idx` 正好指向 bonus 行：
 
 ```python
-if not rejected:
-    bonus_token_id = tl.load(bonus_token_ids_ptr + req_idx)
-    tl.store(
-        output_token_ids_ptr + req_idx * (max_spec_len + 1) + num_draft_tokens,
-        bonus_token_id,
-    )
+    is_bonus = resample_token_idx == end_idx - 1
 ```
 
-位置：`rejection_sampler.py:827` 到 `rejection_sampler.py:833`
+对 bonus 行：
+
+```python
+    if is_bonus or not is_valid_rejected_draft:
+        residual_logits = target_logits
+```
+
+也就是从 target logits 采一个 token，再写回：
+
+```python
+    tl.store(num_sampled_ptr + req_idx, num_sampled + 1)
+    ...
+    tl.store(sampled_ptr + req_idx * sampled_stride + num_sampled, resampled)
+```
 
 所以：
 
@@ -1009,36 +937,41 @@ if not rejected:
 
 ---
 
-## 31. synthetic mode 是什么
+## 25. synthetic mode 是什么
 
 `RejectionSampler.__init__()` 中：
 
 ```python
-if spec_config.rejection_sample_method == "synthetic":
-    self.synthetic_conditional_rates = torch.tensor(
-        unconditional_to_conditional_rates(
-            spec_config.synthetic_acceptance_rates
-        ),
-        dtype=torch.float32,
-        device=device,
-    )
-self.synthetic_mode = self.synthetic_conditional_rates is not None
+        self.synthetic_conditional_rates: torch.Tensor | None = None
+        if rejection_sample_method == "synthetic":
+            assert spec_config.synthetic_acceptance_rates is not None
+            self.synthetic_conditional_rates = torch.tensor(
+                unconditional_to_conditional_rates(
+                    spec_config.synthetic_acceptance_rates
+                ),
+                dtype=torch.float32,
+                device=device,
+            )
 ```
 
-位置：`rejection_sampler.py:73` 到 `rejection_sampler.py:86`
-
-在 synthetic mode 下，接受判断不使用真实 `p/q`，而使用配置的条件接受率：
+`unconditional_to_conditional_rates()` 把“每步无条件接受率”转成“条件接受率”：
 
 ```python
-rate = tl.load(synthetic_conditional_rates_ptr + pos)
-accepted = uniform_prob < rate
+def unconditional_to_conditional_rates(rates: list[float]) -> list[float]:
+    """Convert per-position unconditional rates to per-position conditional
+    rates for the early-terminating rejection loop (c_i = p_i / p_{i-1})."""
+    return [p / q if q > 0.0 else 0.0 for p, q in zip(rates, [1.0, *rates[:-1]])]
 ```
 
-greedy kernel 位置：`rejection_sampler.py:744` 到 `rejection_sampler.py:749`
+kernel 里用配置的接受率替代真实概率比：
 
-random kernel 位置：`rejection_sampler.py:800` 到 `rejection_sampler.py:803`
+```python
+                if SYNTHETIC_MODE:
+                    rate = tl.load(synthetic_conditional_rates_ptr + i)
+                    accepted = u < rate
+```
 
-用途可以理解为：
+用途：
 
 ```text
 模拟指定 acceptance rate，用于实验 / profile / synthetic benchmarking。
@@ -1046,234 +979,319 @@ random kernel 位置：`rejection_sampler.py:800` 到 `rejection_sampler.py:803`
 
 ---
 
-## 32. RejectionSampler 输出 SamplerOutput
+## 26. 其他三种验证模式
 
-`forward()` 最终返回：
+`RejectionSampler.__init__()` 还支持：
 
 ```python
-return SamplerOutput(
-    sampled_token_ids=output_token_ids,
-    logprobs_tensors=logprobs_tensors,
-)
+        elif rejection_sample_method == "block":
+            self.use_block_verification = True
+        elif rejection_sample_method == "fly":
+            assert spec_config.fly_window_size is not None
+            self.fly_window_size = spec_config.fly_window_size
 ```
 
-位置：`rejection_sampler.py:194` 到 `rejection_sampler.py:197`
+```text
+block：block verification（一次窗口内联合比，
+        kernel 注释给出论文 https://arxiv.org/abs/2403.10444）；
+fly：  基于熵的延迟确认窗口，用 fly_entropy_threshold / fly_entropy_top_k 决定是否推迟判定。
+```
+
+主路径（默认 `rejection_sample_method`）走的是逐 token 概率比：
+
+```python
+                # Speculative decoding (Leviathan et al., 2023): https://arxiv.org/abs/2211.17192
+```
+
+---
+
+## 27. 占位 draft 如何被拒绝
+
+`gather_draft_sampled()` 会把 prefill 区间的 draft 行标成 `-1`，
+`_rejection_kernel` 里：
+
+```python
+        # -1 is used for placeholder draft token ids that should be rejected.
+        is_valid_draft = draft_sampled >= 0
+        # Avoid possible OOB ptr access.
+        draft_sampled = tl.maximum(0, draft_sampled)
+        if not is_greedy and FLY_WINDOW_SIZE == 0:
+            verifying &= is_valid_draft
+```
+
+greedy 分支则通过 `accepted &= is_valid_draft` 拒绝。
+这样即使某个请求本轮只是“prefill 顺带占位 draft”，也不会接受无效 draft。
+
+---
+
+## 28. num_sampled 和 num_rejected 如何计算
+
+`rejection_sample()` 只返回 `sampled` 和 `num_sampled`。
+`num_rejected` 由 `input_batch.py` 中的 `get_num_sampled_and_rejected()` 补上：
+
+```python
+    seq_len = tl.load(seq_lens_ptr + batch_idx)
+    prefill_len = tl.load(prefill_len_ptr + req_state_idx)
+    is_chunked_prefilling = seq_len < prefill_len
+
+    num_sampled = tl.load(num_sampled_ptr + batch_idx)
+    num_sampled = tl.where(is_chunked_prefilling, 0, num_sampled)
+
+    logits_start = tl.load(cu_num_logits_ptr + batch_idx)
+    logits_end = tl.load(cu_num_logits_ptr + batch_idx + 1)
+    num_logits = logits_end - logits_start
+
+    num_rejected = num_logits - num_sampled
+    num_rejected = tl.where(is_chunked_prefilling, 0, num_rejected)
+```
+
+含义：
+
+```text
+num_rejected = draft_len + num_bonus_tokens - num_sampled
+chunked prefill 行：num_sampled = num_rejected = 0
+```
+
+后者对应“还没 prefill 完、本轮不产出 token”的请求。
+
+---
+
+## 29. RejectionSampler 输出 SamplerOutput
+
+`__call__()` 最终返回 `vllm/v1/worker/gpu/sample/output.py` 中的 `SamplerOutput`：
+
+```python
+@dataclass(slots=True)
+class SamplerOutput:
+    sampled_token_ids: torch.Tensor
+    logprobs_tensors: LogprobsTensors | None
+    num_nans: torch.Tensor | None
+    num_sampled: torch.Tensor
+    num_rejected: torch.Tensor
+    sampling_mask_tensors: SamplingMaskTensors | None = None
+```
 
 其中：
 
 ```text
 sampled_token_ids shape:
-  [batch_size, max_spec_len + 1]
+  [num_reqs, num_speculative_steps + 1]
 
-logprobs_tensors:
-  如果请求需要 logprobs，则包含对应 logprobs；否则为 None。
+num_sampled / num_rejected:
+  [num_reqs]，GPU 张量
 ```
 
-`SamplerOutput` 定义：`outputs.py:186`
+普通 `Sampler` 返回同一个结构，只是 `sampled_token_ids` 被 view 成 `[-1, 1]`：
 
 ```python
-@dataclass
-class SamplerOutput:
-    # [num_reqs, max_num_generated_tokens]
-    # Different requests can have different number of generated tokens.
-    # All requests are padded to max_num_generated_tokens.
-    # PLACEHOLDER_TOKEN_ID (-1 by default) is used for padding.
-    sampled_token_ids: torch.Tensor
-    logprobs_tensors: LogprobsTensors | None
+            sampled_token_ids=sampled.view(-1, 1),
 ```
-
-位置：`outputs.py:186` 到 `outputs.py:192`
 
 ---
 
-## 33. logprobs 如何处理
+## 30. logprobs 如何处理
 
-如果需要 logprobs：
-
-```python
-if sampling_metadata.max_num_logprobs is not None:
-    logprobs_tensors = self._get_logprobs_tensors(...)
-```
-
-位置：`rejection_sampler.py:183` 到 `rejection_sampler.py:192`
-
-`_get_logprobs_tensors()` 会先构造 `final_logits`：
+如果 batch 里有请求要 logprobs，`_get_logprobs_tensors()` 会被调用：
 
 ```python
-final_logits = torch.zeros_like(logits, dtype=torch.float32)
-final_logits[target_logits_indices] = target_logits.to(torch.float32)
-final_logits[bonus_logits_indices] = bonus_logits.to(torch.float32)
+    def _get_logprobs_tensors(
+        self,
+        sampled: torch.Tensor,
+        num_sampled: torch.Tensor,
+        logits: torch.Tensor,
+        cu_num_logits: torch.Tensor,
+        cu_num_logits_np: np.ndarray,
+        expanded_idx_mapping: torch.Tensor,
+        logprobs_dims: tuple[int, int] | None,
+    ) -> LogprobsTensors | None:
 ```
 
-位置：`rejection_sampler.py:211` 到 `rejection_sampler.py:216`
-
-然后根据 sampled token 的位置取对应 logits：
+它先把行级 sampled 压平成 `[num_logits]`：
 
 ```python
-accepted_logit_indices = (
-    logit_start_indices.unsqueeze(1) + offsets.unsqueeze(0)
-).flatten()
-accepted_logit_indices.clamp_(max=final_logits.shape[0] - 1)
-accepted_tokens = sampled_token_ids.clone().flatten()
-accepted_tokens[accepted_tokens == PLACEHOLDER_TOKEN_ID] = 0
+        flat_sampled = torch.zeros(
+            num_logits, dtype=sampled.dtype, device=sampled.device
+        )
+        _flatten_sampled_kernel[(num_reqs,)](
+            flat_sampled,
+            sampled,
+            sampled.stride(0),
+            num_sampled,
+            cu_num_logits,
+            num_warps=1,
+        )
 ```
 
-位置：`rejection_sampler.py:221` 到 `rejection_sampler.py:233`
+再交给 `compute_topk_scores()`：
+
+```python
+        return compute_topk_scores(
+            logits,
+            num_logprobs,
+            flat_sampled,
+            cu_num_generated_tokens,
+            logprob_token_ids_state=self.sampler.logprob_token_ids_state,
+            expanded_idx_mapping=expanded_idx_mapping,
+            max_per_req_token_ids=max_token_ids,
+            logits_mode=self.sampler.logprobs_mode
+            in ("raw_logits", "processed_logits"),
+        )
+```
 
 注意：
 
 ```text
-rejected / padding 位置是 -1，
-为了避免 gather_logprobs 出错，会先替换成 0；
-真正输出时会在 parse_output 中过滤掉。
+logprobs 用的 logits 取决于 logprobs_mode：
+  raw_* → 原始 logits
+  processed_* → 应用采样参数后的 processed_logits
 ```
-
-最后：
-
-```python
-return self.sampler.gather_logprobs(
-    accepted_logprobs,
-    max_num_logprobs,
-    accepted_tokens.to(torch.int64),
-)
-```
-
-位置：`rejection_sampler.py:235` 到 `rejection_sampler.py:246`
 
 ---
 
-## 34. parse_output() 如何过滤 -1
+## 31. 输出如何裁掉未使用的位置
 
-`RejectionSampler.parse_output()` 定义在：`rejection_sampler.py:248`
+`sample_tokens()` 里构造 `AsyncOutput`：
 
-输入：
+```python
+        async_output = AsyncOutput(
+            model_runner_output=model_runner_output,
+            sampler_output=sampler_output,
+            num_sampled_tokens=num_sampled,
+            main_stream=self.main_stream,
+            copy_stream=self.output_copy_stream,
+            check_ep_fault=self.check_ep_fault,
+            pending_aux_output=pending_aux_output,
+            num_drafted_tokens_per_req=num_drafted_tokens_per_req,
+            num_verified_tokens_per_req=num_verified_tokens_per_req,
+            take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
+        )
+```
+
+`AsyncOutput.get_output()` 用 `num_sampled` 裁剪：
+
+```python
+        sampled_token_ids: list[list[int]] = self.sampled_token_ids.tolist()
+        num_sampled_tokens: list[int] = self.num_sampled_tokens_np.tolist()
+        for token_ids, num_tokens in zip(sampled_token_ids, num_sampled_tokens):
+            del token_ids[num_tokens:]
+        self.model_runner_output.sampled_token_ids = sampled_token_ids
+```
+
+所以：
 
 ```text
-output_token_ids: [batch_size, max_spec_len + 1]
-vocab_size
-discard_req_indices
-logprobs_tensors
-```
-
-它先把 GPU tensor 转成 numpy：
-
-```python
-output_token_ids_np = output_token_ids.cpu().numpy()
-```
-
-位置：`rejection_sampler.py:267`
-
-然后构造有效 token mask：
-
-```python
-valid_mask = (output_token_ids_np != PLACEHOLDER_TOKEN_ID) & (
-    output_token_ids_np < vocab_size
-)
-```
-
-位置：`rejection_sampler.py:268` 到 `rejection_sampler.py:271`
-
-如果有 logprobs，也同步过滤：
-
-```python
-cu_num_tokens = [0] + valid_mask.sum(axis=1).cumsum().tolist()
-filtered_tensors = logprobs_tensors.filter(valid_mask.flatten())
-output_logprobs = filtered_tensors.tolists(cu_num_tokens)
-```
-
-位置：`rejection_sampler.py:272` 到 `rejection_sampler.py:276`
-
-最后返回每个请求的有效 token list：
-
-```python
-outputs = [
-    row[valid_mask[i]].tolist() for i, row in enumerate(output_token_ids_np)
-]
-```
-
-位置：`rejection_sampler.py:278` 到 `rejection_sampler.py:283`
-
----
-
-## 35. _bookkeeping_sync() 如何调用 parse_output()
-
-在 `GPUModelRunner._bookkeeping_sync()` 中：
-
-```python
-max_gen_len = sampled_token_ids.shape[-1]
-if max_gen_len == 1:
-    valid_sampled_token_ids = self._to_list(sampled_token_ids)
-else:
-    valid_sampled_token_ids, logprobs_lists = RejectionSampler.parse_output(
-        sampled_token_ids,
-        self.input_batch.vocab_size,
-        discard_sampled_tokens_req_indices,
-        logprobs_tensors=logprobs_tensors,
-    )
-```
-
-位置：`gpu_model_runner.py:3710` 到 `gpu_model_runner.py:3727`
-
-判断逻辑：
-
-```text
-max_gen_len == 1：
-  普通 decode 输出，每个请求 1 token。
-
-max_gen_len > 1：
-  spec decode 输出，需要过滤 -1 padding / rejected 后空位。
+GPU 上保留 fixed-width 行（方便 cudagraph / 向量化）；
+到 CPU 时按 num_sampled 直接截断成变长 list。
 ```
 
 ---
 
-## 36. _bookkeeping_sync() 如何更新 Worker 侧 token 状态
+## 32. Worker 侧状态如何回写
 
-解析出 `valid_sampled_token_ids` 后，Worker 会把它们写回 `InputBatch` 和 `CachedRequestState`：
+`sample_tokens()` 在 AsyncOutput 之后调用 `postprocess_sampled()`：
 
 ```python
-start_idx = self.input_batch.num_tokens_no_spec[req_idx]
-end_idx = start_idx + num_sampled_ids
-self.input_batch.token_ids_cpu[req_idx, start_idx:end_idx] = sampled_ids
-self.input_batch.is_token_ids[req_idx, start_idx:end_idx] = True
-self.input_batch.num_tokens_no_spec[req_idx] = end_idx
-
-req_id = req_ids[req_idx]
-req_state = self.requests[req_id]
-req_state.output_token_ids.extend(sampled_ids)
+        self.postprocess_sampled(
+            input_batch.idx_mapping,
+            sampler_output.sampled_token_ids,
+            num_sampled,
+            num_rejected,
+            input_batch.query_start_loc,
+        )
 ```
 
-位置：`gpu_model_runner.py:3751` 到 `gpu_model_runner.py:3777`
+它进 `input_batch.py` 的 `post_update()` kernel：
+
+```python
+    total_len = tl.load(total_len_ptr + req_state_idx)
+    num_sampled = tl.load(num_sampled_ptr + req_id)
+    if num_sampled > 0:
+        token_id = tl.load(
+            sampled_tokens_ptr + req_id * sampled_tokens_stride + num_sampled - 1
+        )
+        tl.store(last_sampled_tokens_ptr + req_state_idx, token_id)
+        tl.store(total_len_ptr + req_state_idx, total_len + num_sampled)
+
+    for i in range(num_sampled):
+        token_id = tl.load(sampled_tokens_ptr + req_id * sampled_tokens_stride + i)
+        tl.store(
+            all_token_ids_ptr + req_state_idx * all_token_ids_stride + total_len + i,
+            token_id,
+        )
+```
+
+以及拒绝回退：
+
+```python
+    num_rejected = tl.load(num_rejected_ptr + req_id)
+
+    computed_delta = query_len - num_rejected
+    if computed_delta != 0:
+        num_computed = tl.load(num_computed_tokens_ptr + req_state_idx)
+        tl.store(num_computed_tokens_ptr + req_state_idx, num_computed + computed_delta)
+```
 
 注意：
 
 ```text
-这是 Worker / ModelRunner 侧的 cached state，
+这是 Worker / ModelRunner 侧的 cached state；
 Scheduler 侧真正的 Request.output_token_ids 仍在 Scheduler.update_from_output() 中更新。
 ```
 
 ---
 
-## 37. Scheduler 如何统计 accepted / rejected
+## 33. Scheduler 如何统计 accepted / rejected
 
-`Scheduler.update_from_output()` 中会拿到：
-
-```python
-generated_token_ids = sampled_token_ids[req_index] if sampled_token_ids else []
-scheduled_spec_token_ids = scheduler_output.scheduled_spec_decode_tokens.get(req_id)
-```
-
-位置：`scheduler.py:1632` 到 `scheduler.py:1639`
-
-如果本轮有 scheduled draft：
+`Scheduler.update_from_output()` 中：
 
 ```python
-num_draft_tokens = len(scheduled_spec_token_ids)
-num_sampled = self.num_sampled_tokens_per_step
-num_accepted = max(len(generated_token_ids) - num_sampled, 0)
-num_rejected = num_draft_tokens - num_accepted
+            scheduled_spec_token_ids = (
+                scheduler_output.scheduled_spec_decode_tokens.get(req_id)
+            )
+            ...
+            if scheduled_spec_token_ids and (
+                generated_token_ids or self.num_sampled_tokens_per_step == 0
+            ):
+                if num_drafted_tokens_per_req is not None:
+                    assert num_verified_tokens_per_req is not None
+                    num_draft_tokens = num_drafted_tokens_per_req[req_index]
+                    num_verified = num_verified_tokens_per_req[req_index]
+                else:
+                    # The (out-of-tree) model runner does not report the counts.
+                    num_draft_tokens = num_verified = len(scheduled_spec_token_ids)
+                num_sampled = self.num_sampled_tokens_per_step
+                num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+                num_rejected = len(scheduled_spec_token_ids) - num_accepted
 ```
 
-位置：`scheduler.py:1642` 到 `scheduler.py:1650`
+其中：
+
+```text
+len(generated_token_ids)：该请求本轮真实输出的 token 数（= num_sampled）
+num_drafted_tokens_per_req：本轮真正被 draft 的 token 数
+num_verified_tokens_per_req：本轮真正进 forward 验证的 draft 数
+```
+
+`num_drafted_tokens_per_req` / `num_verified_tokens_per_req` 来自 ModelRunner：
+
+```python
+    def _get_num_drafted_and_verified(
+        self, input_batch: InputBatch
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Drafted and verified draft tokens per request.
+
+        Must run before the drafter overwrites the draft tokens being verified.
+        """
+        if self.speculator is None or input_batch.num_draft_tokens_per_req is None:
+            return None, None
+        draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+        # -1 marks a draft slot without a draft token.
+        num_drafted = (draft_tokens != -1).sum(dim=-1)
+        num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
+        num_in_forward = input_batch.cu_num_logits.diff() - num_bonus_tokens
+        num_verified = torch.minimum(num_in_forward, num_drafted)
+        return num_drafted, num_verified
+```
 
 通常 `num_sampled_tokens_per_step = 1`，所以：
 
@@ -1298,24 +1316,23 @@ rejected draft 数 = scheduled draft 数 - accepted draft 数
 
 ---
 
-## 38. Scheduler 如何修正 num_computed_tokens
+## 34. Scheduler 如何修正 num_computed_tokens
 
 如果有 rejected tokens：
 
 ```python
-if request.num_computed_tokens > 0:
-    request.num_computed_tokens -= num_rejected
-if request.num_output_placeholders > 0:
-    request.num_output_placeholders -= num_rejected
+                if not output_is_stale:
+                    if request.num_computed_tokens > 0:
+                        request.num_computed_tokens -= num_rejected
+                    if request.num_output_placeholders > 0:
+                        request.num_output_placeholders -= num_rejected
 ```
-
-位置：`scheduler.py:1651` 到 `scheduler.py:1668`
 
 原因：
 
 ```text
 Scheduler 在 schedule 后已经乐观推进了 num_computed_tokens，
-认为 scheduled draft tokens 都被计算并可能接受。
+认为 scheduled draft tokens 都会被计算并可能接受。
 
 RejectionSampler 输出后，
 rejected draft tokens 不能成为真实上下文，
@@ -1324,37 +1341,25 @@ rejected draft tokens 不能成为真实上下文，
 
 ---
 
-## 39. Scheduler 如何把输出 token 写入 request
+## 35. Scheduler 如何把输出 token 写入 request
 
 在 `Scheduler.update_from_output()` 后续：
 
 ```python
-new_token_ids = generated_token_ids
-if new_token_ids:
-    new_token_ids, stopped = self._update_request_with_output(
-        request, new_token_ids
-    )
+            new_token_ids = generated_token_ids
+            ...
+            if new_token_ids:
+                has_output_placeholders = request.num_output_placeholders > 0
+                new_token_ids, stopped = self._update_request_with_output(
+                    request, new_token_ids, is_stale=output_is_stale
+                )
 ```
-
-位置：`scheduler.py:1674` 到 `scheduler.py:1687`
-
-`_update_request_with_output()` 会逐个 append：
-
-```python
-for num_new, output_token_id in enumerate(new_token_ids, 1):
-    request.append_output_token_ids(output_token_id)
-    stopped = check_stop(request, self.max_model_len)
-    if stopped:
-        del new_token_ids[num_new:]
-        break
-```
-
-位置：`scheduler.py:1954` 到 `scheduler.py:1969`
 
 也就是说：
 
 ```text
 RejectionSampler 的有效输出 token
+  → AsyncOutput.get_output()（按 num_sampled 截断）
   → Scheduler.update_from_output()
   → Request.output_token_ids
 ```
@@ -1363,7 +1368,7 @@ RejectionSampler 的有效输出 token
 
 ---
 
-## 40. 示例：全部接受
+## 36. 示例：全部接受
 
 假设：
 
@@ -1373,13 +1378,14 @@ target 对 A/B/C 都接受
 bonus token = D
 ```
 
-RejectionSampler 输出矩阵一行：
+RejectionSampler 输出行：
 
 ```text
 [A, B, C, D]
+num_sampled = 4
 ```
 
-`parse_output()` 后：
+`AsyncOutput.get_output()` 截断后：
 
 ```text
 generated_token_ids = [A, B, C, D]
@@ -1404,7 +1410,7 @@ num_computed_tokens 不回退。
 
 ---
 
-## 41. 示例：部分接受后拒绝
+## 37. 示例：部分接受后拒绝
 
 假设：
 
@@ -1415,13 +1421,14 @@ C rejected
 recovered token = X
 ```
 
-RejectionSampler 输出矩阵一行：
+RejectionSampler 输出行：
 
 ```text
-[A, B, X, -1]
+[A, B, X, ...]
+num_sampled = 3
 ```
 
-`parse_output()` 后：
+截断后：
 
 ```text
 generated_token_ids = [A, B, X]
@@ -1447,7 +1454,7 @@ num_computed_tokens 回退 1。
 
 ---
 
-## 42. 示例：第一个 token 就拒绝
+## 38. 示例：第一个 token 就拒绝
 
 假设：
 
@@ -1457,13 +1464,14 @@ A rejected
 recovered token = X
 ```
 
-RejectionSampler 输出矩阵一行：
+RejectionSampler 输出行：
 
 ```text
-[X, -1, -1, -1]
+[X, ...]
+num_sampled = 1
 ```
 
-`parse_output()` 后：
+截断后：
 
 ```text
 generated_token_ids = [X]
@@ -1486,126 +1494,219 @@ num_computed_tokens 回退 3。
 
 ---
 
-## 43. 无 draft 请求在 mixed batch 中如何处理
+## 39. 无 draft 请求在 mixed batch 中如何处理
 
-如果 batch 中有 spec decode，但某个请求 `num_draft_tokens=0`：
+如果 batch 中有 spec decode，但某个请求 `num_draft_tokens_per_req = 0`：
 
 ```text
-它没有 target verification rows；
-但有一个 bonus / normal sampling row。
+它没有 target verification 行；
+但有一个 bonus 行。
 ```
 
-RejectionSampler 对它的输出就是一个普通 sampled token：
+rejection kernel 里 `num_draft_tokens = end_idx - start_idx - 1 = 0`，不进入验证循环，
+`accepted_length = 0`，`resample_idx = 0` 正好落在它唯一那一行：
+
+```python
+    is_bonus = resample_token_idx == end_idx - 1
+```
+
+于是它按“从 target logits 采 1 个 token”处理，输出：
 
 ```text
-[bonus_or_normal_token]
+[normal_token]
 ```
 
 这让 mixed batch 可以统一使用：
 
 ```text
-[batch_size, max_spec_len + 1]
+[num_reqs, num_speculative_steps + 1]
 ```
 
 的输出格式。
 
 ---
 
-## 44. async scheduling 下的区别
+## 40. batch-sharded sampling 下的行为
 
-在 async scheduling 下，`_bookkeeping_sync()` 不会立即把 sampled tokens 转成 CPU list：
+如果启用了 batch-sharded sampling，`sample()` 会先把 batch 按 TP rank 切开：
 
 ```python
-else:
-    valid_sampled_token_ids = []
-    invalid_req_indices = discard_sampled_tokens_req_indices.tolist()
-    ...
-    if self.input_batch.prev_sampled_token_ids is None:
-        assert sampled_token_ids.shape[-1] == 1
-        self.input_batch.prev_sampled_token_ids = sampled_token_ids
+        if self.batch_sharder is not None:
+            input_batch, sorted_logits_indices, grammar_output, shard_metadata = (
+                self.batch_sharder.shard_sampler_inputs(input_batch, grammar_output)
+            )
+            sample_hidden_states = hidden_states[sorted_logits_indices]
+            local_logits = self.model.compute_logits_local(sample_hidden_states)
+            logits = all_to_all_vocab_shards(
+                local_logits,
+                shard_metadata.num_logits_per_rank,
+                shard_metadata.num_local_logits,
+            )
+            logits = logits[:, : self.vocab_size]
 ```
 
-位置：`gpu_model_runner.py:3728` 到 `gpu_model_runner.py:3744`
+采样完成后，结果再合并回全局 batch：
 
-但 spec decode 的 padded-batch drafter 会在后续 proposal 中处理 GPU 上的 sampled tokens：
+```python
+            sampler_output = gather_sampler_output(
+                sampler_output,
+                shard_metadata,
+                device=self.device,
+                global_batch=global_input_batch,
+                local_batch=input_batch,
+                gather_num_nans=self.sampler.compute_nans,
+                logprobs_dims=self.sampler.get_logprobs_dims(
+                    global_input_batch.idx_mapping_np
+                ),
+            )
+```
+
+对 rejection sampler 的影响是：
 
 ```text
-sampled_token_ids shape:
-  [num_reqs, num_spec_tokens + 1]
-
-rejected tokens:
-  value = -1
+每个 rank 只验证自己拥有的请求；
+draft logits 也按 rank 分片缓存（DraftLogitsCache 的 row_mapping）。
 ```
 
-相关 medusa 分支位置：`gpu_model_runner.py:5029` 到 `gpu_model_runner.py:5044`
+所以自定义 rejection sampler 不允许读 batch-sharded 的 draft logits：
 
-这就是 async spec decode 中很多 `prev_num_draft_len`、`valid_sampled_token_count`、`prev_sampled_token_ids` 逻辑存在的原因。
+```python
+                assert draft_logits is None or draft_logits.row_mapping is None, (
+                    "A custom rejection sampler cannot read batch-sharded draft logits"
+                )
+```
 
 ---
 
-## 45. v1/sample 与 worker/gpu/spec_decode 两套实现的区别
+## 41. async output 与 cudagraph 的关系
 
-本文件主链路使用的是：
+spec decode 的 sampled 行宽固定为 `num_speculative_steps + 1`，
+这是为了让 FULL cudagraph replay 里 kernel 形状稳定。
 
-```text
-code/vllm/vllm/v1/sample/rejection_sampler.py
-```
-
-也就是 `GPUModelRunner._sample()` 当前直接调用的 `RejectionSampler`。
-
-源码中还存在：
+因此：
 
 ```text
-code/vllm/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
-code/vllm/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py
+GPU 侧：固定宽度 [num_reqs, num_speculative_steps + 1]
+CPU 侧：只在 get_output() 时按 num_sampled 截断
 ```
 
-这是一套更靠近新 GPU worker 分层的实现，接口围绕：
-
-```text
-InputBatch
-cu_num_logits
-idx_mapping
-expanded_idx_mapping
-positions
-draft_logits
-num_sampled / num_rejected
-```
-
-例如 `worker/gpu/spec_decode/rejection_sampler.py` 中：
+`AsyncOutput.__init__` 里的注释也说明了这一点：
 
 ```python
-sampled, num_sampled = rejection_sample(
-    processed_logits,
-    draft_logits,
-    draft_sampled,
-    input_batch.cu_num_logits,
-    pos,
-    input_batch.idx_mapping,
-    input_batch.expanded_idx_mapping,
-    input_batch.expanded_local_pos,
-    ...
-)
+        # NOTE(woosuk): We must retain references to the GPU tensors,
+        # as the copy operations are performed on a different CUDA stream than
+        # the one where the tensors were created.
 ```
-
-位置：`worker/gpu/spec_decode/rejection_sampler.py:98` 到 `worker/gpu/spec_decode/rejection_sampler.py:132`
-
-它的核心思想相同：
-
-```text
-验证 draft；
-拒绝后从 residual distribution resample；
-全接受时输出 bonus；
-返回 sampled / num_sampled / num_rejected。
-```
-
-但本文档梳理的是当前 `vllm/v1/sample/rejection_sampler.py` 的主路径。
 
 ---
 
-## 46. 容易混淆的点
+## 42. 与 attention backend 的边界
 
-### 46.1 accepted token 和 generated token 是一回事吗？
+`RejectionSampler` 不产生 attention metadata。
+它只消费 `input_batch` 的行布局，并把 `num_sampled` / `num_rejected` 交给后续流程。
+
+hybrid / Mamba backend 需要的信息由 `ModelState.prepare_attn()` 从
+`input_batch.num_draft_tokens_per_req` 推出：
+
+```python
+            num_decode_draft_tokens_np[: input_batch.num_reqs] = np.where(
+                is_decode, num_draft_tokens_per_req, -1
+            )
+```
+
+也就是说：
+
+```text
+sampler 侧：cu_num_logits / expanded_* / num_sampled
+backend 侧：num_decode_draft_tokens_cpu / num_accepted_tokens_gpu
+```
+
+两者相关，但不是同一份数据。
+
+---
+
+## 43. 与 speculator 的边界
+
+`RejectionSampler` 不产生 draft token。
+它只把 `num_sampled` / `num_rejected` 暴露出来，供 speculator 判断“上一轮哪些 draft 被拒”：
+
+```python
+        if self.speculator is not None:
+            assert self.sampler is not None
+            if isinstance(self.speculator, DraftModelSpeculator):
+                self.speculator.prepare_propose(
+                    input_batch, num_sampled, num_rejected, self.sampler
+                )
+```
+
+`DraftModelSpeculator.prepare_propose()` 会：
+
+```python
+        self.observe_verification(input_batch.idx_mapping, num_sampled, num_rejected)
+        ...
+        if self.draft_logits is not None:
+            # Verification read the previous step's draft logits.
+            self.draft_logits.assign(
+                input_batch.idx_mapping, input_batch.idx_mapping_np
+            )
+```
+
+也就是把验证结果折进 acceptance estimator，并复用 draft logits 的 cache 行。
+
+---
+
+## 44. adaptive verification 与 rejection sampler 的交互
+
+开启 adaptive verification 时，batch 会在采样前被压缩：
+
+```python
+        adaptive_verification = self.adaptive_verification if draft_tokens else None
+        ...
+        if adaptive_verification is not None:
+            num_scheduled_tokens_np, cu_num_logits_np = (
+                adaptive_verification.compact_batch(
+                    num_draft_tokens_per_req,
+                    num_scheduled_tokens_np,
+                    cu_num_logits_np,
+                )
+            )
+        ...
+            (
+                cu_num_logits,
+                query_start_loc,
+                total_num_draft_tokens,
+                num_admitted_draft_tokens,
+            ) = adaptive_verification.reallocate_drafts(req_ids, idx_mapping)
+```
+
+对 rejection sampler 的影响：
+
+```text
+1. 实际验证的行数由 reallocate_drafts() 重写后的 cu_num_logits 决定；
+2. 预算被截断时，cu_num_logits_np 只是上界，所以 logprobs 分段要改用 device 上的 cu_num_logits；
+3. 压缩后的 batch 必须能装进一个 logits chunk，所以不会走多 chunk 路径。
+```
+
+对应源码：
+
+```python
+            if self.enable_adaptive_verification:
+                # Adaptive verification keeps the true per-request boundaries
+                # on device only; cu_num_logits_np holds the pre-compacted layout.
+                cu_num_generated_tokens = cu_num_logits.clone()
+```
+
+```python
+        else:
+            assert not self.enable_adaptive_verification
+            request_chunks = _iter_request_chunks(cu_num_logits_np, max_chunk_logits)
+```
+
+---
+
+## 45. 容易混淆的点
+
+### 45.1 accepted token 和 generated token 是一回事吗？
 
 不是。
 
@@ -1617,33 +1718,55 @@ generated_token_ids：
   Scheduler 看到的最终输出 token，包含 accepted draft + recovered 或 bonus。
 ```
 
-### 46.2 rejected token 会出现在输出里吗？
+### 45.2 rejected token 会出现在输出里吗？
 
 不会。
 
-rejected 后的位置会是 `-1` padding，`parse_output()` 会过滤掉。
+`num_sampled` 只覆盖到第一个未接受位置，后面的元素在 `get_output()` 被裁掉。
 
-### 46.3 recovered token 是 draft token 吗？
+### 45.3 recovered token 是 draft token 吗？
 
 不是。
 
 它是拒绝 draft 后，从 target / residual distribution 采样出来的替代 token。
 
-### 46.4 bonus token 什么时候出现？
+### 45.4 bonus token 什么时候出现？
 
 只有所有 draft tokens 都被接受时才出现。
+实现上就是 `resample_idx == end_idx - 1`，即重采样位置落在该请求最后一行。
 
-### 46.5 draft_probs 为 None 是错误吗？
+### 45.5 draft logits 为 None 是错误吗？
 
 不是。
 
-ngram / prompt lookup 类 proposer 可能只提供 token，不提供概率。此时按 one-hot draft 处理。
+贪心 draft 或不提供分布的 proposer 都会传 `None`，此时按 one-hot draft 处理。
 
-### 46.6 RejectionSampler 会直接修改 Scheduler Request 吗？
+### 45.6 RejectionSampler 会直接修改 Scheduler Request 吗？
 
 不会。
 
 它只返回 `SamplerOutput`。Scheduler Request 的更新发生在 `Scheduler.update_from_output()`。
+
+---
+
+## 46. 只有一套 RejectionSampler 实现
+
+当前代码里 rejection sampling 只有一处实现：
+
+```text
+vllm/v1/worker/gpu/spec_decode/rejection_sampler.py       RejectionSampler 类
+vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py rejection_sample() 与全部 kernel
+```
+
+`GPUModelRunner.sample()` 直接调用它；模型可以通过 `ModelState.custom_sampler()` 换成自定义实现：
+
+```python
+            custom = self.model_state.custom_sampler(self.sampler)
+
+            if custom:
+                self.vllm_config._check_supports_watermarking(custom_sampler=True)
+                self.sampler, self.rejection_sampler = custom
+```
 
 ---
 
@@ -1652,21 +1775,24 @@ ngram / prompt lookup 类 proposer 可能只提供 token，不提供概率。此
 `RejectionSampler` 的核心流程是：
 
 ```text
-SpecDecodeMetadata
-  → 拆出 target_logits 和 bonus_logits
-  → bonus_logits 先用普通 Sampler 采样 bonus token
-  → target_logits 应用 processors / penalties / top-k / top-p
-  → greedy 请求：draft == target argmax 才接受
-  → random 请求：按 min(1, target_prob / draft_prob) 接受
-  → 拒绝时输出 recovered token
-  → 全接受时输出 bonus token
-  → 输出 [batch_size, max_spec_len + 1]，用 -1 padding
-  → parse_output() 过滤 -1
-  → Scheduler 统计 accepted / rejected 并写回 request
+InputBatch（行布局）
+  → gather_draft_sampled()：每行取 token / position，占位 draft 标 -1
+  → apply_sampling_params()：processors / penalties / temperature / min_p / top-k / top-p
+  → _compute_local_logits_stats_kernel：每 vocab block 的 argmax / max / sumexp
+  → _rejection_kernel：
+      greedy → draft == target argmax 才接受
+      random → 按 min(1, p(x) / q(x)) 接受
+      synthetic / block / fly → 走各自判定
+  → _resample_kernel：从 residual（max(p - q, 0) 或 target 去掉 rejected token）采样
+  → _insert_resampled_kernel：写到 num_sampled 位置并自增
+  → get_num_sampled_and_rejected()：num_rejected = num_logits - num_sampled
+  → SamplerOutput[sampled, num_sampled, num_rejected, logprobs]
+  → AsyncOutput：按 num_sampled 截断成 list
+  → Scheduler：统计 accepted / rejected，回退 num_computed_tokens，写回 request
 ```
 
 如果只记一句话：
 
 ```text
-RejectionSampler 不负责产生 draft，而负责把 draft 转换成“accepted prefix + recovered 或 bonus”的真实 target-equivalent 输出。
+RejectionSampler 不负责产生 draft，而负责把 draft 转换成“accepted prefix + recovered 或 bonus”的真实 target-equivalent 输出，并用 num_sampled / num_rejected 把这个结果告诉 Worker 和 Scheduler。
 ```

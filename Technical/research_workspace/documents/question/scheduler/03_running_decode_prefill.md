@@ -36,20 +36,24 @@ while req_index < len(self.running) and token_budget > 0:
     request = self.running[req_index]
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 对于每个 running 请求，Scheduler 会依次判断：
 
 ```text
-1. async / speculative 场景下是否已经确定达到 max_tokens；
-2. PP / async cadence 是否允许本轮继续 decode；
-3. DP prefill balancing 是否要求暂缓 prefill chunk；
-4. 根据 num_tokens_with_spec + placeholders - num_computed_tokens 计算 num_new_tokens；
-5. 用 long_prefill_token_threshold / token_budget / input_budget / max_model_len 截断；
-6. 如果有 encoder input，检查 encoder budget 和 encoder cache；
-7. 如果有 Mamba block 对齐要求，继续裁剪 num_new_tokens；
-8. 如果 num_new_tokens == 0，本轮跳过该 running 请求；
-9. 尝试分配新增 KV block；
-10. 分配成功则本轮调度它，分配失败则可能抢占 running 请求。
+1. input_budget 是否还容得下 drafter slot；
+2. async / speculative 场景下是否已经确定达到 max_tokens；
+3. PP / async cadence 是否允许本轮继续 decode；
+4. DP prefill balancing 是否要求暂缓 prefill chunk；
+5. ECConnector 是否有未完成的 encoder cache 传输；
+6. 根据 num_tokens_with_spec + placeholders - num_computed_tokens 计算 num_new_tokens；
+7. 用 long_prefill_token_threshold / token_budget / input_budget / max_model_len 截断；
+8. 如果有 Mamba block 对齐要求，继续裁剪 num_new_tokens；
+9. 如果有 encoder input，检查 encoder budget 和 encoder cache；
+10. multi-module MTP lookahead 裁剪；
+11. 如果 num_new_tokens == 0，本轮跳过该 running 请求；
+12. 尝试分配新增 KV block；
+13. 分配成功则本轮调度它，分配失败则可能抢占 running 请求。
 ```
 
 所以 running 请求本轮继续执行的必要条件可以概括为：
@@ -57,7 +61,8 @@ while req_index < len(self.running) and token_budget > 0:
 ```text
 请求在 self.running 中
 and token_budget > 0
-and 没有被 async/max_tokens/cadence/prefill throttle 跳过
+and input_budget > draft_slots
+and 没有被 async/max_tokens/cadence/prefill throttle/encoder 传输跳过
 and 计算出的 num_new_tokens > 0
 and KV block 分配成功
 ```
@@ -71,6 +76,7 @@ token_budget -= num_new_tokens
 input_budget -= num_new_tokens + draft_slots
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 ---
 
@@ -84,10 +90,11 @@ input_budget -= num_new_tokens + draft_slots
 self.running: list[Request] = []
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 一个请求进入 `self.running` 后，通常已经满足：
 
-1. 被 Scheduler 从 waiting / skipped_waiting 队列取出；
+1. 被 Scheduler 从某个等待队列中取出；
 2. 完成了必要的 prefix cache / external KV cache 判断；
 3. 分配过 KV Cache block；
 4. 进入过某一轮 `SchedulerOutput`；
@@ -101,11 +108,11 @@ self.running: list[Request] = []
 async scheduling / max_tokens 限制
 Pipeline Parallel decode cadence
 DP prefill balancing
-当前 token_budget
+当前 token_budget / input_budget
 max_model_len
 encoder compute budget
-encoder cache 容量
-Mamba block 对齐
+encoder cache 容量 / ECConnector 传输状态
+Mamba block 对齐 / MTP lookahead
 KV block 是否可分配
 ```
 
@@ -134,6 +141,7 @@ scheduled_running_reqs 表示本轮真正被安排执行的 running 请求。
 # num_tokens_with_spec.
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 这说明 vLLM V1 的 Scheduler 采用统一 token 追赶模型：
 
@@ -162,6 +170,7 @@ async / PP：可能还有 output placeholders 参与计算。
 每轮 `schedule()` 先初始化本轮状态：
 
 ```python
+scheduled_new_reqs: list[Request] = []
 scheduled_running_reqs: list[Request] = []
 preempted_reqs: list[Request] = []
 req_to_new_blocks: dict[str, KVCacheBlocks] = {}
@@ -171,14 +180,18 @@ input_budget = self.scheduler_config.max_num_batched_tokens
 draft_slots = ...  # speculative config 提供的每请求 drafter slot
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 如果当前 pause 状态是 `PAUSED_ALL`，则直接把预算清零：
 
 ```python
 if self._pause_state == PauseState.PAUSED_ALL:
     token_budget = 0
+if self.pp_microbatch_cap is not None and token_budget > 0:
+    token_budget = self.pp_microbatch_cap.apply(token_budget)
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 running 阶段入口是：
 
@@ -186,13 +199,16 @@ running 阶段入口是：
 req_index = 0
 while req_index < len(self.running) and token_budget > 0:
     request = self.running[req_index]
+    if input_budget <= draft_slots:
+        break
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 这说明：
 
 ```text
-running 请求只有在 token_budget > 0 时才会被扫描。
+running 请求只有在 token_budget > 0 且 input_budget 还能容纳 drafter slot 时才会被扫描。
 ```
 
 如果预算一开始就是 0，或者前面的 running 请求已经耗尽预算，则后面的 running 请求本轮不会被考虑。
@@ -204,15 +220,27 @@ running 请求只有在 token_budget > 0 时才会被扫描。
 running 循环里的第一个跳过条件是：
 
 ```python
-if (
-    request.num_output_placeholders > 0
-    and request.num_computed_tokens + 2 - request.num_output_placeholders
-    >= request.num_prompt_tokens + request.max_tokens
-):
+if self._needs_no_more_steps(request):
     req_index += 1
     continue
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
+
+判断函数是：
+
+```python
+def _needs_no_more_steps(self, request: Request) -> bool:
+    return (
+        request.num_output_placeholders > 0
+        and request.num_computed_tokens
+        + (1 + self._min_in_flight_output_tokens(request))
+        - request.num_output_placeholders
+        >= request.num_prompt_tokens + request.max_tokens
+    )
+```
+
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 这个逻辑主要服务于 async scheduling 和 speculative decoding。
 
@@ -235,13 +263,28 @@ T1: 如果这批输出回来后已经达到 max_tokens，本轮就不能再调�
 
 所以这个判断不是取消已经发出去的 forward，而是避免当前这轮再多发一步 forward。
 
-### 5.2 为什么公式里有 `+ 2 - num_output_placeholders`
+### 5.2 公式里为什么有 `1 + _min_in_flight_output_tokens - num_output_placeholders`
 
 源码判断是：
 
 ```text
-num_computed_tokens + 2 - num_output_placeholders
+num_computed_tokens
++ (1 + _min_in_flight_output_tokens(request))
+- num_output_placeholders
 ```
+
+其中：
+
+```python
+def _min_in_flight_output_tokens(self, request: Request) -> int:
+    """Min output tokens added by in-flight steps, even if all drafts are
+    rejected. At least one, for diffusion (no bonus token per step)."""
+    return max(
+        1, request.num_output_placeholder_steps * self.num_sampled_tokens_per_step
+    )
+```
+
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 在这个判断点，`num_computed_tokens` 已经被 async schedule 乐观推进过，包含了在路上的 output placeholders 对应的计算进度。因此：
 
@@ -251,14 +294,17 @@ num_computed_tokens - num_output_placeholders
 
 会退回到“已确认输出对应的已计算输入位置”。对自回归 decode 来说，这个位置比当前已确认序列长度少 1，因为最后一个已确认 token 被 forward 后才会产生下一个 token。
 
-所以需要再加 2：
+所以需要再加 1，再加上在途步骤至少会产生的输出数：
 
 ```text
 +1：从已计算输入位置回到当前已确认序列长度
-+1：这次 in-flight target forward 至少会产生 1 个 sampled token
++_min_in_flight_output_tokens：在途步骤至少会产生的 sampled token 数
+（普通自回归一步就是 1，因此等价于 +2）
 ```
 
-因此该公式表示：即使 speculative draft token 全部被拒绝，这个在路上的 target forward 返回后，请求至少会达到的序列长度。如果这个长度已经达到 `num_prompt_tokens + max_tokens`，就跳过该 running 请求。
+因此该公式表示：即使 speculative draft token 全部被拒绝，这些在途 target forward 返回后，请求至少会达到的序列长度。如果这个长度已经达到 `num_prompt_tokens + max_tokens`，就跳过该 running 请求。
+
+使用 `num_output_placeholder_steps` 而不是固定 2，是为了在 PP/async 存在多步在途时，把每一步至少会产生的 token 都算进去。
 
 ### 5.3 这个跳过不会移出 running
 
@@ -269,6 +315,7 @@ req_index += 1
 continue
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 请求仍然留在 `self.running` 中，只是本轮不继续调度。
 
@@ -284,18 +331,30 @@ if self.current_step < request.next_decode_eligible_step:
     continue
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 注释说明：
 
 ```python
-# V2+PP+async: enforce `pp_size` steps between same-req decodes
+# PP+async: enforce `pp_size` steps between same-req decodes
 # to match worker-side sampled-tokens broadcast slot ring cadence.
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
-这表示在 V2 + Pipeline Parallel + async scheduling 场景下，同一个请求不能在任意连续 step 都 decode。
+这表示在 PP + async scheduling 场景下，同一个请求不能在任意连续 step 都 decode。
 
 原因是 worker 侧 sampled token 的广播槽位有一个 ring cadence。Scheduler 需要保证同一个 request 的 decode 间隔满足 pipeline cadence，否则 worker 侧可能还没准备好消费这个请求的下一次 sampled token。
+
+`next_decode_eligible_step` 只在 `AsyncScheduler._update_after_schedule()` 中设置：
+
+```python
+request.next_decode_eligible_step = self.current_step + self.decode_stagger
+```
+
+源码文件：`vllm/v1/core/sched/async_scheduler.py`
+
+其中 `self.decode_stagger = self.parallel_config.pipeline_parallel_size`（XPU 上可通过 `VLLM_XPU_PP_MICROBATCH` 关闭 PP decode 微批，退化为 1）。
 
 因此：
 
@@ -317,24 +376,31 @@ current_step < next_decode_eligible_step
 def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 如果开启 throttle，Scheduler 会计算：
 
 ```python
+hold = self.prefill_hold
 defer_prefills = (
-    throttle_prefills and not self.prefill_capacity_bound
+    hold.hold
+    if hold is not None
+    else throttle_prefills and not self.prefill_capacity_bound
 ) and any(not r.is_prefill_chunk for r in self.running)
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 含义是：
 
 ```text
-如果当前是被 throttle 的 step，
+如果当前是被 hold / throttle 的 step，
 并且 prefill 容量没有被判定为瓶颈，
 同时 running 里存在非 prefill chunk 的请求，
 那么本轮先延后 prefill chunk，让 decode 请求填满这个 step。
 ```
+
+配置 `enable_prefill_hold` 时，跨 DP 的 `PrefillHold.hold` 取代 `throttle_prefills` 参数。
 
 running 阶段对应的跳过逻辑是：
 
@@ -344,6 +410,7 @@ if defer_prefills and request.is_prefill_chunk:
     continue
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 这类请求仍然是 running，只是当前 step 不推进 prefill。
 
@@ -364,7 +431,23 @@ DP prefill balancing 希望在某些非 cadence-aligned step 上优先保证 dec
 
 ---
 
-## 8. running 请求本轮 token 数的核心公式
+## 8. 第四类跳过：ECConnector 的 encoder cache 传输未完成
+
+```python
+if self._ec_transfer_pending(
+    request, request.num_computed_tokens - request.num_output_placeholders
+):
+    req_index += 1
+    continue
+```
+
+源码文件：`vllm/v1/core/sched/scheduler.py`
+
+当某个 encoder input 的远端传输尚未完成时，该请求本轮不能被调度。跳过而不是 `break`，是为了不妨碍后面其他 running 请求。
+
+---
+
+## 9. running 请求本轮 token 数的核心公式
 
 如果没有被前面几个条件跳过，Scheduler 开始计算本轮要给这个 running 请求安排多少 token。
 
@@ -378,6 +461,7 @@ num_new_tokens = (
 )
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 可以理解为：
 
@@ -394,7 +478,7 @@ num_new_tokens = 目标应计算 token 数 - 已经计算 token 数
 | `request.num_computed_tokens` | Scheduler 认为已经完成计算的 token 数 |
 | `num_new_tokens` | 本轮还需要补算的 token 数 |
 
-### 8.1 普通 decode 的例子
+### 9.1 普通 decode 的例子
 
 假设：
 
@@ -415,7 +499,7 @@ num_new_tokens = 105 - 104 = 1
 
 这就是普通 decode：本轮只需要计算 1 个 token 位置。
 
-### 8.2 chunked prefill 的例子
+### 9.2 chunked prefill 的例子
 
 假设：
 
@@ -434,7 +518,7 @@ num_new_tokens = 10000 - 4096 = 5904
 
 这个请求虽然已经在 running 中，但它仍然处于 prefill 没算完的阶段。后续还会被 token budget、long prefill threshold 等条件裁剪成 chunk。
 
-### 8.3 speculative decode 的例子
+### 9.3 speculative decode 的例子
 
 假设：
 
@@ -455,15 +539,18 @@ num_new_tokens = 109 - 104 = 5
 
 ---
 
-## 9. running 请求 token 数的第一层裁剪：long prefill threshold
+## 10. running 请求 token 数的第一层裁剪：long prefill threshold
 
 计算出 `num_new_tokens` 后，先受到 `long_prefill_token_threshold` 限制：
 
 ```python
-if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
-    num_new_tokens = self.scheduler_config.long_prefill_token_threshold
+if 0 < long_prefill_token_threshold < num_new_tokens:
+    num_new_tokens = long_prefill_token_threshold
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
+
+这里的阈值来自 `_effective_long_prefill_threshold(num_running + num_waiting)`：只在开启 chunked prefill 且本轮有多个可调度请求时生效，并可选地按 `long_prefill_token_threshold_adaptive` 抬到公平份额。
 
 这个限制主要用于长 prefill / chunked prefill。
 
@@ -486,14 +573,17 @@ num_new_tokens = 2048
 
 ---
 
-## 10. 第二层裁剪：本轮剩余 token_budget
+## 11. 第二层裁剪：本轮剩余 token_budget 与 input_budget
 
 接着会裁剪到当前剩余预算以内：
 
 ```python
-num_new_tokens = min(num_new_tokens, token_budget, input_budget - draft_slots)
+num_new_tokens = min(
+    num_new_tokens, token_budget, input_budget - draft_slots
+)
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 这一步保证：
 
@@ -523,7 +613,7 @@ num_new_tokens = 512
 
 ---
 
-## 11. 第三层裁剪：max_model_len
+## 12. 第三层裁剪：max_model_len
 
 接着还要保证输入位置不超过模型最大长度：
 
@@ -536,15 +626,17 @@ num_new_tokens = min(
 )
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 这里减掉 `self.num_sampled_tokens_per_step` 是为了给采样 token 留位置。
 
-普通自回归模型中：
+普通自回归生成模型中：
 
 ```python
 self.num_sampled_tokens_per_step = 1
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 所以 running 请求最多只能计算到：
 
@@ -554,75 +646,15 @@ max_model_len - 1
 
 因为本轮 forward 后还要采样下一个 token。
 
-如果是某些不采样 token 的模型或路径，`num_sampled_tokens_per_step` 可能是 0。
+pooling / diffusion 模型不采样 token，初始化时 `num_sampled_tokens_per_step` 为 0。
 
 这一步非常重要，尤其是 speculative decoding 场景。spec token 会让 `num_tokens_with_spec` 提前超过普通 decode 的 1 token 范围，如果不限制 max model length，就可能调度超过模型上下文上限的位置。
 
 ---
 
-## 12. 第四层限制：encoder input 调度
+## 13. 第四层限制：Mamba block 对齐
 
-如果 running 请求包含 encoder input，例如多模态 image/audio/video 输入，Scheduler 还要检查本轮 decoder token 范围内是否覆盖了必须处理的 encoder input。
-
-判断入口：
-
-```python
-if request.has_encoder_inputs:
-    (
-        encoder_inputs_to_schedule,
-        num_new_tokens,
-        new_encoder_compute_budget,
-        external_load_encoder_input,
-    ) = self._try_schedule_encoder_inputs(...)
-```
-
-
-`_try_schedule_encoder_inputs()` 的职责是：
-
-```text
-判断当前本轮 decoder token 范围内，哪些 encoder input 必须先被计算或加载；
-如果 encoder budget / encoder cache 不够，就缩短 num_new_tokens；
-必要时只调度到那个无法处理的 encoder input 之前。
-```
-
-函数注释说明：
-
-```python
-# Determine which encoder inputs need to be scheduled in the current step,
-# and update `num_new_tokens` and encoder token budget accordingly.
-```
-
-
-它会查找本轮 token 窗口覆盖的多模态 feature：
-
-```python
-lo, hi = get_mm_features_in_window(
-    mm_features,
-    start=num_computed_tokens,
-    end=num_computed_tokens + num_new_tokens + shift_computed_tokens,
-)
-```
-
-running 调度传入的 `shift_computed_tokens` 当前来自
-`self.num_prefill_lookahead`：EAGLE 多模块 MTP 可能让 drafter 读取 prefill
-结束附近的额外位置，因此 encoder input 的窗口、cache 释放和 chunk 结束
-判断都要把这个 lookahead 纳入考虑。
-
-
-如果本轮碰到了某个 encoder input，但 encoder compute budget 不够，或者 encoder cache 没空间，则 `num_new_tokens` 可能被缩短，甚至变成 0。
-
-因此：
-
-```text
-running 请求 token_budget 够，不代表一定能推进；
-如果前方 token 依赖一个无法安排的 encoder input，本轮也可能被截断或跳过。
-```
-
----
-
-## 13. 第五层限制：Mamba block 对齐
-
-如果模型包含 Mamba 层，并且 cache 配置要求 block 对齐，Scheduler 还会执行：
+如果模型包含 Mamba 层，并且开启前缀缓存，Scheduler 还会执行：
 
 ```python
 if self.need_mamba_block_aligned_split:
@@ -631,14 +663,29 @@ if self.need_mamba_block_aligned_split:
     )
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
-`_mamba_block_aligned_split()` 的核心逻辑不是简单按长度取整，而是先计算调度后的结束位置，再让 chunk 结束位置落在合适的 block 边界上：
+`_mamba_block_aligned_split()` 的核心逻辑不是简单按长度取整，而是先确定 prefill 的结束位置，再让 chunk 结束位置落在可缓存 Mamba state 的边界上：
 
 ```python
-aligned_end = num_computed_tokens_after_sched // block_size * block_size
-num_new_tokens = max(aligned_end - num_computed_tokens, 0)
+block_size = self.cache_config.block_size
+last_cache_position = get_reusable_prefix_length(
+    request.num_tokens,
+    num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
+    alignment_tokens=block_size,
+)
+...
+if end < prefill_end:
+    ...
+    aligned_end = end // block_size * block_size
+    if aligned_end > start or block_size <= max_prefill_tokens:
+        end = aligned_end
+...
+end = min((s for s in stops if start < s < end), default=end)
+return max(end - start, 0)
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 目的：
 
@@ -648,27 +695,26 @@ num_new_tokens = max(aligned_end - num_computed_tokens, 0)
 
 原因是 Mamba state cache 对 chunk 边界更敏感。如果 chunk 切得不对齐，可能导致 Mamba cache miss，或者无法缓存某些 state。
 
-不过源码里也有例外：
+源码里也有例外：
 
 ```python
 # As an exception, if `num_new_tokens` is less than `block_size`, the
 # state is simply not cached, requiring no special handling.
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
-所以 Mamba 对齐不是简单地永远向下取整，而是结合当前是否还处于 prefill、是否跨过最后 cache position、是否 Eagle 模式等条件决定。
+所以 Mamba 对齐不是简单地永远向下取整，而是结合当前是否还处于 prefill、是否跨过最后 cache position、是否有 prefill checkpoint block 等条件决定。
 
-当前源码还包含 Marconi cache admission 优化：如果未缓存公共前缀长度足够长，并且本轮 token 数超过该公共前缀，会把 `num_new_tokens` 截到公共前缀长度再按 block 对齐：
+当前源码还包含 shared-prefix junction 处理：`Request.shared_prefix_boundary` 是 admission 阶段检测到的共享前缀 block 边界，`_mamba_block_aligned_split()` 会把 chunk 提前停在这个 junction 上，使兄弟请求能复用该处的 Mamba state：
 
 ```python
-if (
-    num_uncached_common_prefix_tokens >= block_size
-    and num_new_tokens > num_uncached_common_prefix_tokens
-):
-    num_new_tokens = num_uncached_common_prefix_tokens
-    num_new_tokens = num_new_tokens // block_size * block_size
+junction = request.shared_prefix_boundary
+...
+junction_stop if start < junction < end else 0,
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 对于 running 调度来说，结论是：
 
@@ -689,6 +735,7 @@ if num_new_tokens == 0:
     continue
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 Scheduler 会跳过当前 running 请求，继续看后面的 running 请求。
 
@@ -703,9 +750,12 @@ Scheduler 会跳过当前 running 请求，继续看后面的 running 请求。
 # 2. The encoder budget is exhausted.
 # 3. The encoder cache is exhausted.
 # 4. Insufficient budget for a block-aligned chunk in hybrid
-#    models with mamba cache mode "align".
+#    models with Mamba prefix caching.
+# 5. Insufficient budget to keep a multi-module MTP prefill
+#    chunk out of the prefill-lookahead window.
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 这里选择 `continue` 而不是 `break` 很重要。
 
@@ -717,6 +767,7 @@ Scheduler 会跳过当前 running 请求，继续看后面的 running 请求。
 # allow the lower-priority requests to be scheduled.
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 也就是说：
 
@@ -742,6 +793,7 @@ new_blocks = self.kv_cache_manager.allocate_slots(
 )
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 这里的含义是：
 
@@ -753,6 +805,8 @@ new_blocks = self.kv_cache_manager.allocate_slots(
 如果 `allocate_slots()` 返回非 `None`，说明分配成功，请求可以被调度。
 
 如果返回 `None`，说明 KV Cache 空间不足，需要进入抢占逻辑。
+
+如果 connector 还有未完成的 block free（`has_pending_block_frees()`），抢占也拿不到空间，同样视为分配失败。
 
 ---
 
@@ -769,11 +823,16 @@ while True:
     if new_blocks is not None:
         break
 
-    # The request cannot be scheduled.
-    # Preempt the lowest-priority request.
+    if (
+        self.connector is not None
+        and self.connector.has_pending_block_frees()
+    ):
+        break
+
     ...
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 ### 16.1 PRIORITY 策略下抢占谁
 
@@ -784,9 +843,9 @@ preempted_req = max(
     self.running,
     key=lambda r: (r.priority, r.arrival_time),
 )
-self.running.remove(preempted_req)
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 这里会选择优先级最低的 running 请求。
 
@@ -801,9 +860,10 @@ self.running.remove(preempted_req)
 如果不是 PRIORITY：
 
 ```python
-preempted_req = self.running.pop()
+preempted_req = self.running[-1]
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 通常就是 running 队尾请求。
 
@@ -814,6 +874,9 @@ PRIORITY 模式下，有可能抢占到本轮前面已经调度过的 running �
 这时 Scheduler 会撤销它本轮的调度记录：
 
 ```python
+victim_index = self.running.index(preempted_req)
+del self.running[victim_index]
+...
 scheduled_running_reqs.remove(preempted_req)
 restored = num_scheduled_tokens.pop(preempted_req_id)
 token_budget += restored
@@ -822,6 +885,7 @@ req_to_new_blocks.pop(preempted_req_id)
 scheduled_spec_decode_tokens.pop(preempted_req_id, None)
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 如果它本轮还安排过 encoder input，也要恢复 encoder compute budget：
 
@@ -829,6 +893,7 @@ scheduled_spec_decode_tokens.pop(preempted_req_id, None)
 encoder_compute_budget += num_embeds_to_restore
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 这说明 running 阶段的抢占不是简单地“释放一个请求”，还要保证本轮已经构造的调度计划保持一致。
 
@@ -837,13 +902,16 @@ encoder_compute_budget += num_embeds_to_restore
 真正抢占通过：
 
 ```python
-self._preempt_request(preempted_req, scheduled_timestamp)
+self._preempt_request(
+    preempted_req,
+    scheduled_timestamp,
+    drop_stale_output=self.requires_kv_delivery,
+)
 ```
 
-当前实现还会在 KV delivery 需要保留旧输出时传入
-`drop_stale_output=self.requires_kv_delivery`，以决定 preempt 后的 stale
-output 是交付还是丢弃。
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
+当前实现会在 KV delivery 需要保留旧输出时传入 `drop_stale_output=self.requires_kv_delivery`，以决定 preempt 后的 stale output 是交付还是丢弃。
 
 `_preempt_request()` 会释放请求 block / encoder cache，并把状态改为 `PREEMPTED`，再放回 waiting 队列。
 
@@ -862,6 +930,7 @@ if preempted_req == request:
     break
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 表示已经没有更多请求可以抢占来满足它了，当前请求本轮无法调度。
 
@@ -873,10 +942,11 @@ if preempted_req == request:
 
 ```python
 if new_blocks is None:
-    # Cannot schedule this request.
+    ...
     break
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 这里是 `break`，不是 `continue`。
 
@@ -888,17 +958,30 @@ KV block 已经不足到无法满足当前请求；
 并且此时可能已经发生抢占，需要结束 running 阶段并进入后续输出构造。
 ```
 
+不过有一个例外：PRIORITY 下单请求把自己抢占掉后，会 `continue` 而不是 `break`，因为后面的 running 请求优先级更高，可能仍然放得下：
+
+```python
+if (
+    self.policy == SchedulingPolicy.PRIORITY
+    and request.status == RequestStatus.PREEMPTED
+):
+    continue
+```
+
+源码文件：`vllm/v1/core/sched/scheduler.py`
+
 另外，后续 waiting 阶段还有一个重要条件：
 
 ```python
-if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
+if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 也就是说：
 
 ```text
-只要本轮发生过抢占，Scheduler 就不会继续接纳新的 waiting 请求进入 running。
+只要本轮发生过抢占，Scheduler 就不会继续接纳新的等待请求进入 running。
 ```
 
 这是为了避免刚因为 KV block 不足抢占了 running 请求，又继续拉入新的 waiting 请求，造成资源震荡。
@@ -919,6 +1002,7 @@ input_budget -= num_new_tokens + draft_slots
 req_index += 1
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 这几个字段作用不同：
 
@@ -935,7 +1019,7 @@ req_index += 1
 scheduled_running_reqs 是 self.running 的子集。
 ```
 
-有些 running 请求可能因为 cadence、prefill throttle、encoder budget、Mamba、max_tokens 等原因被跳过，不会出现在 `scheduled_running_reqs` 中。
+有些 running 请求可能因为 cadence、prefill throttle、encoder budget、Mamba、max_tokens、ECConnector 传输等原因被跳过，不会出现在 `scheduled_running_reqs` 中。
 
 ---
 
@@ -947,6 +1031,7 @@ scheduled_running_reqs 是 self.running 的子集。
 if request.spec_token_ids:
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 Scheduler 会计算本轮实际安排了多少 spec token：
 
@@ -959,6 +1044,7 @@ num_scheduled_spec_tokens = (
 )
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 这个公式可以理解为：
 
@@ -967,12 +1053,13 @@ num_scheduled_spec_tokens = (
 就是实际调度到的 draft/spec token。
 ```
 
-如果大于 0，就把本轮用到的 spec token 写入：
+如果大于 0，就截取对应数量的 spec token 写入：
 
 ```python
 scheduled_spec_decode_tokens[request.request_id] = spec_token_ids
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 然后清空请求上的旧 draft token：
 
@@ -980,20 +1067,18 @@ scheduled_spec_decode_tokens[request.request_id] = spec_token_ids
 request.spec_token_ids = []
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 后续 Worker 返回后，如果部分 draft token 被拒绝，会在 `update_from_output()` 中回退：
 
 ```python
-request.num_computed_tokens -= num_rejected
+if request.num_computed_tokens > 0:
+    request.num_computed_tokens -= num_rejected
+if request.num_output_placeholders > 0:
+    request.num_output_placeholders -= num_rejected
 ```
 
-
-如果 async scheduling 中 placeholder 也包含 spec token，还会同步回退：
-
-```python
-request.num_output_placeholders -= num_rejected
-```
-
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 所以 speculative decode 的完整闭环是：
 
@@ -1010,18 +1095,35 @@ schedule()
 
 ## 20. running 阶段的 encoder input 记录
 
-如果 `_try_schedule_encoder_inputs()` 决定本轮要本地计算 encoder input：
+如果 `_plan_encoder_inputs()` 决定本轮要本地计算 encoder input：
 
 ```python
 if encoder_inputs_to_schedule:
     scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
-    for i in encoder_inputs_to_schedule:
-        self.encoder_cache_manager.allocate(request, i)
-        if self.ec_connector is not None:
-            self.ec_connector.update_state_after_alloc(request, i)
     encoder_compute_budget = new_encoder_compute_budget
+if encoder_inputs_to_schedule or external_load_encoder_input:
+    self._allocate_encoder_inputs(
+        request,
+        encoder_inputs_to_schedule or [],
+        external_load_encoder_input,
+        duplicate_encoder_inputs,
+        evictions,
+    )
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
+
+`_allocate_encoder_inputs()` 会：
+
+```python
+self.encoder_cache_manager.allocate(request, input_id)
+if self.ec_connector is not None:
+    self.ec_connector.on_encoder_cache_allocated(
+        request, input_id, external_load=external_load
+    )
+```
+
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 这表示：
 
@@ -1030,18 +1132,9 @@ if encoder_inputs_to_schedule:
 这些请求除了 decoder token 外，还要处理哪些 encoder input。
 ```
 
-如果 encoder input 不需要本地计算，而是可以从外部 encoder cache 加载：
+如果 encoder input 不需要本地计算，而是可以从外部 encoder cache 加载，则走 `external_load_ids` 路径：不扣 encoder compute budget，但仍要占用 encoder cache，并通知 ECConnector。
 
-```python
-if external_load_encoder_input:
-    for i in external_load_encoder_input:
-        self.encoder_cache_manager.allocate(request, i)
-        if self.ec_connector is not None:
-            self.ec_connector.update_state_after_alloc(request, i)
-```
-
-
-这类输入不会按普通本地 encoder compute 消耗预算，但仍要占用 encoder cache，并通知 ECConnector 构造元数据。
+同一批里重复的 encoder input 走 `check_and_update_cache()`，避免重复 encode。调度末尾，ECConnector 还会对本地 encode 调用 `commit_local_encode()` 预留 save。
 
 ---
 
@@ -1054,26 +1147,30 @@ running 阶段结束后，Scheduler 会构造 `SchedulerOutput`。
 ```python
 cached_reqs_data = self._make_cached_request_data(
     scheduled_running_reqs,
-    scheduled_resumed_reqs,
     num_scheduled_tokens,
     scheduled_spec_decode_tokens,
     req_to_new_blocks,
+    iteration_details=iteration_details,
 )
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 然后写入：
 
 ```python
 scheduler_output = SchedulerOutput(
+    scheduled_new_reqs=new_reqs_data,
     scheduled_cached_reqs=cached_reqs_data,
     num_scheduled_tokens=num_scheduled_tokens,
+    total_num_scheduled_tokens=total_num_scheduled_tokens,
     scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
     scheduled_encoder_inputs=scheduled_encoder_inputs,
     ...
 )
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 所以：
 
@@ -1089,45 +1186,40 @@ running 请求本轮如果被继续调度，通常会体现在 scheduled_cached_
 
 ## 22. `_make_cached_request_data()` 里 running 请求携带什么
 
-`_make_cached_request_data()` 会为 scheduled running 请求构造：
+`CachedRequestData` 的字段是：
 
 ```python
-req_ids
-new_token_ids
-new_block_ids
-all_token_ids
-num_computed_tokens
-num_output_tokens
+req_ids: list[str]
+new_token_ids: list[list[int]]
+new_block_ids: list[tuple[list[int], ...] | None]
+num_computed_tokens: list[int]
+num_output_tokens: list[int]
 ```
 
+源码文件：`vllm/v1/core/sched/output.py`
 
-其中：
+`_make_cached_request_data()` 逐个 running 请求填充：
 
 ```python
 req_ids.append(req_id)
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
-表示本轮有哪些 cached/running 请求要执行。
-
-如果使用 Pipeline Parallel 且不是 async scheduling，需要把 sampled token 传回去：
+`new_token_ids` 只在 pipeline parallel 且非 async scheduling 时填充，因为 PP 下首尾 stage 之间没有直接通信，Scheduler 需要把 sampled token 传回去：
 
 ```python
 if self.use_pp and not self.scheduler_config.async_scheduling:
+    num_tokens = num_scheduled_tokens[req_id] - len(
+        spec_decode_tokens.get(req_id, ())
+    )
     token_ids = req.all_token_ids[
         req.num_computed_tokens : req.num_computed_tokens + num_tokens
     ]
     new_token_ids.append(token_ids)
 ```
 
-
-如果请求上一轮没有被调度过，就需要传完整 token ids：
-
-```python
-if not scheduled_in_prev_step:
-    all_token_ids[req_id] = req.all_token_ids.copy()
-```
-
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 同时传递本轮新增 block：
 
@@ -1137,8 +1229,9 @@ new_block_ids.append(
 )
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
-以及调度前的计算进度：
+以及调度前的计算进度与输出计数：
 
 ```python
 num_computed_tokens.append(req.num_computed_tokens)
@@ -1147,6 +1240,7 @@ num_output_tokens.append(
 )
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 这里有一个重要细节：
 
@@ -1167,13 +1261,16 @@ SchedulerOutput 中给 Worker 的 num_computed_tokens，
 self._update_after_schedule(scheduler_output)
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 核心逻辑是：
 
 ```python
 request.num_computed_tokens += num_scheduled_token
+request.num_in_flight_tokens += num_scheduled_token
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 这表示：
 
@@ -1183,6 +1280,8 @@ request.num_computed_tokens += num_scheduled_token
 ```
 
 即使 Worker 输出还没有返回，Scheduler 也要先推进内部进度。原因是 async scheduling / pipeline parallel 下，下一轮 `schedule()` 可能会在上一轮输出回来之前发生。如果不先推进，就可能重复调度同一段 token。
+
+同时 `num_in_flight_tokens` 记录“已发出、尚未回收”的计算量，用于 preempt 时标记 stale output，以及延迟释放 block 的 fencing。
 
 ### 23.1 更新 `is_prefill_chunk`
 
@@ -1194,6 +1293,7 @@ request.is_prefill_chunk = request.num_computed_tokens < (
 )
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 这个字段表示请求当前是否还处于 prefill chunk 状态。
 
@@ -1212,24 +1312,9 @@ if defer_prefills and request.is_prefill_chunk:
     continue
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
-### 23.2 routed experts 的 block 快照
-
-如果开启返回 routed experts，Scheduler 会在 forward 开始前保存本轮调度请求的 block ids。这样即使 async scheduling 后续抢占并释放了请求 block，`update_from_output()` 仍然能按本轮执行时的 block 布局读取 routed experts：
-
-```python
-if self.enable_return_routed_experts:
-    gid = self.routed_experts_mgr.attn_gid
-    self._re_block_ids.update(
-        {
-            rid: self.kv_cache_manager.get_blocks(rid).get_block_ids()[gid]
-            for rid in num_scheduled_tokens
-        }
-    )
-```
-
-
-### 23.3 从 `_inflight_prefills` 移除
+### 23.2 从 `_inflight_prefills` 移除
 
 如果请求已经不是 prefill chunk：
 
@@ -1238,8 +1323,9 @@ if not request.is_prefill_chunk:
     self._inflight_prefills.discard(request)
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
-表示该请求不再被视为正在飞行中的 prefill。
+表示该请求不再被视为正在飞行中的 prefill。这个集合用于在异步 KV load 时计算需要保留的 block 数（`_inflight_prefill_reserved_blocks()`），避免远端 load 与本地 forward 死锁。
 
 ---
 
@@ -1253,6 +1339,7 @@ if not request.is_prefill_chunk:
 new_token_ids, stopped = self._update_request_with_output(request, new_token_ids)
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 对 speculative decode 来说，如果 draft token 被拒绝，会回退 `num_computed_tokens`：
 
@@ -1260,6 +1347,7 @@ new_token_ids, stopped = self._update_request_with_output(request, new_token_ids
 request.num_computed_tokens -= num_rejected
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 所以 running 请求的进度更新分两层：
 
@@ -1281,6 +1369,9 @@ update_from_output 阶段：
 
 ```text
 for request in self.running while token_budget > 0:
+    if input_budget <= draft_slots:
+        stop running scheduling
+
     if async placeholders show request will reach max_tokens:
         skip this request
 
@@ -1288,6 +1379,9 @@ for request in self.running while token_budget > 0:
         skip this request
 
     if defer_prefills and request.is_prefill_chunk:
+        skip this request
+
+    if ECConnector transfer pending:
         skip this request
 
     num_new_tokens = (
@@ -1300,17 +1394,20 @@ for request in self.running while token_budget > 0:
     num_new_tokens = min(num_new_tokens, token_budget, input_budget - draft_slots)
     num_new_tokens = min(num_new_tokens, max_model_len remaining space)
 
+    if need_mamba_block_aligned_split:
+        adjust num_new_tokens by Mamba block alignment
+
     if request.has_encoder_inputs:
         adjust num_new_tokens by encoder budget/cache constraints
 
-    if need_mamba_block_aligned_split:
-        adjust num_new_tokens by Mamba block alignment / common-prefix admission
+    num_new_tokens = clip by multi-module MTP prefill lookahead
 
     if num_new_tokens == 0:
         skip this request
 
     new_blocks = allocate_slots(request, num_new_tokens)
     while new_blocks is None:
+        if connector has pending block frees: stop running scheduling
         preempt one running request
         if no more request can be preempted:
             stop running scheduling
@@ -1438,6 +1535,7 @@ if defer_prefills and request.is_prefill_chunk:
     continue
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 结果：
 
@@ -1474,9 +1572,10 @@ Scheduler 会抢占一个 running 请求。
 FCFS / 非 PRIORITY 下：
 
 ```python
-preempted_req = self.running.pop()
+preempted_req = self.running[-1]
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 如果队尾是 req-c，则 req-c 被抢占：
 
@@ -1490,7 +1589,7 @@ req-c 被放回 waiting 队列头部
 
 然后 Scheduler 重新尝试给 req-a 分配 block。
 
-如果这次成功，req-a 本轮继续执行；如果还是失败，可能继续抢占，直到成功或者把当前请求也抢占掉。
+如果这次成功，req-a 本轮继续执行；如果还是失败，可能继续抢占，直到成功、没有可抢占请求，或者把当前请求也抢占掉。
 
 ---
 
@@ -1507,7 +1606,7 @@ running 请求可能处于：
 chunked prefill
 speculative decode
 等待 PP / async cadence
-等待 encoder budget
+等待 encoder budget / ECConnector 传输
 Mamba 对齐后暂时无法推进
 ```
 
@@ -1558,11 +1657,12 @@ KV block 分配失败且抢占后仍失败 → break
 waiting 阶段入口要求：
 
 ```python
-if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
+if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
-只要本轮发生抢占，就不接纳新的 waiting 请求。
+只要本轮发生抢占，就不接纳新的等待请求。
 
 ### 30.5 `num_computed_tokens` 是 Worker 已经返回的 token 数吗？
 
@@ -1574,6 +1674,7 @@ Scheduler 在 `_update_after_schedule()` 中会先把本轮已安排的 token �
 request.num_computed_tokens += num_scheduled_token
 ```
 
+源码文件：`vllm/v1/core/sched/scheduler.py`
 
 这样做是为了 async / PP 场景下避免重复调度。Worker 返回后，如果 spec token 被拒绝，再回退。
 
@@ -1639,9 +1740,11 @@ running 请求本轮候选 token 数：
 本轮可调度条件：
   request in self.running
   and token_budget > 0
+  and input_budget > draft_slots
   and current_step >= request.next_decode_eligible_step
   and not (defer_prefills and request.is_prefill_chunk)
   and not async/max_tokens skip
+  and not ECConnector transfer pending
   and num_new_tokens after all clipping > 0
   and allocate_slots(request, num_new_tokens) succeeds
 
@@ -1667,7 +1770,7 @@ running 请求本轮候选 token 数：
 `01_request_states.md` 解释了：
 
 ```text
-哪些请求在 self.running / self.waiting / self.skipped_waiting 中。
+哪些请求在 self.running / self.waiting / self.kv_holding_waiting / self.async_kv_waiting 中。
 ```
 
 `02_token_budget.md` 解释了：

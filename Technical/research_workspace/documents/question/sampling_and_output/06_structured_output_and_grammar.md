@@ -2,23 +2,24 @@
 
 源码位置：
 
-- `vllm/vllm/sampling_params.py`
-- `vllm/vllm/config/structured_outputs.py`
-- `vllm/vllm/v1/request.py`
-- `vllm/vllm/v1/engine/input_processor.py`
-- `vllm/vllm/v1/engine/core.py`
-- `vllm/vllm/v1/structured_output/__init__.py`
-- `vllm/vllm/v1/structured_output/request.py`
-- `vllm/vllm/v1/structured_output/backend_types.py`
-- `vllm/vllm/v1/structured_output/backend_xgrammar.py`
-- `vllm/vllm/v1/structured_output/utils.py`
-- `vllm/vllm/v1/worker/gpu/structured_outputs.py`
-- `vllm/vllm/v1/core/sched/scheduler.py`
-- `vllm/vllm/v1/core/sched/output.py`
-- `vllm/vllm/v1/worker/gpu_model_runner.py`
-- `vllm/vllm/v1/worker/gpu/model_runner.py`
-- `vllm/vllm/v1/worker/gpu/sample/sampler.py`
-- `vllm/vllm/v1/sample/sampler.py`
+- `vllm/sampling_params.py`
+- `vllm/config/structured_outputs.py`
+- `vllm/v1/request.py`
+- `vllm/v1/engine/input_processor.py`
+- `vllm/v1/engine/core.py`
+- `vllm/v1/structured_output/__init__.py`
+- `vllm/v1/structured_output/request.py`
+- `vllm/v1/structured_output/backend_types.py`
+- `vllm/v1/structured_output/backend_xgrammar.py`
+- `vllm/v1/structured_output/backend_guidance.py`
+- `vllm/v1/structured_output/backend_outlines.py`
+- `vllm/v1/structured_output/utils.py`
+- `vllm/v1/worker/gpu/structured_outputs.py`
+- `vllm/v1/core/sched/scheduler.py`
+- `vllm/v1/core/sched/output.py`
+- `vllm/v1/core/sched/async_scheduler.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/sample/sampler.py`
 
 本问题关注：guided decoding / structured output / grammar 如何从请求参数变成 grammar FSM，Scheduler 如何在每轮采样前生成合法 token bitmask，Worker 如何用 bitmask 屏蔽 logits，采样后 Scheduler 又如何推进 grammar 状态；同时说明它和 stop condition、spec decode、reasoning、prefill chunk 的关系。
 
@@ -80,7 +81,7 @@ Stop condition 负责“选完后要不要结束”。
 SamplingParams( structured_outputs=... )
   → SamplingParams.verify()
   → _validate_structured_outputs()
-      → 选择 backend：xgrammar / guidance / outlines / lm-format-enforcer
+      → 选择 backend：xgrammar / guidance / outlines
       → 校验 json / regex / choice / grammar / structural_tag
 
 Request.__init__()
@@ -89,7 +90,7 @@ Request.__init__()
 
 EngineCore.preprocess_add_request()
   → structured_output_manager.grammar_init(req)
-      → 首次使用时初始化 backend
+      → 按 request 的 _backend 取/建 engine-level backend
       → 异步或同步 compile_grammar()
       → request.structured_output_request.grammar = Future 或 Grammar
 
@@ -102,40 +103,34 @@ Scheduler
       → GrammarOutput(request_ids, bitmask)
 
 EngineCore.step()
-  → execute_model(scheduler_output)
+  → execute_model(scheduler_output, non_block=True)
   → grammar_output = scheduler.get_grammar_bitmask(scheduler_output)
   → sample_tokens(grammar_output)
 
-ModelRunner.sample_tokens()
-  → apply_grammar_bitmask(...)
-  → sampler(logits)
-  → sampled token
+ModelRunner.sample()
+  → structured_outputs_worker.apply_grammar_bitmask(...)
+  → sampler(logits) 或 rejection_sampler(logits)
 
 Scheduler.update_from_output()
   → _update_request_with_output()
-  → grammar.accept_tokens(req_id, new_token_ids)
+  → structured_output_manager.accept_tokens(request, new_token_ids)
   → stop / finish / output 回传
 ```
 
 对应入口：
 
-- 参数校验：`vllm/vllm/sampling_params.py:904`
-- Request 创建 structured request：`vllm/vllm/v1/request.py:87`
-- grammar 初始化：`vllm/vllm/v1/engine/core.py:879`
-- grammar bitmask 生成：`vllm/vllm/v1/core/sched/scheduler.py:1527`
-- Worker 侧应用 bitmask：`vllm/vllm/v1/worker/gpu_model_runner.py:4513`
-- 新 GPU runner 侧应用 bitmask：`vllm/vllm/v1/worker/gpu/model_runner.py:1071`
-- 采样后推进 FSM：`vllm/vllm/v1/core/sched/scheduler.py:1693`
+- 参数校验：`vllm/sampling_params.py` 中的 `SamplingParams.verify()` / `_validate_structured_outputs()`
+- Request 创建 structured request：`vllm/v1/request.py` 中的 `Request.__init__()`
+- grammar 初始化：`vllm/v1/engine/core.py` 中的 `EngineCore.preprocess_add_request()`
+- grammar bitmask 生成：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.get_grammar_bitmask()`
+- Worker 侧应用 bitmask：`vllm/v1/worker/gpu/structured_outputs.py` 中的 `StructuredOutputsWorker.apply_grammar_bitmask()`
+- 采样后推进 FSM：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.update_from_output()` 调用 `StructuredOutputManager.accept_tokens()`
 
 ---
 
 ## 4. structured_outputs 参数表示什么
 
-`StructuredOutputsParams` 定义在：
-
-```text
-vllm/vllm/sampling_params.py:72
-```
+`StructuredOutputsParams` 定义在 `vllm/sampling_params.py`。
 
 它支持的主要约束类型是：
 
@@ -148,9 +143,17 @@ json_object       # 任意 JSON object
 structural_tag    # 结构化 tag 输出
 ```
 
-对应字段：`vllm/vllm/sampling_params.py:72` 到 `vllm/vllm/sampling_params.py:84`
+此外还有非约束类的选项：
 
-这些字段互斥。
+```text
+disable_any_whitespace
+disable_additional_properties
+whitespace_pattern
+_backend（由校验阶段写入）
+_backend_was_auto（记录 backend 是否由 auto 选出）
+```
+
+这些约束字段互斥。
 
 `__post_init__()` 会校验：
 
@@ -158,8 +161,6 @@ structural_tag    # 结构化 tag 输出
 只能指定一种 structured output constraint；
 至少要指定一种 constraint。
 ```
-
-对应代码：`vllm/vllm/sampling_params.py:90` 到 `vllm/vllm/sampling_params.py:111`
 
 所以 structured output 请求不是“多个约束叠加”，而是：
 
@@ -171,11 +172,7 @@ structural_tag    # 结构化 tag 输出
 
 ## 5. structured output backend 配置
 
-全局配置定义在：
-
-```text
-vllm/vllm/config/structured_outputs.py
-```
+全局配置定义在 `vllm/config/structured_outputs.py`。
 
 `StructuredOutputsConfig.backend` 支持：
 
@@ -184,10 +181,7 @@ auto
 xgrammar
 guidance
 outlines
-lm-format-enforcer
 ```
-
-对应代码：`vllm/vllm/config/structured_outputs.py:12` 到 `vllm/vllm/config/structured_outputs.py:24`
 
 重要配置包括：
 
@@ -205,7 +199,12 @@ reasoning_parser / reasoning_parser_plugin / enable_in_reasoning
   和 reasoning 模型结合时，决定结构化约束是否在 reasoning 阶段生效。
 ```
 
-配置校验在：`vllm/vllm/config/structured_outputs.py:62` 到 `vllm/vllm/config/structured_outputs.py:74`
+配置校验在 `StructuredOutputsConfig._validate_structured_output_config()` 中：
+
+```text
+disable_any_whitespace 只能配 xgrammar / guidance；
+disable_additional_properties 只能配 guidance。
+```
 
 ---
 
@@ -214,7 +213,7 @@ reasoning_parser / reasoning_parser_plugin / enable_in_reasoning
 请求参数校验入口在 `InputProcessor._validate_params()`：
 
 ```text
-params.verify(
+sampling_params.verify(
   model_config,
   speculative_config,
   structured_outputs_config,
@@ -222,15 +221,11 @@ params.verify(
 )
 ```
 
-对应代码：`vllm/vllm/v1/engine/input_processor.py:82` 到 `vllm/vllm/v1/engine/input_processor.py:100`
-
 其中 structured output 的校验在：
 
 ```text
 SamplingParams._validate_structured_outputs()
 ```
-
-位置：`vllm/vllm/sampling_params.py:904`
 
 ### 6.1 基础限制
 
@@ -239,13 +234,13 @@ SamplingParams._validate_structured_outputs()
 ```text
 1. diffusion LLM 暂不支持 structured outputs。
 2. structured outputs 需要 tokenizer，不能 skip_tokenizer_init。
-3. V1 不支持 request-level backend 混用。
+3. V1 不支持 request-level backend 混用（只能跟随 engine 配置）。
 4. choice 不能为空列表。
-5. grammar 和 json schema 不能为空字符串。
+5. grammar / json / structural_tag 不能为空字符串。
 6. json_object 如果显式设置，只能是 True。
+7. regex 不能包含 NUL 字符。
+8. json / structural_tag 会做嵌套深度检查。
 ```
-
-对应代码：`vllm/vllm/sampling_params.py:913` 到 `vllm/vllm/sampling_params.py:975`
 
 ### 6.2 backend=auto 的选择策略
 
@@ -256,11 +251,10 @@ SamplingParams._validate_structured_outputs()
    成功则 backend = xgrammar
 
 2. 如果 xgrammar 不支持：
-   - 某些 Mistral tokenizer 或 guidance 不支持的 schema，fallback 到 outlines
-   - 否则 fallback 到 guidance
+   - Mistral Tekken tokenizer + Lark grammar 走 guidance；
+   - 非 Tekken Mistral tokenizer 或 guidance 不支持的 schema，fallback 到 outlines；
+   - 否则 fallback 到 guidance。
 ```
-
-对应代码：`vllm/vllm/sampling_params.py:1027` 到 `vllm/vllm/sampling_params.py:1059`
 
 这说明 backend 不是每步动态选择，而是在请求校验阶段就写入：
 
@@ -280,15 +274,11 @@ self.structured_output_request = StructuredOutputRequest.from_sampling_params(
 )
 ```
 
-对应代码：`vllm/vllm/v1/request.py:87` 到 `vllm/vllm/v1/request.py:89`
-
 如果请求有 structured output：
 
 ```text
 request.status = WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
 ```
-
-对应代码：`vllm/vllm/v1/request.py:111` 到 `vllm/vllm/v1/request.py:112`
 
 `use_structured_output` 只是判断：
 
@@ -296,27 +286,22 @@ request.status = WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
 self.structured_output_request is not None
 ```
 
-对应代码：`vllm/vllm/v1/request.py:258`
-
 ### 7.1 StructuredOutputRequest 保存什么
 
-`StructuredOutputRequest` 定义在：
-
-```text
-vllm/vllm/v1/structured_output/request.py:21
-```
+`StructuredOutputRequest` 定义在 `vllm/v1/structured_output/request.py`。
 
 核心字段是：
 
 ```text
 params
-_grammar                 # Future[StructuredOutputGrammar] 或 StructuredOutputGrammar
+_grammar                 # Future[StructuredOutputGrammar] / Grammar / Exception
 reasoning_ended
 reasoning_parser_kwargs
 reasoner
+masked_reasoning_end_ids
 ```
 
-其中 `_grammar` 可以是 Future，因为 grammar 编译可能是异步的。
+其中 `_grammar` 可以是 Future，因为 grammar 编译可能是异步的。`grammar` property 会在 Future 完成时把它转成 Grammar 或 Exception。
 
 ### 7.2 structured_output_key
 
@@ -337,7 +322,7 @@ grammar       → (GRAMMAR, grammar)
 structural_tag→ (STRUCTURAL_TAG, structural_tag)
 ```
 
-对应代码：`vllm/vllm/v1/structured_output/request.py:83` 到 `vllm/vllm/v1/structured_output/request.py:104`
+实现位于 `get_structured_output_key()`。
 
 ---
 
@@ -345,61 +330,68 @@ structural_tag→ (STRUCTURAL_TAG, structural_tag)
 
 grammar 编译由 `StructuredOutputManager` 负责。
 
-位置：`vllm/vllm/v1/structured_output/__init__.py:36`
-
 ### 8.1 grammar_init 的触发点
 
 `EngineCore.preprocess_add_request()` 创建 `Request` 后，如果发现请求使用 structured output：
 
 ```text
-self.structured_output_manager.grammar_init(req)
+if req.use_structured_output:
+    self.structured_output_manager.grammar_init(req)
 ```
-
-对应代码：`vllm/vllm/v1/engine/core.py:879` 到 `vllm/vllm/v1/engine/core.py:885`
 
 注释强调：
 
 ```text
 grammar_init 只在 input processing thread 调用；
+每个 request 的 structured_output_request 相互独立；
 grammar 编译可以异步；
 Scheduler 会在调度前检查 grammar 是否 ready。
 ```
 
-### 8.2 首次使用时初始化 backend
+### 8.2 backend 按名字缓存
 
-`grammar_init()` 中，如果 `self.backend is None`，会根据请求参数里的 `_backend` 初始化一个 engine-level backend：
+`StructuredOutputManager` 维护：
 
-```text
-xgrammar            → XgrammarBackend
-guidance            → GuidanceBackend
-outlines            → OutlinesBackend
-lm-format-enforcer  → LMFormatEnforcerBackend
+```python
+self.backends: dict[str, StructuredOutputBackend] = {}
 ```
 
-对应代码：`vllm/vllm/v1/structured_output/__init__.py:125` 到 `vllm/vllm/v1/structured_output/__init__.py:165`
-
-这里有一个重要限制：
+`_get_backend(backend_name)` 在第一次使用时创建：
 
 ```text
-V1 当前只支持一个 engine-level structured output backend，
-不支持不同请求混用不同 backend。
+xgrammar  → XgrammarBackend
+guidance  → GuidanceBackend
+outlines  → OutlinesBackend
 ```
+
+注意当前实现是 **按 backend 名字缓存多个 backend**，不再是“只能有一个 engine-level backend”。但请求级 backend 选择仍受 `SamplingParams._validate_structured_outputs()` 约束：请求里的 `_backend` 必须和 engine 配置一致，否则报错。
 
 ### 8.3 异步还是同步编译
 
 默认情况下会异步编译：
 
-```text
-self.executor.submit(self._create_grammar, request)
+```python
+grammar = self.executor.submit(self._create_grammar, request, backend)
 ```
 
-但 external launcher 模式下会同步编译，以避免 TP ranks 因 grammar ready 时间不同而死锁。
+但 `external_launcher` 模式下会同步编译，以避免 TP ranks 因 grammar ready 时间不同而死锁：
 
-对应代码：
+```python
+self._use_async_grammar_compilation = (
+    vllm_config.parallel_config.distributed_executor_backend
+    != "external_launcher"
+)
+```
 
-- 是否启用异步：`vllm/vllm/v1/structured_output/__init__.py:47` 到 `vllm/vllm/v1/structured_output/__init__.py:56`
-- 编译提交：`vllm/vllm/v1/structured_output/__init__.py:167` 到 `vllm/vllm/v1/structured_output/__init__.py:171`
-- fill bitmask 大 batch 并行线程池：`vllm/vllm/v1/structured_output/__init__.py:61` 到 `vllm/vllm/v1/structured_output/__init__.py:69`
+`_create_grammar()` 会取出 `(request_type, grammar_spec)` 和 `sampling_params.all_stop_token_ids`，然后调用：
+
+```python
+backend.compile_grammar(
+    request_type, grammar_spec, stop_token_ids=stop_token_ids
+)
+```
+
+把 stop token ids 传给 backend，是为了让 grammar 在终止前屏蔽 EOS / stop token。
 
 ### 8.4 Scheduler 如何等待 grammar ready
 
@@ -409,44 +401,39 @@ self.executor.submit(self._create_grammar, request)
 WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
 ```
 
-Scheduler 在尝试提升 blocked waiting request 时，会检查：
+`Scheduler._handle_blocked_waiting_request()` 会检查：
 
 ```text
 if request.status == WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
-    if not (structured_output_req and structured_output_req.grammar):
-        return False
-    request.status = WAITING
+    grammar = request.structured_output_request.grammar
+    如果 grammar 仍为 None → 本步跳过
+    如果 grammar 是 Exception → 记录 RequestError，本步跳过
+    否则 request.status = WAITING
 ```
 
-对应代码：`vllm/vllm/v1/core/sched/scheduler.py:2543` 到 `vllm/vllm/v1/core/sched/scheduler.py:2548`
-
-`StructuredOutputRequest.grammar` 属性内部会检查 Future 是否完成。
-
-对应代码：`vllm/vllm/v1/structured_output/request.py:42` 到 `vllm/vllm/v1/structured_output/request.py:70`
-
-所以请求不会在 grammar 未编译完成时进入正常调度。
+`StructuredOutputRequest.grammar` 属性内部会检查 Future 是否完成。所以请求不会在 grammar 未编译完成时进入正常调度。
 
 ---
 
 ## 9. StructuredOutputBackend 和 Grammar 的抽象
 
-抽象定义在：
-
-```text
-vllm/vllm/v1/structured_output/backend_types.py
-```
+抽象定义在 `vllm/v1/structured_output/backend_types.py`。
 
 ### 9.1 Engine-level backend
 
-`StructuredOutputBackend` 是 engine-level 的后端对象，核心接口：
+`StructuredOutputBackend` 是 engine-level 的后端 dataclass，核心接口：
 
 ```text
-compile_grammar(request_type, grammar_spec) -> StructuredOutputGrammar
-allocate_token_bitmask(max_num_seqs) -> torch.Tensor
+compile_grammar(request_type, grammar_spec, stop_token_ids=None)
+    -> StructuredOutputGrammar
 destroy()
 ```
 
-对应代码：`vllm/vllm/v1/structured_output/backend_types.py:98` 到 `vllm/vllm/v1/structured_output/backend_types.py:136`
+注意 bitmask 分配不再由 backend 提供，而是统一使用：
+
+```text
+vllm/v1/structured_output/utils.py::allocate_token_bitmask(num_rows, vocab_size)
+```
 
 ### 9.2 Request-level grammar
 
@@ -461,12 +448,16 @@ is_terminated()
 reset()
 ```
 
-对应代码：`vllm/vllm/v1/structured_output/backend_types.py:31` 到 `vllm/vllm/v1/structured_output/backend_types.py:95`
+`accept_tokens()` 的约定是：
+
+```text
+接受失败时必须保持 grammar 状态不变。
+```
 
 可以这样理解：
 
 ```text
-Backend 负责编译和分配 bitmask；
+Backend 负责编译 grammar；
 Grammar 负责维护某个请求当前生成到哪一步，以及下一步哪些 token 合法。
 ```
 
@@ -474,11 +465,7 @@ Grammar 负责维护某个请求当前生成到哪一步，以及下一步哪些
 
 ## 10. XGrammar backend 做了什么
 
-`XgrammarBackend` 定义在：
-
-```text
-vllm/vllm/v1/structured_output/backend_xgrammar.py:35
-```
+`XgrammarBackend` 定义在 `vllm/v1/structured_output/backend_xgrammar.py`。
 
 ### 10.1 初始化 tokenizer info 和 compiler
 
@@ -489,11 +476,17 @@ xgr.TokenizerInfo
 xgr.GrammarCompiler
 ```
 
-对应代码：`vllm/vllm/v1/structured_output/backend_xgrammar.py:37` 到 `vllm/vllm/v1/structured_output/backend_xgrammar.py:70`
-
-compiler 开启缓存：
+xgrammar 对特殊 token 的处理依赖请求类型（JSON 不允许特殊 token，structural tag 可能允许），因此 backend 维护两个 compiler：
 
 ```text
+compiler             # JSON / regex / 普通 grammar，过滤特殊 token
+full_vocab_compiler  # structural tag / Lark grammar，可能允许特殊 token
+```
+
+`GrammarCompiler` 开启缓存：
+
+```text
+max_threads=8
 cache_enabled=True
 cache_limit_bytes=VLLM_XGRAMMAR_CACHE_MB * 1024 * 1024
 ```
@@ -505,22 +498,27 @@ cache_limit_bytes=VLLM_XGRAMMAR_CACHE_MB * 1024 * 1024
 ```text
 JSON           → compile_json_schema(grammar_spec)
 JSON_OBJECT    → compile_json_schema('{"type": "object"}')
-GRAMMAR        → compile_grammar(grammar_spec)
+GRAMMAR        → Lark 语法走 compile_lark()，否则 compile_grammar()
 REGEX          → compile_regex_with_timeout(...)
+CHOICE         → choice_as_grammar(...) 后 compile_grammar()
 STRUCTURAL_TAG → compile_structural_tag(...)
 ```
-
-对应代码：`vllm/vllm/v1/structured_output/backend_xgrammar.py:78` 到 `vllm/vllm/v1/structured_output/backend_xgrammar.py:126`
 
 最后返回：
 
 ```text
 XgrammarGrammar(
-  matcher=xgr.GrammarMatcher(...),
+  matcher=xgr.GrammarMatcher(
+      ctx,
+      override_stop_tokens=list(stop_token_ids) if stop_token_ids else None,
+      max_rollback_tokens=num_speculative_tokens,
+  ),
   vocab_size=...,
   ctx=compiled_context,
 )
 ```
+
+`max_rollback_tokens` 由 `speculative_config.num_speculative_tokens` 决定，保证 bitmask 预演 draft 后可以回滚。
 
 ### 10.3 XgrammarGrammar 如何推进状态
 
@@ -536,13 +534,11 @@ matcher.accept_token(token)
 _is_terminated = matcher.is_terminated()
 ```
 
-对应代码：`vllm/vllm/v1/structured_output/backend_xgrammar.py:152` 到 `vllm/vllm/v1/structured_output/backend_xgrammar.py:171`
+如果中途失败，会回滚已经接受的部分，并返回 False。grammar 已 terminated 时，后续 token 直接忽略。
 
 ### 10.4 validate_tokens 和 rollback
 
 `validate_tokens()` 会临时尝试接受一串 tokens，但最后 rollback 回原状态，只返回能被接受的前缀。
-
-对应代码：`vllm/vllm/v1/structured_output/backend_xgrammar.py:173` 到 `vllm/vllm/v1/structured_output/backend_xgrammar.py:188`
 
 这对 spec decode 很重要：
 
@@ -552,13 +548,13 @@ _is_terminated = matcher.is_terminated()
 因为最终是否接受这些 draft token 还要等 target model 验证。
 ```
 
+`GuidanceGrammar` 和 `OutlinesGrammar` 也实现同一组接口。
+
 ---
 
 ## 11. Scheduler 何时标记本轮有 structured output
 
 Scheduler 每轮 schedule 后会调用 `_update_after_schedule()`。
-
-位置：`vllm/vllm/v1/core/sched/scheduler.py:1215`
 
 它会更新每个请求的 `num_computed_tokens`，并判断当前请求是否还处于 prefill chunk：
 
@@ -576,14 +572,23 @@ scheduler_output.has_structured_output_requests |= (
 )
 ```
 
-对应代码：`vllm/vllm/v1/core/sched/scheduler.py:1233` 到 `vllm/vllm/v1/core/sched/scheduler.py:1238`
-
 这说明：
 
 ```text
 prefill chunk 阶段不生成 structured output bitmask；
 只有真正要采样输出 token 的阶段才需要 grammar bitmask。
 ```
+
+`AsyncScheduler._update_after_schedule()` 还会维护两个额外标记：
+
+```text
+pending_structured_output_tokens：
+  本步是否还有 structured output 请求的 token 未就绪（有 output placeholder）。
+has_structured_output_spec_decode：
+  本步是否有 structured output 请求带 spec tokens。
+```
+
+EngineCore 的 batch queue 路径会据此决定是否先取 draft token ids 再算 bitmask。
 
 ---
 
@@ -595,19 +600,19 @@ prefill chunk 阶段不生成 structured output bitmask；
 Scheduler.get_grammar_bitmask(scheduler_output)
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:1527`
-
 主逻辑：
 
 ```text
 1. 如果 scheduler_output.has_structured_output_requests 为 False，直接返回 None。
-2. 从 scheduler_output.num_scheduled_tokens 中收集 structured output 请求 id。
-3. 跳过 prefill chunk。
-4. 调 structured_output_manager.grammar_bitmask(...)
-5. 返回 GrammarOutput(structured_output_request_ids, bitmask)
+2. 从 scheduler_output.num_scheduled_tokens 中收集 structured output 请求 id，
+   跳过 prefill chunk。
+3. 调 structured_output_manager.grammar_bitmask(
+       self.requests,
+       structured_output_request_ids,
+       scheduler_output.scheduled_spec_decode_tokens,
+   )
+4. 返回 GrammarOutput(structured_output_request_ids, bitmask)
 ```
-
-对应代码：`vllm/vllm/v1/core/sched/scheduler.py:1527` 到 `vllm/vllm/v1/core/sched/scheduler.py:1549`
 
 `GrammarOutput` 里保存两样东西：
 
@@ -634,17 +639,11 @@ if model_output is None:
     model_output = model_executor.sample_tokens(grammar_output)
 ```
 
-对应代码：`vllm/vllm/v1/engine/core.py:499` 到 `vllm/vllm/v1/engine/core.py:508`
-
 ---
 
 ## 13. grammar_bitmask 的 shape 和含义
 
-`StructuredOutputManager.grammar_bitmask()` 定义在：
-
-```text
-vllm/vllm/v1/structured_output/__init__.py:204
-```
+`StructuredOutputManager.grammar_bitmask()` 定义在 `vllm/v1/structured_output/__init__.py`。
 
 ### 13.1 bitmask 分配
 
@@ -654,19 +653,25 @@ vllm/vllm/v1/structured_output/__init__.py:204
 max_batch_size * (1 + max_num_spec_tokens)
 ```
 
-行 bitmask。
-
-对应代码：`vllm/vllm/v1/structured_output/__init__.py:214` 到 `vllm/vllm/v1/structured_output/__init__.py:226`
+行 bitmask，每行 `ceil(vocab_size / 32)` 个 int32。分配函数是 `utils.allocate_token_bitmask()`，初始值全为 -1（允许所有 token）。
 
 含义是：
 
 ```text
 非 spec decode：每个 request 需要 1 行 bitmask。
 
-spec decode：每个 request 可能需要：
+spec decode：每个 request 需要：
   num_spec_tokens 行 draft token 的 bitmask
   + 1 行 bonus / normal sampled token 的 bitmask
 ```
+
+因此每个 request 的固定块宽度是：
+
+```text
+mask_stride = max_num_spec_tokens + (1 if not diffusion else 0)
+```
+
+diffusion 模型没有 AR bonus token，所以不预留 bonus 行。
 
 ### 13.2 每一行 bitmask 表示什么
 
@@ -689,21 +694,35 @@ shape roughly = [num_masks, ceil(vocab_size / 32)]
 对于每个 structured output request，manager 会遍历：
 
 ```text
-scheduled_spec_decode_tokens[req_id] + [-1]
+chain(scheduled_spec_decode_tokens[req_id], (-1,))
 ```
 
 每一步：
 
 ```text
 1. 先 fill 当前 grammar 状态下的 bitmask。
-2. 如果 token 是 -1，则后续位置不再应用 grammar bitmask。
-3. 如果 token 不是 -1，且当前阶段应推进 grammar，则临时 accept_tokens(token)，推进 FSM。
-4. reasoning 可能在 spec window 中间结束；此时后续行开始应用 grammar，但跳过 reasoning 结束标记本身的推进。
-5. 累计推进次数。
-6. 处理完 bonus / normal sampled token 行后 rollback(state_advancements)。
+2. 根据 _get_constraint_bounds() 决定该行是否应用 grammar
+   （reasoning 未结束时前几行可能不约束）。
+3. 如果 token 是 -1，后续位置不再应用 grammar bitmask。
+4. 如果 token 不是 -1 且到达 grammar_start，则临时 accept_tokens(token) 推进 FSM。
+5. 如果 grammar 拒绝，后续位置标记为 invalid，不再推进。
+6. 处理完所有行后 rollback(state_advancements)。
 ```
 
-对应代码：`vllm/vllm/v1/structured_output/__init__.py:284` 到 `vllm/vllm/v1/structured_output/__init__.py:340`
+对应代码结构：
+
+```python
+if token == -1:
+    padding_or_grammar_invalid = True
+elif i >= grammar_start:
+    if not grammar.is_terminated() and grammar.accept_tokens(req_id, [token]):
+        state_advancements += 1
+    else:
+        padding_or_grammar_invalid = True
+...
+if state_advancements > 0:
+    grammar.rollback(state_advancements)
+```
 
 这个设计解决了 spec decode 的问题：
 
@@ -714,30 +733,41 @@ scheduled_spec_decode_tokens[req_id] + [-1]
 所以 bitmask 生成完必须 rollback。
 ```
 
+### 13.4 大 batch 的并行填充
+
+当 batch 很大且没有 spec tokens 时，`grammar_bitmask()` 会把请求分批提交给 `executor_for_fillmask` 线程池并行填 bitmask。阈值由 `fill_bitmask_parallel_threshold` 控制，默认按 `max_num_seqs` 判断。
+
 ---
 
 ## 14. reasoning 场景下什么时候启用 bitmask
 
 Structured output 可以和 reasoning parser 结合。
 
-`StructuredOutputManager.should_fill_bitmask()` 决定本轮是否真的填 grammar bitmask。
+当前实现由 `_get_constraint_bounds()` 返回约束起点，不再维护单独的布尔开关：
 
-位置：`vllm/vllm/v1/structured_output/__init__.py:305`
+```text
+_CONSTRAINED_FROM_START = ConstraintBounds(0, 0)
+_NO_SPEC_TOKENS = ConstraintBounds(1, 1)
+```
 
 规则是：
 
 ```text
-如果没有 reasoner：
-  直接填 bitmask。
-
 如果 enable_in_reasoning=True：
-  reasoning 阶段也填 bitmask。
+  从第一个 token 开始就应用 grammar。
+
+如果 request.reasoning_ended 已为 True：
+  从第一个 token 开始应用 grammar。
+
+如果没有 reasoner：
+  从第一个 token 开始应用 grammar。
 
 否则：
-  只有 reasoning 已结束后才填 bitmask。
+  - 没有 spec tokens 时，返回 _NO_SPEC_TOKENS，bonus 行不约束；
+  - 有 spec tokens 时，用 reasoner.find_reasoning_end() /
+    is_reasoning_end_streaming() 找到 reasoning 结束位置，
+    只约束结束位置之后的内容。
 ```
-
-对应代码：`vllm/vllm/v1/structured_output/__init__.py:305` 到 `vllm/vllm/v1/structured_output/__init__.py:323`
 
 这解决的是“思考内容”和“最终结构化答案”之间的边界问题：
 
@@ -746,45 +776,44 @@ Structured output 可以和 reasoning parser 结合。
 如果过早施加 JSON grammar，会把 reasoning 阶段也限制成 JSON。
 ```
 
+另外 `_masked_reasoning_ends()` 会计算那些“既是 reasoning 结束标记、又是 grammar 不允许的首个内容 token”的 token id，并在 reasoning 阶段把它们从 bitmask 中屏蔽，避免模型采样到必然非法的结束标记。
+
 ---
 
 ## 15. Worker 如何把 grammar bitmask 应用到 logits
 
-vLLM 里有两条相关路径：
+Worker 侧由：
 
 ```text
-GPUModelRunner 路径：
-  vllm/vllm/v1/structured_output/utils.py::apply_grammar_bitmask
-
-新 GPU runner 路径：
-  vllm/vllm/v1/worker/gpu/structured_outputs.py::StructuredOutputsWorker
+vllm/v1/worker/gpu/structured_outputs.py::StructuredOutputsWorker
 ```
 
-两者目标相同：
+完成。它不再使用 Scheduler 的 request 顺序，而是按 `input_batch.req_ids` 重新映射。
+
+`StructuredOutputsWorker` 初始化时持有：
 
 ```text
-在 sampler 运行之前，把非法 token 的 logits 置为 -inf。
+logits_indices: UvaBufferPool(1, torch.int32)
+grammar_bitmask: UvaBufferPool((1, ceil(vocab_size / 32)), torch.int32)
+mask_stride: 每个 request 的 bitmask 行数
+```
+
+`ModelRunner.sample()` 中调用：
+
+```python
+self.structured_outputs_worker.apply_grammar_bitmask(
+    logits,
+    input_batch,
+    grammar_output.structured_output_request_ids,
+    grammar_output.grammar_bitmask,
+)
 ```
 
 ---
 
-## 16. GPUModelRunner 路径：apply_grammar_bitmask
+## 16. apply_grammar_bitmask 如何对齐 batch 与 logits
 
-`GPUModelRunner.sample_tokens()` 中，在 `_sample()` 之前：
-
-```text
-if grammar_output is not None:
-    apply_grammar_bitmask(
-        scheduler_output,
-        grammar_output,
-        self.input_batch,
-        logits,
-    )
-```
-
-对应代码：`vllm/vllm/v1/worker/gpu_model_runner.py:4512` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4516`
-
-### 16.1 为什么要重新排序 bitmask
+### 16.1 为什么需要重新映射
 
 Scheduler 生成的 bitmask 顺序是：
 
@@ -800,110 +829,40 @@ input_batch.req_ids
 
 两者不一定一致。
 
-所以 `apply_grammar_bitmask()` 会先构造：
+`apply_grammar_bitmask()` 先构造 `req_id -> batch_idx` 映射，再为每个 structured request 生成：
 
 ```text
-struct_out_req_batch_indices
-out_indices
-sorted_bitmask
+mapping = [
+    req_id_to_idx[req_id] * self.mask_stride + position
+    for req_id in grammar_req_ids
+    for position in range(self.mask_stride)
+]
 ```
 
-对应代码：`vllm/vllm/v1/structured_output/utils.py:103` 到 `vllm/vllm/v1/structured_output/utils.py:140`
+这个 mapping 同时编码了 request 在 batch 中的行号和该 request 内的 bitmask 位置。
 
-### 16.2 spec decode 下 logits index 如何对齐
+### 16.2 spec decode 下如何对齐 logits 行
 
-`apply_grammar_bitmask()` 会考虑：
+kernel 用 `input_batch.cu_num_logits` 找到每个 request 的 logits 起始行：
+
+```python
+logits_idx = tl.load(cu_num_logits_ptr + req_idx)
+num_req_logits = tl.load(cu_num_logits_ptr + req_idx + 1) - logits_idx
+logits_idx += position_idx
+position_is_active = position_idx < num_req_logits
+```
+
+因此：
 
 ```text
-scheduler_output.scheduled_spec_decode_tokens
+position 0 对应 bonus / 普通采样行；
+position 1..N 对应 draft 行；
+超出 num_req_logits 的位置自动跳过。
 ```
 
-每个 request 的 logits 位置会因为 draft tokens 增加 offset：
+这条“超出则跳过”的规则也兼容 adaptive verification 压缩后的 batch。
 
-```text
-logit_index = batch_index + cumulative_offset
-cumulative_offset += len(spec_tokens.get(req_id, ()))
-```
-
-对应代码：`vllm/vllm/v1/structured_output/utils.py:112` 到 `vllm/vllm/v1/structured_output/utils.py:120`
-
-然后对每个 structured request 写入：
-
-```text
-1 + num_spec_tokens
-```
-
-行 bitmask。
-
-对应代码：`vllm/vllm/v1/structured_output/utils.py:132` 到 `vllm/vllm/v1/structured_output/utils.py:140`
-
-### 16.3 最终如何 mask logits
-
-GPU 情况下调用：
-
-```text
-xgr.apply_token_bitmask_inplace(logits, grammar_bitmask, indices=index_tensor)
-```
-
-对应代码：`vllm/vllm/v1/structured_output/utils.py:150` 到 `vllm/vllm/v1/structured_output/utils.py:161`
-
-CPU 情况也会调用 xgrammar 的 CPU mask 逻辑，只是必要时把 logits 转成 float32 后再拷回。
-
-对应代码：`vllm/vllm/v1/structured_output/utils.py:163` 到 `vllm/vllm/v1/structured_output/utils.py:174`
-
----
-
-## 17. 新 GPU runner 路径：StructuredOutputsWorker
-
-`StructuredOutputsWorker` 定义在：
-
-```text
-vllm/vllm/v1/worker/gpu/structured_outputs.py:12
-```
-
-初始化时预分配：
-
-```text
-logits_indices: [max_num_logits]
-grammar_bitmask: [max_num_logits, ceil(vocab_size / 32)]
-copy_stream
-```
-
-对应代码：`vllm/vllm/v1/worker/gpu/structured_outputs.py:12` 到 `vllm/vllm/v1/worker/gpu/structured_outputs.py:21`
-
-新 GPU runner 在 sample 中调用：
-
-```text
-self.structured_outputs_worker.apply_grammar_bitmask(
-  logits,
-  input_batch,
-  grammar_output.structured_output_request_ids,
-  grammar_output.grammar_bitmask,
-)
-```
-
-对应代码：`vllm/vllm/v1/worker/gpu/model_runner.py:1071` 到 `vllm/vllm/v1/worker/gpu/model_runner.py:1079`
-
-### 17.1 mapping 如何构造
-
-它会根据：
-
-```text
-input_batch.req_ids
-input_batch.cu_num_logits_np
-```
-
-把每个 structured request 映射到 logits 行区间：
-
-```text
-logits_start_idx = cu_num_logits[req_idx]
-logits_end_idx = cu_num_logits[req_idx + 1]
-mapping.extend(range(logits_start_idx, logits_end_idx))
-```
-
-对应代码：`vllm/vllm/v1/worker/gpu/structured_outputs.py:39` 到 `vllm/vllm/v1/worker/gpu/structured_outputs.py:48`
-
-### 17.2 Triton kernel 如何 mask
+### 16.3 Triton kernel 如何 mask
 
 `_apply_grammar_bitmask_kernel` 会：
 
@@ -913,11 +872,21 @@ mapping.extend(range(logits_start_idx, logits_end_idx))
 3. 对非法 token 位置写入 -inf。
 ```
 
-对应代码：`vllm/vllm/v1/worker/gpu/structured_outputs.py:85` 到 `vllm/vllm/v1/worker/gpu/structured_outputs.py:115`
+核心逻辑：
+
+```python
+bitmask = ((packed_bitmask[:, None] >> (tl.arange(0, 32)[None, :])) & 1) == 0
+...
+tl.store(
+    logits_ptr + logits_idx * logits_stride + block_offset,
+    -float("inf"),
+    mask=position_is_active & bitmask & (block_offset < vocab_size),
+)
+```
 
 ---
 
-## 18. sampler 中 structured output 的位置
+## 17. sampler 中 structured output 的位置
 
 structured output mask 发生在 sampler 之前。
 
@@ -930,18 +899,18 @@ Sampler.__call__()
       → logit_bias
       → penalties
       → bad_words
+      → thinking budget
       → temperature
       → min_p
   → top_k / top_p
-  → gumbel_sample 或 flashinfer_sample
+  → gumbel_sample 或 flashinfer_sample / xpu_sample
 ```
 
-对应代码：
+对应入口：
 
-- worker GPU sampler 入口：`vllm/vllm/v1/worker/gpu/sample/sampler.py:72`
-- worker GPU sampling params 应用：`vllm/vllm/v1/worker/gpu/sample/sampler.py:146`
-- worker GPU sample 主流程：`vllm/vllm/v1/worker/gpu/sample/sampler.py:198`
-- 新 runner sampler 顺序说明：`vllm/vllm/v1/sample/sampler.py:20` 到 `vllm/vllm/v1/sample/sampler.py:58`
+- worker GPU sampler 入口：`vllm/v1/worker/gpu/sample/sampler.py` 中的 `Sampler.__call__()`
+- worker GPU sampling params 应用：同文件的 `Sampler.apply_sampling_params()`
+- worker GPU sample 主流程：同文件的 `Sampler.sample()`
 
 因此结构化约束和其他采样参数的关系是：
 
@@ -954,23 +923,39 @@ Sampler.__call__()
 
 ---
 
-## 19. 采样后 grammar 状态在哪里推进
+## 18. 采样后 grammar 状态在哪里推进
 
 采样完成后，`Scheduler.update_from_output()` 会更新 request。
-
-位置：`vllm/vllm/v1/core/sched/scheduler.py:1551`
 
 核心顺序是：
 
 ```text
 1. 从 ModelRunnerOutput 取 generated_token_ids。
 2. 调 _update_request_with_output() 写入 request 输出，并检查 stop。
-3. 如果请求需要 structured output advance：
-   grammar.accept_tokens(req_id, new_token_ids)
-4. 如果 grammar 拒绝，则 request FINISHED_ERROR。
+3. 如果请求有输出 token：
+   structured_output_manager.accept_tokens(request, new_token_ids)
+4. 如果 grammar 拒绝，则 request FINISHED_ERROR，且 resumable=False。
 ```
 
-对应代码：`vllm/vllm/v1/core/sched/scheduler.py:1683` 到 `vllm/vllm/v1/core/sched/scheduler.py:1717`
+对应代码：
+
+```python
+if new_token_ids and not self.structured_output_manager.accept_tokens(
+    request, new_token_ids
+):
+    request.status = RequestStatus.FINISHED_ERROR
+    request.resumable = False
+```
+
+`StructuredOutputManager.accept_tokens()` 内部会：
+
+```text
+1. 用 _get_constraint_bounds(..., spec_tokens_committed=True)
+   计算 grammar 起点；
+2. 如果起点超过 token 数，直接返回 True；
+3. 置 structured_req.reasoning_ended = True；
+4. grammar.accept_tokens(request.request_id, new_token_ids[grammar_start:])
+```
 
 这说明：
 
@@ -988,68 +973,69 @@ spec decode 的接受 / 拒绝、stop、preemption 等都能统一对账。
 
 ---
 
-## 20. speculative decoding 下的特殊处理
+## 19. speculative decoding 下的特殊处理
 
-Structured output 和 spec decode 有两个关键交互。
+Structured output 和 spec decode 有三个关键交互。
 
-### 20.1 draft token 需要先 validate
+### 19.1 draft token 在写入 request 前被 trim
 
-当 worker 生成 draft tokens 后，Scheduler 会调用：
-
-```text
-update_draft_token_ids()
-```
-
-如果请求使用 structured output，就执行：
+当 worker 生成 draft tokens 后，Scheduler 在 `update_draft_token_ids()` 中调用：
 
 ```text
-spec_token_ids = metadata.grammar.validate_tokens(spec_token_ids)
+request.spec_token_ids = structured_output_manager.trim_spec_tokens(
+    request, spec_token_ids
+)
 ```
 
-对应代码：`vllm/vllm/v1/core/sched/scheduler.py:2005` 到 `vllm/vllm/v1/core/sched/scheduler.py:2025`
+`trim_spec_tokens()` 会：
 
-这会过滤掉不符合 grammar 的 draft token。
+```text
+1. 去掉 -1 padding；
+2. 计算 grammar_start；
+3. grammar 已 terminated 时只保留 grammar_start 之前的前缀；
+4. 否则用 grammar.validate_tokens() 截断非法后缀，并保留最多一个额外位置。
+```
 
-### 20.2 已经进入 SchedulerOutput 的 spec tokens 也要过滤
+这会过滤掉不符合 grammar 的 draft 后缀。
 
-batch queue / async 场景下，可能需要在已生成的 `SchedulerOutput` 里更新 draft tokens。
+### 19.2 已进入 SchedulerOutput 的 spec tokens 只做截断和 padding
 
-`update_draft_token_ids_in_output()` 会：
+batch queue / async 场景下，`update_draft_token_ids_in_output()` 会：
 
 ```text
 1. 截断 draft tokens 到本轮 scheduled 数量。
-2. validate_tokens() 过滤不符合 grammar 的前缀。
-3. 对无效位置补 -1。
-4. 记录 num_invalid_spec_tokens。
+2. 用 -1 补齐回原槽位数。
+3. 写回 scheduler_output.scheduled_spec_decode_tokens。
 ```
 
-对应代码：`vllm/vllm/v1/core/sched/scheduler.py:2027` 到 `vllm/vllm/v1/core/sched/scheduler.py:2063`
+注意它 **不在这里做 grammar validate，也不维护单独的 invalid 计数**。代码注释明确说明：
 
-EngineCore 的 batch queue 路径也说明：在计算 deferred request 的 grammar bitmask 前，要先过滤 draft tokens。
+```text
+Preserve draft slots; rejection sampling handles grammar violations.
+```
 
-对应代码：`vllm/vllm/v1/engine/core.py:624` 到 `vllm/vllm/v1/engine/core.py:638`
+这些 `-1` 会让 rejection kernel 直接把对应 draft 判为无效并拒绝，从而在采样阶段保证结果合法。
 
-### 20.3 bitmask 生成时模拟 draft token 推进
+### 19.3 bitmask 生成时模拟 draft token 推进
 
 如前文所述，`grammar_bitmask()` 会为 spec tokens 临时 accept，再 rollback。
-
-对应代码：`vllm/vllm/v1/structured_output/__init__.py:284` 到 `vllm/vllm/v1/structured_output/__init__.py:340`
 
 所以 spec decode 下的原则是：
 
 ```text
-validate_tokens 用于过滤 draft token；
+trim_spec_tokens 用于提前剪掉明显非法的 draft 后缀；
 grammar_bitmask 用于约束 target / bonus 位置；
-accept_tokens 只在最终输出回收时真正推进 FSM。
+accept_tokens 只在最终输出回收时真正推进 FSM；
+已调度的非法 draft 由 rejection sampler 拒绝。
 ```
 
 ---
 
-## 21. structured output 和 stop condition 的区别
+## 20. structured output 和 stop condition 的区别
 
 Structured output 和 stop condition 经常容易混淆。
 
-### 21.1 structured output
+### 20.1 structured output
 
 它回答的是：
 
@@ -1063,7 +1049,7 @@ Structured output 和 stop condition 经常容易混淆。
 采样前 logits mask。
 ```
 
-### 21.2 stop condition
+### 20.2 stop condition
 
 它回答的是：
 
@@ -1077,7 +1063,7 @@ Structured output 和 stop condition 经常容易混淆。
 采样后 Scheduler.update_from_output()。
 ```
 
-### 21.3 二者可以同时存在
+### 20.3 二者可以同时存在
 
 例如 JSON schema 约束会限制每一步 token 必须形成合法 JSON；但请求仍然可能因为：
 
@@ -1091,6 +1077,8 @@ length cap
 
 结束。
 
+编译 grammar 时，`all_stop_token_ids` 会传给 backend，让 grammar 在终止前屏蔽这些 stop token，避免结构化输出被提前截断。
+
 所以：
 
 ```text
@@ -1100,15 +1088,13 @@ stop 也不替代 structured output。
 
 ---
 
-## 22. 为什么 prefill chunk 不生成 grammar bitmask
+## 21. 为什么 prefill chunk 不生成 grammar bitmask
 
 Scheduler 标记 structured output 请求时有条件：
 
 ```text
 request.use_structured_output and not request.is_prefill_chunk
 ```
-
-对应代码：`vllm/vllm/v1/core/sched/scheduler.py:1236` 到 `vllm/vllm/v1/core/sched/scheduler.py:1238`
 
 原因是：
 
@@ -1121,7 +1107,7 @@ grammar bitmask 只用于限制“下一步采样候选 token”。
 
 ---
 
-## 23. bitmask 为空、终止和 full mask
+## 22. bitmask 为空、终止和 full mask
 
 `StructuredOutputManager._fill_bitmasks()` 中有一个分支：
 
@@ -1132,15 +1118,11 @@ else:
     bitmask[index].fill_(self._full_mask)
 ```
 
-对应代码：`vllm/vllm/v1/structured_output/__init__.py:186` 到 `vllm/vllm/v1/structured_output/__init__.py:197`
-
 `_full_mask` 是：
 
 ```text
 torch.tensor(-1, dtype=torch.int32)
 ```
-
-对应代码：`vllm/vllm/v1/structured_output/__init__.py:58` 到 `vllm/vllm/v1/structured_output/__init__.py:59`
 
 这表示：
 
@@ -1150,19 +1132,21 @@ torch.tensor(-1, dtype=torch.int32)
 不再额外限制 logits。
 ```
 
+如果该行还有 `masked_ids`（reasoning 阶段需要屏蔽的隐式 reasoning-end token），会在 full mask 基础上把这些 bit 清掉。
+
 如果最终真实输出 token 被 grammar 拒绝，Scheduler 会把请求置为：
 
 ```text
 FINISHED_ERROR
 ```
 
-对应代码：`vllm/vllm/v1/core/sched/scheduler.py:1706` 到 `vllm/vllm/v1/core/sched/scheduler.py:1717`
+并标记 `resumable=False`。
 
 ---
 
-## 24. 几个容易混淆的点
+## 23. 几个容易混淆的点
 
-### 24.1 grammar bitmask 不负责 detokenize
+### 23.1 grammar bitmask 不负责 detokenize
 
 bitmask 工作在 token id 维度：
 
@@ -1172,7 +1156,7 @@ bitmask 工作在 token id 维度：
 
 它不负责把 token 还原成字符串，也不负责做 stop string 匹配。
 
-### 24.2 grammar 编译不在每一步重复做
+### 23.2 grammar 编译不在每一步重复做
 
 grammar 编译在请求进入时由 `grammar_init()` 启动。
 
@@ -1182,27 +1166,27 @@ grammar 编译在请求进入时由 `grammar_init()` 启动。
 根据当前 FSM 状态 fill_bitmask。
 ```
 
-### 24.3 Scheduler 持有 grammar 权威状态
+### 23.3 Scheduler 持有 grammar 权威状态
 
 Worker 只是使用 bitmask mask logits。
 
 真正的 FSM 推进发生在 Scheduler 回收输出后。
 
-### 24.4 request id 顺序和 GPU batch 顺序可能不同
+### 23.4 request id 顺序和 GPU batch 顺序可能不同
 
-所以 worker 侧必须把 Scheduler 生成的 bitmask 重新对齐到 `input_batch.req_ids` / logits 行。
+所以 worker 侧必须把 Scheduler 生成的 bitmask 重新对齐到 `input_batch.req_ids` / `cu_num_logits` 行。
 
-### 24.5 spec decode 下不能直接 advance grammar
+### 23.5 spec decode 下不能直接 advance grammar
 
 draft token 还不一定被接受，因此只能：
 
 ```text
-validate_tokens 或临时 accept + rollback。
+trim_spec_tokens 或临时 accept + rollback。
 ```
 
 最终 accepted tokens 才会在 `update_from_output()` 中推进 grammar。
 
-### 24.6 structured output 不等于 allowed_token_ids
+### 23.6 structured output 不等于 allowed_token_ids
 
 `allowed_token_ids` 更像静态 logit bias / token 白名单。
 
@@ -1214,7 +1198,7 @@ structured output 是动态 FSM：
 
 ---
 
-## 25. 最终可以记成一张表
+## 24. 最终可以记成一张表
 
 | 阶段 | 关键代码 | 核心产物 | 作用 |
 |---|---|---|---|
@@ -1222,18 +1206,18 @@ structured output 是动态 FSM：
 | 参数校验 | `_validate_structured_outputs()` | `_backend` | 校验约束合法性并选择 backend |
 | 请求创建 | `Request.__init__()` | `StructuredOutputRequest` | 把 structured output 状态挂到 request 上 |
 | grammar 初始化 | `StructuredOutputManager.grammar_init()` | Future 或 Grammar | 异步 / 同步编译 request-level grammar |
-| 等待 ready | `_try_promote_blocked_waiting_request()` | WAITING 状态 | grammar ready 后请求才可调度 |
+| 等待 ready | `_handle_blocked_waiting_request()` | WAITING 状态 | grammar ready 后请求才可调度 |
 | 调度标记 | `_update_after_schedule()` | `has_structured_output_requests` | 标记本轮是否需要 grammar bitmask |
 | bitmask 生成 | `get_grammar_bitmask()` / `grammar_bitmask()` | `GrammarOutput` | 为本轮采样位置生成合法 token mask |
-| Worker 对齐 | `apply_grammar_bitmask()` | sorted bitmask / logits indices | 将 request 顺序对齐到 GPU batch / logits 行 |
-| logits mask | xgrammar / Triton kernel | masked logits | 非法 token logits 变成 `-inf` |
+| Worker 对齐 | `StructuredOutputsWorker.apply_grammar_bitmask()` | mapping / logits indices | 将 request 顺序对齐到 GPU batch / logits 行 |
+| logits mask | `_apply_grammar_bitmask_kernel` | masked logits | 非法 token logits 变成 `-inf` |
 | 采样 | `Sampler.__call__()` | sampled token | 在被约束后的 logits 上执行采样 |
-| 状态推进 | `grammar.accept_tokens()` | 更新 FSM | 用真实输出 token 推进 grammar 状态 |
-| spec 过滤 | `validate_tokens()` | 合法 draft 前缀 | 过滤不符合 grammar 的 draft tokens |
+| 状态推进 | `StructuredOutputManager.accept_tokens()` | 更新 FSM | 用真实输出 token 推进 grammar 状态 |
+| spec 过滤 | `trim_spec_tokens()` | 合法 draft 前缀 | 过滤不符合 grammar 的 draft tokens |
 
 ---
 
-## 26. 一句话总结
+## 25. 一句话总结
 
 Structured output 在 vLLM V1 中是一条“请求级 grammar FSM + 每步 bitmask + 采样前 logits mask + 采样后 FSM 推进”的链路：
 

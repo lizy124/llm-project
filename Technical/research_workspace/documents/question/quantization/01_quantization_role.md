@@ -2,15 +2,15 @@
 
 源码位置：
 
-- `code/vllm/vllm/config/quantization.py`
-- `code/vllm/vllm/config/model.py`
-- `code/vllm/vllm/config/vllm.py`
-- `code/vllm/vllm/config/cache.py`
-- `code/vllm/vllm/model_executor/layers/quantization/base_config.py`
-- `code/vllm/vllm/model_executor/layers/linear.py`
-- `code/vllm/vllm/model_executor/layers/fused_moe/`
-- `code/vllm/vllm/model_executor/layers/attention/attention.py`
-- `code/vllm/vllm/v1/attention/`
+- `vllm/config/quantization.py`
+- `vllm/config/model.py`
+- `vllm/config/vllm.py`
+- `vllm/config/cache.py`
+- `vllm/model_executor/layers/quantization/base_config.py`
+- `vllm/model_executor/layers/linear.py`
+- `vllm/model_executor/layers/fused_moe/`
+- `vllm/model_executor/layers/attention/attention.py`
+- `vllm/v1/attention/`
 
 本问题只关注：量化在 vLLM 中的职责边界。具体配置解析、权重加载、Linear、KV cache、attention backend、MoE、LoRA、并行和调试分别在后续专题展开。
 
@@ -74,7 +74,7 @@ QuantizationConfig 子类实例
 LinearBase
   → LinearMethodBase / QuantizeMethodBase
 
-RoutedExperts / FusedMoE
+RoutedExperts / FusedMoEFactory
   → FusedMoEMethodBase
 
 Attention
@@ -84,11 +84,13 @@ Embedding / LM head
   → embedding-aware quant method
 ```
 
-核心分界是：
+核心分界是 `base_config.py` 中的解析函数：
 
 ```python
-quant_config.get_quant_method(layer, prefix)
+resolve_quant_method(quant_config, layer, prefix)
 ```
+
+它先用 `quant_config.get_quant_method(layer, prefix)` 取得 checkpoint 自带的 quant_method，再按 `quant_config.online_quantization_config` 决定是否叠加在线量化，最终返回该 layer 要用的 method。
 
 ### 2.3 创建量化参数
 
@@ -99,12 +101,10 @@ weight
 qweight
 qzeros
 scales
-g_idx
-weight_scale
+weight_scale / weight_scale_inv
 input_scale
 block_scale
 k_scale / v_scale / q_scale / prob_scale
-bnb_quant_state
 ```
 
 这些参数通常还携带：
@@ -115,6 +115,8 @@ input_dim / output_dim
 packed_dim / packed_factor
 TP shard 信息
 ```
+
+`g_idx`（activation order 元数据）不再注册为参数，`QuantizationConfig.get_checkpoint_weight_mapper()` 会把它从 checkpoint 权重流中丢弃。
 
 具体见：`03_weight_loading_and_param_mapping.md`、`04_quantized_linear_layers.md`。
 
@@ -199,7 +201,7 @@ Attention forward
   Linear / Embedding / LM head / MoE expert weight。
 
 典型参数：
-  qweight / scales / qzeros / g_idx / packed weight。
+  qweight / scales / qzeros / packed weight。
 
 典型问题：
   checkpoint 怎么加载，TP 怎么切，kernel layout 怎么 repack。

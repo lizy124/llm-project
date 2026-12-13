@@ -2,13 +2,20 @@
 
 源码位置：
 
-- `vllm/vllm/v1/core/kv_cache_manager.py`
-- `vllm/vllm/v1/core/block_pool.py`
-- `vllm/vllm/v1/core/sched/scheduler.py`
-- `vllm/vllm/v1/core/sched/output.py`
-- `vllm/vllm/distributed/kv_transfer/`
-- `vllm/vllm/distributed/ec_transfer/`
-- `vllm/vllm/v1/worker/`
+- `vllm/v1/core/kv_cache_manager.py`
+- `vllm/v1/core/block_pool.py`
+- `vllm/v1/core/kv_cache_coordinator.py`
+- `vllm/v1/core/kv_cache_planning.py`
+- `vllm/v1/core/sched/scheduler.py`
+- `vllm/v1/core/sched/output.py`
+- `vllm/v1/kv_cache_interface.py`
+- `vllm/v1/kv_cache_layout.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/kv_connector.py`
+- `vllm/distributed/kv_transfer/`
+- `vllm/distributed/ec_transfer/`
+- `vllm/v1/kv_offload/`
+- `vllm/v1/simple_kv_offload/`
 
 这个目录按问题拆解 vLLM V1 中 KV Cache、Prefix Cache、KV Connector、外部 KV Cache / KVPool、KV load / save、invalid blocks、deferred free 等链路。重点回答：KV block 如何分配和复用，Scheduler 如何查询本地 / 外部 KV 命中，KV Connector metadata 如何从 Scheduler 传到 Worker，Worker 如何执行 KV load / save，以及请求结束后 KV 资源如何释放或延迟释放；涉及 `ec_connector_metadata` 的位置只作为和 KV transfer 并行的边界补充。
 
@@ -25,15 +32,18 @@
 ```text
 Request
   → Scheduler.schedule()
+  → Scheduler._get_local_prefix_cache_hit()
   → KVCacheManager.get_computed_blocks()
   → KV Connector get_num_new_matched_tokens()
   → KVCacheManager.allocate_slots()
   → SchedulerOutput.kv_connector_metadata（必要时并列 ec_connector_metadata）
-  → Executor / Worker / ModelRunner
-  → KV Connector load / save
+  → Executor / Worker / GPUModelRunner.execute_model()
+  → KVConnector.handle_preemptions() / ActiveKVConnector.pre_forward() / start_load_kv()
+  → forward / save_kv_layer
+  → post_forward() / get_transfer_results()
   → ModelRunnerOutput.kv_connector_output
   → Scheduler.update_from_output()
-  → finished_recving / finished_sending / invalid blocks
+  → finished_recving / finished_sending / failed_recving / invalid blocks
   → free / deferred free / external KV save
 ```
 
@@ -211,7 +221,15 @@ kv_cache_transfer_overview.md
   → 02_block_pool_and_block_lifecycle.md
 ```
 
-### 3.4 和 Scheduler 文档联动阅读
+### 3.4 按显存与地址模型阅读
+
+```text
+11_kv_cache_memory_model.md
+  → 02_block_pool_and_block_lifecycle.md
+  → 10_kvpool_end_to_end.md
+```
+
+### 3.5 和 Scheduler 文档联动阅读
 
 ```text
 ../scheduler/05_prefix_and_external_kv_hits.md
@@ -221,7 +239,7 @@ kv_cache_transfer_overview.md
   → ../scheduler/08_update_after_worker_output.md
 ```
 
-### 3.5 和执行层文档联动阅读
+### 3.6 和执行层文档联动阅读
 
 ```text
 ../executor_worker_model_runner/04_execute_model_flow.md
@@ -233,6 +251,26 @@ kv_cache_transfer_overview.md
 
 ## 4. 文档定位
 
+本目录共 13 个文件：
+
+```text
+README.md                              目录索引和阅读路线
+kv_cache_transfer_overview.md          KV Cache / KV Transfer 总览
+01_kv_cache_manager_role.md            KVCacheManager 的定位
+02_block_pool_and_block_lifecycle.md   BlockPool 与 block 生命周期
+03_prefix_cache_lookup.md              本地 prefix cache 命中
+04_scheduler_kv_connector_flow.md      Scheduler 侧 KV Connector 链路
+05_external_kv_load_flow.md            外部 KV load 链路
+06_external_kv_save_flow.md            外部 KV save 链路
+07_worker_kv_connector_flow.md         Worker / ModelRunner 侧链路
+08_invalid_blocks_and_recompute.md     invalid blocks 与重算
+09_deferred_free_and_async_safety.md   deferred free 与异步安全
+10_kvpool_end_to_end.md                KVPool 端到端链路
+11_kv_cache_memory_model.md            KV Cache 显存与地址模型
+```
+
+按用途划分：
+
 ```text
 README.md：
   当前目录索引和阅读路线。
@@ -240,7 +278,7 @@ README.md：
 kv_cache_transfer_overview.md：
   总览主文档，适合快速建立 KV Cache / KV Transfer 全局图。
 
-01-10：
+01-11：
   按问题拆开的专题文档，适合逐段精读 KV cache、connector、worker 相关源码。
 ```
 

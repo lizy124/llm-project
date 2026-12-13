@@ -2,16 +2,20 @@
 
 源码位置：
 
-- `code/vllm/vllm/model_executor/layers/linear.py`
-- `code/vllm/vllm/model_executor/parameter.py`
-- `code/vllm/vllm/model_executor/layers/quantization/`
-- `code/vllm/vllm/model_executor/layers/fused_moe/`
-- `code/vllm/vllm/model_executor/model_loader/utils.py`
-- `code/vllm/vllm/model_executor/model_loader/weight_utils.py`
-- `code/vllm/vllm/model_executor/models/utils.py`
-- `code/vllm/vllm/config/model.py`
-- `code/vllm/vllm/distributed/parallel_state.py`
-- `code/vllm/vllm/distributed/utils.py`
+- `vllm/model_executor/layers/linear.py`
+- `vllm/model_executor/parameter.py`
+- `vllm/model_executor/layers/quantization/`
+- `vllm/model_executor/layers/quantization/base_config.py`
+- `vllm/model_executor/layers/fused_moe/`
+- `vllm/model_executor/kernels/linear/`
+- `vllm/model_executor/model_loader/utils.py`
+- `vllm/model_executor/model_loader/weight_utils.py`
+- `vllm/model_executor/models/utils.py`
+- `vllm/config/model.py`
+- `vllm/config/parallel.py`
+- `vllm/config/quantization.py`
+- `vllm/distributed/parallel_state.py`
+- `vllm/distributed/utils.py`
 
 本问题关注：tensor parallel、pipeline parallel、expert parallel、data parallel / decode-context / prefill-context 并行下，量化权重、scale、zero point、g_idx、input scale、block scale、packed layout 和 fused MoE expert 权重如何切分、加载和转换；为什么并行量化的难点不只是切 `qweight`，而是让 checkpoint 格式、vLLM 参数布局、TP/EP/PP 分片和 kernel runtime layout 全部对齐。
 
@@ -26,9 +30,9 @@
 ```text
 ParallelConfig / distributed groups
   → 模型按 PP 切 layer 范围
-  → LinearBase / RoutedExperts 根据 quant_config 选择 quant_method
+  → LinearBase / RoutedExperts 通过 resolve_quant_method() 选择 quant_method
   → Column / Row / QKV / MergedColumn / RoutedExperts 计算本 rank 逻辑 shape
-  → quant_method.create_weights(...) 注册 qweight / scales / qzeros / g_idx / input_scale
+  → quant_method.create_weights(...) 注册 weight / qweight / scales / qzeros / input_scale
   → weight_loader / weight_loader_v2 按 TP / fused shard / packed_factor / block size 加载 checkpoint
   → process_weights_after_loading(...) 做 repack / transpose / kernel layout 转换
   → forward 时 quant_method.apply(...) 调用 kernel
@@ -53,7 +57,7 @@ EP 决定“当前 rank 拿哪些 expert”；
 
 ```text
 1. checkpoint 坐标系：
-   HF / GPTQ / AWQ / compressed-tensors / bitsandbytes 文件里权重怎么命名、怎么 pack。
+   HF / GPTQ / AWQ / compressed-tensors 等文件里权重怎么命名、怎么 pack。
 
 2. vLLM layer 坐标系：
    QKV、gate_up_proj、w13/w2 等 fused module 在 vLLM 里怎么组织。
@@ -94,23 +98,19 @@ MoE expert_map 找不到本地 expert
 
 ```python
 def initialize_model_parallel(
-    tensor_model_parallel_size,
-    pipeline_model_parallel_size,
-    prefill_context_model_parallel_size,
-    decode_context_model_parallel_size,
-    backend,
-)
+    tensor_model_parallel_size: int = 1,
+    pipeline_model_parallel_size: int = 1,
+    prefill_context_model_parallel_size: int = 1,
+    decode_context_model_parallel_size: int | None = 1,
+    backend: str | None = None,
+) -> None:
 ```
-
-位置：`code/vllm/vllm/distributed/parallel_state.py:1694`
 
 注释里的布局顺序是：
 
 ```text
 ExternalDP x DP x PP x PCP x TP
 ```
-
-位置：`code/vllm/vllm/distributed/parallel_state.py:1760`
 
 其中：
 
@@ -130,9 +130,9 @@ get_pp_group()
 get_dp_group()
 get_ep_group()
 get_pcp_group()
+get_dcp_group()
+get_etp_group()
 ```
-
-位置：`code/vllm/vllm/distributed/parallel_state.py:1349` 到 `code/vllm/vllm/distributed/parallel_state.py:1405`
 
 ---
 
@@ -146,41 +146,41 @@ Pipeline Parallel 不直接改变某个 Linear 的 qweight 切法，它先决定
 
 ### 4.1 layer 范围计算
 
-`ModelConfig.get_layers_start_end_indices()` 会根据 rank、TP size、PP size 计算 PP rank：
+`ModelConfig.get_layers_start_end_indices()` 会根据 rank、TP size、PCP size、PP size 计算 PP rank：
 
 ```python
 pp_rank = (
-    parallel_config.rank // parallel_config.tensor_parallel_size
+    parallel_config.rank
+    // (
+        parallel_config.tensor_parallel_size
+        * parallel_config.prefill_context_parallel_size
+    )
 ) % parallel_config.pipeline_parallel_size
 start, end = get_pp_indices(total_num_hidden_layers, pp_rank, pp_size)
 ```
 
-位置：`code/vllm/vllm/config/model.py:1282` 到 `code/vllm/vllm/config/model.py:1295`
-
-`get_pp_indices()` 会尽量均匀分配 hidden layers。
-
-位置：`code/vllm/vllm/distributed/utils.py:109`
+`get_pp_indices()` 会尽量均匀分配 hidden layers：不能被 PP size 整除时，余数按 `get_default_pp_partition()` 分配，并避开最后一个 partition（它通常多一个 norm 层）；也可以用 `VLLM_PP_LAYER_PARTITION` 显式覆盖每个 stage 的层数。
 
 ### 4.2 make_layers 如何处理缺失层
 
 模型通常调用：
 
 ```python
-make_layers(num_hidden_layers, layer_fn, prefix)
+start_layer, end_layer, modules = make_layers(
+    num_hidden_layers,
+    layer_fn,
+    prefix,
+)
 ```
-
-位置：`code/vllm/vllm/model_executor/models/utils.py:640`
 
 它会：
 
 ```text
-1. 计算 start_layer / end_layer；
+1. 用 get_pp_group().rank_in_group / world_size 计算 start_layer / end_layer；
 2. start_layer 之前放 PPMissingLayer；
 3. start_layer 到 end_layer 之间创建真实 layer；
 4. end_layer 之后放 PPMissingLayer。
 ```
-
-核心代码位置：`code/vllm/vllm/model_executor/models/utils.py:660` 到 `code/vllm/vllm/model_executor/models/utils.py:670`
 
 这意味着：
 
@@ -198,9 +198,7 @@ missing layer 不会加载量化权重。
 is_pp_missing_parameter(name, model)
 ```
 
-位置：`code/vllm/vllm/model_executor/models/utils.py:697`
-
-它根据 `PPMissingLayer` / `StageMissingLayer` 判断某个参数是否属于当前 PP rank 缺失的层。
+它根据 `PPMissingLayer` / `StageMissingLayer` 以及 `get_pp_missing_layer_names()` 判断某个参数是否属于当前 PP rank 缺失的层。
 
 所以 PP 对量化的直接影响是：
 
@@ -229,22 +227,20 @@ MergedColumnParallelLinear：
   gate/up 或多个 column-parallel 逻辑矩阵 fused 后一起切分。
 ```
 
-这些层都继承 `LinearBase`。
+这些层最终都继承 `LinearBase`。
 
-位置：`code/vllm/vllm/model_executor/layers/linear.py:228`
-
-`LinearBase` 初始化时选择量化 method：
+`LinearBase.__init__()` 初始化时选择量化 method：
 
 ```python
 if quant_config is None:
     self.quant_method = UnquantizedLinearMethod()
-elif quant_method := quant_config.get_quant_method(self, prefix=prefix):
+elif quant_method := resolve_quant_method(quant_config, self, prefix=prefix):
     self.quant_method = quant_method
 else:
     raise ValueError("All linear layers should support quant method.")
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/linear.py:269` 到 `code/vllm/vllm/model_executor/layers/linear.py:274`
+`resolve_quant_method()` 在 `model_executor/layers/quantization/base_config.py`，负责解析 checkpoint 量化方法与 online quant 配置，返回最终 quant_method。
 
 然后每个并行层把自己的本地 shape 传给：
 
@@ -263,8 +259,6 @@ TP 切分先体现在 create_weights 的参数里；
 
 ## 6. ColumnParallelLinear 如何切量化权重
 
-源码：`code/vllm/vllm/model_executor/layers/linear.py:394`
-
 Column Parallel 的语义是：
 
 ```text
@@ -277,25 +271,31 @@ A 沿输出维切分：A = [A_1, A_2, ...]
 
 ```text
 input_size_per_partition = input_size
-output_size_per_partition = output_size / tp_size
+output_size_per_partition = divide(output_size, tp_size)
 output_partition_sizes = [output_size_per_partition]
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/linear.py:434` 到 `code/vllm/vllm/model_executor/layers/linear.py:443`
+如果是 QKV / MergedColumn 这类带 `output_sizes` 的子类，则：
+
+```text
+output_partition_sizes = [divide(size, tp_size) for size in output_sizes]
+```
 
 创建量化权重时传入：
 
 ```python
 self.quant_method.create_weights(
+    layer=self,
     input_size_per_partition=self.input_size_per_partition,
     output_partition_sizes=self.output_partition_sizes,
     input_size=self.input_size,
     output_size=self.output_size,
-    ...
+    params_dtype=self.params_dtype,
+    weight_loader=weight_loader,
 )
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/linear.py:461` 到 `code/vllm/vllm/model_executor/layers/linear.py:473`
+`weight_loader` 还会先判断 quant method 是否在 `WEIGHT_LOADER_V2_SUPPORTED` 中，决定用 `weight_loader_v2` 还是普通 `weight_loader`。
 
 ### 6.1 ColumnParallel weight_loader
 
@@ -307,7 +307,7 @@ start_idx = tp_rank * shard_size
 loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/linear.py:517` 到 `code/vllm/vllm/model_executor/layers/linear.py:538`
+但会跳过 `is_sharded_weight=True` 的参数：这类参数在 checkpoint 里已经是 per-rank 分片，不需要再 narrow。
 
 v2 loader 则委托给参数对象：
 
@@ -315,27 +315,22 @@ v2 loader 则委托给参数对象：
 param.load_column_parallel_weight(loaded_weight=loaded_weight)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/linear.py:540` 到 `code/vllm/vllm/model_executor/layers/linear.py:546`
-
 ### 6.2 ColumnParallel forward
 
 forward 时先做本地 GEMM：
 
 ```python
-output_parallel = self.quant_method.apply(self, input_, bias)
+apply = partial(self.quant_method.apply, self, bias=bias)
+output_parallel = apply_flattened(apply, input_)
 ```
 
-如果 `gather_output=True`，再 all-gather。
-
-位置：`code/vllm/vllm/model_executor/layers/linear.py:548` 到 `code/vllm/vllm/model_executor/layers/linear.py:566`
+如果 `gather_output=True` 且 `tp_size > 1`，再 all-gather。
 
 所以量化 kernel 只处理本 rank 的输出 shard；跨 rank 合并仍由 ColumnParallelLinear 管。
 
 ---
 
 ## 7. RowParallelLinear 如何切量化权重
-
-源码：`code/vllm/vllm/model_executor/layers/linear.py:1493`
 
 Row Parallel 的语义是：
 
@@ -348,26 +343,24 @@ A 沿输入维切分，X 也按输入维切；
 初始化时：
 
 ```text
-input_size_per_partition = input_size / tp_size
+input_size_per_partition = divide(input_size, tp_size)
 output_size_per_partition = output_size
 output_partition_sizes = [output_size]
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/linear.py:1543` 到 `code/vllm/vllm/model_executor/layers/linear.py:1548`
 
 创建量化权重：
 
 ```python
 self.quant_method.create_weights(
+    layer=self,
     input_size_per_partition=self.input_size_per_partition,
     output_partition_sizes=self.output_partition_sizes,
     input_size=self.input_size,
     output_size=self.output_size,
-    ...
+    params_dtype=self.params_dtype,
+    weight_loader=weight_loader,
 )
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/linear.py:1565` 到 `code/vllm/vllm/model_executor/layers/linear.py:1577`
 
 ### 7.1 RowParallel weight_loader
 
@@ -379,15 +372,13 @@ start_idx = tp_rank * shard_size
 loaded_weight = loaded_weight.narrow(input_dim, start_idx, shard_size)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/linear.py:1597` 到 `code/vllm/vllm/model_executor/layers/linear.py:1617`
+同样会尊重 `is_sharded_weight`。
 
 v2 loader 调用：
 
 ```python
 param.load_row_parallel_weight(loaded_weight=loaded_weight)
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/linear.py:1619` 到 `code/vllm/vllm/model_executor/layers/linear.py:1626`
 
 ### 7.2 RowParallel forward
 
@@ -400,17 +391,13 @@ forward 时：
 quant_method.apply(...)
   → 本地量化 GEMM。
 
-如果 reduce_results=True：
+如果 reduce_results=True 且 tp_size > 1：
   tensor_model_parallel_all_reduce(output_parallel)。
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/linear.py:1628` 到 `code/vllm/vllm/model_executor/layers/linear.py:1654`
 
 ---
 
 ## 8. MergedColumnParallelLinear 如何处理 fused 权重
-
-源码：`code/vllm/vllm/model_executor/layers/linear.py:577`
 
 它用于多个 column-parallel 线性层 fused 到一个矩阵的场景，例如：
 
@@ -418,14 +405,17 @@ quant_method.apply(...)
 gate_up_proj = [gate_proj | up_proj]
 ```
 
+当前实现中，`MergedColumnParallelLinear` 和 `QKVParallelLinear` 都继承 `StackedColumnParallelLinear`，由后者统一处理多个逻辑 shard。
+
 关键字段：
 
 ```text
 self.output_sizes：每个逻辑矩阵的全局输出维度；
-self.output_partition_sizes：每个逻辑矩阵在当前 TP rank 的输出维度。
+self.output_partition_sizes：每个逻辑矩阵在当前 TP rank 的输出维度；
+self.shard_ids：逻辑 shard 的编号序列。
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/linear.py:617` 到 `code/vllm/vllm/model_executor/layers/linear.py:633`
+`StackedColumnParallelLinear` 还支持 `padding_size`：在真实 output sizes 之后追加只存在于本地、checkpoint 中不存在的零填充行。
 
 ### 8.1 shard_id
 
@@ -437,38 +427,34 @@ int：单个逻辑 shard；
 tuple[int, ...]：连续多个逻辑 shard。
 ```
 
-校验逻辑位置：`code/vllm/vllm/model_executor/layers/linear.py:635`
+`StackedColumnParallelLinear.validate_shard_id()` 会校验多索引必须连续；`QKVParallelLinear` 则把 `shard_ids` 固定为 `("q", "k", "v")`。
 
 ### 8.2 量化特殊处理
 
-MergedColumn 的 weight loader 会处理：
+MergedColumn / StackedColumn 的 weight loader 会处理：
 
 ```text
 BlockQuantScaleParameter：
-  调整 block scale 的 shard offset / size。
+  调用 adjust_block_scale_shard(weight_block_size, shard_size, shard_offset)
+  把输出 shard 映射到 block scale shard。
 
 packed_dim == output_dim：
-  根据 packed_factor 调整 shard size / offset。
+  按 param.packed_factor 调整 shard size / offset。
 
 Marlin：
-  调整 marlin tile size。
-
-bitsandbytes 4bit：
-  通过 adjust_bitsandbytes_4bit_shard 重新计算 packed offset。
+  调用 adjust_marlin_shard(param, shard_size, shard_offset)
+  把 shard 再乘 marlin_tile_size。
 
 PerTensorScaleParameter：
-  scalar scale 加载到 fused array 的指定逻辑槽位。
+  调用 adjust_scalar_to_fused_array(param_data, loaded_weight, shard_id)
+  把 scalar scale 加载到 fused array 的指定逻辑槽位。
 ```
 
-对应位置：`code/vllm/vllm/model_executor/layers/linear.py:708` 到 `code/vllm/vllm/model_executor/layers/linear.py:805`
-
-v2 loader 版本位置：`code/vllm/vllm/model_executor/layers/linear.py:847`
+v2 loader 版本会把 shard offset / size 算好后交给 `param.load_merged_column_weight(...)`。
 
 ---
 
 ## 9. QKVParallelLinear 如何处理 Q/K/V fused 权重
-
-源码：`code/vllm/vllm/model_executor/layers/linear.py:914`
 
 QKVParallelLinear 把 attention 的 Q、K、V projection fused 成一个 column-parallel 矩阵。
 
@@ -476,11 +462,20 @@ QKVParallelLinear 把 attention 的 Q、K、V projection fused 成一个 column-
 
 ```text
 Q head 按 TP 切；
-KV head 如果总数小于 TP size，则复制，保证每个 rank 至少有一个 KV head；
+KV head 如果总数小于等于 TP size，则复制，保证每个 rank 至少有一个 KV head；
 output_sizes = [q_proj, k_proj, v_proj] 的全局 fused 尺寸。
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/linear.py:966` 到 `code/vllm/vllm/model_executor/layers/linear.py:984`
+具体是：
+
+```python
+if tp_size >= total_num_kv_heads:
+    num_kv_heads = 1
+    num_kv_head_replicas = divide(tp_size, total_num_kv_heads)
+else:
+    num_kv_heads = divide(total_num_kv_heads, tp_size)
+    num_kv_head_replicas = 1
+```
 
 ### 9.1 loaded_shard_id
 
@@ -493,7 +488,7 @@ v
 None
 ```
 
-校验位置：`code/vllm/vllm/model_executor/layers/linear.py:999`
+`QKVParallelLinear.shard_ids` 定义了这个集合。
 
 ### 9.2 KV head replication
 
@@ -509,8 +504,6 @@ shard_rank = tp_rank
 shard_rank = tp_rank // num_kv_head_replicas
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/linear.py:1278` 到 `code/vllm/vllm/model_executor/layers/linear.py:1286`
-
 这解释了为什么 QKV 量化权重不能简单按输出维平均切：KV head 可能是复制而不是均分。
 
 ### 9.3 QKV 的量化特殊处理
@@ -518,14 +511,11 @@ shard_rank = tp_rank // num_kv_head_replicas
 和 MergedColumn 类似，QKV loader 也处理：
 
 ```text
-block scale shard；
+block scale shard（adjust_block_scale_shard）；
 packed_dim / packed_factor；
-Marlin shard；
-bitsandbytes 4bit packed shard；
-per-tensor scale 的 q/k/v 槽位加载。
+Marlin shard（adjust_marlin_shard）；
+per-tensor scale 的 q/k/v 槽位加载（adjust_scalar_to_fused_array）。
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/linear.py:1167` 到 `code/vllm/vllm/model_executor/layers/linear.py:1303`
 
 ---
 
@@ -533,7 +523,7 @@ per-tensor scale 的 q/k/v 槽位加载。
 
 量化 method 创建参数时，通常不会直接用普通 `torch.nn.Parameter`，而是用 vLLM 自定义 Parameter。
 
-源码：`code/vllm/vllm/model_executor/parameter.py`
+源码：`vllm/model_executor/parameter.py`
 
 核心类：
 
@@ -547,9 +537,8 @@ GroupQuantScaleParameter
 ChannelQuantScaleParameter
 PerTensorScaleParameter
 BlockQuantScaleParameter
+SharedWeightParameter
 ```
-
-位置：`code/vllm/vllm/model_executor/parameter.py:18`
 
 ### 10.1 BasevLLMParameter
 
@@ -560,8 +549,6 @@ _weight_loader
 tp_rank
 tp_size
 ```
-
-位置：`code/vllm/vllm/model_executor/parameter.py:32` 到 `code/vllm/vllm/model_executor/parameter.py:67`
 
 也就是说 Parameter 本身知道当前 TP rank。
 
@@ -575,8 +562,6 @@ loaded_weight = loaded_weight.narrow(output_dim, tp_rank * shard_size, shard_siz
 copy_ 到本地参数
 ```
 
-位置：`code/vllm/vllm/model_executor/parameter.py:148` 到 `code/vllm/vllm/model_executor/parameter.py:154`
-
 ### 10.3 Row 参数切分
 
 `RowvLLMParameter.load_row_parallel_weight()`：
@@ -586,8 +571,6 @@ shard_size = self.data.shape[input_dim]
 loaded_weight = loaded_weight.narrow(input_dim, tp_rank * shard_size, shard_size)
 copy_ 到本地参数
 ```
-
-位置：`code/vllm/vllm/model_executor/parameter.py:220` 到 `code/vllm/vllm/model_executor/parameter.py:230`
 
 ### 10.4 Packed 参数切分
 
@@ -599,19 +582,16 @@ packed_dim
 marlin_tile_size
 ```
 
-位置：`code/vllm/vllm/model_executor/parameter.py:313` 和 `code/vllm/vllm/model_executor/parameter.py:353`
-
-packed shard 调整：
+packed shard 调整由 `_adjust_shard_indexes_for_packing()` 完成：
 
 ```python
 shard_size = round(shard_size // packed_factor)
 shard_offset = round(shard_offset // packed_factor)
 if marlin_tile_size is not None:
-    shard_size *= marlin_tile_size
-    shard_offset *= marlin_tile_size
+    shard_size, shard_offset = _adjust_shard_indexes_for_marlin(
+        shard_size, shard_offset, marlin_tile_size
+    )
 ```
-
-位置：`code/vllm/vllm/model_executor/parameter.py:606` 到 `code/vllm/vllm/model_executor/parameter.py:618`
 
 这就是 INT4 / INT8 packed 权重不能按原始浮点维度直接切的原因。
 
@@ -626,21 +606,15 @@ MergedColumn：N 个逻辑矩阵 scale 槽位。
 
 `PerTensorScaleParameter._load_into_shard_id()` 会按 shard_id 写入对应槽位。
 
-位置：`code/vllm/vllm/model_executor/parameter.py:291` 到 `code/vllm/vllm/model_executor/parameter.py:310`
-
 ### 10.6 BlockQuantScaleParameter
 
 Block scale 不是普通 row/column scale，而是二维 block scale。
 
-对应类型：`code/vllm/vllm/model_executor/parameter.py:397`
-
-Linear loader 里遇到它时会调用：
+它同时继承 `_ColumnvLLMParameter` 和 `RowvLLMParameter`，线性 loader 里遇到它时会调用：
 
 ```python
 adjust_block_scale_shard(weight_block_size, shard_size, shard_offset)
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/linear.py:82`
 
 逻辑是按 block_n 把输出 shard 映射到 scale shard。
 
@@ -648,7 +622,7 @@ adjust_block_scale_shard(weight_block_size, shard_size, shard_offset)
 
 ## 11. GPTQ 与 TP / packed / scale 的关系
 
-源码：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py`
+源码：`vllm/model_executor/layers/quantization/auto_gptq.py`
 
 ### 11.1 GPTQ Linear 创建哪些参数
 
@@ -657,16 +631,16 @@ adjust_block_scale_shard(weight_block_size, shard_size, shard_offset)
 ```text
 qweight：PackedvLLMParameter
   shape = [input_size_per_partition / pack_factor, output_size_per_partition]
-  packed_dim = input dim
-
-g_idx：RowvLLMParameter
-  shape = [input_size_per_partition]
+  packed_dim = input dim（0）
 
 scales：ChannelQuantScaleParameter 或 GroupQuantScaleParameter
+  shape = [scales_and_zp_size, output_size_per_partition]
+
 qzeros：PackedColumnParameter 或 PackedvLLMParameter
+  shape = [scales_and_zp_size, output_size_per_partition / pack_factor]
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:324` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:443`
+当前 GPTQ Linear 路径不创建 `g_idx` 参数；scale / zero point 是否复制取决于 `group_size` 与是否 RowParallel。
 
 ### 11.2 RowParallel 对 scale 的影响
 
@@ -676,27 +650,23 @@ GPTQ 会判断：
 is_row_parallel = input_size != input_size_per_partition
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:335`
-
 然后通过：
 
 ```python
-marlin_repeat_scales_on_all_ranks(desc_act, group_size, is_row_parallel)
+marlin_repeat_scales_on_all_ranks(group_size, is_row_parallel)
 ```
 
 决定 scale / zp 的 input_dim：
 
 ```text
 scales_and_zp_input_dim = None
-  → scale 在每个 rank 重复加载。
+  → group_size == -1（channelwise）且 RowParallel，scale 在每个 rank 重复加载。
 
 scales_and_zp_input_dim = 0
   → scale 按 input group 维度切分。
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:364` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:376`
-
-这说明 GPTQ 的 scale 切法不只取决于矩阵是 Row 还是 Column，还取决于 `desc_act` 和 `group_size`。
+这个函数位于 `quantization/utils/marlin_utils.py`，判断条件只有 group_size 与 is_row_parallel，不再依赖 desc_act。
 
 ### 11.3 GPTQ kernel config
 
@@ -706,24 +676,22 @@ GPTQ 会构造：
 MPLinearLayerConfig(
     full_weight_shape=(input_size, output_size),
     partition_weight_shape=(input_size_per_partition, output_size_per_partition),
-    weight_type=quant_type,
-    group_size=group_size,
+    weight_type=self.quant_config.quant_type,
+    act_type=params_dtype,
+    group_size=self.quant_config.group_size,
     zero_points=False,
-    has_g_idx=desc_act,
 )
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:339` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:350`
-
 然后 `choose_mp_linear_kernel()` 根据这个本地 partition 选择 Marlin / Machete / Cutlass / Triton / CPU 等 kernel。
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:352`
+`MPLinearLayerConfig` 定义在 `vllm/model_executor/kernels/linear/mixed_precision/MPLinearKernel.py`，`choose_mp_linear_kernel()` 定义在 `vllm/model_executor/kernels/linear/__init__.py`。
 
 ---
 
 ## 12. AWQ 与 TP / packed order 的关系
 
-源码：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py`
+源码：`vllm/model_executor/layers/quantization/auto_awq.py`
 
 ### 12.1 AWQ Linear 参数
 
@@ -732,7 +700,7 @@ MPLinearLayerConfig(
 ```text
 qweight：PackedvLLMParameter
   shape = [input_size_per_partition, output_size_per_partition / pack_factor]
-  packed_dim = output dim
+  packed_dim = output dim（1）
 
 qzeros：PackedvLLMParameter
   shape = [num_groups, output_size_per_partition / pack_factor]
@@ -740,8 +708,6 @@ qzeros：PackedvLLMParameter
 scales：GroupQuantScaleParameter
   shape = [num_groups, output_size_per_partition]
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:821` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:900`
 
 ### 12.2 AWQ 的对齐检查
 
@@ -752,7 +718,7 @@ input_size_per_partition % group_size == 0
 output_size_per_partition % pack_factor == 0
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:843` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:856`
+不满足会报错，并提示可能是 tensor parallel size 过大。
 
 这意味着 TP size 过大时，单 rank 上的 input/output partition 可能不满足 group / pack 对齐。
 
@@ -765,7 +731,7 @@ standard order：0,1,2,3,4,5,6,7
 AWQ order：0,4,1,5,2,6,3,7
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:72` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:76`
+对应常量 `_REVERSE_AWQ_PACK_ORDER`。
 
 Marlin 路径在加载后调用：
 
@@ -774,7 +740,7 @@ _convert_awq_to_standard_format(layer, "qweight", "qzeros", size_bits)
 self.kernel.process_weights_after_loading(layer)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:525` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:533`
+`AutoAWQLinearMethod`（Triton 路径）不做这步 repack，而是在 `apply()` 里直接用 AWQ layout 调 `ops.awq_dequantize` / `ops.awq_gemm`。
 
 这一步会把：
 
@@ -791,7 +757,7 @@ AWQ packed along output dim
 
 ## 13. FP8 与 per-tensor / block scale 的关系
 
-源码：`code/vllm/vllm/model_executor/layers/quantization/fp8.py`
+源码：`vllm/model_executor/layers/quantization/fp8.py`
 
 ### 13.1 FP8 Linear 参数
 
@@ -799,12 +765,10 @@ AWQ packed along output dim
 
 ```text
 weight：FP8 weight parameter
-weight_scale：per-tensor scale
-weight_scale_inv：block quant scale
-input_scale：static activation scale
+weight_scale：per-tensor scale（非 block quant）
+weight_scale_inv：block quant scale（block quant 时使用该名字）
+input_scale：static activation scale（仅 act_q_static）
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/fp8.py:322` 到 `code/vllm/vllm/model_executor/layers/quantization/fp8.py:386`
 
 ### 13.2 per-tensor FP8 scale
 
@@ -820,8 +784,6 @@ create_fp8_scale_parameter(
 )
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/fp8.py:358` 到 `code/vllm/vllm/model_executor/layers/quantization/fp8.py:366`
-
 这让 fused QKV / MLP 的多个逻辑矩阵 scale 能正确映射到本地 shard。
 
 ### 13.3 block-wise FP8 scale
@@ -833,12 +795,11 @@ create_fp8_scale_parameter(
     BlockQuantScaleParameter,
     output_partition_sizes,
     input_size_per_partition,
-    weight_block_size,
+    self.weight_block_size,
     weight_loader,
+    scale_dtype=...,
 )
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/fp8.py:370` 到 `code/vllm/vllm/model_executor/layers/quantization/fp8.py:379`
 
 并且会调用：
 
@@ -846,13 +807,11 @@ create_fp8_scale_parameter(
 validate_fp8_block_shape(...)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/fp8.py:340` 到 `code/vllm/vllm/model_executor/layers/quantization/fp8.py:350`
-
 这说明 block-wise FP8 对 TP 后的局部 shape 有额外 block 对齐要求。
 
 ### 13.4 FP8 post-load
 
-加载后处理会根据 kernel 和 block quant 做：
+加载后处理会通过 `process_fp8_weight_tensor_strategy()` 和具体 kernel 的 post-load 完成：
 
 ```text
 Marlin：可能转置 weight 并调用 Marlin post-load；
@@ -862,83 +821,63 @@ static input scale：整理 input_scale；
 block quant：保留 block scale layout。
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/fp8.py:398` 到 `code/vllm/vllm/model_executor/layers/quantization/fp8.py:444`
-
 ---
 
-## 14. bitsandbytes 与并行切分
+## 14. online quantization 与并行切分
 
-源码：`code/vllm/vllm/model_executor/layers/quantization/bitsandbytes.py`
+源码：`vllm/model_executor/layers/quantization/base_config.py`、`vllm/model_executor/layers/quantization/online/`
 
-### 14.1 Linear 参数
-
-8bit 路径：
+`resolve_quant_method()` 会把 checkpoint 量化方法与 online quant 配置合并：
 
 ```text
-Int8Params
-shape = [sum(output_partition_sizes), input_size_per_partition]
+LinearBase、RoutedExperts、ParallelLMHead 支持 online quant；
+VocabParallelEmbedding 的 embedding lookup 仍使用 checkpoint 量化方法。
 ```
 
-4bit 路径：
+如果某层在 checkpoint 里已经量化，online 配置又可以把它当作 `requantization_source`，用于先反量化再按 online 方案重新量化；若不能 requantize，则保留 checkpoint 方法。
+
+online quant 的 `create_weights()` 同样接收：
 
 ```text
-BitsAndBytesWeightParameter
-shape = [total_size / quant_ratio, 1]
-dtype = uint8
+input_size_per_partition
+output_partition_sizes
+input_size
+output_size
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/bitsandbytes.py:225` 到 `code/vllm/vllm/model_executor/layers/quantization/bitsandbytes.py:269`
+因此 TP 切分逻辑与 checkpoint 量化一致：先按本地 partition 建参数，再由 `process_weights_after_loading()` 写入 online scale / layout。
 
-### 14.2 BNB 4bit 的特殊 shard
-
-因为 BNB 4bit 是 flat packed tensor，不能按普通二维矩阵直接 narrow。
-
-vLLM 用：
-
-```python
-adjust_bitsandbytes_4bit_shard(param, shard_offsets, loaded_shard_id)
-```
-
-位置：`code/vllm/vllm/model_executor/layers/linear.py:94`
-
-它根据原始 logical offset 和 packed 后总长度，重新计算：
+CLI 上既可以用：
 
 ```text
-quantized_offset
-quantized_size
+--quantization online
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/linear.py:104` 到 `code/vllm/vllm/model_executor/layers/linear.py:107`
-
-### 14.3 BNB forward
-
-8bit 调：
+也可以用 shorthand，例如：
 
 ```text
-bitsandbytes.matmul
+fp8_per_tensor
+fp8_per_block
+fp8_per_channel
+int8_per_channel_weight_only
+nvfp4_per_token
+nvfp4_weight_only
+mxfp8
+lut_b_moe
+mxfp4_hadamard32
 ```
 
-4bit 调：
-
-```text
-bitsandbytes.matmul_4bit
-```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/bitsandbytes.py:291` 和 `code/vllm/vllm/model_executor/layers/quantization/bitsandbytes.py:361`
-
-所以 BNB 的量化切分更多依赖 BNB quant_state / offset，而不是 vLLM 的通用 packed int32 layout。
+这些 shorthand 会注册成 `OnlineQuantizationConfig`。
 
 ---
 
 ## 15. compressed-tensors 与并行切分
 
-源码：`code/vllm/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py`
+源码：`vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py`
 
 ### 15.1 scheme 决定参数布局
 
 `CompressedTensorsConfig` 会根据 `config_groups` 选择 scheme。
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py:80`
 
 Linear method 本身很薄：
 
@@ -953,33 +892,31 @@ apply(...)
   → layer.scheme.apply_weights(layer, x, bias)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py:910` 到 `code/vllm/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py:958`
-
 这意味着 compressed-tensors 的并行切分规则主要由具体 scheme 决定。
 
 ### 15.2 supported scheme 与并行的关系
 
-compressed-tensors 可以选择：
+当前 `compressed_tensors/schemes/` 中的 scheme 包括：
 
 ```text
-WNA16：INT4/INT8 weight-only，A16 activation；
+WNa16：INT4/INT8 weight-only，A16 activation；
+WNa4 / WNa8；
+WNa8o8：INT8 weight + INT8 activation；
 W8A16Fp8：FP8 weight-only；
 W8A8Fp8：FP8 weight + activation；
 W8A8Int8：INT8 weight + activation；
-W4A8Int / W4A8Fp8；
-MXFP4 / MXFP8；
-WNA8O8Int；
-Embedding WNA16；
-MoE compressed-tensors method。
+W8A8Mxfp8；
+W4A8Fp8 / W4A8Int / W4A8Mxfp4；
+W4A4Mxfp4 / W4A4Nvfp4；
+W6A8Mxfp6；
+Embedding WNA16 Int。
 ```
 
-scheme 选择位置：`code/vllm/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py:692` 到 `code/vllm/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py:813`
+MoE 路径则由 `CompressedTensorsMoEMethod` 承接。
 
 ### 15.3 KV cache scale 的 TP-aware 加载
 
-compressed-tensors 还支持 KV cache scale。
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py:961`
+compressed-tensors 还支持 KV cache scale，对应 `CompressedTensorsKVCacheMethod`。
 
 当 strategy 是 `ATTN_HEAD` 时：
 
@@ -988,8 +925,6 @@ q_scale：先把 Q heads reduce 到 KV head 粒度；
 k/v_scale：如果 KV heads 均分给 TP rank，就 narrow；
 如果 KV heads 少于 TP size，就按 replica 关系选择 shard_rank。
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py:1053` 到 `code/vllm/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py:1099`
 
 这和 QKVParallelLinear 里的 KV head replication 是同一个问题：KV head 数可能小于 TP size。
 
@@ -1000,13 +935,13 @@ k/v_scale：如果 KV heads 均分给 TP rank，就 narrow；
 MoE 不是普通 Linear 层，而是：
 
 ```text
-FusedMoE
-  → Router
+FusedMoEFactory
+  → FusedMoERouter
   → RoutedExperts
   → MoERunner
 ```
 
-入口：`code/vllm/vllm/model_executor/layers/fused_moe/layer.py:103`
+入口：`vllm/model_executor/layers/fused_moe/layer.py` 的 `FusedMoEFactory()`；执行编排在 `fused_moe/runner/moe_runner.py` 的 `MoERunner`。
 
 ### 16.1 FusedMoEParallelConfig
 
@@ -1022,29 +957,28 @@ parallel_config
 
 转换成 `FusedMoEParallelConfig`。
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/layer.py:43`
-
-FusedMoE 初始化时调用：
+`FusedMoEFactory` 初始化时会调用：
 
 ```python
 moe_parallel_config = make_parallel_config(...)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/layer.py:216`
-
 ### 16.2 ExpertMapManager 决定本地 expert
 
 `ExpertMapManager` 负责 EP 下 expert 的 global → local 映射。
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/expert_map_manager.py:152`
-
 核心函数：
 
 ```python
-determine_expert_map(ep_size, ep_rank, global_num_experts, ...)
+determine_expert_map(
+    ep_size,
+    ep_rank,
+    global_num_experts,
+    expert_placement_strategy=...,
+    num_fused_shared_experts=...,
+    return_expert_mask=...,
+)
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/expert_map_manager.py:22`
 
 它返回：
 
@@ -1054,21 +988,19 @@ expert_map：global expert id → local expert id，不在本 rank 的是 -1；
 expert_mask：部分 AITER kernel 使用。
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/expert_map_manager.py:45` 到 `code/vllm/vllm/model_executor/layers/fused_moe/expert_map_manager.py:58`
-
 如果 `ep_size == 1`：
 
 ```text
 所有 expert 都在本 rank，expert_map=None。
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/expert_map_manager.py:62` 到 `code/vllm/vllm/model_executor/layers/fused_moe/expert_map_manager.py:64`
+`expert_placement_strategy` 支持 `"linear"` 和 `"round_robin"`。
 
 ---
 
 ## 17. RoutedExperts 如何创建量化 expert 参数
 
-源码：`code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:44`
+源码：`vllm/model_executor/layers/fused_moe/routed_experts.py`
 
 初始化时：
 
@@ -1080,17 +1012,18 @@ self.quant_method = self._get_quant_method(
 )
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:114`
-
 然后量化方法可以调整 hidden / intermediate size：
 
 ```python
 self.hidden_size, self.intermediate_size_per_partition = (
-    self.quant_method.maybe_roundup_sizes(...)
+    self.quant_method.maybe_roundup_sizes(
+        self.hidden_size,
+        self.moe_config.intermediate_size_per_partition,
+        self.moe_config.in_dtype,
+        self.moe_config.moe_parallel_config,
+    )
 )
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:122` 到 `code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:133`
 
 这一步对 MXFP4、block quant、某些 kernel tile 对齐很重要。
 
@@ -1106,10 +1039,7 @@ intermediate_size_per_partition
 params_dtype
 weight_loader = self.weight_loader
 global_num_experts
-intermediate_size_full（部分 WNA16 / act-order 需要）
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:150` 到 `code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:168`
 
 这说明 MoE 量化参数的第一维通常是：
 
@@ -1128,8 +1058,6 @@ if enable_eplb and not quant_method.supports_eplb:
     raise NotImplementedError
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:135` 到 `code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:148`
-
 这说明不是所有量化 MoE kernel 都支持 expert load balancing。
 
 ---
@@ -1137,8 +1065,6 @@ if enable_eplb and not quant_method.supports_eplb:
 ## 18. MoE weight_loader 如何按 expert 和 shard 加载
 
 `RoutedExperts.weight_loader()` 是 MoE expert 权重加载的核心。
-
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:571`
 
 它接收：
 
@@ -1168,14 +1094,14 @@ w13：w1 + w3 fused 后的本地参数
 expert_id = self._map_global_expert_id_to_local_expert_id(global_expert_id)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:592` 到 `code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:603`
-
 如果这个 expert 不属于当前 rank：
 
 ```text
 expert_id == -1
   → 跳过加载
 ```
+
+（`input_scale` 这类 global scale 例外，仍会加载。）
 
 这就是 EP 下量化 expert 权重只加载本地 expert 的核心。
 
@@ -1185,7 +1111,7 @@ MoE 默认 shard 维度：
 
 ```text
 w1：0
-gate / up 的 intermediate 维度
+gate 的 intermediate 维度
 
 w3：0
 up 的 intermediate 维度
@@ -1194,9 +1120,7 @@ w2：1
 down_proj 的 intermediate 输入维度
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:628` 到 `code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:672`
-
-如果参数是 transposed，则 shard_dim 会翻转。
+如果参数是 transposed，则 shard_dim 会翻转；如果是 3D fused load，还会额外偏移一维。
 
 ### 18.3 scale / zero point / g_idx 的加载
 
@@ -1204,13 +1128,13 @@ MoE loader 会根据 weight_name 和 param.quant_method 分流：
 
 ```text
 input_scale：单值或 global scale；
-g_idx：按 w1/w2/w3 的规则加载；
 scale / zero / offset：按 TENSOR / CHANNEL / GROUP / BLOCK scale 规则加载；
 weight：按模型权重或 group scale 规则加载；
-bitsandbytes 4bit：特殊 flat packed 加载。
+bias：按 w1/w3 或 w2 的规则加载；
+compressed-tensors WNA16 的 transposed packed 权重会先转置成连续布局。
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:633` 到 `code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:851`
+当前主线量化方法中不再有需要单独加载的 `g_idx` 参数；GPTQ `desc_act` 只体现在 scale 切分上。
 
 ---
 
@@ -1222,21 +1146,19 @@ bitsandbytes 4bit：特殊 flat packed 加载。
 def load_weights(self, weights)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:853`
+它依赖：
 
-它依赖 `expert_mapping`：
-
-```text
-(param_name, weight_name, expert_id, shard_id)
+```python
+expert_mapping = self.get_expert_mapping(include_fused=True)
 ```
 
 生成 helper：
 
 ```python
-make_expert_params_mapping(...)
+RoutedExperts.build_expert_params_mapping(...)
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:905`
+`RoutedExperts.make_expert_params_mapping(...)` 仍保留，作为给手写 `load_weights` 的旧模型使用的入口。
 
 ### 19.1 fused 3D expert 权重
 
@@ -1248,13 +1170,9 @@ w1/w3 可能需要 chunk(2, dim=1) 拆 gate/up；
 然后逐 expert 调 weight_loader。
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:869` 到 `code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:895`
-
 ### 19.2 redundant experts / EPLB
 
-`make_expert_params_mapping()` 会处理 physical expert id 到 logical expert id 的映射。
-
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:937` 到 `code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:974`
+`build_expert_params_mapping()` 会处理 physical expert id 到 logical expert id 的映射。
 
 这保证 EPLB / redundant expert 场景下 checkpoint 里的 logical expert 权重能加载到当前物理 expert 位置。
 
@@ -1270,11 +1188,8 @@ w1/w3 可能需要 chunk(2, dim=1) 拆 gate/up；
 w13_qweight / w2_qweight
 w13_scales / w2_scales
 w13_qzeros / w2_qzeros
-w13_g_idx / w2_g_idx
-w13_g_idx_sort_indices / w2_g_idx_sort_indices
+w13_bias / w2_bias（零初始化，checkpoint 没有 bias 时保持等价）
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:492` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:650`
 
 加载后调用：
 
@@ -1282,8 +1197,6 @@ w13_g_idx_sort_indices / w2_g_idx_sort_indices
 convert_to_wna16_moe_kernel_format(...)
 make_wna16_moe_kernel(...)
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:651` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:750`
 
 ### 20.2 AWQ MoE
 
@@ -1293,22 +1206,14 @@ make_wna16_moe_kernel(...)
 w13_qweight / w2_qweight
 w13_scales / w2_scales
 w13_qzeros / w2_qzeros
-workspace
+w13_bias / w2_bias（如 checkpoint 提供）
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:562` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:661`
-
 post-load 也会转换到 WNA16 MoE kernel 格式。
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:663` 到 `code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:741`
 
 ### 20.3 MoeWNA16 fallback
 
 当 GPTQ / AWQ MoE 不满足 Marlin support 时，会 fallback 到 `MoeWNA16Config`。
-
-GPTQ fallback：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:243`
-
-AWQ fallback：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:342`
 
 `MoeWNA16Method` 会根据 group_size 调整：
 
@@ -1316,8 +1221,6 @@ AWQ fallback：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:34
 如果 hidden_size 或 intermediate_size_per_partition 不能整除 group_size，
 就不断把 group_size 除以 2，直到满足要求。
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/quantization/moe_wna16.py:216` 到 `code/vllm/vllm/model_executor/layers/quantization/moe_wna16.py:224`
 
 ---
 
@@ -1329,8 +1232,6 @@ MoE 的 modular kernel 使用：
 FusedMoEQuantConfig
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/config.py:214`
-
 它包含四个描述：
 
 ```text
@@ -1340,20 +1241,16 @@ w1：w13 / gate_up 的 weight quant；
 w2：down_proj 的 weight quant。
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/config.py:248` 到 `code/vllm/vllm/model_executor/layers/fused_moe/config.py:252`
-
 每个 `FusedMoEQuantDesc` 可描述：
 
 ```text
 dtype
-GroupShape
+shape（GroupShape）
 scale
 alpha_or_gscale
-zero point
+zp
 bias
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/config.py:174` 到 `code/vllm/vllm/model_executor/layers/fused_moe/config.py:208`
 
 这解释了为什么 MoE 量化的 scale / zero point 不只是普通 Linear 的 `scales`：MoE kernel 需要分别知道两个 GEMM 的 activation / weight 量化信息。
 
@@ -1372,9 +1269,11 @@ Data Parallel 通常不切单层权重。
 请求和 batch 在 DP 维度上分摊。
 ```
 
-并行组布局里 DP 在 PP/TP 外侧。
+并行组布局里 DP 在 PP/TP 外侧：
 
-位置：`code/vllm/vllm/distributed/parallel_state.py:1760` 到 `code/vllm/vllm/distributed/parallel_state.py:1775`
+```text
+ExternalDP x DP x PP x PCP x TP
+```
 
 因此文档中讨论“量化权重如何切分”时，真正影响权重 shard 的通常是：
 
@@ -1391,9 +1290,7 @@ DP：复制这些 shard。
 
 PCP / DCP 主要影响上下文或 token 执行分组，不是 weight shard 的核心维度。
 
-在 `FusedMoE` 中，`make_parallel_config()` 会把 `pcp_size` 放入 `FusedMoEParallelConfig`。
-
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/layer.py:43` 到 `code/vllm/vllm/model_executor/layers/fused_moe/layer.py:69`
+在 `vllm/model_executor/layers/fused_moe/layer.py` 的 `make_parallel_config()` 中，会把 `pcp_size` 放入 `FusedMoEParallelConfig`。
 
 但对单个 Linear 的量化参数创建来说，关键仍是：
 
@@ -1425,8 +1322,6 @@ VocabParallelEmbedding
 
 做特殊处理。
 
-位置：`code/vllm/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py:178` 到 `code/vllm/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py:203`
-
 其中：
 
 ```text
@@ -1450,32 +1345,25 @@ per-group quant 要求局部输入维度能按 group size 分组：
 input_size_per_partition % group_size == 0
 ```
 
-AWQ 显式检查：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:843`
-
-MoE WNA16 会动态缩小 group_size：`code/vllm/vllm/model_executor/layers/quantization/moe_wna16.py:216`
+AWQ 在 `BaseAWQLinearMethod.create_weights()` 中显式检查；MoE WNA16 会在 `MoeWNA16Method.create_weights()` 中动态缩小 group_size。
 
 ### 25.2 pack_factor
 
 INT4 / INT8 packed 权重要求局部 shard 能被 pack factor 对齐：
 
 ```text
+pack_factor = 32 // weight_bits
 INT4 in int32：pack_factor = 8
 INT8 in int32：pack_factor = 4
 ```
 
-GPTQ：`code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py:151`
-
-AWQ：`code/vllm/vllm/model_executor/layers/quantization/auto_awq.py:192`
-
-Packed 参数调整：`code/vllm/vllm/model_executor/parameter.py:606`
+GPTQ / AWQ 都在 create_weights 中检查 output partition 与 pack_factor 的对齐；packed 参数调整由 `_adjust_shard_indexes_for_packing()` 完成。
 
 ### 25.3 block size
 
 FP8 block quant、MXFP4/NVFP4 等 block scheme 要求 block_n / block_k 对齐。
 
-FP8 block shape 校验：`code/vllm/vllm/model_executor/layers/quantization/fp8.py:340`
-
-MoE FP8 block quant 也会检查 intermediate size 与 block size：`code/vllm/vllm/model_executor/layers/quantization/fp8.py:550` 到 `code/vllm/vllm/model_executor/layers/quantization/fp8.py:575`
+FP8 block shape 校验由 `validate_fp8_block_shape()` / `validate_fp8_block_shape_moe()` 完成。
 
 ---
 
@@ -1484,13 +1372,14 @@ MoE FP8 block quant 也会检查 intermediate size 与 block size：`code/vllm/v
 加载 checkpoint 后，vLLM 会遍历模块：
 
 ```python
-for _, module in model.named_modules():
+ckpt_modules = model.__dict__.get("_ckpt_modules")
+for name, module in ckpt_modules.items() if ckpt_modules else model.named_modules():
     quant_method = getattr(module, "quant_method", None)
     if isinstance(quant_method, QuantizeMethodBase):
         quant_method.process_weights_after_loading(module)
 ```
 
-位置：`code/vllm/vllm/model_executor/model_loader/utils.py:100` 到 `code/vllm/vllm/model_executor/model_loader/utils.py:113`
+对应函数是 `model_executor/model_loader/utils.py` 的 `process_weights_after_loading()`。
 
 它通常做：
 
@@ -1502,6 +1391,8 @@ for _, module in model.named_modules():
 5. 创建 Marlin / Cutlass / Triton workspace；
 6. 替换 layer 上的参数对象。
 ```
+
+如果 quant method 声明 `requires_device_loading`，函数会先把参数搬到目标设备处理，再按 offload 配置放回。
 
 所以：
 
@@ -1522,8 +1413,6 @@ quant_method.apply()
   → optional all-gather
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/linear.py:548` 到 `code/vllm/vllm/model_executor/layers/linear.py:566`
-
 ### 27.2 RowParallelLinear
 
 ```text
@@ -1533,8 +1422,6 @@ input split
   → optional all-reduce
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/linear.py:1628` 到 `code/vllm/vllm/model_executor/layers/linear.py:1654`
-
 ### 27.3 RoutedExperts
 
 ```text
@@ -1543,8 +1430,6 @@ router 选 topk expert
   → quant_method.apply() / apply_monolithic()
   → fused MoE kernel 使用本地 w13/w2/qweight/scales
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:1053` 到 `code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:1120`
 
 ---
 
@@ -1573,12 +1458,13 @@ TP 还要切或复制：
 ```text
 scales
 qzeros
-g_idx
 input_scale
-weight_scale_inv
+weight_scale / weight_scale_inv
 block scales
 fused module 的 per-tensor scale array
 ```
+
+当前主线量化方法中，GPTQ 不再单独创建 `g_idx`。
 
 ### 28.3 scale 一定和 qweight 同维度切吗？
 
@@ -1591,7 +1477,7 @@ per-tensor scale：可能按 logical shard_id 写槽位；
 per-group scale：按 input group 切；
 per-channel scale：按 output channel 切；
 block scale：按 block_n / block_k 映射；
-GPTQ desc_act：某些 RowParallel 场景会复制 scale 到所有 rank。
+GPTQ channelwise + RowParallel：scale 会复制到所有 rank。
 ```
 
 ### 28.4 QKV 的 K/V 为什么不是简单 TP 切？
@@ -1600,15 +1486,11 @@ GPTQ desc_act：某些 RowParallel 场景会复制 scale 到所有 rank。
 
 这时每个 rank 至少要有一个 KV head，因此 K/V head 会复制。
 
-位置：`code/vllm/vllm/config/model.py:1265` 到 `code/vllm/vllm/config/model.py:1270`
-
 QKV loader 中 K/V 使用：
 
 ```text
 shard_rank = tp_rank // num_kv_head_replicas
 ```
-
-位置：`code/vllm/vllm/model_executor/layers/linear.py:1281` 到 `code/vllm/vllm/model_executor/layers/linear.py:1286`
 
 ### 28.5 EP 是不是等价于 TP？
 
@@ -1663,28 +1545,28 @@ FP8
 
 ```text
 1. 当前 PP rank 是否应该拥有这个 layer？
-   models/utils.py: make_layers / PPMissingLayer
+   vllm/model_executor/models/utils.py 的 make_layers / is_pp_missing_parameter / PPMissingLayer
 
 2. 这个 layer 是 Column、Row、QKV 还是 MergedColumn？
-   linear.py 中 input_size_per_partition / output_partition_sizes
+   vllm/model_executor/layers/linear.py 中 input_size_per_partition / output_partition_sizes
 
 3. quant_method.create_weights 创建的参数 shape 是什么？
    auto_gptq.py / auto_awq.py / fp8.py / compressed_tensors scheme
 
 4. 参数是否 packed？packed_dim / packed_factor 是什么？
-   parameter.py: PackedvLLMParameter / PackedColumnParameter
+   vllm/model_executor/parameter.py 的 PackedvLLMParameter / PackedColumnParameter
 
 5. scale 类型是什么？
    PerTensor / Channel / Group / Block
 
 6. weight_loader 是普通 loader 还是 weight_loader_v2？
-   linear.py: WEIGHT_LOADER_V2_SUPPORTED
+   vllm/model_executor/layers/linear.py 的 WEIGHT_LOADER_V2_SUPPORTED
 
 7. process_weights_after_loading 是否改变了 layout？
-   model_loader/utils.py + 具体 quant method
+   vllm/model_executor/model_loader/utils.py 的 process_weights_after_loading + 具体 quant method
 
 8. MoE 是否有 EP / expert_map / EPLB？
-   fused_moe/expert_map_manager.py + routed_experts.py
+   vllm/model_executor/layers/fused_moe/expert_map_manager.py + routed_experts.py
 ```
 
 ---
@@ -1704,10 +1586,10 @@ TP：
 
 Parameter：
   Packed / Scale / Block / PerTensor 参数类
-  → 决定 qweight、scale、qzeros、g_idx 如何 narrow / 写槽位
+  → 决定 qweight、scale、qzeros 如何 narrow / 写槽位
 
 QuantMethod：
-  GPTQ / AWQ / FP8 / BNB / compressed-tensors
+  GPTQ / AWQ / FP8 / compressed-tensors / online quant
   → 创建低 bit 参数，并在 post-load 转成 kernel layout
 
 EP：
@@ -1722,7 +1604,7 @@ Kernel：
 如果只记一句话：
 
 ```text
-vLLM 并行量化的核心，是让 PP 的层归属、TP 的矩阵分片、EP 的 expert 分布、低 bit packed layout、scale/zero point/g_idx 的切分规则，以及 kernel 的运行时格式全部一致。
+vLLM 并行量化的核心，是让 PP 的层归属、TP 的矩阵分片、EP 的 expert 分布、低 bit packed layout、scale/zero point 的切分规则，以及 kernel 的运行时格式全部一致。
 ```
 
 再压缩成最小心智模型：

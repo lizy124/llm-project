@@ -2,19 +2,21 @@
 
 源码位置：
 
-- `vllm/vllm/v1/worker/gpu/model_runner.py`
-- `vllm/vllm/v1/worker/gpu/sample/sampler.py`
-- `vllm/vllm/v1/worker/gpu/sample/states.py`
-- `vllm/vllm/v1/worker/gpu/sample/logit_bias.py`
-- `vllm/vllm/v1/worker/gpu/sample/penalties.py`
-- `vllm/vllm/v1/worker/gpu/sample/bad_words.py`
-- `vllm/vllm/v1/worker/gpu/sample/min_p.py`
-- `vllm/vllm/v1/worker/gpu/sample/gumbel.py`
-- `vllm/vllm/v1/worker/gpu/sample/logprob.py`
-- `vllm/vllm/v1/sample/sampler.py`
-- `vllm/vllm/v1/sample/ops/topk_topp_sampler.py`
-- `vllm/vllm/v1/worker/gpu/sample/output.py`
-- `vllm/vllm/sampling_params.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/input_batch.py`
+- `vllm/v1/worker/gpu/sample/sampler.py`
+- `vllm/v1/worker/gpu/sample/states.py`
+- `vllm/v1/worker/gpu/sample/logit_bias.py`
+- `vllm/v1/worker/gpu/sample/penalties.py`
+- `vllm/v1/worker/gpu/sample/bad_words.py`
+- `vllm/v1/worker/gpu/sample/min_p.py`
+- `vllm/v1/worker/gpu/sample/gumbel.py`
+- `vllm/v1/worker/gpu/sample/logprob.py`
+- `vllm/v1/worker/gpu/sample/output.py`
+- `vllm/v1/worker/gpu/sample/thinking_budget.py`
+- `vllm/v1/worker/gpu/sample/logits_processor/interface.py`
+- `vllm/v1/sample/ops/topk_topp_sampler.py`
+- `vllm/sampling_params.py`
 
 本问题关注：Sampler 如何把 logits 变成 sampled token ids，以及 `temperature`、`top_k`、`top_p`、`min_p`、penalty、seed、grammar、logprobs 等参数如何在采样链路中发挥作用。
 
@@ -26,20 +28,22 @@ Sampler 的职责是：
 
 ```text
 每个 request 的 logits
-  → 结构化输出 / allowed tokens / bad words / min_tokens / logit_bias
-  → repetition / frequency / presence penalties
-  → temperature / min_p / top_k / top_p
-  → greedy 或随机采样
+  → 结构化输出 bitmask（在 ModelRunner 中先做）
+  → allowed tokens / logit_bias / min_tokens stop token mask
+  → penalties
+  → bad words
+  → thinking budget forcing
+  → temperature / min_p
+  → top_k / top_p
+  → gumbel 或 FlashInfer / XPU 采样
   → sampled_token_ids + logprobs_tensors
 ```
 
-在新的 GPU ModelRunner 路径中，采样入口是：
+在 GPU ModelRunner 路径中，采样入口是 `ModelRunner.sample()` 中的：
 
 ```python
 sampler_output = self.sampler(logits, input_batch)
 ```
-
-位置：`vllm/vllm/v1/worker/gpu/model_runner.py:1081` 到 `vllm/vllm/v1/worker/gpu/model_runner.py:1083`
 
 所以可以记成：
 
@@ -56,115 +60,109 @@ generation 模型的一步输出大致是：
 
 ```text
 SchedulerOutput
-  → ModelRunner.prepare_inputs()
-  → model forward
+  → ModelRunner.execute_model() 准备输入并 forward
   → hidden_states[input_batch.logits_indices]
-  → model.compute_logits()
-  → grammar bitmask（可选）
-  → Sampler
+  → model_state.compute_sample_logits()
+  → StructuredOutputsWorker.apply_grammar_bitmask()（可选）
+  → self.sampler(logits, input_batch)
+    或 self.rejection_sampler(logits, input_batch, speculator.draft_logits)（spec decode）
   → AsyncOutput / ModelRunnerOutput
   → Scheduler.update_from_output()
 ```
 
-在新的 `v1/worker/gpu/model_runner.py` 中，采样前先取需要 logits 的 hidden states：
+`ModelRunner.sample()` 中取 logits 的核心代码是：
 
 ```python
 sample_hidden_states = hidden_states[input_batch.logits_indices]
-logits = self.model.compute_logits(sample_hidden_states)
+logits = self.model_state.compute_sample_logits(sample_hidden_states)
 ```
-
-位置：`vllm/vllm/v1/worker/gpu/model_runner.py:1069` 到 `vllm/vllm/v1/worker/gpu/model_runner.py:1070`
 
 如果有 structured output，则先修改 logits，再采样：
 
 ```python
-self.structured_outputs_worker.apply_grammar_bitmask(...)
+self.structured_outputs_worker.apply_grammar_bitmask(
+    logits,
+    input_batch,
+    grammar_output.structured_output_request_ids,
+    grammar_output.grammar_bitmask,
+)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/model_runner.py:1071` 到 `vllm/vllm/v1/worker/gpu/model_runner.py:1079`
-
-然后才进入：
+然后才进入采样分流：
 
 ```python
-sampler_output = self.sampler(logits, input_batch)
+if input_batch.num_reqs == 0:
+    sampler_output = None
+elif input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
+    sampler_output = self.sampler(logits, input_batch)
+else:
+    sampler_output = self.rejection_sampler(
+        logits,
+        input_batch,
+        self.speculator.draft_logits,
+    )
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/model_runner.py:1081` 到 `vllm/vllm/v1/worker/gpu/model_runner.py:1083`
+也就是说：grammar bitmask 永远发生在 sampler / rejection sampler 之前。
 
 ---
 
-## 3. 两套 Sampler 的分工
+## 3. Sampler 的两种用法：普通采样与投机解码验证
 
-源码里容易混淆的是有两套采样实现：
+当前代码里真正的采样实现只有一套：
 
 ```text
 vllm/v1/worker/gpu/sample/sampler.py
-  新 GPU ModelRunner 使用的 stateful GPU sampler。
-  每个 request 的 sampling 参数被维护在 GPU/CPU backing state 中。
+  GPU ModelRunner 使用的 stateful GPU sampler。
+  每个 request 的 sampling 参数维护在 GPU/CPU backing state 中。
 
-vllm/v1/sample/sampler.py
-  较通用的 nn.Module sampler。
-  输入是 SamplingMetadata，旧的 gpu_model_runner.py 路径会使用它。
+vllm/v1/sample/
+  只保留 ops（topk_topp_sampler.py）等通用 kernel，不再有独立的 Sampler 类。
 ```
 
-### 3.1 新 GPU sampler
+### 3.1 GPU sampler
 
-定义在：`vllm/vllm/v1/worker/gpu/sample/sampler.py:30`
+`Sampler` 定义在 `vllm/v1/worker/gpu/sample/sampler.py`。
 
 它在初始化时持有这些状态：
 
 ```text
-SamplingStates：temperature / top_k / top_p / min_p / seed / logprobs 数量；
+SamplingStates：temperature / draft_temperature / top_k / top_p / min_p / seed / logprobs 数量；
 PenaltiesState：repetition / frequency / presence penalty；
 LogitBiasState：allowed_token_ids / logit_bias / min_tokens stop token mask；
 BadWordsState：bad words 的 token 序列状态；
-LogprobTokenIdsState：指定 token ids 的 logprobs 请求。
+ThinkingBudgetState：thinking token budget forcing；
+LogprobTokenIdsState：指定 token ids 的 logprobs 请求；
+TraceReplayState：可选的回放采样状态。
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/sample/sampler.py:47` 到 `vllm/vllm/v1/worker/gpu/sample/sampler.py:53`
-
-新请求加入 batch 时，ModelRunner 会把 `SamplingParams` 写入 sampler：
+`Sampler.__init__()` 还会维护一个按流水线顺序排列的 logits processor 列表：
 
 ```python
-self.sampler.add_request(req_index, prompt_len, new_req_data.sampling_params)
+self.logits_processors = [
+    logit_bias_state,
+    self.penalties_state,
+    bad_words_state,
+    *custom_logits_processors,
+]
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/model_runner.py:804` 到 `vllm/vllm/v1/worker/gpu/model_runner.py:808`
+注释解释了顺序原因：bias 是加法、penalties 是缩放，两者不可交换。
 
-然后统一执行 staged writes：
+自定义 processor 由 `vllm/v1/worker/gpu/sample/logits_processor/loader.py` 中的 `build_custom_logits_processors()` 加载，必须实现该目录 `interface.py` 里的 `LogitsProcessor` 接口（`add_request` / `apply_staged_writes` / `apply`）。
 
-```python
-self.sampler.apply_staged_writes()
-```
+### 3.2 投机解码下的验证
 
-位置：`vllm/vllm/v1/worker/gpu/model_runner.py:814` 到 `vllm/vllm/v1/worker/gpu/model_runner.py:818`
-
-### 3.2 通用 SamplingMetadata sampler
-
-定义在：`vllm/vllm/v1/sample/sampler.py:20`
-
-它的注释把采样顺序写得很完整：
+spec decode 下由 `RejectionSampler` 接管：
 
 ```text
-1. 如需 logprobs，先保存 raw logprobs / raw logits；
-2. logits 转 float32；
-3. allowed token ids；
-4. bad words；
-5. 非 argmax-invariant logits processors；
-6. penalties；
-7. greedy / random sample；
-8. gather logprobs；
-9. 返回 SamplerOutput。
+vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
+  RejectionSampler.__call__(logits, input_batch, draft_logits)
+  内部复用 Sampler.apply_sampling_params() 处理 sampling 参数，
+  再调用 rejection_sampler_utils.rejection_sample() 做接受 / 拒绝。
 ```
 
-位置：`vllm/vllm/v1/sample/sampler.py:20` 到 `vllm/vllm/v1/sample/sampler.py:59`
-
-这套 sampler 的核心逻辑和新 GPU sampler 一致，只是参数组织方式不同：
-
-```text
-新 GPU sampler：参数长期存在 SamplingStates / PenaltiesState 等状态里；
-通用 sampler：参数随 SamplingMetadata 一次性传入 forward()。
-```
+因此两套入口共享同一套 sampling 参数状态，只是最终选 token 的算法不同。
 
 ---
 
@@ -180,31 +178,31 @@ def __call__(
 ) -> SamplerOutput:
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/sample/sampler.py:72` 到 `vllm/vllm/v1/worker/gpu/sample/sampler.py:76`
-
 它从 `InputBatch` 里取出：
 
 ```text
 expanded_idx_mapping：logits row 到 request state idx 的映射；
-idx_mapping_np：当前 batch 的 request state idx；
+idx_mapping：当前 batch 的 request state idx；
+idx_mapping_np：idx_mapping 的 numpy 版本；
 cu_num_logits_np：expanded logits 的累积边界；
 expanded_local_pos：expanded logits 内每个 token 的本地位置；
 positions[input_batch.logits_indices]：当前 logits 对应的位置；
-input_ids[input_batch.logits_indices]：当前 logits 对应的输入 token。
+input_ids[input_batch.logits_indices]：当前 logits 对应的输入 token；
+seq_lens_cpu_upper_bound：seq_len 的 CPU 上界。
 ```
 
 对应代码：
 
 ```python
 expanded_idx_mapping = input_batch.expanded_idx_mapping
+idx_mapping = input_batch.idx_mapping
 idx_mapping_np = input_batch.idx_mapping_np
 cu_num_logits_np = input_batch.cu_num_logits_np
 expanded_local_pos = input_batch.expanded_local_pos
 pos = input_batch.positions[input_batch.logits_indices]
 input_ids = input_batch.input_ids[input_batch.logits_indices]
+seq_lens_upper_bound_np = input_batch.seq_lens_cpu_upper_bound.numpy()
 ```
-
-位置：`vllm/vllm/v1/worker/gpu/sample/sampler.py:77` 到 `vllm/vllm/v1/worker/gpu/sample/sampler.py:82`
 
 这些信息的作用是：
 
@@ -213,6 +211,8 @@ logits 可能是 [num_logits, vocab_size]，
 但每一行 logits 属于哪个 request、处在该 request 的哪个位置，
 需要通过 input_batch 的 mapping 才能找到对应 sampling 参数和历史 token 状态。
 ```
+
+普通采样下每个 request 只有一行 logits；spec decode 下每个 request 有 `num_draft_tokens + bonus` 行，因此需要 `expanded_local_pos` 区分位置。
 
 ---
 
@@ -238,36 +238,51 @@ allowed_token_ids
 logit_bias
 bad_words
 structured_outputs
+thinking_token_budget
 ```
 
-位置：`vllm/vllm/sampling_params.py:224` 到 `vllm/vllm/sampling_params.py:347`
-
-在新 GPU sampler 中，这些参数被拆到多个 state：
+在 GPU sampler 中，这些参数被拆到多个 state：
 
 ```text
 SamplingStates.add_request()
-  → temperature / top_p / top_k / min_p / seed / num_logprobs
+  → temperature / draft_temperature / top_p / top_k / min_p / seed / num_logprobs
 
 PenaltiesState.add_request()
   → repetition_penalty / frequency_penalty / presence_penalty
 
 LogitBiasState.add_request()
-  → allowed_token_ids / logit_bias / min_tokens + stop_token_ids
+  → allowed_token_ids / logit_bias / min_tokens + all_stop_token_ids
 
 BadWordsState.add_request()
   → bad_words_token_ids
+
+ThinkingBudgetState.add_request()
+  → thinking_token_budget
 
 LogprobTokenIdsState.add_request()
   → logprob_token_ids
 ```
 
-入口：`vllm/vllm/v1/worker/gpu/sample/sampler.py:56` 到 `vllm/vllm/v1/worker/gpu/sample/sampler.py:64`
+ModelRunner 加入新请求时调用：
+
+```python
+self.sampler.add_request(req_index, new_req_data.sampling_params)
+```
+
+随后统一执行 staged writes：
+
+```python
+self.sampler.apply_staged_writes()
+```
+
+注意当前 `add_request()` 只接收 `req_idx` 和 `sampling_params`；请求的 prompt 长度等信息由共享的 `RequestState` 提供，不再作为单独参数传入。
 
 ### 5.1 SamplingParams 的基础校验
 
 `SamplingParams.__post_init__()` 会先规范化参数：
 
 ```text
+0 < temperature < _MAX_TEMP 时抬高到 _MAX_TEMP；
 seed == -1 → None；
 stop / stop_token_ids / bad_words 的 None 归一化为空列表；
 logprobs=True → 1；
@@ -275,20 +290,13 @@ prompt_logprobs=True → 1；
 temperature 接近 0 时转为 greedy，并重置 top_p/top_k/min_p。
 ```
 
-位置：`vllm/vllm/sampling_params.py:448` 到 `vllm/vllm/sampling_params.py:495`
-
 基础范围校验包括：
 
 ```text
-temperature ∈ [0, 2]
-top_p ∈ (0, 1]
-top_k = 0/-1 或 >= 1
-min_p ∈ [0, 1]
 presence_penalty / frequency_penalty ∈ [-2, 2]
 repetition_penalty > 0
+temperature / top_p / top_k / min_p 等参数的范围校验在 _verify_args() 中完成
 ```
-
-位置：`vllm/vllm/sampling_params.py:518` 到 `vllm/vllm/sampling_params.py:570`
 
 ### 5.2 greedy 的特殊规则
 
@@ -301,8 +309,6 @@ self.min_p = 0.0
 self._verify_greedy_sampling()
 ```
 
-位置：`vllm/vllm/sampling_params.py:490` 到 `vllm/vllm/sampling_params.py:495`
-
 含义是：
 
 ```text
@@ -310,20 +316,24 @@ greedy 不需要 top_p / top_k / min_p；
 并且 greedy sampling 下 n 必须为 1。
 ```
 
+进入 `SamplingStates` 后，`top_k <= 0` 会被归一化为 `vocab_size`，`top_p` 初始值为 1.0，表示不限制。
+
 ---
 
-## 6. 新 GPU sampler 的主流程
+## 6. GPU sampler 的主流程
 
 `Sampler.__call__()` 的核心流程是：
 
 ```text
 1. 从 InputBatch 取 request 映射和 logits 位置；
-2. 可选统计 logits 中 NaN 数量；
+2. 可选统计 logits 中 NaN 数量（受 VLLM_COMPUTE_NANS_IN_LOGITS 控制）；
 3. 判断是否需要返回 logprobs；
 4. 调用 sample() 生成 token；
-5. 如果需要 logprobs，计算 top-k / 指定 token logprobs；
-6. 计算每个 request 本轮有效 sampled token 数；
-7. 组装 worker/gpu/sample/output.py::SamplerOutput。
+5. 可选用 trace replay 覆盖 sampled token；
+6. 如果需要 logprobs，计算 top-k / 指定 token logprobs；
+7. 计算每个 request 本轮有效 sampled token 数和 rejected 数；
+8. 可选生成 sampling mask；
+9. 组装 worker/gpu/sample/output.py::SamplerOutput。
 ```
 
 对应代码：
@@ -331,7 +341,9 @@ greedy 不需要 top_p / top_k / min_p；
 ```python
 sampled, processed_logits = self.sample(...)
 ...
-logprobs_tensors = compute_topk_logprobs(...)
+logprobs_tensors = compute_topk_scores(...)
+...
+num_sampled, num_rejected = get_num_sampled_and_rejected(...)
 ...
 sampler_output = SamplerOutput(
     sampled_token_ids=sampled.view(-1, 1),
@@ -339,10 +351,9 @@ sampler_output = SamplerOutput(
     num_nans=num_nans,
     num_sampled=num_sampled,
     num_rejected=num_rejected,
+    sampling_mask_tensors=sampling_mask_tensors,
 )
 ```
-
-位置：`vllm/vllm/v1/worker/gpu/sample/sampler.py:94` 到 `vllm/vllm/v1/worker/gpu/sample/sampler.py:144`
 
 ---
 
@@ -354,16 +365,19 @@ sampler_output = SamplerOutput(
 def apply_sampling_params(...):
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/sample/sampler.py:146`
-
 处理顺序是：
 
 ```text
 raw logits
-  → copy 成 FP32 processed logits
-  → logit bias / allowed token ids / min_tokens
-  → repetition / frequency / presence penalties
-  → bad words mask
+  → 如果没有 request 需要处理，直接返回（或按 batch-invariant logprobs 需要转 FP32）
+  → copy 成连续 FP32 processed logits
+  → LogitsContext 打包 batch / position 信息
+  → logits_processors 依次执行：
+       logit bias / allowed token ids / min_tokens
+       repetition / frequency / presence penalties
+       bad words mask
+       自定义 logits processor
+  → thinking budget forcing
   → temperature
   → min_p
   → top_k / top_p（可选跳过）
@@ -372,24 +386,26 @@ raw logits
 对应代码：
 
 ```python
-logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
-self.logit_bias_state.apply_logit_bias(...)
-self.penalties_state.apply_penalties(...)
-self.bad_words_state.apply_bad_words(...)
-self.sampling_states.apply_temperature(...)
-self.sampling_states.apply_min_p(...)
-return self.sampling_states.apply_top_k_top_p(...)
+for processor in self.logits_processors:
+    logits = processor.apply(logits, ctx)
+self.thinking_budget_state.apply(logits, ctx)
+self.sampling_states.apply_temperature(logits, expanded_idx_mapping, idx_mapping_np)
+self.sampling_states.apply_min_p(logits, expanded_idx_mapping, idx_mapping_np)
+if skip_top_k_top_p:
+    return logits
+return self.sampling_states.apply_top_k_top_p(logits, expanded_idx_mapping, idx_mapping_np)
 ```
-
-位置：`vllm/vllm/v1/worker/gpu/sample/sampler.py:156` 到 `vllm/vllm/v1/worker/gpu/sample/sampler.py:196`
 
 这个顺序很关键：
 
 ```text
 约束类 mask / bias 先改可选空间；
 penalty 再根据历史 token 调整分数；
+thinking budget 最后强制结束标记，避免被其他阶段缩放；
 temperature / min_p / top_k / top_p 最后塑造随机采样分布。
 ```
+
+`needs_logits_processing` 和 `may_mask_logits` 两个 CPU 布尔数组用于跳过整批都不需要处理的 kernel 启动。
 
 ---
 
@@ -397,10 +413,10 @@ temperature / min_p / top_k / top_p 最后塑造随机采样分布。
 
 structured output 不是采样后修正，而是采样前修改 logits。
 
-新 GPU ModelRunner 中：
+GPU ModelRunner 中：
 
 ```python
-if grammar_output is not None:
+if grammar_output is not None and logits.shape[0] > 0:
     self.structured_outputs_worker.apply_grammar_bitmask(
         logits,
         input_batch,
@@ -409,48 +425,31 @@ if grammar_output is not None:
     )
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/model_runner.py:1071` 到 `vllm/vllm/v1/worker/gpu/model_runner.py:1079`
-
-旧 `gpu_model_runner.py` 路径中也一样：
-
-```python
-if grammar_output is not None:
-    apply_grammar_bitmask(
-        scheduler_output, grammar_output, self.input_batch, logits
-    )
-```
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4512` 到 `vllm/vllm/v1/worker/gpu_model_runner.py:4516`
-
 因此顺序是：
 
 ```text
-compute_logits()
-  → grammar bitmask 把不合法 token logits 置为不可选
+compute_sample_logits()
+  → grammar bitmask 把不合法 token logits 置为 -inf
   → sampler 内部再做 allowed_token_ids / bad_words / penalties / top-k / top-p
 ```
 
 这保证最终 sampled token 从概率空间上就是合法 token，而不是采样后再“纠错”。
 
+另外，`LogitBiasState` 的 `restore_when_all_masked` 会在 structured output 请求上做兜底：如果 min_tokens 屏蔽 stop token 后整行都变成 -inf，就恢复 stop token 的 logits，避免无 token 可选。
+
 ---
 
 ## 9. allowed_token_ids / logit_bias / min_tokens
 
-这三类逻辑集中在：
-
-```text
-vllm/vllm/v1/worker/gpu/sample/logit_bias.py
-```
+这三类逻辑集中在 `vllm/v1/worker/gpu/sample/logit_bias.py` 的 `LogitBiasState`。
 
 `LogitBiasState.add_request()` 会记录：
 
 ```text
-allowed_token_ids：只允许这些 token；
-logit_bias：给指定 token 加 bias；
-min_tokens：没达到最小生成长度前，屏蔽 stop tokens。
+allowed_token_ids：只允许这些 token（上限 MAX_NUM_ALLOWED_TOKEN_IDS）；
+logit_bias：给指定 token 加 bias（上限 MAX_NUM_LOGIT_BIAS_TOKENS）；
+min_tokens：没达到最小生成长度前，屏蔽 all_stop_token_ids。
 ```
-
-位置：`vllm/vllm/v1/worker/gpu/sample/logit_bias.py:52` 到 `vllm/vllm/v1/worker/gpu/sample/logit_bias.py:107`
 
 真正 kernel 中的顺序是：
 
@@ -462,11 +461,11 @@ min_tokens：没达到最小生成长度前，屏蔽 stop tokens。
 2. 如果有 logit_bias：
    对指定 token 的 logits 加 bias。
 
-3. 如果有 min_tokens 且当前位置还没达到 min_len：
-   把 stop_token_ids 写成 -inf。
+3. 如果有 min_tokens 且 pos + 1 < min_len：
+   把 all_stop_token_ids 写成 -inf；
+   若 restore_when_all_masked 为真且整行都被 mask，
+   则恢复这些 stop token 的有限 logits。
 ```
-
-位置：`vllm/vllm/v1/worker/gpu/sample/logit_bias.py:177` 到 `vllm/vllm/v1/worker/gpu/sample/logit_bias.py:239`
 
 可以理解为：
 
@@ -480,11 +479,7 @@ min_tokens 临时禁止“过早停止”。
 
 ## 10. bad_words 如何屏蔽
 
-bad words 的逻辑在：
-
-```text
-vllm/vllm/v1/worker/gpu/sample/bad_words.py
-```
+bad words 的逻辑在 `vllm/v1/worker/gpu/sample/bad_words.py` 的 `BadWordsState`。
 
 每个 bad word 被编码成 token 序列。采样时不是永远屏蔽整个序列，而是：
 
@@ -503,14 +498,12 @@ if match:
     tl.store(logits_ptr + token_idx * logits_stride + last_token, -float("inf"))
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/sample/bad_words.py:140` 到 `vllm/vllm/v1/worker/gpu/sample/bad_words.py:162`
-
 它会同时考虑：
 
 ```text
-历史输出 token；
-当前 step / speculative 输入中的 token；
-当前 token 在 expanded logits 中的位置。
+历史输出 token（all_token_ids + prompt_len）；
+当前 step / speculative 输入中的 token（input_ids 的 draft 部分）；
+当前 token 在 expanded logits 中的位置（expanded_local_pos）。
 ```
 
 所以 bad words 是一个依赖“上下文尾部匹配”的动态 mask。
@@ -519,11 +512,7 @@ if match:
 
 ## 11. penalties 如何生效
 
-penalty 逻辑在：
-
-```text
-vllm/vllm/v1/worker/gpu/sample/penalties.py
-```
+penalty 逻辑在 `vllm/v1/worker/gpu/sample/penalties.py` 的 `PenaltiesState`。
 
 `PenaltiesState` 保存：
 
@@ -535,18 +524,14 @@ prompt_bin_mask
 output_bin_counts
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/sample/penalties.py:22` 到 `vllm/vllm/v1/worker/gpu/sample/penalties.py:42`
-
 ### 11.1 prompt_bin_mask 和 output_bin_counts
 
-新请求加入时，如果启用了 penalty，会先统计：
+新请求加入时，如果启用了 penalty，会在 `apply_staged_writes()` 中调用 `bincount()` 统计：
 
 ```text
-prompt_bin_mask：prompt 中出现过哪些 token；
+prompt_bin_mask：prompt 中出现过哪些 token（按 32 位打包）；
 output_bin_counts：已经生成的输出 token 出现次数。
 ```
-
-位置：`vllm/vllm/v1/worker/gpu/sample/penalties.py:56` 到 `vllm/vllm/v1/worker/gpu/sample/penalties.py:75`
 
 ### 11.2 repetition penalty
 
@@ -565,8 +550,6 @@ scale = tl.where(prompt_bin_mask | output_bin_mask, rep_penalty, 1.0)
 logits *= tl.where(logits > 0, 1.0 / scale, scale)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/sample/penalties.py:173` 到 `vllm/vllm/v1/worker/gpu/sample/penalties.py:176`
-
 ### 11.3 frequency / presence penalty
 
 kernel 中：
@@ -576,14 +559,14 @@ logits -= freq_penalty * output_bin_counts
 logits -= pres_penalty * output_bin_mask
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/sample/penalties.py:178` 到 `vllm/vllm/v1/worker/gpu/sample/penalties.py:181`
-
 含义是：
 
 ```text
 frequency_penalty：出现次数越多，扣分越多；
 presence_penalty：只要出现过，就扣一次分。
 ```
+
+注意 kernel 还会把当前 speculative step 中前面位置的 draft token 临时累加进 `output_bin_counts`，保证同一轮内多个位置看到一致的 penalty 上下文。
 
 ---
 
@@ -595,15 +578,11 @@ presence_penalty：只要出现过，就扣一次分。
 self.temperature = UvaBackedTensor(max_num_reqs, dtype=torch.float32)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/sample/states.py:22`
-
 加入请求时写入：
 
 ```python
 self.temperature.np[req_idx] = sampling_params.temperature
 ```
-
-位置：`vllm/vllm/v1/worker/gpu/sample/states.py:42`
 
 采样时：
 
@@ -611,7 +590,7 @@ self.temperature.np[req_idx] = sampling_params.temperature
 self.sampling_states.apply_temperature(logits, expanded_idx_mapping, idx_mapping_np)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/sample/sampler.py:182` 到 `vllm/vllm/v1/worker/gpu/sample/sampler.py:185`
+`SamplingStates.apply_temperature()` 会先检查整批是否都是 `0.0` 或 `1.0`，是则跳过 kernel。
 
 kernel 的逻辑是：
 
@@ -620,15 +599,15 @@ kernel 的逻辑是：
 否则 logits = logits / temperature。
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/sample/gumbel.py:26` 到 `vllm/vllm/v1/worker/gpu/sample/gumbel.py:40`
-
 效果是：
 
 ```text
 temperature 越小，分布越尖锐；
 temperature 越大，分布越平；
-temperature == 0，后续 gumbel_sample 退化为 argmax。
+temperature == 0，后续 gumbel 采样退化为 argmax。
 ```
+
+当配置了 `speculative_config.draft_temperature_scale` 时，`SamplingStates` 还会维护独立的 `draft_temperature`，供 drafter 采样使用。
 
 ---
 
@@ -659,8 +638,6 @@ threshold = max_val + tl.log(min_p)
 logits = tl.where(logits < threshold, float("-inf"), logits)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/sample/min_p.py:23` 到 `vllm/vllm/v1/worker/gpu/sample/min_p.py:45`
-
 采样主链路中，`min_p` 在 temperature 之后、top-k/top-p 之前：
 
 ```python
@@ -670,7 +647,7 @@ self.sampling_states.apply_min_p(...)
 self.sampling_states.apply_top_k_top_p(...)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/sample/sampler.py:182` 到 `vllm/vllm/v1/worker/gpu/sample/sampler.py:195`
+`SamplingStates.apply_min_p()` 在整批 `min_p == 0.0` 时跳过 kernel。
 
 ---
 
@@ -679,7 +656,7 @@ self.sampling_states.apply_top_k_top_p(...)
 top-k/top-p 的通用实现位于：
 
 ```text
-vllm/vllm/v1/sample/ops/topk_topp_sampler.py
+vllm/v1/sample/ops/topk_topp_sampler.py
 ```
 
 入口：
@@ -688,14 +665,22 @@ vllm/vllm/v1/sample/ops/topk_topp_sampler.py
 def apply_top_k_top_p(logits, k, p)
 ```
 
-位置：`vllm/vllm/v1/sample/ops/topk_topp_sampler.py:345`
+### 14.1 实现选择
 
-### 14.1 top_k
+`apply_top_k_top_p()` 会按平台和 batch 选择实现：
+
+```text
+可用 Triton：topk_topp_triton.apply_top_k_top_p_triton()；
+CPU 平台：apply_top_k_top_p_cpu()（C++ kernel）；
+其他情况：apply_top_k_top_p_pytorch()。
+```
+
+### 14.2 top_k
 
 PyTorch 实现中，top-k 的做法是：
 
 ```text
-1. 对 logits 排序；
+1. 对 logits 升序排序；
 2. 找到每行第 k 大的阈值；
 3. 小于该阈值的 logits 写成 -inf。
 ```
@@ -709,9 +694,7 @@ top_k_mask = logits_sort < top_k_mask
 logits_sort.masked_fill_(top_k_mask, -float("inf"))
 ```
 
-位置：`vllm/vllm/v1/sample/ops/topk_topp_sampler.py:386` 到 `vllm/vllm/v1/sample/ops/topk_topp_sampler.py:392`
-
-### 14.2 top_p
+### 14.3 top_p
 
 top-p 的做法是：
 
@@ -733,82 +716,64 @@ top_p_mask[:, -1] = False
 logits_sort.masked_fill_(top_p_mask, -float("inf"))
 ```
 
-位置：`vllm/vllm/v1/sample/ops/topk_topp_sampler.py:394` 到 `vllm/vllm/v1/sample/ops/topk_topp_sampler.py:401`
-
 最后再 scatter 回原 vocab 顺序：
 
 ```python
 return logits.scatter_(dim=-1, index=logits_idx, src=logits_sort)
 ```
 
-位置：`vllm/vllm/v1/sample/ops/topk_topp_sampler.py:403` 到 `vllm/vllm/v1/sample/ops/topk_topp_sampler.py:404`
-
-### 14.3 top_k/top_p 的实现选择
-
-`apply_top_k_top_p()` 会根据平台和 batch size 选择实现：
-
-```text
-可用 Triton 且 batch 较大：Triton 实现；
-不适合 Triton 或小 batch：PyTorch sort 实现；
-不同平台会按当前能力和 batch size 选择实现。
-```
-
-位置：`vllm/vllm/v1/sample/ops/topk_topp_sampler.py:345` 到 `vllm/vllm/v1/sample/ops/topk_topp_sampler.py:360`
-
 ---
 
-## 15. random sampling 为什么不用 torch.multinomial
+## 15. 随机采样如何实现
 
-通用 sampler 的随机采样实现是：
-
-```python
-q = empty_exponential_noise_like(probs, use_fp64_gumbel)
-q.exponential_()
-return sample_with_exponential_noise(probs, q)
-```
-
-位置：`vllm/vllm/v1/sample/ops/topk_topp_sampler.py:446` 到 `vllm/vllm/v1/sample/ops/topk_topp_sampler.py:468`
-
-注释说明：
+GPU sampler 的最终采样有三条路径，都在 `Sampler._sample_random()` 中：
 
 ```text
-不用 torch.multinomial，
-因为 torch.multinomial 会导致 CPU-GPU synchronization。
+FlashInfer：flashinfer_sample(processed_logits, top_k, top_p)
+XPU：xpu_sample(processed_logits, top_k, top_p)
+原生：apply_top_k_top_p() → gumbel_sample()
 ```
 
-位置：`vllm/vllm/v1/sample/ops/topk_topp_sampler.py:451` 到 `vllm/vllm/v1/sample/ops/topk_topp_sampler.py:454`
+FlashInfer 内部直接做 top-k/top-p 加权随机采样，语义等价于“先过滤再按概率采样”，但避免了对 vocab 排序。当前实现使用 `deterministic=True`。
 
-其数学形式可以理解为：
-
-```text
-sample token = argmax(probs / exponential_noise)
-```
-
-而新 GPU sampler 直接使用 Gumbel-max 风格的 Triton kernel：
+原生路径使用 Gumbel-max：
 
 ```python
-sampled = gumbel_sample(...)
+sampled = gumbel_sample(
+    processed_logits,
+    expanded_idx_mapping,
+    self.sampling_states.temperature.gpu,
+    self.sampling_states.seeds.gpu,
+    pos,
+    apply_temperature=False,
+    is_drafting=False,
+    use_fp64=self.use_fp64_gumbel,
+)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/sample/sampler.py:234` 到 `vllm/vllm/v1/worker/gpu/sample/sampler.py:243`
+数学形式可以理解为：
+
+```text
+sample token = argmax(logits + gumbel_noise)
+```
+
+因为 `apply_sampling_params()` 已经除过 temperature，这里传 `apply_temperature=False`，避免重复缩放。
 
 ---
 
 ## 16. gumbel_sample 如何同时支持 greedy 和 random
 
-新 GPU sampler 的最终采样函数是：
+GPU sampler 的最终采样函数是：
 
 ```python
 def gumbel_sample(...):
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/sample/gumbel.py:205`
-
-kernel 中：
+`gumbel_noised_argmax()` 中：
 
 ```text
 如果 temp != 0：
-  根据 seed 和 pos 生成 gumbel noise；
+  根据 request seed、pos 和 token 偏移生成 gumbel noise；
   logits += gumbel_noise；
 
 然后对 logits 做 argmax。
@@ -818,16 +783,13 @@ kernel 中：
 
 ```python
 if temp != 0.0:
-    seed = tl.load(seeds_ptr + req_state_idx)
-    pos = tl.load(pos_ptr + token_idx)
-    gumbel_seed = tl.randint(seed, pos)
-    ...
+    u = murmur3_uniform32(seed, pos, keys)
+    gumbel_noise = -tl.log(-_log1p_neg_stable(u))
     logits = tl.where(mask, logits + gumbel_noise, float("-inf"))
-
-value, idx = tl.max(logits, axis=0, return_indices=True)
+return tl.max(logits, axis=0, return_indices=True)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/sample/gumbel.py:135` 到 `vllm/vllm/v1/worker/gpu/sample/gumbel.py:157`
+`keys` 是 token 在该 block 内的偏移，保证同一个 token 在不同位置也能得到彼此独立的噪声；`pos` 和 `seed` 把这次抽样定位到 request 的随机流中。
 
 所以：
 
@@ -836,7 +798,9 @@ temperature == 0：不加随机噪声，argmax 就是 greedy；
 temperature > 0：加 gumbel noise，再 argmax，相当于按概率分布采样。
 ```
 
-这也是为什么新 GPU sampler 不需要像通用 sampler 那样显式分出 greedy_sample 和 random_sample 两条完整路径。
+这也是为什么 GPU sampler 不需要像旧实现那样显式分出 greedy_sample 和 random_sample 两条完整路径。
+
+另外 `is_drafting=True` 时会给 `pos` 加 `_DRAFT_NOISE_SALT`，让 draft 的噪声流与 target 的验证噪声流错开，避免概率比检验被相关性污染。
 
 ---
 
@@ -849,8 +813,6 @@ self.seeds = UvaBackedTensor(max_num_reqs, dtype=torch.int64)
 self.seeds_set = np.zeros(max_num_reqs, dtype=bool)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/sample/states.py:26` 到 `vllm/vllm/v1/worker/gpu/sample/states.py:29`
-
 加入请求时：
 
 ```python
@@ -861,17 +823,13 @@ if seed is None:
 self.seeds.np[req_idx] = seed
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/sample/states.py:50` 到 `vllm/vllm/v1/worker/gpu/sample/states.py:54`
-
 采样 kernel 中再结合位置生成当前 token 的随机种子：
 
 ```python
 seed = tl.load(seeds_ptr + req_state_idx)
 pos = tl.load(pos_ptr + token_idx)
-gumbel_seed = tl.randint(seed, pos)
+u = murmur3_uniform32(seed, pos, keys)
 ```
-
-位置：`vllm/vllm/v1/worker/gpu/sample/gumbel.py:135` 到 `vllm/vllm/v1/worker/gpu/sample/gumbel.py:139`
 
 含义是：
 
@@ -881,21 +839,17 @@ gumbel_seed = tl.randint(seed, pos)
 未显式设置 seed 的请求会分配随机 seed。
 ```
 
-FlashInfer 路径有一个限制：如果当前 batch 中有显式 seed，则新 GPU sampler 不走 FlashInfer，而回退到能处理 per-request seed 的路径。
-
-位置：`vllm/vllm/v1/worker/gpu/sample/sampler.py:220` 到 `vllm/vllm/v1/worker/gpu/sample/sampler.py:228`
+FlashInfer / XPU 路径不支持 per-request seed，因此只要 batch 中有显式 seed，fused sampler 就会被禁用，回退到原生 gumbel 路径。
 
 ---
 
-## 18. sample() 如何选择 FlashInfer / 原生路径
+## 18. sample() 如何选择 fused / 原生路径
 
-新 GPU sampler 的 `sample()` 会先处理除 top-k/top-p 以外的采样参数：
+GPU sampler 的 `sample()` 会先处理除 top-k/top-p 以外的采样参数：
 
 ```python
 processed_logits = self.apply_sampling_params(..., skip_top_k_top_p=True)
 ```
-
-位置：`vllm/vllm/v1/worker/gpu/sample/sampler.py:208` 到 `vllm/vllm/v1/worker/gpu/sample/sampler.py:216`
 
 然后取出当前 batch 是否真的需要 top-k/top-p：
 
@@ -903,13 +857,11 @@ processed_logits = self.apply_sampling_params(..., skip_top_k_top_p=True)
 top_k, top_p = self.sampling_states.get_top_k_top_p(...)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/sample/sampler.py:217` 到 `vllm/vllm/v1/worker/gpu/sample/sampler.py:219`
-
-FlashInfer 只有在这些条件都满足时才使用：
+fused sampler（FlashInfer 或 XPU）只有在这些条件都满足时才使用：
 
 ```text
 有 top_k 或 top_p；
-不需要返回 processed_logprobs；
+不需要返回 processed_logprobs / processed_logits；
 没有 greedy 请求；
 没有显式 per-request seed。
 ```
@@ -917,24 +869,21 @@ FlashInfer 只有在这些条件都满足时才使用：
 对应代码：
 
 ```python
-use_flashinfer = self.use_flashinfer and not (
+fused_sampler_eligible = not (
     (top_k is None and top_p is None)
-    or (return_logprobs and self.logprobs_mode == "processed_logprobs")
+    or (return_logprobs and self.logprobs_mode in PROCESSED_LOGPROBS_MODES)
     or self.sampling_states.any_greedy(idx_mapping_np)
     or self.sampling_states.any_explicit_seed(idx_mapping_np)
 )
+use_fused_sampler = (self.use_flashinfer or self.use_xpu_sampler) and fused_sampler_eligible
 ```
-
-位置：`vllm/vllm/v1/worker/gpu/sample/sampler.py:220` 到 `vllm/vllm/v1/worker/gpu/sample/sampler.py:228`
 
 之后二选一：
 
 ```text
-FlashInfer：flashinfer_sample(processed_logits, top_k, top_p)
-原生路径：apply_top_k_top_p() → gumbel_sample()
+fused：flashinfer_sample() 或 xpu_sample()
+原生：apply_top_k_top_p() → gumbel_sample()
 ```
-
-位置：`vllm/vllm/v1/worker/gpu/sample/sampler.py:230` 到 `vllm/vllm/v1/worker/gpu/sample/sampler.py:244`
 
 ---
 
@@ -944,34 +893,33 @@ Sampler 输出的 logprobs 不是直接把整张 `[batch, vocab]` 概率表全�
 
 ### 19.1 判断是否需要 logprobs
 
-新 GPU sampler 中：
+GPU sampler 中：
 
 ```python
 max_num_logprobs = self.sampling_states.max_num_logprobs(idx_mapping_np)
-max_per_req_token_ids = self.logprob_token_ids_state.max_num_token_ids(idx_mapping_np)
-return_logprobs = max_num_logprobs != NO_LOGPROBS or max_per_req_token_ids > 0
+max_token_ids = self.logprob_token_ids_state.max_num_token_ids(idx_mapping_np)
+if max_num_logprobs == NO_LOGPROBS and max_token_ids == 0:
+    ...
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/sample/sampler.py:88` 到 `vllm/vllm/v1/worker/gpu/sample/sampler.py:92`
+`logprobs == -1` 会在加入请求时展开成 `vocab_size`；`NO_LOGPROBS` 表示没有请求要 logprobs。
 
 ### 19.2 计算哪些 logprobs
 
 如果需要 logprobs，会调用：
 
 ```python
-logprobs_tensors = compute_topk_logprobs(...)
+logprobs_tensors = compute_topk_scores(...)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/sample/sampler.py:104` 到 `vllm/vllm/v1/worker/gpu/sample/sampler.py:118`
-
-`compute_topk_logprobs()` 支持两类需求：
+`compute_topk_scores()` 支持两类需求：
 
 ```text
 logprobs=N：返回 sampled token + top-N token 的 logprobs；
 logprob_token_ids=[...]：返回 sampled token + 指定 token ids 的 logprobs。
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/sample/logprob.py:101` 到 `vllm/vllm/v1/worker/gpu/sample/logprob.py:170`
+当 `logprobs_mode` 是 `raw_logits` / `processed_logits` 时，直接 gather logits；否则用 `compute_token_logprobs()` 计算 log-softmax。
 
 ### 19.3 不物化完整 logprobs 的优化
 
@@ -982,8 +930,6 @@ logprob_token_ids=[...]：返回 sampled token + 指定 token ids 的 logprobs�
 kernel 只计算每行的 max + logsumexp，
 并只输出指定 token ids 的 logprobs。
 ```
-
-位置：`vllm/vllm/v1/worker/gpu/sample/logprob.py:78` 到 `vllm/vllm/v1/worker/gpu/sample/logprob.py:98`
 
 这意味着：
 
@@ -996,53 +942,49 @@ kernel 只计算每行的 max + logsumexp，
 
 ## 20. SamplerOutput 包含什么
 
-新 GPU sampler 的输出结构是：
+GPU sampler 的输出结构是：
 
 ```python
-@dataclass
+@dataclass(slots=True)
 class SamplerOutput:
     sampled_token_ids: torch.Tensor
     logprobs_tensors: LogprobsTensors | None
     num_nans: torch.Tensor | None
-    num_sampled: torch.Tensor | None
-    num_rejected: torch.Tensor | None = None
+    num_sampled: torch.Tensor
+    num_rejected: torch.Tensor
+    sampling_mask_tensors: SamplingMaskTensors | None = None
 ```
-
-位置：`vllm/vllm/v1/worker/gpu/sample/output.py:10` 到 `vllm/vllm/v1/worker/gpu/sample/output.py:16`
 
 字段含义：
 
 ```text
-sampled_token_ids：GPU 上的 token ids，通常 shape 为 [num_reqs, 1]；
+sampled_token_ids：GPU 上的 token ids，普通采样 shape 为 [num_reqs, 1]；
 logprobs_tensors：生成 token 的 logprobs 张量；
 num_nans：可选的 logits NaN 统计；
 num_sampled：每个 request 本轮有效 sampled token 数；
-num_rejected：spec decode 中每个 request 被拒绝的 token 数。
+num_rejected：spec decode 中每个 request 被拒绝的 token 数；
+sampling_mask_tensors：可选，返回每行的合法 token 支撑集。
 ```
 
 普通一步 decode 通常是：
 
 ```text
 每个 request 采 1 个 token；
-num_rejected = 0。
+num_rejected = 0（普通采样路径每个 request 只有一行 logit）。
 ```
 
 chunked prefill / speculative decoding 下，某些请求可能没有输出 token，或者一轮产生多个 token。
-
-位置：`vllm/vllm/v1/worker/gpu/sample/sampler.py:122` 到 `vllm/vllm/v1/worker/gpu/sample/sampler.py:131`
 
 ---
 
 ## 21. speculative decoding 下 Sampler 如何变化
 
-在新 GPU ModelRunner 中，如果当前 batch 没有 draft tokens，或者没有 rejection sampler，就走普通 sampler：
+在 GPU ModelRunner 中，如果当前 batch 没有 draft tokens，或者没有 rejection sampler，就走普通 sampler：
 
 ```python
 if input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
     sampler_output = self.sampler(logits, input_batch)
 ```
-
-位置：`vllm/vllm/v1/worker/gpu/model_runner.py:1081` 到 `vllm/vllm/v1/worker/gpu/model_runner.py:1083`
 
 如果有 draft tokens，则走 rejection sampling：
 
@@ -1053,8 +995,6 @@ sampler_output = self.rejection_sampler(
     self.speculator.draft_logits,
 )
 ```
-
-位置：`vllm/vllm/v1/worker/gpu/model_runner.py:1084` 到 `vllm/vllm/v1/worker/gpu/model_runner.py:1093`
 
 区别是：
 
@@ -1075,11 +1015,11 @@ SamplerOutput.num_rejected
 
 ## 22. 采样后如何进入 ModelRunnerOutput
 
-新 GPU ModelRunner 的 `sample_tokens()` 中，最后 PP rank 会：
+`sample_tokens()` 中，最后 PP rank 会：
 
 ```text
 1. 调用 self.sample(hidden_states, input_batch, grammar_output)；
-2. 必要时把 sampled tokens 广播给非最后 PP rank；
+2. 必要时通过 pp_handler.broadcast() 把 sampled tokens 广播给非最后 PP rank；
 3. 计算 prompt_logprobs；
 4. 构造 ModelRunnerOutput；
 5. 创建 AsyncOutput，把 GPU sampled/logprobs 异步拷到 CPU；
@@ -1088,8 +1028,6 @@ SamplerOutput.num_rejected
 8. kv_connector.post_forward()；
 9. 返回 AsyncOutput。
 ```
-
-对应代码范围：`vllm/vllm/v1/worker/gpu/model_runner.py:1373` 到 `vllm/vllm/v1/worker/gpu/model_runner.py:1509`
 
 关键对象：
 
@@ -1100,10 +1038,17 @@ async_output = AsyncOutput(
     num_sampled_tokens=num_sampled,
     main_stream=self.main_stream,
     copy_stream=self.output_copy_stream,
+    # 以及 fault / aux output / draft 计数等可选参数
 )
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/model_runner.py:1440` 到 `vllm/vllm/v1/worker/gpu/model_runner.py:1446`
+`AsyncOutput.get_output()` 会把 `sampled_token_ids` 转成 Python list，并用 `num_sampled` 截断每行：
+
+```python
+sampled_token_ids = self.sampled_token_ids.tolist()
+for token_ids, num_tokens in zip(sampled_token_ids, num_sampled_tokens):
+    del token_ids[num_tokens:]
+```
 
 也就是说：
 
@@ -1132,7 +1077,7 @@ prompt logprobs：
 最后放入 ModelRunnerOutput.prompt_logprobs_dict。
 ```
 
-新 GPU ModelRunner 中：
+GPU ModelRunner 中：
 
 ```python
 prompt_logprobs_dict = self.prompt_logprobs_worker.compute_prompt_logprobs(
@@ -1145,8 +1090,6 @@ prompt_logprobs_dict = self.prompt_logprobs_worker.compute_prompt_logprobs(
 )
 ```
 
-位置：`vllm/vllm/v1/worker/gpu/model_runner.py:1420` 到 `vllm/vllm/v1/worker/gpu/model_runner.py:1428`
-
 因此要区分：
 
 ```text
@@ -1156,49 +1099,24 @@ PromptLogprobsWorker 负责 prompt token logprobs。
 
 ---
 
-## 24. 通用 sampler 的 greedy / random 混合逻辑
+## 24. batch 内 greedy / random 如何混合
 
-旧 `vllm/v1/sample/sampler.py` 路径更显式地区分 greedy 和 random。
-
-入口：
-
-```python
-def sample(self, logits, sampling_metadata, ...)
-```
-
-位置：`vllm/vllm/v1/sample/sampler.py:243`
-
-逻辑是：
+GPU sampler 不再为 greedy 和 random 维护两条独立代码路径，而是把 `temperature` 当作 per-request 张量传进 gumbel kernel：
 
 ```text
-1. 如果不是 all_random，先计算 greedy_sampled = argmax(logits)。
-2. 如果 all_greedy，直接返回 greedy_sampled。
-3. 否则应用 temperature。
-4. 应用 argmax-invariant logits processors（默认包括 min_p）。
-5. 应用 top_k/top_p 并随机采样。
-6. 混合 batch 中 greedy 行和 random 行：
-   temperature < eps 的行取 greedy_sampled，其他行取 random_sampled。
+temp == 0 的行：不加噪声，argmax 等价 greedy；
+temp > 0  的行：加 gumbel noise 后 argmax。
 ```
 
-对应代码：
+`gumbel_block_argmax()` 按 `expanded_idx_mapping` 读取每个 logits row 所属 request 的 temperature，因此同一 batch 中可以逐行不同。
+
+但 fused sampler 不支持逐行 greedy，所以 `any_greedy()` 为真时整批回退到原生 gumbel 路径：
 
 ```python
-greedy_sampled = self.greedy_sample(logits)
-...
-logits = self.apply_temperature(...)
-...
-random_sampled, processed_logprobs = self.topk_topp_sampler(...)
-...
-sampled = torch.where(
-    sampling_metadata.temperature < _SAMPLING_EPS,
-    greedy_sampled,
-    random_sampled,
-)
+or self.sampling_states.any_greedy(idx_mapping_np)
 ```
 
-位置：`vllm/vllm/v1/sample/sampler.py:255` 到 `vllm/vllm/v1/sample/sampler.py:302`
-
-这套逻辑和新 GPU sampler 的 `temperature == 0 → 不加 gumbel noise → argmax` 在语义上等价。
+这与旧实现的 `torch.where(temperature < eps, greedy_sampled, random_sampled)` 在语义上等价，只是改成 kernel 内按行分支。
 
 ---
 
@@ -1213,16 +1131,16 @@ sampled = torch.where(
 >1：提高随机性。
 ```
 
-源码点：`vllm/vllm/v1/worker/gpu/sample/gumbel.py:26` 到 `vllm/vllm/v1/worker/gpu/sample/gumbel.py:40`
+源码点：`vllm/v1/worker/gpu/sample/gumbel.py` 中的 `apply_temperature()`。
 
 ### 25.2 top_k
 
 ```text
 只保留 logits 最高的 k 个 token；
-0 或 -1 表示不限制，内部会按 vocab_size 处理。
+0 或 -1 表示不限制，进入 SamplingStates 时会归一化为 vocab_size。
 ```
 
-源码点：`vllm/vllm/v1/worker/gpu/sample/states.py:44` 到 `vllm/vllm/v1/worker/gpu/sample/states.py:47`
+源码点：`vllm/v1/worker/gpu/sample/states.py` 中的 `SamplingStates.add_request()`。
 
 ### 25.3 top_p
 
@@ -1231,7 +1149,7 @@ sampled = torch.where(
 1.0 表示不限制。
 ```
 
-源码点：`vllm/vllm/v1/sample/ops/topk_topp_sampler.py:394` 到 `vllm/vllm/v1/sample/ops/topk_topp_sampler.py:401`
+源码点：`vllm/v1/sample/ops/topk_topp_sampler.py` 中的 `apply_top_k_top_p_pytorch()`。
 
 ### 25.4 min_p
 
@@ -1240,7 +1158,7 @@ sampled = torch.where(
 0 表示不限制。
 ```
 
-源码点：`vllm/vllm/v1/worker/gpu/sample/min_p.py:35` 到 `vllm/vllm/v1/worker/gpu/sample/min_p.py:45`
+源码点：`vllm/v1/worker/gpu/sample/min_p.py` 中的 `apply_min_p()`。
 
 ### 25.5 repetition_penalty
 
@@ -1250,7 +1168,7 @@ sampled = torch.where(
 <1 可能鼓励重复。
 ```
 
-源码点：`vllm/vllm/v1/worker/gpu/sample/penalties.py:173` 到 `vllm/vllm/v1/worker/gpu/sample/penalties.py:176`
+源码点：`vllm/v1/worker/gpu/sample/penalties.py` 中的 `_penalties_kernel`。
 
 ### 25.6 frequency_penalty / presence_penalty
 
@@ -1259,7 +1177,7 @@ frequency_penalty：按出现次数扣分；
 presence_penalty：只要出现过就扣分。
 ```
 
-源码点：`vllm/vllm/v1/worker/gpu/sample/penalties.py:178` 到 `vllm/vllm/v1/worker/gpu/sample/penalties.py:181`
+源码点：`vllm/v1/worker/gpu/sample/penalties.py` 中的 `_penalties_kernel`。
 
 ### 25.7 seed
 
@@ -1268,7 +1186,7 @@ presence_penalty：只要出现过就扣分。
 未设置 seed 时，系统为 request 随机分配 seed。
 ```
 
-源码点：`vllm/vllm/v1/worker/gpu/sample/states.py:50` 到 `vllm/vllm/v1/worker/gpu/sample/states.py:54`
+源码点：`vllm/v1/worker/gpu/sample/states.py` 中的 `SamplingStates.add_request()`。
 
 ---
 
@@ -1281,14 +1199,14 @@ presence_penalty：只要出现过就扣分。
 2. ModelRunner.add_requests() 调用 sampler.add_request()；
 3. sampler 把参数写入 SamplingStates / PenaltiesState / LogitBiasState 等；
 4. execute_model() 完成 forward，得到 hidden_states；
-5. sample_tokens() 取 hidden_states[input_batch.logits_indices]；
-6. model.compute_logits() 得到 logits；
+5. sample() 取 hidden_states[input_batch.logits_indices]；
+6. model_state.compute_sample_logits() 得到 logits；
 7. structured output grammar bitmask 修改 logits；
 8. sampler.__call__(logits, input_batch)；
-9. apply_sampling_params() 处理 bias / mask / penalties / temperature / min_p；
+9. apply_sampling_params() 处理 bias / mask / penalties / bad words / thinking budget / temperature / min_p；
 10. top_k/top_p 过滤；
-11. gumbel_sample 或 FlashInfer 采样；
-12. 可选 compute_topk_logprobs()；
+11. gumbel_sample 或 FlashInfer / XPU 采样；
+12. 可选 compute_topk_scores()；
 13. 返回 SamplerOutput；
 14. ModelRunner 创建 AsyncOutput / ModelRunnerOutput；
 15. postprocess_sampled() 更新 request state；
@@ -1304,7 +1222,7 @@ presence_penalty：只要出现过就扣分。
 grammar bitmask 先执行。
 
 ```text
-compute_logits()
+compute_sample_logits()
   → grammar bitmask
   → sampler 内部 top_k/top_p
 ```
@@ -1332,8 +1250,6 @@ top_k = 0
 min_p = 0.0
 ```
 
-位置：`vllm/vllm/sampling_params.py:490` 到 `vllm/vllm/sampling_params.py:495`
-
 因此 greedy 请求不需要 top-k/top-p/min-p。
 
 ### 27.4 penalties 使用 prompt tokens 还是 output tokens？
@@ -1342,14 +1258,13 @@ min_p = 0.0
 
 ```text
 repetition_penalty：prompt 或 output 中出现过的 token 都会影响；
-frequency / presence penalty：主要基于 output 出现次数 / 是否出现。
+frequency / presence penalty：基于 output 出现次数 / 是否出现，
+并且会把当前 speculative step 中前面位置的 draft token 计入。
 ```
-
-源码点：`vllm/vllm/v1/worker/gpu/sample/penalties.py:173` 到 `vllm/vllm/v1/worker/gpu/sample/penalties.py:181`
 
 ### 27.5 为什么 sampled_token_ids 是二维的？
 
-`SamplerOutput.sampled_token_ids` 通常是 `[num_reqs, 1]`。
+`SamplerOutput.sampled_token_ids` 普通采样时是 `[num_reqs, 1]`，spec decode 时是 `[num_reqs, num_speculative_steps + 1]`。
 
 原因是输出层需要兼容：
 
@@ -1359,11 +1274,11 @@ chunked prefill：某些 request 本轮没有 token；
 spec decode：一轮可能接受多个 token。
 ```
 
+转成 `ModelRunnerOutput.sampled_token_ids` 时，按 `num_sampled` 截断成可变长度 `list[list[int]]`。
+
 ### 27.6 为什么有时返回 AsyncOutput？
 
-新 GPU ModelRunner 中采样结果还在 GPU 上，`AsyncOutput` 会让 GPU→CPU 拷贝和后续工作重叠。
-
-位置：`vllm/vllm/v1/worker/gpu/model_runner.py:1440` 到 `vllm/vllm/v1/worker/gpu/model_runner.py:1446`
+采样结果还在 GPU 上，`AsyncOutput` 会让 GPU→CPU 拷贝和后续工作（例如 drafter 生成下一轮 draft）重叠。
 
 ---
 
@@ -1375,8 +1290,8 @@ Sampler 的完整心智模型是：
 SamplingParams
   → per-request sampler states
   → logits processors / masks / penalties
-  → temperature / min_p / top_k / top_p
-  → greedy or gumbel / FlashInfer sampling
+  → thinking budget / temperature / min_p / top_k / top_p
+  → greedy or gumbel / FlashInfer / XPU sampling
   → sampled_token_ids
   → optional logprobs_tensors
   → ModelRunnerOutput / AsyncOutput

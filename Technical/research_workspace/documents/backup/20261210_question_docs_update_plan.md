@@ -25,21 +25,21 @@
 | 0 | 仓库总览 | `question/README.md`、`question/vllm_overview.md` | 2 | 已完成 |
 | 1 | 配置与模型加载 | `config_and_model_loading/` | 12 | 已完成 |
 | 2 | 模型结构 | `model_architectures/` | 15 | 已完成 |
-| 3 | 引擎层 | `engine/` | 13 | 进行中 |
-| 4 | EngineCore | `engine_core/` | 10 | 待更新 |
-| 5 | 调度器 | `scheduler/` | 13 | 待更新 |
-| 6 | Executor / Worker / ModelRunner | `executor_worker_model_runner/` | 12 | 待更新 |
-| 7 | Attention | `attention/` | 19 | 待更新 |
-| 8 | 采样与输出 | `sampling_and_output/` | 13 | 待更新 |
-| 9 | 算子层 | `operators/` | 14 | 待更新 |
-| 10 | 并行 | `parallelism/` | 15 | 待更新 |
-| 11 | 量化 | `quantization/` | 15 | 待更新 |
-| 12 | LoRA 与 adapters | `lora_and_adapters/` | 13 | 待更新 |
-| 13 | 多模态 | `multimodal/` | 12 | 待更新 |
-| 14 | 投机解码 | `spec_decode/` | 12 | 待更新 |
-| 15 | 编译与 CUDA graph | `compilation_and_cuda_graph/` | 13 | 待更新 |
-| 16 | KV cache 与传输 | `kv_cache_transfer/` | 13 | 待更新 |
-| 17 | 全目录一致性复查 | `question/` 全量 | 216 | 待复查 |
+| 3 | 引擎层 | `engine/` | 13 | 已完成 |
+| 4 | EngineCore | `engine_core/` | 10 | 已完成 |
+| 5 | 调度器 | `scheduler/` | 13 | 已完成 |
+| 6 | Executor / Worker / ModelRunner | `executor_worker_model_runner/` | 12 | 已完成 |
+| 7 | Attention | `attention/` | 19 | 已完成 |
+| 8 | 采样与输出 | `sampling_and_output/` | 13 | 已完成 |
+| 9 | 算子层 | `operators/` | 14 | 已完成 |
+| 10 | 并行 | `parallelism/` | 15 | 已完成 |
+| 11 | 量化 | `quantization/` | 15 | 已完成 |
+| 12 | LoRA 与 adapters | `lora_and_adapters/` | 13 | 已完成 |
+| 13 | 多模态 | `multimodal/` | 12 | 已完成 |
+| 14 | 投机解码 | `spec_decode/` | 12 | 已完成 |
+| 15 | 编译与 CUDA graph | `compilation_and_cuda_graph/` | 13 | 已完成 |
+| 16 | KV cache 与传输 | `kv_cache_transfer/` | 13 | 已完成 |
+| 17 | 全目录一致性复查 | `question/` 全量 | 216 | 已完成 |
 
 ## 顺序说明
 

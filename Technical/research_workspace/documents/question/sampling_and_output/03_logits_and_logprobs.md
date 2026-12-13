@@ -2,19 +2,22 @@
 
 源码位置：
 
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/v1/worker/gpu_input_batch.py`
-- `code/vllm/vllm/model_executor/layers/logits_processor.py`
-- `code/vllm/vllm/v1/sample/sampler.py`
-- `code/vllm/vllm/v1/sample/metadata.py`
-- `code/vllm/vllm/v1/outputs.py`
-- `code/vllm/vllm/v1/core/sched/scheduler.py`
-- `code/vllm/vllm/v1/engine/logprobs.py`
-- `code/vllm/vllm/v1/engine/output_processor.py`
-- `code/vllm/vllm/logprobs.py`
-- `code/vllm/vllm/outputs.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/input_batch.py`
+- `vllm/v1/worker/gpu/model_states/interface.py`
+- `vllm/v1/worker/gpu/sample/sampler.py`
+- `vllm/v1/worker/gpu/sample/states.py`
+- `vllm/v1/worker/gpu/sample/logprob.py`
+- `vllm/v1/worker/gpu/sample/prompt_logprob.py`
+- `vllm/model_executor/layers/logits_processor.py`
+- `vllm/v1/outputs.py`
+- `vllm/v1/core/sched/scheduler.py`
+- `vllm/v1/engine/logprobs.py`
+- `vllm/v1/engine/output_processor.py`
+- `vllm/logprobs.py`
+- `vllm/outputs.py`
 
-本问题关注：模型 forward 产生 hidden states 后，哪些位置会被拿去算 logits；`logits_indices` 如何决定采样位置；`LogitsProcessor` 如何把 hidden states 变成 vocab logits；sample logprobs 和 prompt logprobs 分别在哪里计算、如何穿过 `ModelRunnerOutput / Scheduler / EngineCoreOutput / OutputProcessor`，最后进入 `RequestOutput / CompletionOutput`。
+本问题关注：模型 forward 产生 hidden states 后，哪些位置会被拿去算 logits；`logits_indices` 如何决定采样位置；`LogitsProcessor` 如何把 hidden states 变成 vocab logits；sample logprobs 和 prompt logprobs 分别在哪里计算、如何穿过 `ModelRunnerOutput / Scheduler / EngineCoreOutputs / OutputProcessor`，最后进入 `RequestOutput / CompletionOutput`。
 
 ---
 
@@ -25,18 +28,18 @@
 vLLM V1 的生成路径是：
 
 ```text
-GPUModelRunner._prepare_inputs()
+GPUModelRunner.prepare_inputs()
   → 计算 logits_indices
   → model forward 得到 hidden_states
   → hidden_states[logits_indices]
-  → model.compute_logits(...)
+  → model_state.compute_sample_logits(...) / model.compute_logits(...)
   → LogitsProcessor + lm_head 得到 logits
   → Sampler 消费 logits 采样 token
   → Sampler 可选计算 sample logprobs
-  → GPUModelRunner 可选额外计算 prompt logprobs
+  → PromptLogprobsWorker 可选计算 prompt logprobs
   → ModelRunnerOutput
   → Scheduler.update_from_output()
-  → EngineCoreOutput
+  → EngineCoreOutput / EngineCoreOutputs.packed_logprobs
   → OutputProcessor / LogprobsProcessor
   → RequestOutput / CompletionOutput
 ```
@@ -102,6 +105,13 @@ sampling_params.prompt_logprobs
 RequestOutput.prompt_logprobs
 ```
 
+另有一个近亲：
+
+```text
+sampling_params.prompt_logprob_token_ids
+  → RequestOutput.prompt_token_id_logprobs
+```
+
 注意：
 
 ```text
@@ -145,39 +155,25 @@ prompt logprobs：
 
 ### 3.2 普通非 spec decode 的 logits_indices
 
-在 `GPUModelRunner._prepare_inputs()` 中：
+`GPUModelRunner.prepare_inputs()` 会调用 `combine_sampled_and_draft_tokens()` 生成 `logits_indices`。
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:1930`
+源码符号：
+
+- `GPUModelRunner.prepare_inputs()`
+- `combine_sampled_and_draft_tokens()`（`vllm/v1/worker/gpu/input_batch.py`）
 
 非 speculative decoding 时：
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2202` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2211`
-
 ```text
-logits_indices = query_start_loc[1:] - 1
+logits_indices 取每个 request 本轮最后一个 query token 的 hidden-state row。
 ```
 
 含义：
 
 ```text
 query_start_loc 记录每个 request 本轮 query token 的起止位置；
-query_start_loc[1:] - 1 就是每个 request 本轮最后一个 query token 的 hidden-state row。
+最后一个 query token 的 hidden state 用于预测下一个 token。
 ```
-
-这正好对应普通生成：
-
-```text
-用本轮最后一个 token 的 hidden state 预测下一个 token。
-```
-
-源码里也有一个 TODO：
-
-```text
-chunked prefills 中 partial requests 理论上不应该采样，
-当前为了简单仍会采样，后续忽略这些 sampled tokens。
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2204` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2208`。
 
 ### 3.3 spec decode 的 logits_indices
 
@@ -187,14 +183,12 @@ chunked prefills 中 partial requests 理论上不应该采样，
 use_spec_decode = len(scheduler_output.scheduled_spec_decode_tokens) > 0
 ```
 
-则会构造 `spec_decode_metadata`：
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2212` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2237`
+`combine_sampled_and_draft_tokens()` 会把 logits 行按 draft token / bonus token 位置展开：
 
 ```text
-spec_decode_metadata = self._calc_spec_decode_metadata(...)
-logits_indices = spec_decode_metadata.logits_indices
-num_sampled_tokens = num_draft_tokens + 1
+input_batch.num_draft_tokens > 0
+input_batch.cu_num_logits 描述每个 request 的 logits 行边界
+input_batch.expanded_idx_mapping / expanded_local_pos 描述每行属于哪个请求、第几个 token
 ```
 
 含义：
@@ -211,54 +205,44 @@ spec decode 不只是每个 request 取一个最后位置；
 
 ### 4.1 GPUModelRunner 中选 hidden states
 
-模型 forward 后，普通生成路径会执行：
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4414` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4415`
+`GPUModelRunner.sample()` 中，普通采样路径会执行：
 
 ```text
-sample_hidden_states = hidden_states[logits_indices]
-logits = self.model.compute_logits(sample_hidden_states)
+sample_hidden_states = hidden_states[input_batch.logits_indices]
+logits = self.model_state.compute_sample_logits(sample_hidden_states)
 ```
+
+源码符号：
+
+- `GPUModelRunner.sample()`
+- `ModelState.compute_sample_logits()`（`vllm/v1/worker/gpu/model_states/interface.py`）
+
+如果是 batch-sharded sampling（`batch_sharder`），会先按 rank 切分 batch，再调用 `compute_logits_local()` 与 `all_to_all_vocab_shards()` 得到完整 vocab logits。
 
 如果是 pipeline parallel 非最后 rank：
 
 ```text
 非 last PP rank 返回 IntermediateTensors，不算最终 logits。
-last PP rank 才 compute_logits。
+last PP rank 才计算 logits 并采样。
 ```
 
-相关位置：
+### 4.2 被 mask 的 token ids
 
-```text
-非 last PP rank 返回 intermediate：code/vllm/vllm/v1/worker/gpu_model_runner.py:4397 到 code/vllm/vllm/v1/worker/gpu_model_runner.py:4403
-last rank compute_logits：code/vllm/vllm/v1/worker/gpu_model_runner.py:4414 到 code/vllm/vllm/v1/worker/gpu_model_runner.py:4415
-```
+`GPUModelRunner.sample()` 在算完 logits 后，会先把 `masked_token_ids` 位置置为 `-inf`，再应用 grammar bitmask。
 
-### 4.2 broadcast_pp_output 稀有路径
-
-如果 `broadcast_pp_output=True`，最后 PP rank 算出 logits 后会通过 PP group broadcast 给其他 rank。
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4436` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4444`
-
-```text
-model_output_broadcast_data["logits"] = logits.contiguous()
-broadcasted = get_pp_group().broadcast_tensor_dict(...)
-logits = broadcasted["logits"]
-```
-
-普通情况下不走这个路径。
+普通情况下这两步都可能不触发。
 
 ---
 
 ## 5. model.compute_logits 背后的 LogitsProcessor
 
-`model.compute_logits()` 最终会走模型的 lm head / logits processor。
+`model.compute_logits()` / `model_state.compute_sample_logits()` 最终会走模型的 lm head / logits processor。
 
-核心实现：`code/vllm/vllm/model_executor/layers/logits_processor.py`
+核心实现：`vllm/model_executor/layers/logits_processor.py`
 
 ### 5.1 LogitsProcessor 的职责
 
-类定义位置：`code/vllm/vllm/model_executor/layers/logits_processor.py:19`
+类定义：`LogitsProcessor`。
 
 它做三件事：
 
@@ -268,17 +252,15 @@ logits = broadcasted["logits"]
 3. 应用 soft cap / scale，并裁掉 padded vocab。
 ```
 
-源码注释位置：`code/vllm/vllm/model_executor/layers/logits_processor.py:20` 到 `code/vllm/vllm/model_executor/layers/logits_processor.py:26`。
-
 ### 5.2 forward 主逻辑
 
-位置：`code/vllm/vllm/model_executor/layers/logits_processor.py:54`
+源码符号：`LogitsProcessor.forward()`
 
 ```text
 if logits_as_input:
   logits = hidden_states
 else:
-  logits = self._get_logits(hidden_states, lm_head, embedding_bias)
+  logits = self._get_logits(hidden_states, lm_head, embedding_bias, skip_gather)
 
 if soft_cap is not None:
   logits = tanh(logits / soft_cap) * soft_cap
@@ -289,7 +271,7 @@ if scale != 1.0:
 
 ### 5.3 TP 下 logits 如何 gather
 
-位置：`code/vllm/vllm/model_executor/layers/logits_processor.py:75`
+源码符号：`LogitsProcessor._gather_logits()`
 
 ```text
 if self.use_all_gather:
@@ -306,11 +288,11 @@ lm_head 通常是 vocab parallel；
 需要 gather 或 all-gather 得到完整 vocab logits。
 ```
 
-`use_all_gather` 由平台决定，例如 TPU / XLA 严格 SPMD 场景可能需要所有 rank 都执行同样操作。
+`use_all_gather` 由 `current_platform.use_all_gather()` 决定，例如 TPU / XLA 严格 SPMD 场景可能需要所有 rank 都执行同样操作。
 
 ### 5.4 裁掉 vocab padding
 
-位置：`code/vllm/vllm/model_executor/layers/logits_processor.py:101`
+源码符号：`LogitsProcessor._get_logits()`
 
 ```text
 logits = logits[..., : self.org_vocab_size]
@@ -325,7 +307,7 @@ vocab parallel / padding 可能让实际 lm_head vocab size 大于原始 vocab s
 
 ---
 
-## 6. 两类 LogitsProcessor 不要混淆
+## 6. 两类 logits processor 不要混淆
 
 vLLM 里有两个容易混淆的名字。
 
@@ -334,7 +316,7 @@ vLLM 里有两个容易混淆的名字。
 文件：
 
 ```text
-code/vllm/vllm/model_executor/layers/logits_processor.py
+vllm/model_executor/layers/logits_processor.py
 ```
 
 职责：
@@ -348,7 +330,15 @@ hidden states → vocab logits
 文件：
 
 ```text
-code/vllm/vllm/v1/sample/logits_processor/
+vllm/v1/worker/gpu/sample/logits_processor/
+```
+
+以及实现它的状态对象：
+
+```text
+vllm/v1/worker/gpu/sample/logit_bias.py
+vllm/v1/worker/gpu/sample/penalties.py
+vllm/v1/worker/gpu/sample/bad_words.py
 ```
 
 职责：
@@ -357,126 +347,135 @@ code/vllm/vllm/v1/sample/logits_processor/
 在采样前修改 logits，例如：
   min tokens
   logit bias
-  min-p
   allowed token ids
   bad words
-  guided / structured output mask
+  penalties
   自定义 logits processor
+```
+
+注意：
+
+```text
+min_p 不在这组 processor 里，它由 SamplingStates.apply_min_p() 直接应用；
+guided / structured output mask 也不在这里，它由 StructuredOutputsWorker 在采样前 mask。
 ```
 
 这些 processor 是 sampler 的一部分，不负责从 hidden states 计算 lm_head logits。
 
 ---
 
-## 7. SamplingMetadata 里和 logprobs 相关的字段
+## 7. 采样状态里和 logprobs 相关的字段
 
-`SamplingMetadata` 定义位置：`code/vllm/vllm/v1/sample/metadata.py:15`
+和 logprobs 直接相关的是 `SamplingStates` 与 `LogprobTokenIdsState`。
 
-和 logprobs 直接相关的是：
+### 7.1 SamplingStates.num_logprobs
+
+源码位置：`vllm/v1/worker/gpu/sample/states.py` 中的 `SamplingStates`。
 
 ```text
-max_num_logprobs：
-  None 表示不返回 logprobs；
+num_logprobs：
+  NO_LOGPROBS（-1）表示不返回 logprobs；
   0 表示只返回 sampled token 的 logprob；
   N 表示返回 sampled token + top N logprobs；
-  -1 在 sampler 中表示返回 full vocab logprobs。
-
-logprob_token_ids：
-  指定只计算某些 token ids 的 logprobs；
-  用于 generative scoring 之类场景，避免 materialize full vocab logprobs。
+  logprobs=-1 时在 add_request() 中展开为 vocab size。
 ```
 
-位置：`code/vllm/vllm/v1/sample/metadata.py:25` 到 `code/vllm/vllm/v1/sample/metadata.py:49`。
+### 7.2 LogprobTokenIdsState
 
-这些字段来自 `InputBatch` 对请求 `sampling_params` 的整理。
-
-例如：
-
-位置：`code/vllm/vllm/v1/worker/gpu_input_batch.py:418` 到 `code/vllm/vllm/v1/worker/gpu_input_batch.py:427`
+源码位置：`vllm/v1/worker/gpu/sample/logprob.py` 中的 `LogprobTokenIdsState`。
 
 ```text
-sampling_params.logprobs
-  → self.num_logprobs[req_id]
+num_token_ids：
+  每个请求指定了多少个 token id。
 
-sampling_params.logprob_token_ids
-  → self.logprob_token_ids[req_id]
+token_ids：
+  请求指定的 token id 列表，上限 MAX_LOGPROB_TOKEN_IDS。
 ```
+
+用于 generative scoring 之类场景，避免 materialize full vocab logprobs。
+
+### 7.3 Sampler.get_logprobs_dims
+
+`Sampler.get_logprobs_dims()` 汇总当前 batch：
+
+```text
+(num_logprobs, max_per_req_token_ids)
+或 None（表示本批没有任何请求需要 logprobs）
+```
+
+源码符号：`Sampler.get_logprobs_dims()`。
 
 ---
 
 ## 8. Sampler 如何计算 sample logprobs
 
-核心文件：`code/vllm/vllm/v1/sample/sampler.py`
+核心文件：`vllm/v1/worker/gpu/sample/sampler.py` 与 `vllm/v1/worker/gpu/sample/logprob.py`。
 
-### 8.1 Sampler.forward 的顺序
+### 8.1 Sampler.__call__ 的顺序
 
-`Sampler` 类定义位置：`code/vllm/vllm/v1/sample/sampler.py:20`
-
-源码注释已经列出完整顺序，位置：`code/vllm/vllm/v1/sample/sampler.py:20` 到 `code/vllm/vllm/v1/sample/sampler.py:59`。
+`Sampler` 类定义在 `vllm/v1/worker/gpu/sample/sampler.py`。
 
 和 logprobs 最相关的是：
 
 ```text
-1. 如果请求 logprobs：
-   在 logits 还没有被 penalties / temperature / top-p/top-k 改写前，
-   先计算 raw logprobs 或 raw logits。
-
-2. logits 转 float32。
-
-3. 应用 allowed_token_ids、bad words、logits processors、penalties。
-
-4. 执行采样。
-
-5. 如果需要 logprobs，收集 sampled token 和 top-k token 的 logprobs。
+1. 先取 logprobs_dims，判断本批是否需要 logprobs；
+2. sample() 内部对 logits 应用 processors / temperature / min_p / top-k / top-p；
+3. 如果 logprobs_mode 属于 PROCESSED_LOGPROBS_MODES，用 processed_logits 计算 logprobs；
+   否则用采样前的原始 logits；
+4. compute_topk_scores() 收集 sampled token 和 top-k / 指定 token 的分数。
 ```
 
-### 8.2 raw logprobs 在采样前计算
+### 8.2 raw logprobs 基于采样前 logits
 
-位置：`code/vllm/vllm/v1/sample/sampler.py:72`
-
-关键逻辑：
+源码符号：`Sampler.__call__()`
 
 ```text
-num_logprobs = sampling_metadata.max_num_logprobs
+sampled, processed_logits = self.sample(...)
 
-if num_logprobs is not None or sampling_metadata.logprob_token_ids:
-  if logprobs_mode == "raw_logprobs":
-    raw_logprobs = logits.log_softmax(...)
-  elif logprobs_mode == "raw_logits":
-    raw_logprobs = logits.clone().to(float32)
+if logprobs_dims is not None:
+    if self.logprobs_mode in PROCESSED_LOGPROBS_MODES:
+        logits = processed_logits
+    logprobs_tensors = compute_topk_scores(logits, ...)
 ```
 
-对应位置：`code/vllm/vllm/v1/sample/sampler.py:84` 到 `code/vllm/vllm/v1/sample/sampler.py:94`。
+`logprobs_mode` 取值来自配置：
+
+```text
+raw_logprobs（默认）
+processed_logprobs
+raw_logits
+processed_logits
+```
 
 这里有个重要点：
 
 ```text
-V1 sampler 默认用原始 logits 的 logprobs 作为返回 logprobs，
-不同于 V0 使用采样后经过 penalties / temperature 的 logits。
+默认 raw_logprobs 用采样前（penalties / temperature / top-k / top-p 之前）的 logits，
+不同于使用处理后的采样分布。
 ```
 
-源码注释位置：`code/vllm/vllm/v1/sample/sampler.py:80` 到 `code/vllm/vllm/v1/sample/sampler.py:83`。
+另外，`raw_logits` / `processed_logits` 模式下返回的是 logits 值本身，而不是 log_softmax 结果。
 
-### 8.3 compute_logprobs
+### 8.3 compute_token_logprobs
 
-位置：`code/vllm/vllm/v1/sample/sampler.py:304`
+源码符号：`compute_token_logprobs()`（`vllm/v1/worker/gpu/sample/logprob.py`）。
 
 ```text
-logits.log_softmax(dim=-1, dtype=torch.float32)
+按行计算 max 与 logsumexp，只输出 token_ids 指定列的 logprob
 ```
 
-这一步得到完整 vocab 的 logprobs tensor。
+它由 `_topk_log_softmax_kernel` 实现，不 materialize 完整 `[batch, vocab]` logprobs。
 
-### 8.4 gather_logprobs
+### 8.4 compute_topk_scores
 
-位置：`code/vllm/vllm/v1/sample/sampler.py:309`
+源码符号：`compute_topk_scores()`。
 
 输入：
 
 ```text
-logprobs: [num_positions, vocab]
+logits: [num_positions, vocab]
 num_logprobs: 每个位置保留多少 top logprobs
-token_ids: sampled token ids 或 prompt target token ids
+sampled_token_ids: 本位置实际采样的 token
 ```
 
 输出：
@@ -486,25 +485,23 @@ LogprobsTensors(
   logprob_token_ids: [num_positions, num_logprobs + 1],
   logprobs: [num_positions, num_logprobs + 1],
   selected_token_ranks: [num_positions],
+  cu_num_generated_tokens / cu_num_generated_tokens_tensor,
 )
 ```
 
 实现细节：
 
 ```text
-topk_logprobs, topk_indices = torch.topk(logprobs, num_logprobs)
-token_logprobs = logprobs.gather(-1, token_ids)
-token_ranks = batched_count_greater_than(logprobs, token_logprobs)
-indices = cat(sampled_or_prompt_token_id, topk_indices)
-logprobs = cat(sampled_or_prompt_token_logprob, topk_logprobs)
+logprob_token_ids[0] = sampled token
+后续列 = topk 得到的 token
+分数 = compute_token_logprobs（logprobs 模式）或 logits.gather（logits 模式）
+ranks = _ranks_kernel 统计 vocab 中有多少 token 分数 >= 该 token
 ```
-
-位置：`code/vllm/vllm/v1/sample/sampler.py:333` 到 `code/vllm/vllm/v1/sample/sampler.py:356`。
 
 所以第 0 列有特殊含义：
 
 ```text
-第 0 列永远是实际 sampled token 或 prompt target token；
+第 0 列永远是实际 sampled token；
 后续列才是 top-k token。
 ```
 
@@ -512,19 +509,24 @@ logprobs = cat(sampled_or_prompt_token_logprob, topk_logprobs)
 
 ### 8.5 logprob_token_ids 特殊路径
 
-如果请求指定了 `logprob_token_ids`，sampler 会调用：
+如果请求指定了 `logprob_token_ids`，`compute_topk_scores()` 会走 `max_per_req_token_ids > 0` 分支：
 
 ```text
-gather_specific_token_logprobs(...)
+用 _fill_logprob_token_ids_kernel 在 GPU 上拼出 [batch, 1 + max_cols] 的 token_ids 矩阵与有效掩码，
+指定了 logprob_token_ids 的请求用它覆盖 top-k 列。
 ```
 
-位置：`code/vllm/vllm/v1/sample/sampler.py:151`
+源码符号：
+
+- `compute_topk_scores()`
+- `_fill_logprob_token_ids_kernel`
+- `LogprobTokenIdsState`
 
 作用：
 
 ```text
 只 gather 指定 token ids 的 logprob，
-避免为返回少量特定 token 的分数而处理 top-k/full vocab 输出。
+避免为返回少量特定 token 的分数而处理 full vocab 输出。
 ```
 
 ---
@@ -533,9 +535,9 @@ gather_specific_token_logprobs(...)
 
 ### 9.1 Worker / Scheduler 之间的 tensor 和 list 容器
 
-定义文件：`code/vllm/vllm/v1/outputs.py`
+定义文件：`vllm/v1/outputs.py`
 
-`LogprobsTensors`：位置 `code/vllm/vllm/v1/outputs.py:52`
+`LogprobsTensors`：
 
 ```text
 GPU / CPU tensor 侧容器：
@@ -543,9 +545,10 @@ GPU / CPU tensor 侧容器：
   logprobs
   selected_token_ranks
   cu_num_generated_tokens
+  cu_num_generated_tokens_tensor
 ```
 
-`LogprobsLists`：位置 `code/vllm/vllm/v1/outputs.py:27`
+`LogprobsLists`：
 
 ```text
 CPU / numpy 侧容器：
@@ -563,11 +566,11 @@ ModelRunnerOutput 要跨进程 / 交给 Scheduler，torch.Tensor 序列化贵；
 所以 sample logprobs 通常会转成 numpy-backed LogprobsLists。
 ```
 
-`LogprobsTensors.tolists()` 位置：`code/vllm/vllm/v1/outputs.py:62`。
+`LogprobsTensors.tolists()` 负责这个转换；`LogprobsTensors.to_cpu_nonblocking()` 用于 async output 的 D2H 拷贝。
 
 ### 9.2 最终 RequestOutput 使用的 Python 容器
 
-文件：`code/vllm/vllm/logprobs.py`
+文件：`vllm/logprobs.py`
 
 核心结构：
 
@@ -585,11 +588,7 @@ FlatLogprobs：
   扁平化存储，减少大量 dict/list 对象带来的 GC 开销。
 ```
 
-`Logprob` 定义位置：`code/vllm/vllm/logprobs.py:13`。
-
-`PromptLogprobs / SampleLogprobs` 定义位置：`code/vllm/vllm/logprobs.py:155`。
-
-`create_prompt_logprobs()` 位置：`code/vllm/vllm/logprobs.py:162`。
+`create_prompt_logprobs()` / `create_sample_logprobs()` 根据 `flat_logprobs` 选择 list 或 `FlatLogprobs`。
 
 这里有一个重要约定：
 
@@ -597,11 +596,7 @@ FlatLogprobs：
 prompt 第一个 token 没有上文，logprob 固定为 None。
 ```
 
-位置：`code/vllm/vllm/logprobs.py:165` 到 `code/vllm/vllm/logprobs.py:166`。
-
-`append_logprobs_for_next_position()` 位置：`code/vllm/vllm/logprobs.py:175`。
-
-它同样遵守：
+`append_logprobs_for_next_position()` 同样遵守：
 
 ```text
 第一个 token id / logprob 是实际 sampled token 或 prompt token，
@@ -614,99 +609,91 @@ prompt 第一个 token 没有上文，logprob 固定为 None。
 
 prompt logprobs 不是 sampler 的普通 sample logprobs。
 
-它在 `GPUModelRunner` 中有专门路径：
+它在 `PromptLogprobsWorker` 中有专门路径：
 
 ```text
-_get_prompt_logprobs_dict(hidden_states, num_scheduled_tokens)
+PromptLogprobsWorker.compute_prompt_logprobs(logits_fn, hidden_states, input_batch, all_token_ids, num_computed_tokens, prompt_lens)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5548`。
+源码位置：`vllm/v1/worker/gpu/sample/prompt_logprob.py`。
+
+另有一条固定 token id 打分的路径：
+
+```text
+PromptLogprobsWorker.compute_prompt_token_id_logprobs(...)
+```
 
 ### 10.1 什么时候计算
 
 函数开头先看：
 
 ```text
-self.num_prompt_logprobs
+self.uses_prompt_logprobs
 ```
 
-如果为空，直接返回 `{}`。
+如果当前 batch 没有请求需要 prompt logprobs，直接返回 `{}`。
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5553` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:5555`。
-
-`self.num_prompt_logprobs` 来自新请求的：
+`self.uses_prompt_logprobs` 来自新请求的：
 
 ```text
-sampling_params.prompt_logprobs
+sampling_params.prompt_logprobs is not None
 ```
+
+同时 `prompt_logprob_start` 会被记录，用于跳过前若干位置。
 
 ### 10.2 chunked prefill 下如何处理
 
 prompt logprobs 可能跨多个 prefill chunk 逐步计算。
 
-源码会在 request 上维护：
+worker 会在 request 上维护：
 
 ```text
-request.in_progress_prompt_logprobs_cpu
+self.in_progress_prompt_logprobs[req_id]
 ```
 
-如果还没有，就创建完整 prompt 长度的 CPU `LogprobsTensors.empty_cpu(...)`。
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5580` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:5587`。
-
-每个 chunk 只填当前 chunk 对应 slice。
+当前 chunk 只填当前 chunk 对应 slice；如果 prompt 还没有结束（`is_prompt_chunked`），先把本 chunk 的 `LogprobsTensors` 追加进列表，暂不返回。
 
 ### 10.3 用哪个 hidden state 预测哪个 prompt token
 
 核心逻辑：
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5611` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:5628`
-
 ```text
-prompt_hidden_states = hidden_states[offset : offset + num_logits]
-logits = self.model.compute_logits(prompt_hidden_states)
-
-tgt_token_ids = prompt_token_ids[start_tok : start_tok + num_logits]
-logprobs = self.sampler.compute_logprobs(logits)
-token_ids, logprobs, ranks, _ = self.sampler.gather_logprobs(
-  logprobs,
-  num_prompt_logprobs,
-  tgt_token_ids,
-)
+prompt_logprobs_token_ids = get_prompt_logprobs_token_ids(...)
+prompt_token_ids, prompt_logprobs, prompt_ranks =
+  compute_prompt_logprobs_with_chunking(prompt_logprobs_token_ids,
+                                        hidden_states[: input_batch.num_tokens],
+                                        logits_fn,
+                                        max_num_prompt_logprobs,
+                                        self.logprobs_mode)
 ```
 
 含义：
 
 ```text
 prompt 位置 i 的 hidden state 用来预测 prompt 位置 i+1 的 token；
-所以 target token 是 shifted prompt token。
+所以 target token 是 shifted prompt token（kernel 中 target_pos = num_computed_tokens + 1 + block）。
 ```
 
 这也是为什么最终 prompt 第一个 token 的 logprob 是 None。
 
+`compute_prompt_logprobs_with_chunking()` 会分块调用 `logits_fn`，避免一次 materialize 完整 prompt logits；每块内部再调用 `compute_topk_scores()`。
+
 ### 10.4 prompt logprobs 如何返回
 
-每个 chunk 的结果会 copy 到 CPU tensor：
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5630` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:5638`
-
-如果某个 request 完成 prefill，会放入：
+某个 request 完成 prefill 时：
 
 ```text
-prompt_logprobs_dict[req_id] = logprobs_tensors
+logprobs = LogprobsTensors.cat(prompt_logprobs_list)
+prompt_logprobs_dict[req_id] = logprobs
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5600` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:5603`。
-
-最后如果有 prompt logprobs，要同步 GPU→CPU 拷贝：
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5646` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:5648`。
+返回 `dict[str, LogprobsTensors]`，由 `GPUModelRunner.sample_tokens()` 放进 `ModelRunnerOutput.prompt_logprobs_dict`。
 
 ---
 
 ## 11. ModelRunnerOutput 中如何承载 logprobs
 
-定义位置：`code/vllm/vllm/v1/outputs.py:234`
+源码位置：`vllm/v1/outputs.py` 中的 `ModelRunnerOutput`。
 
 相关字段：
 
@@ -720,16 +707,17 @@ logprobs：
 prompt_logprobs_dict：
   req_id -> LogprobsTensors | None。
 
+prompt_token_id_logprobs_dict：
+  req_id -> 固定 token id 的 prompt 打分张量。
+
 num_nans_in_logits：
   req_id -> logits 中 NaN 数量，用于诊断。
 ```
 
-位置：`code/vllm/vllm/v1/outputs.py:244` 到 `code/vllm/vllm/v1/outputs.py:267`。
-
 为什么 sample logprobs 是 `LogprobsLists`，prompt logprobs 还是 `LogprobsTensors`？
 
 ```text
-sample logprobs 是按本轮 generated tokens 的 batch 输出，通常在 worker bookkeeping 中转成 numpy/list 形式给 scheduler 切片。
+sample logprobs 是按本轮 generated tokens 的 batch 输出，通常在 worker 的 AsyncOutput 中转成 numpy/list 形式给 scheduler 切片。
 
 prompt logprobs 是按 req_id 存放的完整 prompt tensor，可能跨 chunk 累积，完成 prefill 后按 request 交给 scheduler。
 ```
@@ -744,9 +732,9 @@ prompt logprobs 是按 req_id 存放的完整 prompt tensor，可能跨 chunk �
 scheduler.update_from_output(scheduler_output, model_output)
 ```
 
-位置：`code/vllm/vllm/v1/engine/core.py:513`。
+源码符号：`EngineCore.step()`。
 
-Scheduler 中处理 logprobs 的关键位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1551`
+Scheduler 中处理 logprobs 的关键入口：`Scheduler.update_from_output()`。
 
 ### 12.1 取 batch 级输出
 
@@ -756,18 +744,23 @@ Scheduler 从 `ModelRunnerOutput` 取：
 sampled_token_ids
 logprobs
 prompt_logprobs_dict
+prompt_token_id_logprobs_dict
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1556` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1559`。
-
-### 12.2 sample logprobs 按 request 切片
+### 12.2 sample logprobs 按 request 收集行区间
 
 如果请求需要 logprobs：
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1773` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1779`
+```text
+request.sampling_params.num_logprobs is not None
+and model_runner_output.logprobs is not None
+```
+
+则记录：
 
 ```text
-new_logprobs = logprobs.slice_request(req_index, len(new_token_ids))
+num_logprob_positions = len(new_token_ids)
+logprob_rows[client_index].append((len(client_outputs), req_index, num_logprob_positions))
 ```
 
 这里 `len(new_token_ids)` 很重要：
@@ -778,30 +771,24 @@ spec decode / jump decoding 下一个 request 本轮可能产生多个 token；
 所以 LogprobsLists 支持 cu_num_generated_tokens 来定位每个 request 的 slice。
 ```
 
-`slice_request()` 定义位置：`code/vllm/vllm/v1/outputs.py:40`。
+### 12.3 打包成 EngineCoreOutputs.packed_logprobs
 
-### 12.3 prompt logprobs 按 req_id 取
+```text
+client_eco.packed_logprobs = logprobs.gather_requests(rows, len(client_eco.outputs))
+```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1784` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1785`
+`gather_requests()` 定义在 `vllm/v1/outputs.py` 的 `LogprobsLists` 上：把指定请求的行按输出顺序拼接成一个 batch，并记录每个输出第一行的位置。
+
+### 12.4 prompt logprobs 按 req_id 取
 
 ```text
 prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
+prompt_token_id_logprobs = prompt_token_id_logprobs_dict.get(req_id)
 ```
 
-### 12.4 放入 EngineCoreOutput
+然后写入 `EngineCoreOutput.new_prompt_logprobs_tensors` 与 `EngineCoreOutput.prompt_token_id_logprobs`。
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1793` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1801`
-
-```text
-EngineCoreOutput(
-  new_token_ids=new_token_ids,
-  new_logprobs=new_logprobs,
-  new_prompt_logprobs_tensors=prompt_logprobs_tensors,
-  ...
-)
-```
-
-至此，logprobs 从 worker batch 输出拆回了 request 粒度。
+至此，logprobs 从 worker batch 输出拆回了 request 粒度（sample logprobs 则以 client 级 batch 形式随 `EngineCoreOutputs` 传递）。
 
 ---
 
@@ -811,26 +798,26 @@ EngineCoreOutput(
 
 `OutputProcessor.process_outputs()` 中：
 
-位置：`code/vllm/vllm/v1/engine/output_processor.py:644` 到 `code/vllm/vllm/v1/engine/output_processor.py:657`
-
 ```text
-req_state.logprobs_processor.update_from_output(engine_core_output)
+req_state.logprobs_processor.update_from_output(
+    engine_core_output, packed_logprobs, output_idx
+)
 ```
 
-之后才创建 RequestOutput：
+`output_idx` 是当前 `EngineCoreOutput` 在该 client 输出列表中的下标，对应 `packed_logprobs` 里的行区间。
 
-位置：`code/vllm/vllm/v1/engine/output_processor.py:659` 到 `code/vllm/vllm/v1/engine/output_processor.py:667`。
+之后才创建 RequestOutput。
 
 ### 13.2 LogprobsProcessor 初始化
 
-`LogprobsProcessor.from_new_request()` 位置：`code/vllm/vllm/v1/engine/logprobs.py:42`
-
-它根据：
+`LogprobsProcessor.from_new_request()` 根据：
 
 ```text
 sampling_params.num_logprobs
 sampling_params.prompt_logprobs
+sampling_params.prompt_logprob_start
 sampling_params.flat_logprobs
+sampling_params._detokenize_logprobs
 ```
 
 创建：
@@ -841,51 +828,51 @@ self.prompt_logprobs
 self.cumulative_logprob
 ```
 
-位置：`code/vllm/vllm/v1/engine/logprobs.py:48` 到 `code/vllm/vllm/v1/engine/logprobs.py:67`。
+源码符号：`LogprobsProcessor.from_new_request()`（`vllm/v1/engine/logprobs.py`）。
 
 ### 13.3 更新 sample logprobs
 
-`_update_sample_logprobs()` 位置：`code/vllm/vllm/v1/engine/logprobs.py:69`
+源码符号：`LogprobsProcessor._update_sample_logprobs()`。
 
 它会：
 
 ```text
-1. 遍历 EngineCoreOutput.new_logprobs 的每个 generated position。
-2. 第 0 列视为 sampled token logprob。
-3. sampled token logprob 累加到 cumulative_logprob。
-4. 调 append_logprobs_for_next_position() 追加到 request 的 logprobs 容器。
+1. 用 packed_logprobs.slice_request(output_idx) 取出本请求的行。
+2. 如果行数多于 new_token_ids（stop string 截断），再截断到 num_tokens。
+3. 第 0 列视为 sampled token logprob，累加到 cumulative_logprob。
+4. 调 _append_rows() 追加到 request 的 logprobs 容器。
 5. 如有 tokenizer，顺便把 token ids 转 decoded_token，并修正 UTF-8 边界。
 ```
 
-第 0 列 sampled token 约定的位置：`code/vllm/vllm/v1/engine/logprobs.py:107`。
-
-累加 cumulative logprob 的位置：`code/vllm/vllm/v1/engine/logprobs.py:109`。
-
 ### 13.4 更新 prompt logprobs
 
-`_update_prompt_logprobs()` 位置：`code/vllm/vllm/v1/engine/logprobs.py:121`
+源码符号：`LogprobsProcessor._update_prompt_logprobs()`。
 
 它会：
 
 ```text
-1. 把 LogprobsTensors 转成 Python list。
-2. 遍历每个 prompt position。
-3. 调 append_logprobs_for_next_position() 写入 prompt_logprobs。
+1. 把 LogprobsTensors 转成 numpy。
+2. 按 num_prompt_logprobs 截断宽度。
+3. 调 _append_rows() 写入 prompt_logprobs。
 4. 处理 tokenizer decoded token 和 UTF-8 修正。
 ```
 
-追加位置：`code/vllm/vllm/v1/engine/logprobs.py:179` 到 `code/vllm/vllm/v1/engine/logprobs.py:187`。
+`prompt_logprob_token_ids` 的打分结果则在 `update_from_output()` 中直接保存为 `prompt_token_id_logprobs`。
 
 ### 13.5 update_from_output 总入口
 
-位置：`code/vllm/vllm/v1/engine/logprobs.py:348`
+源码符号：`LogprobsProcessor.update_from_output()`。
 
 ```text
-if output.new_logprobs is not None:
-  self._update_sample_logprobs(output.new_logprobs)
+if packed_logprobs is not None and self.num_logprobs is not None:
+  sample_logprobs = packed_logprobs.slice_request(output_idx)
+  self._update_sample_logprobs(sample_logprobs)
 
 if output.new_prompt_logprobs_tensors is not None:
   self._update_prompt_logprobs(output.new_prompt_logprobs_tensors)
+
+if output.prompt_token_id_logprobs is not None:
+  self.prompt_token_id_logprobs = output.prompt_token_id_logprobs.numpy()
 ```
 
 ---
@@ -894,7 +881,7 @@ if output.new_prompt_logprobs_tensors is not None:
 
 ### 14.1 CompletionOutput
 
-定义位置：`code/vllm/vllm/outputs.py:21`
+定义：`vllm/outputs.py` 中的 `CompletionOutput`。
 
 字段：
 
@@ -903,16 +890,13 @@ cumulative_logprob
 logprobs
 ```
 
-位置：`code/vllm/vllm/outputs.py:40` 到 `code/vllm/vllm/outputs.py:44`。
-
 `RequestState._new_completion_output()` 构造它：
-
-位置：`code/vllm/vllm/v1/engine/output_processor.py:383`
 
 ```text
 logprobs = self.logprobs_processor.logprobs
 if delta and logprobs:
-  logprobs = logprobs[-len(token_ids):]
+  num_new_tokens = len(token_ids)
+  # 只保留末尾 num_new_tokens 项；num_new_tokens 为 0 时不保留任何项
 
 CompletionOutput(
   token_ids=token_ids,
@@ -922,41 +906,40 @@ CompletionOutput(
 )
 ```
 
-对应位置：`code/vllm/vllm/v1/engine/output_processor.py:399` 到 `code/vllm/vllm/v1/engine/output_processor.py:417`。
+源码符号：
+
+- `RequestState._new_completion_output()`（`vllm/v1/engine/output_processor.py`）
 
 ### 14.2 RequestOutput
 
-定义位置：`code/vllm/vllm/outputs.py:85`
+定义：`vllm/outputs.py` 中的 `RequestOutput`。
 
 字段：
 
 ```text
 prompt_logprobs
+prompt_token_id_logprobs
 outputs: list[CompletionOutput]
 ```
 
-位置：`code/vllm/vllm/outputs.py:109` 到 `code/vllm/vllm/outputs.py:136`。
-
 `RequestState._new_request_output()` 构造它：
-
-位置：`code/vllm/vllm/v1/engine/output_processor.py:338`
-
-关键逻辑：
 
 ```text
 if output_kind == DELTA:
   prompt_logprobs = self.logprobs_processor.pop_prompt_logprobs()
+  prompt_token_id_logprobs = self.logprobs_processor.pop_prompt_token_id_logprobs()
 else:
   prompt_logprobs = self.logprobs_processor.prompt_logprobs
+  prompt_token_id_logprobs = self.logprobs_processor.prompt_token_id_logprobs
 
 RequestOutput(prompt_logprobs=prompt_logprobs, outputs=...)
 ```
 
-位置：`code/vllm/vllm/v1/engine/output_processor.py:363` 到 `code/vllm/vllm/v1/engine/output_processor.py:375`。
+源码符号：`RequestState._new_request_output()`。
 
 ### 14.3 DELTA 模式下 prompt_logprobs 只输出一次
 
-`pop_prompt_logprobs()` 位置：`code/vllm/vllm/v1/engine/logprobs.py:189`
+源码符号：`LogprobsProcessor.pop_prompt_logprobs()`、`LogprobsProcessor.pop_prompt_token_id_logprobs()`。
 
 源码注释说明：
 
@@ -964,8 +947,6 @@ RequestOutput(prompt_logprobs=prompt_logprobs, outputs=...)
 DELTA 语义下，prompt logprobs 在 prefill 结束时一次性返回，
 返回后 LogprobsProcessor 会忘记它们。
 ```
-
-位置：`code/vllm/vllm/v1/engine/logprobs.py:189` 到 `code/vllm/vllm/v1/engine/logprobs.py:206`。
 
 ---
 
@@ -994,16 +975,16 @@ cumulative_logprob
 
 ```text
 sampling_params.logprobs is None
-sampling_metadata.logprob_token_ids is None
+sampling_params.logprob_token_ids is None
 ```
 
-sampler 可以不计算 logprobs。
+`Sampler.get_logprobs_dims()` 返回 `None`，sampler 不计算 logprobs。
 
 ### 15.3 prompt_logprobs 和 sample logprobs 位置不同
 
 ```text
 sample logprobs：
-  生成 token 位置，来自 sampler 对 sampled logits 的处理。
+  生成 token 位置，来自 sampler 对 logits 的处理。
 
 prompt_logprobs：
   prompt token 位置，来自 prefill hidden states 额外 compute_logits。
@@ -1011,7 +992,7 @@ prompt_logprobs：
 
 ### 15.4 第 0 列不是 top-1，而是实际 token
 
-`gather_logprobs()` 返回时：
+`compute_topk_scores()` 返回时：
 
 ```text
 第 0 列：实际 sampled token 或 prompt target token；
@@ -1022,9 +1003,9 @@ prompt_logprobs：
 
 ### 15.5 raw logprobs 默认基于采样前 logits
 
-V1 sampler 默认在 penalties / temperature / top-p/top-k 前计算 raw logprobs。
+默认 `logprobs_mode="raw_logprobs"`，在 penalties / temperature / top-p/top-k 前取 logits。
 
-这和“采样使用的处理后概率分布”不是一回事。
+这和“采样使用的处理后概率分布”不是一回事；需要后者时应设置 `processed_logprobs`。
 
 ### 15.6 spec decode 下每个 request 可能有多个 logprobs 位置
 
@@ -1035,7 +1016,7 @@ spec decode 可能一次接受多个 token。
 ```text
 ModelRunnerOutput.sampled_token_ids 是 list[list[int]]；
 LogprobsLists 支持 cu_num_generated_tokens；
-Scheduler.slice_request(req_index, len(new_token_ids)) 用新增 token 数切片。
+Scheduler 用 gather_requests() 按输出顺序打包，LogprobsProcessor 用 slice_request(output_idx) 取行。
 ```
 
 ---
@@ -1043,34 +1024,37 @@ Scheduler.slice_request(req_index, len(new_token_ids)) 用新增 token 数切片
 ## 16. 最小源码阅读路线
 
 ```text
-1. code/vllm/vllm/v1/worker/gpu_model_runner.py
-   看 _prepare_inputs() 如何生成 logits_indices，forward 后如何 compute_logits。
+1. vllm/v1/worker/gpu/model_runner.py
+   看 prepare_inputs() / sample() 如何生成 logits_indices、计算 logits。
 
-2. code/vllm/vllm/model_executor/layers/logits_processor.py
+2. vllm/v1/worker/gpu/input_batch.py
+   看 combine_sampled_and_draft_tokens() 如何生成 logits_indices。
+
+3. vllm/model_executor/layers/logits_processor.py
    看 hidden_states 如何通过 lm_head、TP gather、soft cap / scale 变成 logits。
 
-3. code/vllm/vllm/v1/sample/metadata.py
-   看 SamplingMetadata 中 max_num_logprobs / logprob_token_ids。
+4. vllm/v1/worker/gpu/sample/states.py 与 logprob.py
+   看 num_logprobs、LogprobTokenIdsState、compute_topk_scores。
 
-4. code/vllm/vllm/v1/sample/sampler.py
-   看 raw_logprobs、sample、gather_logprobs。
+5. vllm/v1/worker/gpu/sample/sampler.py
+   看 logprobs_mode 与 compute_topk_scores 的接入。
 
-5. code/vllm/vllm/v1/outputs.py
+6. vllm/v1/outputs.py
    看 LogprobsTensors / LogprobsLists / ModelRunnerOutput。
 
-6. code/vllm/vllm/v1/worker/gpu_model_runner.py 的 _get_prompt_logprobs_dict()
-   看 prompt_logprobs 如何额外计算。
+7. vllm/v1/worker/gpu/sample/prompt_logprob.py
+   看 prompt_logprobs 如何额外计算与分 chunk 合并。
 
-7. code/vllm/vllm/v1/core/sched/scheduler.py
-   看 Scheduler 如何把 batch logprobs 拆回 request。
+8. vllm/v1/core/sched/scheduler.py
+   看 Scheduler 如何把 batch logprobs 打包进 EngineCoreOutputs。
 
-8. code/vllm/vllm/v1/engine/logprobs.py
+9. vllm/v1/engine/logprobs.py
    看 LogprobsProcessor 如何累计 sample / prompt logprobs。
 
-9. code/vllm/vllm/v1/engine/output_processor.py
-   看 RequestOutput / CompletionOutput 如何组装。
+10. vllm/v1/engine/output_processor.py
+    看 RequestOutput / CompletionOutput 如何组装。
 
-10. code/vllm/vllm/logprobs.py 和 code/vllm/vllm/outputs.py
+11. vllm/logprobs.py 和 vllm/outputs.py
     看最终用户可见的数据结构。
 ```
 
@@ -1083,6 +1067,6 @@ logits_indices 决定哪些 hidden states 会进入 lm_head；
 LogitsProcessor 负责 hidden states → vocab logits；
 Sampler 负责 token 采样和 sample logprobs；
 prompt_logprobs 是 prefill hidden states 的额外评分路径；
-Scheduler 把 batch 级 logprobs 拆回 request；
+Scheduler 把 batch 级 logprobs 打包进 EngineCoreOutputs；
 LogprobsProcessor 把 tensor/numpy 结果变成最终 RequestOutput / CompletionOutput 中的 Python logprobs。
 ```

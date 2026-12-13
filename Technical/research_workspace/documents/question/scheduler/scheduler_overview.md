@@ -9,13 +9,16 @@
 - `vllm/v1/core/sched/scheduler.py`
 - `vllm/v1/core/sched/interface.py`
 - `vllm/v1/core/sched/output.py`
+- `vllm/v1/core/sched/async_scheduler.py`
+- `vllm/v1/core/sched/request_queue.py`
+- `vllm/v1/core/sched/prefill_utils.py`
 - `vllm/v1/request.py`
 - `vllm/v1/core/kv_cache_manager.py`
 - `vllm/v1/core/block_pool.py`
 - `vllm/v1/core/encoder_cache_manager.py`
 - `vllm/v1/engine/core.py`
 - `vllm/v1/executor/abstract.py`
-- `vllm/v1/worker/gpu_model_runner.py`
+- `vllm/v1/worker/gpu/model_runner.py`
 
 ---
 
@@ -67,7 +70,7 @@ LLMEngine / AsyncLLM
 
 ### 2.2 下游：Executor、Worker 和 ModelRunner
 
-源码文件：`vllm/v1/executor/abstract.py`、`vllm/v1/worker/gpu_model_runner.py`  
+源码文件：`vllm/v1/executor/abstract.py`、`vllm/v1/worker/gpu/model_runner.py`  
 核心符号：`Executor.execute_model()`、`GPUModelRunner.execute_model()`
 
 Scheduler 不直接执行 `forward`。它生成的 `SchedulerOutput` 会被 executor 传给 worker，worker 再根据其中的 token 数、block table、请求列表和辅助元数据准备模型输入。
@@ -108,10 +111,15 @@ SchedulerOutput
 
 - `Scheduler.__init__()`：创建队列、读取配置、初始化 KV 和 encoder 相关组件；
 - `Scheduler.add_request()`：接收新请求或 streaming 后续 chunk；
+- `Scheduler._enqueue_waiting_request()`：决定请求进入哪个等待队列；
 - `Scheduler.schedule()`：生成一轮 `SchedulerOutput`；
 - `Scheduler.update_from_output()`：消费 worker 返回结果并更新状态；
 - `Scheduler.finish_requests()` / `Scheduler._free_request()`：结束请求并处理资源释放；
 - `_update_after_schedule()`：提交本轮调度后的请求进度和异步账本；
+- `_preempt_request()`：释放 block 并把请求退回 waiting；
+- `_handle_blocked_waiting_request()`：尝试恢复阻塞状态的等待请求；
+- `_next_waiting_queue()`：在 waiting 与 async_kv_waiting 之间选择；
+- `_needs_no_more_steps()`：async/PP 下判断请求是否还需要继续调度；
 - `_connector_finished()`：处理请求结束时的 KV connector 收尾；
 - `_drain_deferred_frees()`：回收因异步传输而延迟释放的 block。
 
@@ -128,17 +136,19 @@ SchedulerOutput
 - `num_tokens`、`num_prompt_tokens`：当前 token 长度和 prompt 长度；
 - `num_computed_tokens`：Scheduler 认为已经推进的计算位置；
 - `num_in_flight_tokens`：已经发出但尚未由 Scheduler 回收的计算量；
-- `num_output_placeholders`：异步执行中尚未写回的输出位置；
+- `num_output_placeholders` / `num_output_placeholder_steps`：异步执行中尚未写回的输出位置及其涉及的在途步数；
 - `spec_token_ids`：待验证的 draft token；
 - `num_stale_output_tokens` / `drop_stale_output`：preempt 后仍在途的旧输出及其交付/丢弃策略；
+- `is_prefill_chunk`：本轮调度后是否仍是 prefill chunk；
+- `shared_prefix_boundary`：Mamba 共享前缀的可缓存边界；
 - `block_hashes`、KV transfer 参数和多模态特征。
 
 ### 3.3 调度接口和输出
 
 源码文件：`vllm/v1/core/sched/interface.py`、`vllm/v1/core/sched/output.py`  
-核心符号：`SchedulerInterface`、`SchedulerOutput`
+核心符号：`SchedulerInterface`、`PauseState`、`SchedulerOutput`、`CachedRequestData`、`NewRequestData`
 
-`SchedulerInterface` 定义 EngineCore 依赖的调度边界；`SchedulerOutput` 是 Scheduler 和 Worker 之间的契约，也是 `update_from_output()` 回收结果时的对账依据。
+`SchedulerInterface` 定义 EngineCore 依赖的调度边界；`SchedulerOutput` 是 Scheduler 和 Worker 之间的契约，也是 `update_from_output()` 回收结果时的对账依据。`SchedulerOutput` 只有 `scheduled_new_reqs` 和 `scheduled_cached_reqs` 两类请求记录：被抢占后恢复的请求也按新请求完整重发。
 
 ### 3.4 KV cache 相关实现
 
@@ -147,36 +157,43 @@ SchedulerOutput
 
 Scheduler 决定“本轮需要多少 KV 空间”，但 block 的具体账本由这些组件维护。不要把 Scheduler 的 `num_computed_tokens` 和 GPU 上已经写完的 KV tensor 混为一谈。
 
+### 3.5 队列与异步调度
+
+源码文件：`vllm/v1/core/sched/request_queue.py`、`vllm/v1/core/sched/async_scheduler.py`、`vllm/v1/core/sched/prefill_utils.py`  
+核心符号：`create_request_queue()`、`SchedulingPolicy`、`AsyncScheduler`、`WaitingPrefillEstimator`
+
+`request_queue.py` 提供 FCFS / PRIORITY 队列实现；`async_scheduler.py` 在 `_update_after_schedule()` 中维护 output placeholder 和 decode cadence；`prefill_utils.py` 的 `WaitingPrefillEstimator` 估计等待请求的 prefill 工作量。
+
 ---
 
-## 4. Scheduler 内部的四类请求容器
+## 4. Scheduler 内部的请求容器
 
 源码文件：`vllm/v1/core/sched/scheduler.py`  
-核心字段：`requests`、`waiting`、`skipped_waiting`、`running`
+核心字段：`requests`、`waiting`、`kv_holding_waiting`、`async_kv_waiting`、`deferred_waiting`、`running`
 
 ### 4.1 `requests`
 
-`requests` 是 request id 到 `Request` 的总表。请求从 waiting 或 running 队列移除后，只要仍有异步 KV、encoder 或输出收尾工作，通常仍可能保留在这里。
+`requests` 是 request id 到 `Request` 的总表。请求从 running 或等待队列移除后，只要仍有异步 KV、encoder 或输出收尾工作，通常仍可能保留在这里。
 
 ### 4.2 `waiting`
 
-等待获得本轮执行资格的请求队列。新请求通常通过 `add_request()` 进入这里；队列顺序由 `SchedulingPolicy` 决定，常见策略是 FCFS 或 priority。
+普通等待队列。新请求如果没有持有 KV block、也不走异步 KV load，会通过 `add_request()` 进入这里；队列顺序由 `SchedulingPolicy` 决定，常见策略是 FCFS 或 priority。
 
-### 4.3 `skipped_waiting`
+### 4.3 `kv_holding_waiting`
 
-本轮暂时不能继续调度、但并未结束的请求队列。常见原因包括：
+已经持有 KV block、但还没有进入 running 的等待队列。`__init__` 中的注释指出：持有 block 的请求必须优先于 `waiting` 被处理，否则它可能长期排在某个“分配失败会中断扫描”的请求后面。典型成员是 `WAITING_FOR_REMOTE_KVS`、`WAITING_FOR_STREAMING_REQ`，以及计算过一段后 block 仍在的 `WAITING` / `PREEMPTED` 请求。
 
-- 等待远端 KV load；
-- 等待 structured output grammar；
-- 等待下一段 streaming input；
-- encoder 输入或 encoder cache 暂时不可用；
-- LoRA、KV connector 或其他资源限制。
+### 4.4 `async_kv_waiting`
 
-它不是失败队列，而是“暂时跳过，后续重新尝试”的状态。
+可能发起异步 KV load 的等待队列。只有在配置了 `max_num_inflight_kv_loads` 或 `max_async_kv_loads_per_step`、且 connector 的 `may_load_async()` 为真时才会用到。把异步 load 请求单独排队，是为了限制 load 并发时不阻塞本地请求。
 
-### 4.4 `running`
+### 4.5 `deferred_waiting`
 
-已经进入模型执行流、后续调度通常优先推进的请求列表。running 不代表每轮一定执行：token budget、KV block、encoder cadence、PP/DP 约束和异步状态都可能使请求本轮被跳过或抢占。
+`set[Request]`，记录本轮被调度扫描跳过、或入队时处于阻塞状态的请求。它不是调度队列，而是统计与 DP prefill 容量判断的辅助集合；请求本身仍在上述三个等待队列之一。
+
+### 4.6 `running`
+
+已经进入模型执行流、后续调度通常优先推进的请求列表。running 不代表每轮一定执行：token budget、input budget、KV block、encoder cadence、PP/DP 约束和异步状态都可能使请求本轮被跳过或抢占。
 
 ---
 
@@ -189,7 +206,7 @@ Scheduler 决定“本轮需要多少 KV 空间”，但 block 的具体账本�
   -> WAITING
   -> RUNNING
   -> RUNNING（多轮 decode / chunked prefill）
-  -> FINISHED_* 
+  -> FINISHED_*
   -> 资源释放完成
 ```
 
@@ -198,13 +215,23 @@ Scheduler 决定“本轮需要多少 KV 空间”，但 block 的具体账本�
 ```text
 WAITING
   -> WAITING_FOR_REMOTE_KVS
-  -> skipped_waiting
+  -> kv_holding_waiting
   -> WAITING 或 RUNNING
 
 RUNNING
   -> PREEMPTED
   -> waiting
   -> RUNNING
+
+RUNNING
+  -> WAITING_FOR_STREAMING_REQ
+  -> kv_holding_waiting
+  -> 收到新输入 -> WAITING
+
+新请求（带 structured output）
+  -> WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+  -> waiting
+  -> WAITING
 ```
 
 结束状态由停止 token、长度上限、abort、异常、structured output 结束或外部取消触发。状态结束后不一定立即删除请求，因为 KV save、KV send、encoder cache 和延迟 free 可能仍在进行。
@@ -242,7 +269,7 @@ Scheduler 计算本轮新增工作时，核心思想是：
 1. 判断 request id 是否已经存在；
 2. 识别新请求和 streaming 后续 chunk；
 3. 初始化或更新 request 状态；
-4. 将请求放入 waiting 相关队列；
+4. 将请求放入对应的等待队列；
 5. 通知 KV connector 有新请求到达。
 
 ```text
@@ -250,7 +277,7 @@ EngineCoreRequest
   -> Request.from_engine_core_request()
   -> Scheduler.add_request()
   -> requests[request_id]
-  -> waiting / skipped_waiting
+  -> waiting / kv_holding_waiting / async_kv_waiting
 ```
 
 ### 6.2 生成计划：`schedule()`
@@ -261,20 +288,20 @@ EngineCoreRequest
 一次 `schedule()` 可以按以下阶段理解：
 
 ```text
-1. 计算本轮 token budget
+1. 计算本轮 token budget / input budget
 2. 优先推进 running 请求
-3. 在资源允许时接纳 waiting 请求
+3. 在资源允许时接纳等待请求（先 kv_holding_waiting，再 waiting / async_kv_waiting）
 4. 查询本地 prefix cache 和外部 KV
 5. 为请求分配 KV block
 6. 必要时抢占 running 请求
-7. 记录 running / new / resumed 请求
-8. 构造 encoder、grammar、spec decode、KV connector 元数据
-9. 生成 SchedulerOutput
+7. 记录 new / running 请求与 spec decode、encoder 信息
+8. 补充 KV / EC connector 元数据
+9. 生成 SchedulerOutput，并调用 _update_after_schedule()
 ```
 
 ### 6.3 Worker 执行
 
-源码文件：`vllm/v1/executor/abstract.py`、`vllm/v1/worker/gpu_model_runner.py`  
+源码文件：`vllm/v1/executor/abstract.py`、`vllm/v1/worker/gpu/model_runner.py`  
 核心符号：`Executor.execute_model()`、`GPUModelRunner.execute_model()`
 
 Worker 根据 `SchedulerOutput`：
@@ -300,12 +327,13 @@ Worker 根据 `SchedulerOutput`：
 5. 处理 grammar accept tokens 和 grammar bitmask；
 6. 记录 KV/encoder transfer 的完成、失败或无效 block；
 7. 判断 stop、abort、长度上限和异常；
-8. 对未结束请求保留 running 状态，对结束请求调用资源释放逻辑。
+8. 对未结束请求保留 running 状态，对结束请求调用资源释放逻辑；
+9. 把 resumable 会话重新入队或转入 `WAITING_FOR_STREAMING_REQ`。
 
 ### 6.5 请求结束：`finish_requests()` 与 `_free_request()`
 
 源码文件：`vllm/v1/core/sched/scheduler.py`  
-核心符号：`Scheduler.finish_requests()`、`Scheduler._free_request()`、`Scheduler._connector_finished()`
+核心符号：`Scheduler.finish_requests()`、`Scheduler._free_request()`、`Scheduler._connector_finished()`、`Scheduler._free_blocks()`
 
 结束请求时需要协调：
 
@@ -315,7 +343,7 @@ Request finished
   -> KV save / send 收尾
   -> encoder cache 释放
   -> KV block 立即释放或延迟释放
-  -> requests 总表删除
+  -> requests 总表删除（_free_blocks）
 ```
 
 如果外部 KV 传输尚未结束，释放动作会被延迟；这就是“请求逻辑已结束”和“所有内存资源已可复用”之间可能存在时间差的原因。
@@ -330,11 +358,13 @@ Request finished
 
 - `max_num_scheduled_tokens`：本轮最多安排的 token 数；
 - `max_num_batched_tokens`：模型输入总预算；每个请求还要为 `draft_slots` 预留 speculative drafter 输入位置；
-- `max_num_running_reqs`：同时运行的请求数；
+- `max_num_active_reqs`：允许进入 RUNNING 的请求数（默认等于 `max_num_seqs`）；
+- `max_num_running_reqs`：model-runner 的 request slot 数；
 - `max_model_len`：单请求最大上下文长度；
 - encoder compute budget；
 - speculative decoding 的 lookahead token；
-- pipeline parallel 或 async scheduling 的额外占位。
+- pipeline parallel 的 `pp_microbatch_cap`；
+- async scheduling 的额外输出占位。
 
 预算不是简单的请求数限制。一个请求可能消耗多个 token 预算，也可能因为 prefix cache 命中而减少本轮真正需要计算的 token。实际单请求计算上限还要同时受：
 
@@ -351,9 +381,10 @@ min(token_budget, input_budget - draft_slots)
 
 ```text
 读取请求进度
-  -> 计算目标位置
-  -> 得到 num_new_tokens
-  -> 检查 encoder / Mamba / PP / DP 约束
+  -> 判断是否已达到可确定的最大输出（_needs_no_more_steps）
+  -> 检查 PP/async cadence、prefill hold、EC 传输
+  -> 计算目标位置，得到 num_new_tokens
+  -> 检查 Mamba / encoder / MTP lookahead 约束
   -> 分配新 KV block
   -> 记录 scheduled_running_reqs
 ```
@@ -362,22 +393,30 @@ min(token_budget, input_budget - draft_slots)
 
 ### 7.3 第三步：接纳 waiting
 
-waiting 请求只有在 token budget、running request 数、LoRA、encoder 和 KV block 都允许时才会进入执行计划。
+等待请求只有在 token budget、请求数、LoRA、encoder 和 KV block 都允许时才会进入执行计划。
 
-对 waiting 请求的检查顺序可以理解为：
+队列优先级固定：
 
 ```text
-选择队首请求
-  -> 检查请求是否可运行
+kv_holding_waiting 优先
+  -> 空时再在 waiting 与 async_kv_waiting 之间按策略选队头
+```
+
+对等待请求的检查顺序可以理解为：
+
+```text
+选择队头请求
+  -> _handle_blocked_waiting_request() 尝试恢复阻塞状态
+  -> 检查 stale output / LoRA 上限
   -> 查询本地 prefix cache
   -> 查询外部 KV connector
   -> 计算真正需要的新 token
   -> 分配 KV block
-  -> 构造 new / resumed request 记录
+  -> 构造 new request 记录
   -> 加入 running
 ```
 
-遇到暂时不能运行的请求，不一定是错误：它可能进入 `skipped_waiting`，等待下一轮重试。
+遇到暂时不能运行的请求，不一定是错误：它会被 `skip_request()` 记入 `deferred_waiting` 并放回原队列，等待下一轮重试。
 
 ### 7.4 本地 prefix cache 和外部 KV
 
@@ -407,7 +446,7 @@ prompt / prefix token
   -> WAITING_FOR_REMOTE_KVS
   -> Worker 完成 load
   -> update_from_output() 记录 finished_recving
-  -> 后续 schedule() 重新提升请求
+  -> 后续 schedule() 通过 _handle_blocked_waiting_request() 重新提升请求
 ```
 
 ### 7.5 KV block 分配和抢占
@@ -425,16 +464,17 @@ prompt / prefix token
 分配失败时，处理顺序通常是：
 
 ```text
-尝试为 waiting 请求分配
-  -> 不足则停止接纳更多 waiting
+尝试为新等待请求分配
+  -> 不足则停止接纳更多等待请求
 
 running 请求继续推进但 block 不足
   -> 选择请求 preempt
+  -> 检查 _request_blocks_can_be_freed()
   -> 释放可回收 block
   -> 请求回到 waiting / PREEMPTED
 ```
 
-抢占的目标不是丢弃请求，而是用释放 KV 空间换取其他请求继续执行；被抢占请求之后需要重新建立可执行的 block 计划。
+抢占的目标不是丢弃请求，而是用释放 KV 空间换取其他请求继续执行；被抢占请求之后需要重新建立可执行的 block 计划。如果 block 只能延迟释放（`defer_block_free`，例如 async scheduling / PP 下 GPU 还可能写入这些 block），抢占拿不到空间，Scheduler 会直接停止。
 
 ### 7.6 生成 `SchedulerOutput`
 
@@ -443,15 +483,14 @@ running 请求继续推进但 block 不足
 
 `SchedulerOutput` 是本轮执行计划，通常需要表达：
 
-- scheduled running requests；
-- scheduled new requests；
-- scheduled resumed requests；
+- scheduled running requests（`scheduled_cached_reqs`）；
+- scheduled new requests（`scheduled_new_reqs`，含被抢占后恢复的请求）；
 - 每个请求的 `num_scheduled_tokens`；
 - block table 和新分配的 block；
 - encoder 输入和 encoder cache 信息；
 - speculative decoding 相关 token；
 - structured output grammar bitmask；
-- KV connector metadata；
+- KV / EC connector metadata；
 - block copy、finished request 和其他收尾信息。
 
 它不是最终用户输出，而是 Worker 执行和 Scheduler 回收共同使用的“本轮对账单”。
@@ -480,14 +519,14 @@ draft token
   -> 更新真实 token、计算进度和下一轮计划
 ```
 
-`num_tokens_with_spec` 表示目标模型需要覆盖的计算范围；它不等于已经接受的真实 token 数。拒绝 draft 后，Scheduler 可能回退计算进度和 KV block，再把替代 token 纳入后续状态。
+`num_tokens_with_spec` 表示目标模型需要覆盖的计算范围；它不等于已经接受的真实 token 数。拒绝 draft 后，Scheduler 会回退 `num_computed_tokens`（以及 async 下的 `num_output_placeholders`），再把替代 token 纳入后续状态。
 
 ### 8.3 structured output
 
 源码文件：`vllm/v1/structured_output/`、`vllm/v1/core/sched/scheduler.py`  
 核心符号：grammar manager、`get_grammar_bitmask()`、grammar accept 处理逻辑
 
-Scheduler 需要在模型执行前提供约束 mask，在输出回收后把 sampled token 反馈给 grammar 状态机。grammar 尚未准备好时，请求可以暂时停留在 waiting 体系中。
+Scheduler 需要在模型执行前提供约束 mask，在输出回收后把 sampled token 反馈给 grammar 状态机。grammar 尚未准备好时，请求会停在 `WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR`；grammar 编译失败则记入 `grammar_compile_error_reqs` 并以请求级错误结束。
 
 ### 8.4 KV / encoder transfer
 
@@ -519,26 +558,26 @@ Scheduler 必须先消费这些状态，再决定请求是否可以继续运行�
 
 ### 9.1 Chunked prefill
 
-长 prompt 不必一次性全部执行。Scheduler 将 prompt 拆成多个可调度片段，让 prefill 与其他请求的 decode 共享 token budget。
+长 prompt 不必一次性全部执行。Scheduler 将 prompt 拆成多个可调度片段，让 prefill 与其他请求的 decode 共享 token budget；`long_prefill_token_threshold` 可选地通过 `_effective_long_prefill_threshold()` 自适应抬高。
 
 ### 9.2 Multi-modal / encoder 输入
 
 源码文件：`vllm/v1/core/encoder_cache_manager.py`、`vllm/multimodal/`  
 核心概念：encoder compute budget、scheduled encoder inputs、encoder cache
 
-Scheduler 需要同时管理文本 token 和 encoder 计算预算，避免同一个图像或音频特征被重复计算。
+Scheduler 需要同时管理文本 token 和 encoder 计算预算，避免同一个图像或音频特征被重复计算。`_plan_encoder_inputs()` / `_try_schedule_encoder_inputs()` 负责在 encoder budget 与 cache 容量内决定本轮调度哪些 encoder input，并据此裁剪 `num_new_tokens`。
 
 ### 9.3 LoRA
 
-LoRA 会影响同一批次可容纳的 adapter 数和请求组合。Scheduler 在接纳 waiting 请求时，需要考虑当前 batch 的 LoRA 资源约束。
+LoRA 会影响同一批次可容纳的 adapter 数和请求组合。Scheduler 在接纳等待请求时，需要考虑当前 batch 的 LoRA 资源约束（`max_loras`）。
 
 ### 9.4 Mamba / 状态空间模型
 
-Mamba 类模型除了 KV block 外，还可能要求请求按特定状态边界推进。相关逻辑会改变 running 请求的可调度 token 数和 block 对齐方式。
+Mamba 类模型除了 KV block 外，还可能要求请求按特定状态边界推进。`_mamba_block_aligned_split()` 会改变 running / waiting 请求的可调度 token 数和 chunk 结束位置，`Request.shared_prefix_boundary` 用于让共享前缀的 Mamba state 可复用。
 
 ### 9.5 Pipeline / data parallel 和异步调度
 
-PP cadence、DP prefill balancing 和 async scheduling 会引入额外的 in-flight 计算或输出占位。此时 Scheduler 的逻辑进度可能先于 Worker 的实际返回，必须依赖 `num_in_flight_tokens`、`num_output_placeholders` 和回收对账维持一致性。
+PP cadence、DP prefill balancing（`throttle_prefills` / `PrefillHold`）和 async scheduling 会引入额外的 in-flight 计算或输出占位。`AsyncScheduler._update_after_schedule()` 负责增加 `num_output_placeholders`、设置 `next_decode_eligible_step`。此时 Scheduler 的逻辑进度可能先于 Worker 的实际返回，必须依赖 `num_in_flight_tokens`、`num_output_placeholders` 和回收对账维持一致性。
 
 ---
 
@@ -547,7 +586,7 @@ PP cadence、DP prefill balancing 和 async scheduling 会引入额外的 in-fli
 阅读或修改 Scheduler 时，可以用下面的不变量检查行为是否合理：
 
 1. 一个 request id 在 `requests` 中最多对应一个 `Request` 对象；
-2. waiting、skipped_waiting、running 之间的归属必须明确，不能同时出现在互斥队列中；
+2. waiting、kv_holding_waiting、async_kv_waiting、running 之间的归属必须明确，不能同时出现在互斥队列中；`deferred_waiting` 是辅助集合，不参与互斥判断；
 3. `num_scheduled_tokens` 的总和不能超过本轮 `token_budget`，并且输入预算要覆盖每个请求的 `num_new_tokens + draft_slots`；
 4. `num_computed_tokens` 的推进必须与本轮调度记录一致；
 5. Worker 回收必须能用 `SchedulerOutput` 对上本轮请求和 token 数；
@@ -609,7 +648,7 @@ scheduler_overview.md
 
 1. 先打开源码文件路径；
 2. 搜索类名或方法名，例如 `class Scheduler`、`def schedule`；
-3. 再搜索字段名，例如 `num_computed_tokens`、`skipped_waiting`；
+3. 再搜索字段名，例如 `num_computed_tokens`、`kv_holding_waiting`；
 4. 最后沿调用关系确认上下游，例如 `Scheduler.schedule()` 的返回值如何进入 `Executor.execute_model()`。
 
 文档中推荐使用这种格式：
@@ -646,11 +685,12 @@ Scheduler 的核心不是一个简单的 FIFO 队列，而是一个同时协调�
 
 ```text
 add_request()
-  -> waiting
+  -> waiting / kv_holding_waiting / async_kv_waiting
   -> schedule()
   -> prefix / external KV lookup
   -> allocate_slots() 或 preempt
   -> SchedulerOutput
+  -> _update_after_schedule()
   -> Worker / ModelRunner
   -> ModelRunnerOutput
   -> update_from_output()

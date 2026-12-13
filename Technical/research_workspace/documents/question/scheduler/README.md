@@ -17,7 +17,7 @@
 
 ```text
 add_request
-  → waiting / running / skipped_waiting
+  → waiting / kv_holding_waiting / async_kv_waiting / deferred_waiting / running
   → schedule()
   → SchedulerOutput
   → ModelRunner forward
@@ -39,8 +39,8 @@ add_request
 
 ```text
 self.requests 是什么？
-self.running / self.waiting / self.skipped_waiting 分别保存什么？
-blocked waiting 和 temporarily skipped waiting 有什么区别？
+self.running / self.waiting / self.kv_holding_waiting / self.async_kv_waiting / self.deferred_waiting 分别保存什么？
+blocked waiting 和本轮被跳过（deferred）的等待请求有什么区别？
 请求状态如何在 WAITING / RUNNING / PREEMPTED / blocked / finished 之间迁移？
 ```
 
@@ -80,7 +80,7 @@ async / PP cadence、DP prefill balancing、encoder、Mamba、KV block 如何让
 
 ```text
 waiting 阶段什么时候执行？
-waiting 和 skipped_waiting 如何选队列？
+waiting / kv_holding_waiting / async_kv_waiting 如何选队列？
 blocked waiting 如何尝试恢复？
 LoRA、KV Connector、encoder、chunked prefill、Mamba、KV block 如何影响 waiting → running？
 WAITING 和 PREEMPTED 请求如何分别进入 scheduled_new_reqs / scheduled_resumed_reqs？
@@ -121,10 +121,10 @@ waiting 请求 block 不够时为什么停止 waiting 阶段而不是抢占？
 回答：
 
 ```text
-encoder input 如何嵌入 running / waiting 调度？
-structured output grammar 如何阻塞、生成 bitmask、推进状态？
+encoder input 如何通过 _plan_encoder_inputs / _try_schedule_encoder_inputs 嵌入 running / waiting 调度？
+structured output grammar 如何阻塞请求、生成 bitmask、推进状态？
 spec decode 如何影响 num_tokens_with_spec、lookahead blocks、SchedulerOutput 和回退？
-LoRA、Mamba、DP prefill balancing、pause state、KV / EC Connector metadata、kv_cache_block_copies 如何影响调度？
+LoRA、Mamba、DP prefill balancing（PrefillHold）、pause state、KV / EC Connector metadata、kv_cache_block_copies 如何影响调度？
 ```
 
 ### 08. Worker 输出回收
@@ -135,7 +135,7 @@ LoRA、Mamba、DP prefill balancing、pause state、KV / EC Connector metadata�
 
 ```text
 schedule() 发出 SchedulerOutput 后，update_from_output() 如何消化 ModelRunnerOutput？
-sampled token、pooling output、logprobs、spec 接受/拒绝、grammar accept_tokens 如何处理？
+sampled token、pooling output、logprobs、spec 接受/拒绝、structured_output_manager.accept_tokens 如何处理？
 stop、streaming / resumable、_free_request、connector finished_recving / finished_sending、EC transfer params 如何闭环？
 EngineCoreOutputs 如何按 client_index 返回？
 ```
@@ -268,7 +268,7 @@ scheduled_encoder_inputs
 ECConnector metadata
 WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
 grammar bitmask
-grammar.accept_tokens
+structured_output_manager.accept_tokens
 ```
 
 ---
@@ -278,8 +278,11 @@ grammar.accept_tokens
 这个文件夹里的文档可以这样理解：
 
 ```text
+scheduler_overview.md：
+  总览文档，建立组件边界、状态机和阅读方法。
+
 vllm_scheduler.md：
-  总览主文档，适合快速建立全局图。
+  总览主文档，沿源码主链路查看更细的实现说明。
 
 01-08：
   按问题拆开的专题文档，适合逐段精读 scheduler.py。

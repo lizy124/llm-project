@@ -2,9 +2,13 @@
 
 源码位置：
 
-- `vllm/vllm/v1/worker/gpu_worker.py`
-- `vllm/vllm/v1/worker/utils.py`
-- `vllm/vllm/utils/mem_utils.py`
+- `vllm/v1/worker/gpu_worker.py`
+- `vllm/v1/worker/utils.py`
+- `vllm/utils/mem_utils.py`
+- `vllm/v1/core/kv_cache_planning.py`
+- `vllm/v1/core/kv_cache_config_builder.py`
+- `vllm/v1/kv_cache_interface.py`
+- `vllm/v1/kv_cache_layout.py`
 - `vllm-ascend/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py`
 - `vllm-ascend/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/metadata.py`
 
@@ -28,11 +32,19 @@ CUDA graph        capture 的静态输入张量 + graph 结构
 源码链路（v1 路径）：
 
 - 预算 = `total_memory × gpu_memory_utilization`，**不是 free × util**：
-  `vllm/v1/worker/utils.py` 的 `request_memory()`；
-  启动时物理 free 不足该值则直接 `raise ValueError`，服务拉不起。
+  `vllm/v1/worker/utils.py` 的 `request_memory()` 用
+  `MemorySnapshot.total_memory × CacheConfig.resolved_gpu_memory_utilization` 向上取整；
+  启动时物理 free 不足该值则 `raise ValueError`，服务拉不起。
+  例外是 `enable_extensible_kv_cache`：此时预算只是上限，超出 free 只是多预留地址空间。
+- 手动指定 `CacheConfig.kv_cache_memory_bytes` 时，`GPUWorker.determine_available_memory()`
+  跳过内存 profiling，直接按该值预留，只保留一次 `profile_run()` 用于编译。
 - profile 阶段：`memory_profiling()`（`vllm/utils/mem_utils.py`）包住 `profile_run()`，
   进出各执行一次 `gc.collect() + torch.accelerator.empty_cache()`。
-- 最终大小（`vllm/v1/worker/gpu_worker.py`）：
+  `MemoryProfilingResult.non_kv_cache_memory = total_consumed + transient_peak_headroom`，
+  其中 `total_consumed` 用前后两次 `device_memory_info()`
+  （`torch.accelerator.get_memory_info`）的 free 差测量，
+  `transient_peak_headroom` 是 torch 峰值与当前分配之差。
+- 最终大小（`GPUWorker.determine_available_memory()`）：
 
 ```text
 available_kv_cache_memory
@@ -42,28 +54,96 @@ non_kv_cache_memory
   = 权重 + profile 峰值激活 + 非torch（NCCL 等）
 ```
 
+`cudagraph_estimate` 来自 `GPUModelRunner.profile_cudagraph_memory()`，由
+`VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS` 控制是否计入；部分平台还会补一个
+`kv_cache_transient_reserve_bytes()` 下限。
+
+- 块数由 `get_kv_cache_configs()`（`vllm/v1/core/kv_cache_planning.py`）算：
+  `num_blocks = available_memory // bytes_per_block`，再取所有 worker 的最小值
+  （`min_num_blocks`）并让每个 rank 按该块数重新物化 tensor（`shrink_kv_cache_configs()`
+  或 builder 的 `get_kv_cache_config_from_groups()`）。
+- `BlockPool` 永久保留一个 null block，容量检查按 `num_blocks - 1` 计
+  （`_check_enough_kv_cache_memory()`）。
+
 时序要点：
 
 ```text
 CUDA context 建立
 → 加载权重
 → memory_profiling（前后 empty_cache）
-→ 算 num_gpu_blocks → 分配 KV cache（之后运行期不再 malloc）
+→ get_kv_cache_configs 算 num_blocks
+→ allocate_kv_cache 分配 KV cache backing（默认之后运行期不再 malloc）
 → capture CUDA graphs / sampler warmup
 ```
 
-- KV cache 预分配是静态快照：运行期不扩容，耗尽走 preemption。
+- 默认是静态快照：运行期不扩容，耗尽走 preemption。
+- `enable_extensible_kv_cache` 是例外：backing 由 `ExtensibleKVCache` 管理，
+  warmup 后按实测占用增长（`extend_kv_cache()`），最后用
+  `finalize_extensible_kv_cache()` / `shrink_kv_cache_configs()` 定到所有 rank 的最小块数。
 - 启动后其他进程释放显存，vLLM 不会感知。
-- 唯一例外是 sleep/wake 机制（显式释放、唤醒重申请）。
+- sleep/wake 机制（`GPUWorker.sleep()` / `GPUWorker.wake_up()`）会显式释放、唤醒重申请。
+
+### 2.1 显存公式与代码依据
+
+单页大小（`KVCacheSpec.page_size_bytes`）：
+
+```text
+page_size_bytes = num_heads × num_states × state_content_size_bytes
+                  （page_size_padded 存在时取 padding 后的值）
+```
+
+一个 group 的一块（`KVCacheGroup.page_size_bytes`）：
+
+```text
+group.page_size_bytes = Σ 本 group 每个 layer 的 page_size_bytes
+```
+
+每个 block 占用（`_get_kv_cache_bytes_per_block()`）：
+
+```text
+layer-outer 布局：bytes_per_block = max over groups ( Σ _get_layer_block_stride(spec) )
+block-outer 布局：bytes_per_block = round_up(max(group.page_size_bytes), lcm(对齐))
+```
+
+backing 与块数（`get_kv_cache_config_from_groups()`、`get_kv_cache_configs()`）：
+
+```text
+size        = bytes_per_block × num_blocks
+num_blocks  = available_kv_cache_memory // bytes_per_block
+```
+
+tensor 内寻址（`KVCacheTensor` 文档字符串、`allocate_kv_cache()`）：
+
+```text
+layer l 的 block b 起始字节 = offset + l × layer_stride + b × block_stride
+```
+
+`allocate_kv_cache()` 断言所有 `KVCacheTensor.size` 相同，只分配一块
+`torch.zeros(size, dtype=torch.int8)` backing（`_allocate_kv_cache_buffer()`），
+再用 `create_kv_cache_views()` 的 `torch.as_strided(..., storage_offset=raw.storage_offset()
++ kv_cache_tensor.offset)` 把每层映射成 `[B, H, N, C]` 视图。
+
+`layer_stride` / `block_stride` 的实际取值来自 `compute_layout_strides()`：
+它按 `KVCacheLayout` 的 stride permutation（如 `LBHNC`、`BLHNC`）从内向外累乘，
+并把 `KVCacheTensor` 已定的 `layer_stride` / `block_stride` 作为 fixed strides 固定下来。
+因此：
+
+```text
+layer-outer 布局（L 最外）：layer_stride = page × num_blocks，block_stride = page
+block-outer 布局（B 最外）：layer_stride = page，block_stride = 所有层 page 的打包块
+```
+
+`KVCacheTensor` 的地址区间允许重叠：不同 cache group 互相 overlay，
+因为同一个 block id 在任一时刻只属于一个 group。
 
 ## 3. "散落的空闲显存"会不会分给 KV cache
 
 会。只要拉起那一刻物理上 free：
 
-- `init_snapshot.free_memory` 来自 `get_memory_info`，是驱动视角的全局 free，
-  不关心历史碎片；
+- `init_snapshot.free_memory` 由 `MemorySnapshot.measure()` 调
+  `device_memory_info()` 取得，是驱动视角的全局 free，不关心历史碎片；
 - profile 前后的 `empty_cache()` 已把进程内临时碎片归还驱动；
-- KV cache 大 tensor 走全新大分配，所有 free 物理页可用。
+- KV cache 大 tensor 走全新大分配（`torch.zeros`），所有 free 物理页可用。
 
 拿不到的只有三种：别的进程占的、context/driver 保留的、
 `empty_cache` 时仍被活跃张量持有的。
@@ -72,14 +152,21 @@ CUDA context 建立
 
 **不是逻辑编号，是真实设备地址**，来自 `cache.data_ptr()`：
 
-- 采集：`pool_worker.py` 的 `register_kv_caches()` / `_infer_cache_group_metadata()`
-  遍历每层 cache tensor，逐个 `data_ptr()` 存入 `group_kv_caches_base_addr`。
-- 注册：`set_group_buffers()`（`metadata.py`）原样接收。
+> 本节起出现的 `pool_worker.py`、`metadata.py`、`set_group_buffers()`、`prepare_value()` 都属于 vllm-ascend 的 ascend_store 实现（`vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/`），不是 vllm 上游代码；vllm 上游只负责 `allocate_kv_cache`、`create_kv_cache_views` 和把 buffer 交给 connector。
+
+- 采集：`pool_worker.py` 的 `register_kv_caches()` → `_register_kv_caches()`
+  遍历每层 cache tensor，逐个 `data_ptr()` 追加到 `kv_caches_base_addr`，
+  并按 group 写入 `group_kv_caches_base_addr` / `group_block_len` / `group_block_stride`
+  （`_infer_cache_group_metadata()`）。
+- 注册：`set_group_buffers()`（`metadata.py`）原样接收这些 group 级地址与 stride。
 - 使用：`prepare_value()` 纯算术寻址：
 
 ```python
-addr = base_addr + block_id * block_stride
+addr = base_addr + block_id * block_stride + byte_start
 ```
+
+一个 base_addr 条目可能对应多个 segment（`group_cache_entry_segments`），
+`byte_start` 是该请求 token 区间在 block 内的字节偏移，不是 0。
 
 严格说是设备虚拟地址（VA），由 NPU SMMU 翻译到物理地址；
 block_id 才是逻辑的（block table 里的索引）。
@@ -97,9 +184,11 @@ block_id 才是逻辑的（block table 里的索引）。
 但 entry 数 ≠ 物理内存块数。这 60/120 个 tensor 经常是同一块大 flat
 buffer 的 views：
 
-- vLLM 侧 `_allocate_kv_cache_tensors()` 按 packed 条目分配 backing，多层 alias。
+- vLLM 侧 `allocate_kv_cache()` 只分配一块 backing，各层用 `create_kv_cache_views()`
+  做 `as_strided` 视图；比分块传输更细的场景还给单层切出多个 segment。
 - ascend_store 侧 `_get_storage_key()` 取 `untyped_storage().data_ptr()` 做 key，
-  注册 MR 时同 storage 的地址 min/max 合并成一个 region。
+  `_register_kv_caches()` 对同 storage 的地址取 min/max 合并成一个 region，
+  注册 MR 时按 storage 而不是按层。
 
 60 个 base_addr 是寻址粒度（layerwise 传输定位"第 N 层的 block M"），
 物理上是同一块预分配显存的不同偏移。
@@ -107,11 +196,11 @@ buffer 的 views：
 ## 6. 连续 VA 段 ≠ 连续物理内存
 
 VA 本质上只是编号：相邻地址编号代表"逻辑上相邻的字节"，不承诺物理相邻。
-`torch.zeros(40G)` 时发生的事：
+`torch.zeros(size, dtype=torch.int8)` 时发生的事：
 
 ```text
-第 1 步  向驱动要 40G 地址空间
-        → VA 无限（64bit），划一段连续编号 [0x100000000, +40G)
+第 1 步  向驱动要 size 大小的地址空间
+        → VA 无限（64bit），划一段连续编号 [0x100000000, +size)
 第 2 步  驱动从 HBM 空闲池找物理页（典型 2MB 一页）
         → 哪有空放哪，不要求相邻
 第 3 步  页表记录映射
@@ -139,7 +228,7 @@ VA 本质上只是编号：相邻地址编号代表"逻辑上相邻的字节"，
 | RDMA/HCCL DMA       | 注册时驱动替它翻页表生成 SGL   | 不要求         |
 
 60 个 `data_ptr()` 是同一段连续 VA 编号里的 60 个不同起点，
-`base_addr + block_id × stride` 自始至终只在 VA 上做加法。
+`base_addr + block_id × block_stride + byte_start` 自始至终只在 VA 上做加法。
 
 一个佐证：`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`
 （CUDA VMM）能 "remap a virtual address range to different physical
@@ -156,7 +245,7 @@ pages"（`vllm/config/vllm.py` `_verify_kv_transfer_compat()` 的注释）——
 
 - `reg_mr` 走页表、pin 页、生成 SGL。物理页越碎 SGL 越长。
 - 实际形态是 **2MB 粒度散落**（NPU/GPU 大块分配天然大页背书），
-  不是 4K 粒度：几十 GB MR 的 SGL 段数是几千，注册成本百 ms 量级。
+  不是 4K 粒度：几十 GB MR 的 SGL 段数是几千，注册成本在百 ms 量级。
 - MR 启动时注册一次、全生命周期复用，不进稳态路径。
 
 传输时（稳态）基本无感：
@@ -168,9 +257,10 @@ pages"（`vllm/config/vllm.py` `_verify_kv_transfer_compat()` 的注释）——
 
 代码里已经在做的对的事：
 
-- `pool_worker.py` `_align_kv_ptrs`：注册区起点向下对齐 2MB。
-- `pool_worker.py`：同 storage 多层地址 min/max 合并成一个 region，
-  MR 数量从"层数"降到"storage 数"。
+- `pool_worker.py` `_align_kv_ptrs`：hybrid 场景下把同 storage 的注册区起点
+  向下对齐到 `DEVICE_BUFFER_ALIGNMENT`（2MB），补偿层在 tensor 内分布不均导致的偏移。
+- `pool_worker.py` `_register_kv_caches()`：同 storage 多层地址 min/max 合并成一个
+  region，MR 数量从"层数"降到"storage 数"。
 - `sparse_kv_offload_manager.py`：`_CPU_CACHE_ALIGNMENT = 2MB`，
   CPU 侧 pin memory 同样按 2MB 对齐。
 
@@ -181,7 +271,8 @@ pages"（`vllm/config/vllm.py` `_verify_kv_transfer_compat()` 的注释）——
 
 `vllm/config/vllm.py` 的 `_verify_kv_transfer_compat()`：
 配置了任何 KV connector 时显式 `raise ValueError` 拒绝
-`expandable_segments:True`（除非启用 cumem allocator）。
+`expandable_segments:True`（除非启用 cumem allocator，或 sleep mode 自动切到
+CuMemAllocator 的 pool）。
 
 原因：VMM 会把 VA remap 到不同物理页，已注册的 MR
 （ibv_reg_mr、Mooncake、ascend_store 的 registered_regions）
@@ -199,6 +290,6 @@ pages"（`vllm/config/vllm.py` `_verify_kv_transfer_compat()` 的注释）——
 KV cache 显存 = 启动时一次大分配的连续 VA 段，
 物理页由驱动页表映射、可散落；
 block_id 是逻辑索引，base_addr 是 VA，
-base + id × stride 在 VA 上算术寻址；
+offset + layer × layer_stride + block_id × block_stride 在 VA 上算术寻址；
 RDMA 注册 pin 的是 VA 段背后的物理页，2MB 粒度散落无碍性能。
 ```

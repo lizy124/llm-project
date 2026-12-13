@@ -2,18 +2,21 @@
 
 源码位置：
 
-- `code/vllm/vllm/sampling_params.py`
-- `code/vllm/vllm/outputs.py`
-- `code/vllm/vllm/v1/engine/__init__.py`
-- `code/vllm/vllm/v1/engine/output_processor.py`
-- `code/vllm/vllm/v1/engine/detokenizer.py`
-- `code/vllm/vllm/v1/engine/logprobs.py`
-- `code/vllm/vllm/v1/engine/async_llm.py`
-- `code/vllm/vllm/v1/engine/llm_engine.py`
-- `code/vllm/vllm/v1/engine/parallel_sampling.py`
-- `code/vllm/vllm/entrypoints/openai/completion/serving.py`
-- `code/vllm/vllm/entrypoints/openai/chat_completion/serving.py`
-- `code/vllm/vllm/engine/protocol.py`
+- `vllm/sampling_params.py`
+- `vllm/outputs.py`
+- `vllm/v1/engine/__init__.py`
+- `vllm/v1/engine/output_processor.py`
+- `vllm/v1/engine/detokenizer.py`
+- `vllm/v1/engine/logprobs.py`
+- `vllm/v1/engine/async_llm.py`
+- `vllm/v1/engine/llm_engine.py`
+- `vllm/v1/engine/parallel_sampling.py`
+- `vllm/entrypoints/openai/completion/serving.py`
+- `vllm/entrypoints/openai/chat_completion/serving.py`
+- `vllm/entrypoints/openai/chat_completion/stream_processor.py`
+- `vllm/entrypoints/serve/utils/tool_calls_utils.py`
+- `vllm/entrypoints/llm.py`
+- `vllm/engine/protocol.py`
 
 本问题关注：streaming 模式下，每轮 `EngineCoreOutputs` 如何变成增量输出；非 streaming / final-only 输出又如何组织；AsyncLLM、LLMEngine、OpenAI-compatible server、offline LLM 分别如何消费 `RequestOutput`。
 
@@ -34,7 +37,7 @@ Streaming 输出的核心不是重新生成 token，而是决定：
 
 ```text
 Scheduler.update_from_output()
-  → EngineCoreOutputs
+  → EngineCoreOutputs（含 packed_logprobs）
   → OutputProcessor.process_outputs()
   → RequestOutput / PoolingRequestOutput
   → LLMEngine.step() 直接返回
@@ -53,9 +56,7 @@ streaming 解决的是“每轮把多少已生成内容暴露给用户”，不�
 
 ## 2. 输出模式：DELTA / CUMULATIVE / FINAL_ONLY
 
-vLLM 内部用 `RequestOutputKind` 表示请求希望怎样返回输出。
-
-源码位置：`code/vllm/vllm/sampling_params.py:182`
+vLLM 内部用 `RequestOutputKind` 表示请求希望怎样返回输出，定义在 `vllm/sampling_params.py`：
 
 ```text
 CUMULATIVE：
@@ -76,15 +77,15 @@ RequestOutputKind.DELTA = 1
 RequestOutputKind.FINAL_ONLY = 2
 ```
 
-`SamplingParams.output_kind` 保存这个模式。
+`SamplingParams.output_kind` 保存这个模式，默认是 `CUMULATIVE`。
 
-源码位置：`code/vllm/vllm/sampling_params.py:301`
+`SamplingParams.stream_interval` 控制每多少个新 token 打包一次输出；它只能把引擎级 `--stream-interval` 抬高，低于引擎值时会被 clamp 上去，首个和最后一个输出总是立即发送。
 
 注意：
 
 ```text
 output_kind 控制的是 vLLM engine 层的 RequestOutput 形态；
-OpenAI server 还会在此基础上再包装成 ChatCompletionChunk / CompletionChunk / final JSON。
+OpenAI server 还会在此基础上再包装成 ChatCompletionStreamResponse / CompletionStreamResponse / final JSON。
 ```
 
 ---
@@ -93,32 +94,34 @@ OpenAI server 还会在此基础上再包装成 ChatCompletionChunk / Completion
 
 ### 3.1 EngineCoreOutput 是 request 级内部输出
 
-Scheduler 生成的 `EngineCoreOutput` 定义在：
-
-`code/vllm/vllm/v1/engine/__init__.py:175`
-
-它包含：
+Scheduler 生成的 `EngineCoreOutput` 定义在 `vllm/v1/engine/__init__.py`，包含：
 
 ```text
 request_id
 new_token_ids
-new_logprobs
 new_prompt_logprobs_tensors
 pooling_output
 finish_reason
 stop_reason
 events
 kv_transfer_params
+ec_transfer_params
+trace_headers
 prefill_stats
 routed_experts
 num_nans_in_logits
+mm_cache_miss_hashes
+new_sampling_mask
+spec_decode_metrics
+prompt_token_id_logprobs
+error
+watermarking
+aux_objects
 ```
 
-`EngineCoreOutputs` 是一批 `EngineCoreOutput`。
+注意 Python 侧它没有 `new_logprobs`：sample logprobs 由 `EngineCoreOutputs.packed_logprobs` 携带。Rust frontend 的对应结构有该字段，但标了 `serde(skip)`，仅作解码缓存。
 
-源码位置：`code/vllm/vllm/v1/engine/__init__.py:221`
-
-它包含：
+`EngineCoreOutputs` 是一批 `EngineCoreOutput`，包含：
 
 ```text
 engine_index
@@ -127,39 +130,39 @@ scheduler_stats
 timestamp
 utility_output
 finished_requests
+wave_complete / start_wave（DP 场景）
+weight_version
+packed_logprobs: LogprobsLists | None
 ```
 
 ### 3.2 OutputProcessor 是转换核心
 
-`OutputProcessor.process_outputs()` 是内部输出到客户端输出的关键入口。
+`OutputProcessor.process_outputs()` 是内部输出到客户端输出的关键入口，签名包含：
 
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:584`
+```text
+engine_core_outputs
+engine_core_timestamp
+iteration_stats
+weight_version
+packed_logprobs
+first_output_idx
+```
 
 主流程：
 
 ```text
 for engine_core_output in engine_core_outputs:
-  → 根据 request_id 找 RequestState
+  → 根据 request_id 找 RequestState，找不到跳过
+  → 带 error 时把异常交给 generate() 并清理
   → 更新 stats
   → 读取 new_token_ids / pooling_output / finish_reason / stop_reason
   → generation：detokenizer.update(new_token_ids)
-  → generation：logprobs_processor.update_from_output()
+  → generation：logprobs_processor.update_from_output(packed_logprobs, output_idx)
   → RequestState.make_request_output()
   → AsyncLLM：放入 per-request queue
   → LLMEngine：加入本轮返回列表
-  → finished 后清理 RequestState
+  → finished 后清理 RequestState 或应用下一个 streaming input chunk
 ```
-
-源码位置：
-
-- `code/vllm/vllm/v1/engine/output_processor.py:614`
-- `code/vllm/vllm/v1/engine/output_processor.py:626`
-- `code/vllm/vllm/v1/engine/output_processor.py:632`
-- `code/vllm/vllm/v1/engine/output_processor.py:644`
-- `code/vllm/vllm/v1/engine/output_processor.py:648`
-- `code/vllm/vllm/v1/engine/output_processor.py:657`
-- `code/vllm/vllm/v1/engine/output_processor.py:660`
-- `code/vllm/vllm/v1/engine/output_processor.py:671`
 
 一句话：
 
@@ -169,53 +172,49 @@ OutputProcessor 是唯一应该全量遍历 EngineCoreOutputs 的 Python 层输�
 
 源码注释也强调：为了减少 Python overhead，vLLM V1 尽量只在 `process_outputs()` 里循环处理 batch。
 
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:602` 到 `code/vllm/vllm/v1/engine/output_processor.py:609`
-
 ---
 
 ## 4. RequestState 如何决定本轮是否返回
 
-`RequestState` 是 frontend/output processor 侧保存每个请求输出状态的对象。
-
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:129`
+`RequestState` 是 frontend/output processor 侧保存每个请求输出状态的对象，定义在 `vllm/v1/engine/output_processor.py`。
 
 它保存：
 
 ```text
 request_id / external_req_id
 parent_req / request_index
+lora_request / lora_name
 output_kind
-prompt / prompt_token_ids / prompt_embeds
+prompt / prompt_token_ids / prompt_embeds / prompt_len
 logprobs_processor
 detokenizer
-max_tokens_param
+max_tokens_param / top_p / n / temperature
 queue
 stats
+is_prefilling
+num_cached_tokens / num_cache_creation_tokens
+spec_decode_metrics
 stream_interval
 sent_tokens_offset
-streaming_input 状态
-routed_experts_chunks
+streaming_input / input_chunk_queue
+routed_experts_chunks / aux_objects / sampling_mask_chunks
 ```
 
 ### 4.1 `make_request_output()` 是输出节流点
-
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:272`
 
 它决定：
 
 ```text
 - 当前是否 finished；
 - FINAL_ONLY 是否要跳过中间输出；
+- 是否走 pooling 分支；
 - stream_interval 是否允许本轮输出；
 - DELTA 模式下本轮 token 范围；
-- generation 还是 pooling；
 - n>1 parent request 如何聚合；
 - 最终构造 RequestOutput 还是 PoolingRequestOutput。
 ```
 
 ### 4.2 FINAL_ONLY：未完成时不输出
-
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:281` 到 `code/vllm/vllm/v1/engine/output_processor.py:286`
 
 逻辑是：
 
@@ -233,13 +232,11 @@ FINAL_ONLY 不是模型不生成中间 token，
 
 ### 4.3 stream_interval：控制几 token 输出一次
 
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:288` 到 `code/vllm/vllm/v1/engine/output_processor.py:300`
-
 当 `stream_interval > 1` 时，只有满足以下条件才输出：
 
 ```text
 1. 请求 finished；
-2. 这是第一次输出；
+2. 这是第一次输出（sent_tokens_offset == 0）；
 3. 距离上次输出的 token 数达到 stream_interval。
 ```
 
@@ -247,14 +244,16 @@ FINAL_ONLY 不是模型不生成中间 token，
 
 `stream_interval` 从 scheduler config 传入 `OutputProcessor`：
 
-- `code/vllm/vllm/v1/engine/llm_engine.py:97` 到 `code/vllm/vllm/v1/engine/llm_engine.py:102`
-- `code/vllm/vllm/v1/engine/async_llm.py:138` 到 `code/vllm/vllm/v1/engine/async_llm.py:143`
+```text
+LLMEngine.__init__      → stream_interval=vllm_config.scheduler_config.stream_interval
+AsyncLLM.__init__       → stream_interval=vllm_config.scheduler_config.stream_interval
+```
+
+请求级 `sampling_params.stream_interval` 在 `RequestState.from_new_request()` 中与引擎值取 `max()`。
 
 ### 4.4 DELTA：只返回上次以后新增内容
 
 在 `make_request_output()` 中，DELTA 模式会按 `sent_tokens_offset` 取新增 token。
-
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:303` 到 `code/vllm/vllm/v1/engine/output_processor.py:309`
 
 逻辑是：
 
@@ -269,8 +268,6 @@ sent_tokens_offset = detokenizer.num_output_tokens()
 detokenizer.get_next_output_text(finished, delta=True)
 ```
 
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:383` 到 `code/vllm/vllm/v1/engine/output_processor.py:398`
-
 所以 DELTA 模式下：
 
 ```text
@@ -284,16 +281,10 @@ CompletionOutput.logprobs：本轮新增 logprobs
 如果不是 DELTA，则 `_new_completion_output()` 会：
 
 ```text
-text = 当前完整 output_text
+text = get_next_output_text(finished, delta=False)（未 finished 时扣掉 stop buffer）
 token_ids = detokenizer.output_token_ids
 logprobs = logprobs_processor.logprobs
 ```
-
-源码位置：
-
-- `code/vllm/vllm/v1/engine/output_processor.py:395`
-- `code/vllm/vllm/v1/engine/output_processor.py:397`
-- `code/vllm/vllm/v1/engine/output_processor.py:400`
 
 所以 CUMULATIVE 模式下：
 
@@ -329,31 +320,23 @@ generation 输出会先调用：
 detokenizer.update(new_token_ids, finish_reason == FinishReason.STOP)
 ```
 
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:648`
-
-`IncrementalDetokenizer.update()` 会：
+`BaseIncrementalDetokenizer.update()` 会：
 
 ```text
 1. 把 new_token_ids 加入 token_ids；
 2. 增量 decode 成 text；
-3. 检查 stop strings；
-4. 必要时截断 stop string；
+3. 检查 stop strings（受 min_tokens 约束）；
+4. 必要时截断 output_text 与 token_ids；
 5. 返回匹配到的 stop string。
 ```
 
-源码位置：`code/vllm/vllm/v1/engine/detokenizer.py:95` 到 `code/vllm/vllm/v1/engine/detokenizer.py:142`
-
-如果 detokenizer 发现 stop string，会把 `finish_reason` 改成 `STOP`，并把 stop string 作为 `stop_reason`。
-
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:651` 到 `code/vllm/vllm/v1/engine/output_processor.py:653`
+如果 detokenizer 发现 stop string，`process_outputs()` 会把 `finish_reason` 改成 `STOP`，把 stop string 作为 `stop_reason`，并用 `_trim_surplus_tokens()` 丢掉 stop string 之后多余的 token。
 
 ### 5.3 get_next_output_text() 决定输出多少 text
 
-源码位置：`code/vllm/vllm/v1/engine/detokenizer.py:148`
-
 ```text
 CUMULATIVE：
-  返回完整 output_text。
+  返回完整 output_text（未 finished 时扣掉 stop buffer）。
 
 DELTA：
   返回上次调用以来新增的 text。
@@ -369,15 +352,13 @@ stop string buffer 的来源：
 就保留 max_stop_string_len - 1 个字符。
 ```
 
-源码位置：`code/vllm/vllm/v1/engine/detokenizer.py:84` 到 `code/vllm/vllm/v1/engine/detokenizer.py:89`
-
 ### 5.4 Fast / Slow detokenizer
 
 `IncrementalDetokenizer.from_new_request()` 会根据 tokenizer 类型选择：
 
 ```text
 FastIncrementalDetokenizer：
-  对 PreTrainedTokenizerFast 使用 tokenizers DecodeStream。
+  tokenizer 是 TokenizersBackend 时，使用 tokenizers DecodeStream。
 
 SlowIncrementalDetokenizer：
   使用 Python 侧 detokenize_incrementally。
@@ -386,18 +367,15 @@ SlowIncrementalDetokenizer：
   不做文本 detokenize，只保留 token ids。
 ```
 
-源码位置：`code/vllm/vllm/v1/engine/detokenizer.py:49` 到 `code/vllm/vllm/v1/engine/detokenizer.py:65`
-
 Fast detokenizer 处理：
 
 ```text
 skip_special_tokens
 spaces_between_special_tokens
 特殊 token 连续出现时的空格处理
-invalid prefix 恢复
+invalid prefix 错误后的 decode stream 重建
+DecodeStream 初始化只喂 prompt 尾部（get_decode_stream_seed）
 ```
-
-源码位置：`code/vllm/vllm/v1/engine/detokenizer.py:167` 到 `code/vllm/vllm/v1/engine/detokenizer.py:247`
 
 Slow detokenizer 处理：
 
@@ -408,17 +386,13 @@ skip_special_tokens
 spaces_between_special_tokens
 ```
 
-源码位置：`code/vllm/vllm/v1/engine/detokenizer.py:250` 到 `code/vllm/vllm/v1/engine/detokenizer.py:306`
-
 ---
 
 ## 6. RequestOutput / CompletionOutput 如何组织
 
-用户可见 generation 输出定义在：`code/vllm/vllm/outputs.py`
+用户可见 generation 输出定义在 `vllm/outputs.py`。
 
 ### 6.1 CompletionOutput
-
-源码位置：`code/vllm/vllm/outputs.py:21`
 
 `CompletionOutput` 表示一个 completion 分支。
 
@@ -440,6 +414,9 @@ cumulative_logprob：
 logprobs：
   输出 token 对应的 logprobs。DELTA 时是增量 logprobs。
 
+sampling_mask：
+  每个生成 token 的采样支持集，启用后才有。
+
 routed_experts：
   可选 MoE 路由信息，通常 finished 时合并。
 
@@ -448,15 +425,20 @@ finish_reason / stop_reason：
 
 lora_request：
   当前输出使用的 LoRA。
+
+spec_decode_metrics：
+  投机解码接受统计，仅 finish 时填充。
+
+weight_versions：
+  输出 token 区间的权重版本分段，仅最终输出携带。
+
+aux_objects：
+  aux 输出对象的位置信息，仅最终输出携带。
 ```
 
 `CompletionOutput.finished()` 判断 `finish_reason is not None`。
 
-源码位置：`code/vllm/vllm/outputs.py:50`
-
 ### 6.2 RequestOutput
-
-源码位置：`code/vllm/vllm/outputs.py:85`
 
 `RequestOutput` 表示一个用户请求的输出。
 
@@ -467,18 +449,18 @@ request_id：外部 request id；
 prompt：原 prompt 文本；
 prompt_token_ids：prompt token ids；
 prompt_logprobs：prompt token logprobs；
+prompt_token_id_logprobs：prompt token id 维 logprobs；
 outputs：list[CompletionOutput]；
 finished：整个请求是否完成；
 metrics：请求统计；
 lora_request：使用的 LoRA；
 encoder_prompt / encoder_prompt_token_ids：encoder-decoder 场景；
 num_cached_tokens：prefix cache 命中 token 数；
-kv_transfer_params：KV transfer 返回给客户端的参数。
+num_cache_creation_tokens：本地 prefix-cache 写入 token 数；
+kv_transfer_params / ec_transfer_params：KV / encoder-cache transfer 返回给客户端的参数。
 ```
 
 ### 6.3 RequestOutput.add() 用于合并增量
-
-源码位置：`code/vllm/vllm/outputs.py:145`
 
 `RequestOutput.add(next_output, aggregate)` 用于把多个 `RequestOutput` 合并。
 
@@ -488,7 +470,9 @@ kv_transfer_params：KV transfer 返回给客户端的参数。
 - text 追加；
 - token_ids extend；
 - logprobs extend；
+- sampling_mask 追加；
 - cumulative_logprob 使用最新值；
+- spec_decode_metrics / weight_versions / aux_objects / routed_experts 使用最新值；
 - finish_reason / stop_reason 使用最新值。
 ```
 
@@ -506,18 +490,16 @@ kv_transfer_params：KV transfer 返回给客户端的参数。
 
 ### 7.1 RequestOutputCollector 是 per-request queue
 
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:45`
-
-`RequestOutputCollector` 是 AsyncLLM 场景下每个请求的输出收集器。
+`RequestOutputCollector` 是 AsyncLLM 场景下每个请求的输出收集器，定义在 `vllm/v1/engine/output_processor.py`。
 
 它包含：
 
 ```text
-output_kind
+aggregate（output_kind == DELTA 时为 True）
 request_id
 output
 ready event
-input stream task
+_input_stream_task
 ```
 
 `put()` 是非阻塞写入：
@@ -529,14 +511,9 @@ input stream task
 - 如果是 Exception，保存异常并唤醒 consumer。
 ```
 
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:62` 到 `code/vllm/vllm/v1/engine/output_processor.py:77`
+`get()` 会阻塞等待 output，`get_nowait()` 尝试立即取出，两者遇到 Exception 都会抛出。
 
-`get()` 会阻塞等待 output，`get_nowait()` 尝试立即取出。
-
-源码位置：
-
-- `code/vllm/vllm/v1/engine/output_processor.py:78`
-- `code/vllm/vllm/v1/engine/output_processor.py:88`
+streaming input 请求使用子类 `StreamingInputOutputCollector`：在 chunk 边界（输出未 finished 但某 completion 已 finished）处不跨段合并，而是先压入 `_backlog` 逐段吐出。
 
 ### 7.2 AsyncLLM.add_request() 创建 collector
 
@@ -545,49 +522,30 @@ input stream task
 ```text
 1. 把外部 input 转成 EngineCoreRequest；
 2. 启动 output_handler；
-3. 创建 RequestOutputCollector；
+3. 创建 RequestOutputCollector（streaming input 用 StreamingInputOutputCollector）；
 4. OutputProcessor.add_request() 注册 RequestState；
-5. engine_core.add_request_async() 送入 EngineCore。
+5. n == 1 或 pooling：_add_request() → engine_core.add_request_async()；
+   n > 1：拆成 child request 逐个 add。
 ```
-
-源码位置：
-
-- `code/vllm/vllm/v1/engine/async_llm.py:280`
-- `code/vllm/vllm/v1/engine/async_llm.py:368`
-- `code/vllm/vllm/v1/engine/async_llm.py:373`
-- `code/vllm/vllm/v1/engine/async_llm.py:376`
-- `code/vllm/vllm/v1/engine/async_llm.py:400`
 
 ### 7.3 output_handler 从 EngineCore 拉输出并放入队列
 
 `AsyncLLM._run_output_handler()` 启动后台任务。
-
-源码位置：`code/vllm/vllm/v1/engine/async_llm.py:637`
 
 后台任务循环：
 
 ```text
 while True:
   outputs = await engine_core.get_output_async()
-  按 chunk_size 切分 outputs.outputs
-  output_processor.process_outputs(...)
+  按 VLLM_V1_OUTPUT_PROC_CHUNK_SIZE 切分 outputs.outputs
+  output_processor.process_outputs(..., packed_logprobs=outputs.packed_logprobs,
+                                   first_output_idx=start)
   process_outputs 内部把 RequestOutput 放入对应 queue
   如果 stop string 需要 abort，则调用 engine_core.abort_requests_async()
   更新 scheduler stats / logging
 ```
 
-源码位置：
-
-- `code/vllm/vllm/v1/engine/async_llm.py:656`
-- `code/vllm/vllm/v1/engine/async_llm.py:660`
-- `code/vllm/vllm/v1/engine/async_llm.py:671`
-- `code/vllm/vllm/v1/engine/async_llm.py:675`
-- `code/vllm/vllm/v1/engine/async_llm.py:685`
-- `code/vllm/vllm/v1/engine/async_llm.py:691`
-
 ### 7.4 AsyncLLM.generate() yield RequestOutput
-
-源码位置：`code/vllm/vllm/v1/engine/async_llm.py:524`
 
 主流程：
 
@@ -600,11 +558,7 @@ while not finished:
     yield out
 ```
 
-源码位置：`code/vllm/vllm/v1/engine/async_llm.py:557` 到 `code/vllm/vllm/v1/engine/async_llm.py:586`
-
 如果 client 断开、generator 被取消，AsyncLLM 会 abort request。
-
-源码位置：`code/vllm/vllm/v1/engine/async_llm.py:588` 到 `code/vllm/vllm/v1/engine/async_llm.py:596`
 
 一句话：
 
@@ -618,8 +572,6 @@ AsyncLLM 的 streaming 是：EngineCore outputs → OutputProcessor → per-requ
 
 ### 8.1 LLMEngine.step() 返回本轮 RequestOutput 列表
 
-源码位置：`code/vllm/vllm/v1/engine/llm_engine.py:296`
-
 主流程：
 
 ```text
@@ -629,13 +581,6 @@ engine_core.abort_requests(processed_outputs.reqs_to_abort)
 record stats
 return processed_outputs.request_outputs
 ```
-
-源码位置：
-
-- `code/vllm/vllm/v1/engine/llm_engine.py:302`
-- `code/vllm/vllm/v1/engine/llm_engine.py:307`
-- `code/vllm/vllm/v1/engine/llm_engine.py:317`
-- `code/vllm/vllm/v1/engine/llm_engine.py:334`
 
 LLMEngine 没有 per-request async queue。
 
@@ -650,8 +595,6 @@ Offline `LLM.generate()` 返回：
 ```text
 list[RequestOutput]
 ```
-
-源码位置：`code/vllm/vllm/entrypoints/llm.py:422` 到 `code/vllm/vllm/entrypoints/llm.py:485`
 
 它底层会通过 offline mixin 把请求加入 engine，然后不断 step，直到所有请求完成。
 
@@ -669,18 +612,11 @@ enqueue()
 wait_for_completion()
 ```
 
-源码位置：
-
-- `code/vllm/vllm/entrypoints/llm.py:487`
-- `code/vllm/vllm/entrypoints/llm.py:547`
-
 ---
 
 ## 9. OpenAI Completion streaming 如何包装 RequestOutput
 
-OpenAI-compatible Completion API 的 streaming 入口在：
-
-`code/vllm/vllm/entrypoints/openai/completion/serving.py:282`
+OpenAI-compatible Completion API 的 streaming 入口在 `vllm/entrypoints/openai/completion/serving.py` 的 `OpenAIServingCompletion`。
 
 ### 9.1 请求先变成 AsyncLLM result_generator
 
@@ -690,19 +626,10 @@ Completion 请求会：
 render request
   → 构造 SamplingParams
   → engine_client.generate(...)
-  → result_generator: AsyncIterator[RequestOutput]
+  → result_generator: AsyncIterator[(prompt_idx, RequestOutput)]
 ```
 
-源码位置：
-
-- `code/vllm/vllm/entrypoints/openai/completion/serving.py:141`
-- `code/vllm/vllm/entrypoints/openai/completion/serving.py:163`
-- `code/vllm/vllm/entrypoints/openai/completion/serving.py:207`
-- `code/vllm/vllm/entrypoints/openai/completion/serving.py:217`
-
 如果 `request.stream` 为真，则进入 `completion_stream_generator()`。
-
-源码位置：`code/vllm/vllm/entrypoints/openai/completion/serving.py:227`
 
 ### 9.2 Completion stream chunk 处理
 
@@ -716,28 +643,20 @@ async for prompt_idx, res in result_generator:
     yield f"data: {json}\n\n"
 ```
 
-源码位置：
+对于只需要纯 delta 的请求（无 echo、无 logprobs、无 token ids、无权重版本、无连续 usage），会使用预渲染的 `_delta_frame_template()` 直接拼帧，避免重复序列化。
 
-- `code/vllm/vllm/entrypoints/openai/completion/serving.py:309`
-- `code/vllm/vllm/entrypoints/openai/completion/serving.py:327`
-- `code/vllm/vllm/entrypoints/openai/completion/serving.py:338`
-- `code/vllm/vllm/entrypoints/openai/completion/serving.py:356`
-- `code/vllm/vllm/entrypoints/openai/completion/serving.py:397`
-- `code/vllm/vllm/entrypoints/openai/completion/serving.py:431`
-
-它会跳过 chunked prefill 产生的空 chunk：
-
-源码位置：`code/vllm/vllm/entrypoints/openai/completion/serving.py:374` 到 `code/vllm/vllm/entrypoints/openai/completion/serving.py:380`
+它会跳过 chunked prefill 产生的空 chunk。
 
 ### 9.3 usage 和 [DONE]
 
-如果启用 continuous usage，stream 中每个 chunk 可以携带 usage。
+是否携带 usage 由 `should_include_usage(stream_options, enable_force_include_usage)` 决定：
 
-源码位置：`code/vllm/vllm/entrypoints/openai/completion/serving.py:431` 到 `code/vllm/vllm/entrypoints/openai/completion/serving.py:438`
+```text
+include_usage：最后额外发一个 usage chunk；
+include_continuous_usage：每个 chunk 都带 usage。
+```
 
-如果启用 include_usage，则最后额外发一个 usage chunk。
-
-源码位置：`code/vllm/vllm/entrypoints/openai/completion/serving.py:456` 到 `code/vllm/vllm/entrypoints/openai/completion/serving.py:486`
+system_fingerprint 只在不会追加 usage 终止 chunk 时，打在带 finish_reason 的终止 chunk 上。
 
 最后发送：
 
@@ -745,17 +664,9 @@ async for prompt_idx, res in result_generator:
 data: [DONE]\n\n
 ```
 
-源码位置：`code/vllm/vllm/entrypoints/openai/completion/serving.py:497`
-
 ### 9.4 非 streaming completion
 
 非 streaming 会消费完整 `result_generator`，保存最后的 `RequestOutput`，再调用 `request_output_to_completion_response()` 组装最终 JSON。
-
-源码位置：
-
-- `code/vllm/vllm/entrypoints/openai/completion/serving.py:240`
-- `code/vllm/vllm/entrypoints/openai/completion/serving.py:255`
-- `code/vllm/vllm/entrypoints/openai/completion/serving.py:499`
 
 最终 response 会包含：
 
@@ -766,15 +677,11 @@ system_fingerprint
 kv_transfer_params
 ```
 
-源码位置：`code/vllm/vllm/entrypoints/openai/completion/serving.py:601` 到 `code/vllm/vllm/entrypoints/openai/completion/serving.py:605`
-
 ---
 
 ## 10. OpenAI Chat streaming 如何包装 RequestOutput
 
-Chat Completion 的 streaming 入口在：
-
-`code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:408`
+Chat Completion 的 streaming 入口在 `vllm/entrypoints/openai/chat_completion/serving.py` 的 `OpenAIServingChat`。
 
 ### 10.1 第一帧先发送 role
 
@@ -783,8 +690,6 @@ Chat streaming 会在第一轮先发送 role chunk：
 ```text
 DeltaMessage(role=role, content="")
 ```
-
-源码位置：`code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:480` 到 `code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:526`
 
 这和 Completion API 不同：
 
@@ -798,29 +703,19 @@ Chat stream 的第一帧通常不是模型 token，而是 assistant role 初始�
 
 ```text
 output.text / output.token_ids
-  → 可选 parser.parse_delta()
+  → ChatStreamProcessor.step(delta_text, delta_token_ids, finish_reason, prompt_token_ids)
   → DeltaMessage(content / reasoning / tool_calls)
   → ChatCompletionStreamResponse
   → yield SSE data
 ```
 
-源码位置：
-
-- `code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:565`
-- `code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:583`
-- `code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:595`
-- `code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:623`
-- `code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:671`
-- `code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:721`
-- `code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:746`
+`ChatStreamProcessor`（`vllm/entrypoints/openai/chat_completion/stream_processor.py`）每个 choice 一个实例，按 engine 产生的 chunk 顺序调用 `step()`，保证流式与 derender 的 delta 语义一致。
 
 如果没有 delta_text / token_ids 且是 chunked prefill 的空输出，也会跳过。
 
-源码位置：`code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:585` 到 `code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:591`
-
 ### 10.3 reasoning / tool calls parser
 
-如果配置了 parser，Chat stream 不直接把所有 text 当 content，而是：
+如果配置了 parser，`ChatStreamProcessor.step()` 不直接把所有 text 当 content，而是调用：
 
 ```text
 parser.parse_delta(
@@ -828,11 +723,8 @@ parser.parse_delta(
   delta_token_ids,
   request,
   prompt_token_ids,
-  finished,
 )
 ```
-
-源码位置：`code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:595` 到 `code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:602`
 
 parser 可以把模型输出拆成：
 
@@ -842,35 +734,29 @@ reasoning
 tool_calls
 ```
 
-如果 parser 暂时不产生可发送内容，则可能跳过当前 token chunk；如果 `return_token_ids` 启用，则仍可能发送 token ids。
+当 parser 启用且请求没要求返回 reasoning 时，`hide_metadata` 为真，logprobs 与 token ids 会被丢弃，避免通过解码后的 logprob token 泄露隐藏推理内容。
 
-源码位置：`code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:629` 到 `code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:637`
+如果 parser 暂时不产生可发送内容：当没有 logprobs、也不需要返回 token ids 时，直接跳到下一个 chunk；否则仍发送一个空 delta，保证响应里的 token 数完整。
 
 ### 10.4 finish chunk / usage / DONE
 
-当 `output.finish_reason` 非空时，Chat stream 会发送带 finish_reason 的最后一个 choice chunk。
+当 choice 的 finish_reason 非空时，Chat stream 会发送带 finish_reason 的最后一个 choice chunk。
 
-源码位置：`code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:689` 到 `code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:711`
-
-如果产生了 tool calls，finish_reason 可能转换为：
+finish_reason 由 `resolve_finish_reason()` 映射：
 
 ```text
-tool_calls
+如果该 choice 实际产生了 tool calls 且引擎是自行停止的，
+  finish_reason 变为 tool_calls；
+length 截断等仍保留引擎原值。
 ```
 
-源码位置：`code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:694` 到 `code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:699`
-
-如果启用 usage，则发送额外 usage chunk。
-
-源码位置：`code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:746` 到 `code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:787`
+如果启用 usage，则发送额外 usage chunk，流式场景下的 per-request metrics 也挂在这个终止 chunk 上。
 
 最后发送：
 
 ```text
 data: [DONE]\n\n
 ```
-
-源码位置：`code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:821` 到 `code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:822`
 
 ---
 
@@ -885,28 +771,18 @@ AsyncLLM 默认 streaming outputs；n > 1 时所有 n 个输出会被生成并�
 如果希望完成时一次看到所有 n 个 outputs，可使用 FINAL_ONLY。
 ```
 
-源码位置：`code/vllm/vllm/sampling_params.py:213` 到 `code/vllm/vllm/sampling_params.py:223`
-
 ### 11.1 ParentRequest 管理 child request
 
-源码位置：`code/vllm/vllm/v1/engine/parallel_sampling.py:13`
-
-`ParentRequest` 负责：
+`ParentRequest`（`vllm/v1/engine/parallel_sampling.py`）负责：
 
 ```text
 - 保存外部 parent request id；
-- 给每个 child 分配 request id；
+- 给每个 child 分配 request id（f"{index}_{parent_request_id}"）；
 - 为每个 child 复制 SamplingParams，并设置 n=1；
 - 如果 seed 存在，则给每个 child 使用不同 seed；
-- 追踪哪些 child 已完成；
-- FINAL_ONLY 时聚合所有 child 的 CompletionOutput。
+- 追踪哪些 child 已完成（child_requests）；
+- FINAL_ONLY 时聚合所有 child 的 CompletionOutput（output_aggregator）。
 ```
-
-关键源码位置：
-
-- `code/vllm/vllm/v1/engine/parallel_sampling.py:36`
-- `code/vllm/vllm/v1/engine/parallel_sampling.py:83`
-- `code/vllm/vllm/v1/engine/parallel_sampling.py:100`
 
 ### 11.2 RequestState 根据 ParentRequest 聚合输出
 
@@ -916,28 +792,28 @@ AsyncLLM 默认 streaming outputs；n > 1 时所有 n 个输出会被生成并�
 parent_req.get_outputs(self.request_id, output)
 ```
 
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:321` 到 `code/vllm/vllm/v1/engine/output_processor.py:327`
-
 `ParentRequest.get_outputs()` 的规则：
 
 ```text
 非 FINAL_ONLY：
-  当前 child 有输出就返回当前 completion。
+  当前 child 有输出就返回当前 completion；
+  已经完成并返回过的 child 不再重复返回。
 
 FINAL_ONLY：
   先聚合各 child 的最终 CompletionOutput；
   等所有 child finished 后一次性返回完整 outputs。
 ```
 
-源码位置：`code/vllm/vllm/v1/engine/parallel_sampling.py:100` 到 `code/vllm/vllm/v1/engine/parallel_sampling.py:126`
-
 ---
 
 ## 12. streaming input 和 STREAM_FINISHED
 
-vLLM 还有一种“输入流式追加”的场景，用 `StreamingInput` 表示。
+vLLM 还有一种“输入流式追加”的场景，用 `StreamingInput` 表示，定义在 `vllm/engine/protocol.py`：
 
-源码位置：`code/vllm/vllm/engine/protocol.py:28`
+```text
+prompt: PromptType | EngineInput
+sampling_params: SamplingParams | None
+```
 
 它用于多轮 streaming session，输入通过 async generator 持续给 engine。
 
@@ -949,46 +825,29 @@ vLLM 还有一种“输入流式追加”的场景，用 `StreamingInput` 表示
 AsyncGenerator[StreamingInput, None]
 ```
 
-源码位置：`code/vllm/vllm/v1/engine/async_llm.py:524` 到 `code/vllm/vllm/v1/engine/async_llm.py:541`
-
 如果 prompt 是 async generator，会进入 `_add_streaming_input_request()`。
-
-源码位置：`code/vllm/vllm/v1/engine/async_llm.py:316` 到 `code/vllm/vllm/v1/engine/async_llm.py:331`
 
 这个路径会：
 
 ```text
-- 为每个输入 chunk 创建 resumable EngineCoreRequest；
-- 使用同一个 internal request id；
+- 先构造一个空内容的 final request，确定 internal request id；
+- 创建 StreamingInputOutputCollector；
+- 为每个输入 chunk 创建 resumable EngineCoreRequest，使用同一个 internal request id；
 - 把更新交给 OutputProcessor；
 - 输入流结束后发送一个 final request 表示输入结束。
 ```
 
-源码位置：`code/vllm/vllm/v1/engine/async_llm.py:458` 到 `code/vllm/vllm/v1/engine/async_llm.py:495`
+注意 streaming input 不支持 pooling、n > 1、FINAL_ONLY 和 stop strings。
 
 ### 12.2 OutputProcessor 处理 streaming update
 
 如果 `OutputProcessor.add_request()` 发现 request state 已存在，会调用 `_update_streaming_request_state()`。
 
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:520` 到 `code/vllm/vllm/v1/engine/output_processor.py:532`
+streaming update（`StreamingUpdate`）会进入队列，等当前 sub-request 完成后再应用；当前 sub-request 结束后，如果队列里还有输入 chunk，会调用 `apply_streaming_update()` 继续复用同一 `RequestState`，否则清空 `input_chunk_queue`。
 
-streaming update 会进入队列，等当前 sub-request 完成后再应用；当前 sub-request 结束后，如果队列里还有输入 chunk，会调用 `apply_streaming_update()` 继续复用同一 `RequestState`，否则清空 `input_chunk_queue`。
-
-源码位置：
-
-- `code/vllm/vllm/v1/engine/output_processor.py:551` 到 `code/vllm/vllm/v1/engine/output_processor.py:582`
-- `code/vllm/vllm/v1/engine/output_processor.py:678` 到 `code/vllm/vllm/v1/engine/output_processor.py:685`
-
-当输入最终结束且需要 unblock generate loop 时，OutputProcessor 可能发送 `STREAM_FINISHED`。
-
-源码位置：
-
-- `code/vllm/vllm/outputs.py:195`
-- `code/vllm/vllm/v1/engine/output_processor.py:555` 到 `code/vllm/vllm/v1/engine/output_processor.py:563`
+当输入最终结束且需要 unblock generate loop 时，OutputProcessor 会发送 `STREAM_FINISHED`（定义在 `vllm/outputs.py`）。
 
 AsyncLLM.generate() 会识别并跳过这个 sentinel，不把它 yield 给用户。
-
-源码位置：`code/vllm/vllm/v1/engine/async_llm.py:581` 到 `code/vllm/vllm/v1/engine/async_llm.py:586`
 
 ---
 
@@ -996,9 +855,7 @@ AsyncLLM.generate() 会识别并跳过这个 sentinel，不把它 yield 给用�
 
 ### 13.1 finish_reason 来源
 
-`FinishReason` 定义在：`code/vllm/vllm/v1/engine/__init__.py:42`
-
-可能值：
+`FinishReason` 定义在 `vllm/v1/engine/__init__.py`，是 int 枚举：
 
 ```text
 STOP：stop string / stop token / EOS 等停止；
@@ -1008,7 +865,7 @@ ERROR：请求级内部错误；
 REPETITION：重复模式检测触发。
 ```
 
-外部字符串映射定义在：`code/vllm/vllm/v1/engine/__init__.py:28` 到 `code/vllm/vllm/v1/engine/__init__.py:30`
+外部字符串映射由 `FINISH_REASON_STRINGS = ("stop", "length", "abort", "error", "repetition")` 提供，`FinishReason.__str__` 按枚举值取对应字符串。
 
 ### 13.2 stop string 可能在 OutputProcessor 侧发现
 
@@ -1021,16 +878,11 @@ finish_reason = STOP
 stop_reason = stop_string
 ```
 
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:648` 到 `code/vllm/vllm/v1/engine/output_processor.py:653`
+并调用 `_trim_surplus_tokens()` 丢掉同一个 step 里 stop string 之后被接受的 token。
 
 如果 OutputProcessor 侧发现 stop string，但 EngineCore 还没 finished，需要 abort EngineCore 中的请求。
 
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:678` 到 `code/vllm/vllm/v1/engine/output_processor.py:691`
-
-LLMEngine 和 AsyncLLM 都会把 `reqs_to_abort` 转发给 EngineCore：
-
-- `code/vllm/vllm/v1/engine/llm_engine.py:317`
-- `code/vllm/vllm/v1/engine/async_llm.py:685` 到 `code/vllm/vllm/v1/engine/async_llm.py:689`
+LLMEngine 和 AsyncLLM 都会把 `reqs_to_abort` 转发给 EngineCore。
 
 ### 13.3 CompletionOutput 最终携带 finish_reason / stop_reason
 
@@ -1041,29 +893,17 @@ finish_reason = str(finish_reason) if finished else None
 stop_reason = stop_reason if finished else None
 ```
 
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:409` 到 `code/vllm/vllm/v1/engine/output_processor.py:417`
-
 ---
 
 ## 14. Pooling / Embedding 输出组织
 
 Pooling 请求不走 completion detokenize。
 
-在 `RequestState.make_request_output()` 中，如果 `pooling_output is not None`，直接创建 pooling 输出。
-
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:313` 到 `code/vllm/vllm/v1/engine/output_processor.py:318`
+在 `RequestState.make_request_output()` 中，如果 `pooling_output is not None`，直接创建 pooling 输出（在 FINAL_ONLY 判定之后、stream_interval 判定之前）。
 
 `_new_request_output()` 会识别 `PoolingOutput` 并返回 `PoolingRequestOutput`。
 
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:352` 到 `code/vllm/vllm/v1/engine/output_processor.py:361`
-
-用户可见 pooling 类型定义在：
-
-- `code/vllm/vllm/outputs.py:67`
-- `code/vllm/vllm/outputs.py:208`
-- `code/vllm/vllm/outputs.py:245`
-
-包括：
+用户可见 pooling 类型定义在 `vllm/outputs.py`：
 
 ```text
 PoolingOutput
@@ -1153,11 +993,6 @@ OpenAI stream generator 会把 `RequestOutput` 再转换成协议对象。
 
 chunked prefill 可能产生空 text / 空 token 的中间输出。OpenAI stream generator 会跳过这种空 chunk。
 
-源码位置：
-
-- `code/vllm/vllm/entrypoints/openai/completion/serving.py:374`
-- `code/vllm/vllm/entrypoints/openai/chat_completion/serving.py:585`
-
 ### 16.5 stop string 是 Scheduler 判断的吗？
 
 不完全是。
@@ -1167,8 +1002,6 @@ Scheduler 处理 token 级 stop / length 等状态；字符串 stop 需要 detok
 ### 16.6 AsyncLLM 的 queue 会无限堆积吗？
 
 `RequestOutputCollector.put()` 会在 producer 快于 consumer 时合并同一个 request 的输出；DELTA 模式下会 aggregate，避免每个小 chunk 都堆成独立对象。
-
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:62` 到 `code/vllm/vllm/v1/engine/output_processor.py:77`
 
 ### 16.7 Chat stream 的第一帧为什么没有 token？
 
@@ -1183,6 +1016,10 @@ DeltaMessage(role="assistant", content="")
 ### 16.8 n > 1 时输出为什么有多个 index？
 
 因为一个外部请求会拆成多个内部 child request，每个 child 的 completion 用 `CompletionOutput.index` 区分。
+
+### 16.9 EngineCoreOutput 里的 logprobs 在哪？
+
+不在 `EngineCoreOutput` 上。sample logprobs 由 `EngineCoreOutputs.packed_logprobs` 一次性打包，`process_outputs()` 按 output 序号切片后交给各请求。
 
 ---
 

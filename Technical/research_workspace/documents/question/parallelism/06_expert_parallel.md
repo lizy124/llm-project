@@ -2,26 +2,28 @@
 
 源码位置：
 
-- `vllm/vllm/config/parallel.py`
-- `vllm/vllm/distributed/parallel_state.py`
-- `vllm/vllm/distributed/device_communicators/base_device_communicator.py`
-- `vllm/vllm/distributed/device_communicators/cuda_communicator.py`
-- `vllm/vllm/distributed/device_communicators/all2all.py`
-- `vllm/vllm/model_executor/layers/fused_moe/`
-- `vllm/vllm/model_executor/layers/fused_moe/layer.py`
-- `vllm/vllm/model_executor/layers/fused_moe/config.py`
-- `vllm/vllm/model_executor/layers/fused_moe/expert_map_manager.py`
-- `vllm/vllm/model_executor/layers/fused_moe/router/`
-- `vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py`
-- `vllm/vllm/model_executor/layers/fused_moe/routed_experts.py`
-- `vllm/vllm/model_executor/layers/fused_moe/modular_kernel.py`
-- `vllm/vllm/model_executor/layers/fused_moe/prepare_finalize/`
-- `vllm/vllm/model_executor/model_loader/ep_weight_filter.py`
-- `vllm/vllm/v1/worker/gpu_worker.py`
-- `vllm/vllm/v1/worker/gpu_model_runner.py`
-- `vllm/vllm/v1/worker/gpu/eplb_utils.py`
+- `vllm/config/parallel.py`
+- `vllm/distributed/parallel_state.py`
+- `vllm/distributed/device_communicators/base_device_communicator.py`
+- `vllm/distributed/device_communicators/cuda_communicator.py`
+- `vllm/distributed/device_communicators/all2all.py`
+- `vllm/distributed/eplb/`
+- `vllm/distributed/elastic_ep/`
+- `vllm/model_executor/layers/fused_moe/`
+- `vllm/model_executor/layers/fused_moe/layer.py`
+- `vllm/model_executor/layers/fused_moe/config.py`
+- `vllm/model_executor/layers/fused_moe/expert_map_manager.py`
+- `vllm/model_executor/layers/fused_moe/router/`
+- `vllm/model_executor/layers/fused_moe/runner/moe_runner.py`
+- `vllm/model_executor/layers/fused_moe/routed_experts.py`
+- `vllm/model_executor/layers/fused_moe/modular_kernel.py`
+- `vllm/model_executor/layers/fused_moe/prepare_finalize/`
+- `vllm/model_executor/model_loader/ep_weight_filter.py`
+- `vllm/v1/worker/gpu_worker.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/eplb_utils.py`
 
-本问题关注：Expert Parallel（EP）在 vLLM 中如何服务 MoE 模型，包括 expert 如何分布到 rank、router/top-k 如何产生 token 到 expert 的映射、token 如何 dispatch 到拥有目标 expert 的 rank、local expert 如何计算、输出如何 combine 回原 token 位置，以及 EP 如何和 TP / DP / PP / PCP、all-to-all backend、EPLB、量化 MoE kernel 协同。
+本问题关注：Expert Parallel（EP）在 vLLM 中如何服务 MoE 模型，包括 expert 如何分布到 rank、router/top-k 如何产生 token 到 expert 的映射、token 如何 dispatch 到拥有目标 expert 的 rank、local expert 如何计算、输出如何 combine 回原 token 位置，以及 EP 如何和 TP / DP / PP / PCP、all-to-all backend、EPLB、elastic EP、量化 MoE kernel 协同。
 
 ---
 
@@ -70,6 +72,7 @@ EP 是“token 按 router 结果流向 expert 所在 rank”；启用 EP 的 MoE
 7. modular MoE kernel 里的 prepare / experts / finalize 如何对应 EP 通信？
 8. EPLB 如何改变 logical expert 到 physical expert 的映射？
 9. EP 如何影响权重加载、shared experts、LoRA、sequence parallel 和 CUDA graph？
+10. elastic EP 如何复用 EPLB 和 stateless group？
 ```
 
 ---
@@ -84,7 +87,7 @@ EP 是“token 按 router 结果流向 expert 所在 rank”；启用 EP 的 MoE
      → 创建 TP / DCP / PCP / PP / DP / EP / EPLB groups
 
 2. MoE 层构造
-   FusedMoE(...)
+   FusedMoEFactory(...)
      → FusedMoEParallelConfig.make()
      → ExpertMapManager
      → Router
@@ -125,8 +128,6 @@ EP 是“token 按 router 结果流向 expert 所在 rank”；启用 EP 的 MoE
 
 EP 相关配置集中在 `ParallelConfig`。
 
-源码位置：`vllm/vllm/config/parallel.py:162`
-
 核心字段：
 
 ```text
@@ -136,8 +137,8 @@ enable_expert_parallel：
 enable_ep_weight_filter：
   EP 启用时，加载权重时跳过非本地 expert 权重，减少 MoE 权重 I/O。
 
-enable_eplb：
-  是否启用 expert parallel load balancing。
+enable_eplb / eplb_config：
+  是否启用 expert parallel load balancing，以及 EPLB 的窗口、冗余 expert 数等。
 
 expert_placement_strategy：
   expert 放置策略，支持 linear / round_robin。
@@ -145,8 +146,8 @@ expert_placement_strategy：
 all2all_backend：
   MoE EP token dispatch / combine 使用的通信 backend。
 
-enable_elastic_ep：
-  是否启用 elastic expert parallelism，使用 stateless NCCL groups。
+enable_elastic_ep / elastic_ep_max_dp_size：
+  是否启用 elastic expert parallelism，以及允许扩缩到的最大 DP size。
 ```
 
 ### 4.1 `enable_expert_parallel`
@@ -164,23 +165,42 @@ Use expert parallelism instead of tensor parallelism for MoE layers.
 默认值：
 
 ```text
-allgather_reducescatter
+auto
 ```
 
-可选项在配置注释中包括：
+`auto` 会由 `_resolve_all2all_backend()` 解析：
+
+```text
+在 GB200/GB300/VR200 或单 HGX B200/B300 节点、未启用 elastic EP、
+BF16/FP16、ModelOpt NVFP4 或 128x128 block FP8、
+且没有 LoRA / MoE-EP backend 时，选 flashinfer_nvlink_one_sided；
+其他情况选 allgather_reducescatter。
+```
+
+可选项包括：
 
 ```text
 allgather_reducescatter：
   用 all-gather 做 dispatch，用 reduce-scatter 做 combine。
 
-deepep_high_throughput：
-  DeepEP high-throughput kernels。
+alltoall_batched：
+  用 all_to_all_single 只把 token 发给拥有其 expert 的 rank，batched activation 格式。
 
-deepep_low_latency：
-  DeepEP low-latency kernels。
+deepep_high_throughput / deepep_low_latency：
+  DeepEP high-throughput / low-latency kernels。
 
-mori_high_throughput / mori_low_latency：
-  MoRI EP backend。
+deepep_v2：
+  DeepEP v2 kernels。
+
+mori：
+  MoRI EP；支持时用 EPv2，否则用 EPv1。
+  mori_high_throughput / mori_low_latency 已 deprecated，仍会映射到 MoRI。
+
+moonep：
+  MoonEP balanced EP，支持动态冗余 expert（NVLink）。
+
+mooncake_ep：
+  Mooncake EP low-latency kernels，带 elastic buffer。
 
 nixl_ep：
   NIXL EP kernels。
@@ -190,26 +210,32 @@ flashinfer_nvlink_two_sided：
 
 flashinfer_nvlink_one_sided：
   FlashInfer high-throughput one-sided NVLink kernels。
+
+passthrough：
+  不做 all2all，MoE backend 自己 dispatch / combine（例如 FlashInfer MoE-EP megakernel）。
 ```
 
-源码位置：`vllm/vllm/config/parallel.py:185`
-
 旧的 `pplx` / `naive` 会被降级成 `allgather_reducescatter`。
-
-源码位置：`vllm/vllm/config/parallel.py:449`
 
 ### 4.3 `enable_eplb`
 
 EPLB 是 Expert Parallel Load Balancing。配置校验要求：
 
 ```text
-- 当前平台必须是 CUDA-like；
+- 当前平台必须 supports_eplb()；
 - enable_expert_parallel 必须为 True；
-- tensor_parallel_size * data_parallel_size 必须大于 1；
-- 如果没启用 EPLB，则 num_redundant_experts 必须为 0。
+- tensor_parallel_size * prefill_context_parallel_size * data_parallel_size 必须大于 1；
+- 如果没启用 EPLB，则 num_redundant_experts 必须为 0；
+- 如果设置了 eplb_config.initial_placement，expert_placement_strategy 必须是 linear。
 ```
 
-源码位置：`vllm/vllm/config/parallel.py:475`
+`enable_elastic_ep` 额外要求：
+
+```text
+enable_eplb=True
+pipeline_parallel_size == 1
+不支持 data_parallel_hybrid_lb
+```
 
 ---
 
@@ -217,26 +243,23 @@ EPLB 是 Expert Parallel Load Balancing。配置校验要求：
 
 EP group 在 `initialize_model_parallel()` 里创建。
 
-源码位置：`vllm/vllm/distributed/parallel_state.py:1713`
-
 整体并行 rank layout 是：
 
 ```text
 ExternalDP x DP x PP x PCP x TP
 ```
 
-源码位置：`vllm/vllm/distributed/parallel_state.py:1799`
-
 `initialize_model_parallel()` 会依次创建：
 
 ```text
 TP group
+ETP group
 DCP group
 PCP group
 PP group
 DP group
 EP group
-EPLB group（如果 enable_eplb=True）
+EPLB group（enable_eplb 且 eplb_config.rebalance 时）
 ```
 
 ### 5.1 EP group 的 rank 组成
@@ -247,8 +270,6 @@ EP group 的构造核心是：
 all_ranks.transpose(1, 2)
   .reshape(-1, data_parallel_size * pcp_size * tp_size)
 ```
-
-源码位置：`vllm/vllm/distributed/parallel_state.py:1894`
 
 这意味着：
 
@@ -274,17 +295,11 @@ Don't create EP group for dense models.
 
 如果 `model_config` 存在且不是 MoE，则 `_EP` 保持 `None`。
 
-源码位置：`vllm/vllm/distributed/parallel_state.py:1891`
-
 `get_ep_group()` 也明确说明：EP group 只为 MoE 模型创建。
-
-源码位置：`vllm/vllm/distributed/parallel_state.py:1400`
 
 ### 5.3 EPLB group 为什么单独建
 
-如果启用 EPLB，会用和 EP 相同的 ranks 创建单独的 EPLB group。
-
-源码位置：`vllm/vllm/distributed/parallel_state.py:1921`
+如果启用 EPLB，且 `eplb_config.rebalance` 为 True，会用和 EP 相同的 ranks 创建单独的 EPLB group。
 
 原因是：
 
@@ -292,21 +307,31 @@ Don't create EP group for dense models.
 EPLB 通信要和 MoE forward pass collectives 隔离，避免 forward 中的 distributed 通信和 EPLB 通信互相死锁。
 ```
 
+静态 placement（`rebalance=False`）不会移动 expert 权重，因此不创建 EPLB group；`get_eplb_group()` 会对此给出明确报错。
+
+### 5.4 elastic EP 的 stateless group
+
+`enable_elastic_ep=True` 时：
+
+```text
+DP / EP / EPLB group 通过 _init_stateless_group() 创建；
+使用 parallel_config.data_parallel_master_ip 和 coordination store 交换地址；
+EP group 额外传入 use_all2all=parallel_config.use_all2all。
+```
+
+这样可以在不停机的情况下扩缩 DP / EP 规模。
+
 ---
 
 ## 6. FusedMoEParallelConfig 如何决定用不用 EP
 
 MoE 层构造时会调用 `make_parallel_config()`。
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/layer.py:44`
-
 它再调用：
 
 ```text
 FusedMoEParallelConfig.make(...)
 ```
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/config.py:1110`
 
 ### 6.1 use_ep 的判定
 
@@ -316,8 +341,6 @@ FusedMoEParallelConfig.make(...)
 dp_size * pcp_size * tp_size > 1
 and parallel_config.enable_expert_parallel
 ```
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/config.py:1190`
 
 也就是说：
 
@@ -333,8 +356,6 @@ and parallel_config.enable_expert_parallel
 flatten_tp_size = dp_size * pcp_size * tp_size
 flatten_tp_rank = dp_rank * pcp_size * tp_size + pcp_rank * tp_size + tp_rank
 ```
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/config.py:1099`
 
 含义是：
 
@@ -354,13 +375,11 @@ tp_size = 1
 tp_rank = 0
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/config.py:1220`
-
 源码注释直接说明：
 
 ```text
-In EP, each device owns a set of experts fully.
-There is no tensor parallel update tp_size, tp_rank, ep_size and ep_rank to reflect that.
+In EP, each device owns a set of experts fully. There is no tensor
+parallel update tp_size, tp_rank, ep_size and ep_rank to reflect that.
 ```
 
 这就是 EP 的关键：
@@ -375,8 +394,6 @@ There is no tensor parallel update tp_size, tp_rank, ep_size and ep_rank to refl
 
 expert 分配由 `ExpertMapManager` 管理。
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/expert_map_manager.py:152`
-
 它负责：
 
 ```text
@@ -384,12 +401,14 @@ expert 分配由 `ExpertMapManager` 管理。
 - 生成 global expert id → local expert id 的 expert_map；
 - 维护 expert placement strategy；
 - 为 round_robin placement 准备 routing tables；
-- 支持 EPLB / elastic EP 时更新映射。
+- 维护 global ↔ physical ↔ local 映射，支持 EPLB / elastic EP 更新。
 ```
+
+`determine_expert_map()` 负责实际分配。
 
 ### 7.1 expert_map 的语义
 
-当 EP 未启用时：
+当 EP 未启用（ep_size == 1）时：
 
 ```text
 expert_map = None
@@ -404,7 +423,7 @@ expert_map[global_id] = local_id   如果该 expert 在当前 rank
 expert_map[global_id] = -1         如果该 expert 在其他 rank
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/expert_map_manager.py:296`
+部分 kernel 不支持 expert_map 时，modular kernel 会把 expert_map 置空，由 kernel 自己处理布局。
 
 ### 7.2 linear placement
 
@@ -417,8 +436,6 @@ rank 0：expert 0, 1
 rank 1：expert 2, 3
 ```
 
-源码位置：`vllm/vllm/config/parallel.py:175`
-
 实现逻辑：
 
 ```text
@@ -427,8 +444,6 @@ remainder = global_num_experts % ep_size
 local_num_experts = base_experts + 1 if ep_rank < remainder else base_experts
 start_idx = ep_rank * base_experts + min(ep_rank, remainder)
 ```
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/expert_map_manager.py:66`
 
 ### 7.3 round_robin placement
 
@@ -447,8 +462,6 @@ rank 1：expert 1, 3
 local_log_experts = arange(ep_rank, global_num_experts, ep_size)
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/expert_map_manager.py:80`
-
 ### 7.4 round_robin 不是总能用
 
 round_robin 需要满足：
@@ -457,20 +470,17 @@ round_robin 需要满足：
 - 模型有多个 expert group；
 - 没有 redundant experts；
 - 未启用 EPLB；
-- 如果使用 all2all kernels，backend 需要 DeepEP low-latency 或 NIXL EP 这类需要 routing tables 的路径。
+- 如果使用 all2all kernels，backend 需要 round-robin routing tables：
+  DeepEP low-latency、NIXL EP、Mooncake EP。
 ```
 
-不满足时会 fallback 到 linear。
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/expert_map_manager.py:116`
+不满足时 `determine_expert_placement_strategy()` 会 fallback 到 linear。
 
 ---
 
 ## 8. MoE 层构造时创建了哪些对象
 
-`FusedMoE()` 是 MoE 执行 pipeline 的工厂函数。
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/layer.py:102`
+`FusedMoEFactory()` 是 MoE 执行 pipeline 的工厂函数。
 
 它创建的核心对象是：
 
@@ -494,7 +504,7 @@ MoERunner
 构造顺序大致是：
 
 ```text
-FusedMoE(...)
+FusedMoEFactory(...)
   → make_parallel_config()
   → determine_expert_counts()
   → ExpertMapManager(...)
@@ -503,8 +513,6 @@ FusedMoE(...)
   → RoutedExperts(...)
   → MoERunner(...)
 ```
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/layer.py:216`
 
 ### 8.1 `global_num_experts` 和 `logical_num_experts`
 
@@ -521,8 +529,6 @@ num_fused_shared_experts：
   ROCm AITER 特定的 fused shared experts 数。
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/layer.py:72`
-
 启用 EPLB 时，`num_redundant_experts` 会增加 physical expert 数量。
 
 ---
@@ -530,8 +536,6 @@ num_fused_shared_experts：
 ## 9. router / top-k 选择在哪里发生
 
 MoE forward 中，`MoERunner._apply_quant_method()` 负责触发 routing。
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:534`
 
 如果是 modular kernel：
 
@@ -547,10 +551,10 @@ fused_out = self.routed_experts.forward_modular(
   x=hidden_states,
   topk_weights=topk_weights,
   topk_ids=topk_ids,
+  shared_experts=...,
+  shared_experts_input=...,
 )
 ```
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:559`
 
 如果是 monolithic kernel：
 
@@ -558,32 +562,38 @@ fused_out = self.routed_experts.forward_modular(
 fused_out = self.routed_experts.forward_monolithic(
   x=hidden_states,
   router_logits=router_logits,
+  input_ids=input_ids,
+  x_scale=hidden_states_scale,
 )
 ```
 
 也就是 kernel 内部自己处理 routing。
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:552`
+如果 monolithic kernel 在 DP 下需要 vLLM 的 top-k 来屏蔽 padding token，则会走：
+
+```text
+self.routed_experts.forward_monolithic_routed(
+  hidden_states, topk_weights, topk_ids
+)
+```
 
 ### 9.1 Router 工厂如何选择路由器
 
 `create_fused_moe_router()` 会根据参数选择不同 Router。
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/router/router_factory.py:39`
-
 优先级：
 
 ```text
-1. RoutingSimulatorRouter
-2. ZeroExpertRouter
-3. GroupedTopKRouter
-4. CustomRoutingRouter
-5. FusedTopKBiasRouter
-6. AiterSharedRoutedFusedMoERouter
-7. FusedTopKRouter
+1. ZeroExpertRouter（zero_expert_type 不为空）
+2. CPURouter（CPU 平台）
+3. GroupedTopKRouter（use_grouped_topk 且满足 grouped routing 条件）
+4. CustomRoutingRouter（custom_routing_function 不为空）
+5. FusedTopKBiasRouter（e_score_correction_bias / hash_indices_table）
+6. AiterSharedRoutedFusedMoERouter（num_fused_shared_experts > 0 且满足条件）
+7. FusedTopKRouter（默认）
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/router/router_factory.py:66`
+最后如果设置了 `VLLM_MOE_ROUTING_SIMULATION_STRATEGY`，会用 `RoutingSimulatorRouter` 包一层。
 
 ### 9.2 默认 FusedTopKRouter
 
@@ -595,8 +605,6 @@ fused_topk(...)
   → topk_ids
   → token_expert_indices
 ```
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/router/fused_topk_router.py:69`
 
 softmax 路由调用：
 
@@ -610,8 +618,6 @@ sigmoid 路由调用：
 ops.topk_sigmoid(...)
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/router/fused_topk_router.py:17`
-
 ### 9.3 EPLB 会改写 topk_ids
 
 `BaseRouter._select_experts()` 的模板流程是：
@@ -623,8 +629,6 @@ ops.topk_sigmoid(...)
 4. 如果启用 EPLB，把 logical ids 映射成 physical ids，并记录 load；
 5. 转成 kernel 需要的 dtype。
 ```
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/router/base_router.py:233`
 
 所以在无 EPLB 时：
 
@@ -644,15 +648,13 @@ topk_ids = physical expert ids
 
 `RoutedExperts` 是 routed expert 权重容器和执行代理。
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:43`
-
 它负责：
 
 ```text
 - 创建本 rank 的 expert 权重参数；
 - 加载 checkpoint 中属于本 rank 的 expert shard；
 - 持有 quant_method；
-- 暴露 expert_map；
+- 暴露 expert_map / expert map manager；
 - 执行 forward_modular() / forward_monolithic()。
 ```
 
@@ -671,7 +673,7 @@ expert_id == -1
 → 不加载这个 param
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:592`
+例外是 `use_global_sf=True` 的 global scale 参数，它需要每个 rank 都加载。
 
 这就是 EP 下“每个 rank 只持有本地 experts”的关键之一。
 
@@ -687,8 +689,6 @@ forward_monolithic()
   → quant_method.apply_monolithic(...)
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:1053`
-
 不同量化 / kernel 后端，例如 Triton MoE、Cutlass MoE、DeepGEMM、FlashInfer Cutlass、TRTLLM MoE 等，会通过不同 quant method / experts 实现接入。
 
 ---
@@ -696,8 +696,6 @@ forward_monolithic()
 ## 11. MoERunner 的 forward 主链路
 
 `MoERunner.forward()` 是 MoE 层运行时入口。
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:628`
 
 主链路是：
 
@@ -718,8 +716,6 @@ MoERunner.forward(hidden_states, router_logits)
 
 `moe_forward` / `moe_forward_shared` 是注册的自定义 op。
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:193`
-
 它们的作用不是实现逻辑，而是把 MoE 层作为 opaque op 交给编译系统处理，再在内部取回对应 `MoERunner` 调 `_forward_impl()`。
 
 源码注释说明：
@@ -728,18 +724,16 @@ MoERunner.forward(hidden_states, router_logits)
 _moe_forward 和 _moe_forward_shared 不包含实现细节，只负责转发到 runner._forward_impl。
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:113`
+两个 op 必须分开，是因为 PyTorch custom op 签名不支持 union type。
 
 ### 11.2 `_maybe_dispatch()` 做什么
 
-`_maybe_dispatch()` 处理旧的 naive dispatch/combine 路径，以及 PCP gather。
+`_maybe_dispatch()` 处理 naive dispatch/combine 路径，以及 PCP gather。
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:724`
-
-当：
+当 `do_naive_dispatch_combine` 为真时：
 
 ```text
-dp_size > 1
+(dp_size > 1 or is_sequence_parallel)
 and quant_method 不支持 internal modular kernel
 ```
 
@@ -749,11 +743,7 @@ and quant_method 不支持 internal modular kernel
 get_ep_group().dispatch_router_logits(hidden_states, router_logits, ...)
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:719`
-
-如果 `pcp_size > 1`，还会对 hidden states 和 router logits 做 `get_pcp_group().all_gather(dim=0)`。
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:745`
+如果 `pcp_size > 1` 且没有使用 all2all kernels，还会对 hidden states 和 router logits 做 `get_pcp_group().all_gather(dim=0)`；必要时先量化 hidden states，并同步 all_gather scale。
 
 ### 11.3 `_maybe_combine()` 做什么
 
@@ -769,7 +759,7 @@ get_ep_group().combine(hidden_states, ...)
 get_pcp_group().reduce_scatter(dim=0)
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:757`
+条件是 `do_naive_dispatch_combine` 和 `pcp_size > 1 and not use_all2all_kernels`。
 
 ---
 
@@ -784,8 +774,6 @@ Router
   → Combine / Reduce
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/modular_kernel.py:45`
-
 关键抽象：
 
 ```text
@@ -799,7 +787,7 @@ FusedMoEKernel：
   把 prepare/finalize 和 experts 拼成标准 MoE kernel 接口。
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/modular_kernel.py:180`
+另有 `FusedMoEPrepareAndFinalizeMonolithic` / `FusedMoEExpertsMonolithic` / `FusedMoEKernelMonolithicImpl` 处理 monolithic kernel 路径。
 
 ### 12.1 prepare 的输入输出
 
@@ -826,8 +814,6 @@ dispatched topk_ids：可选
 dispatched topk_weights：可选
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/modular_kernel.py:263`
-
 ### 12.2 experts 阶段
 
 `_fused_experts()` 会根据 prepare 后的数据调用真正专家 kernel：
@@ -843,8 +829,6 @@ fused_experts.apply(
   expert_tokens_meta,
 )
 ```
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/modular_kernel.py:1205`
 
 这里的 `expert_map` 让 kernel 知道：
 
@@ -875,7 +859,7 @@ weight_and_reduce_impl
 - 必要时跨 rank reduce。
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/modular_kernel.py:353`
+prepare/finalize 还提供 `prepare_async()` / `finalize_async()`，返回 hook 或 receiver，供 DBO / 多流 overlap 使用。
 
 ---
 
@@ -885,8 +869,6 @@ weight_and_reduce_impl
 
 `MoEPrepareAndFinalizeNoDPEPModular` 用于不需要 DP/EP token 通信的路径。
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/prepare_finalize/no_dp_ep.py:40`
-
 prepare 只做：
 
 ```text
@@ -895,21 +877,17 @@ prepare 只做：
 - 不改变 topk_ids / topk_weights。
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/prepare_finalize/no_dp_ep.py:57`
-
 finalize 只做：
 
 ```text
 TopKWeightAndReduce.apply(...)
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/prepare_finalize/no_dp_ep.py:80`
+`MoEPrepareAndFinalizeNoDPEPMonolithic` 则把 router_logits 直接交给 monolithic kernel，不做 dispatch。
 
 ### 13.2 NaiveDPEP：用 EP group dispatch/combine
 
 `MoEPrepareAndFinalizeNaiveDPEPModular` 用于 DP/EP 的朴素路径。
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/prepare_finalize/naive_dp_ep.py:71`
 
 prepare 做：
 
@@ -926,17 +904,16 @@ prepare 做：
 get_ep_group().dispatch(a1q, topk_weights, topk_ids, ...)
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/prepare_finalize/naive_dp_ep.py:158`
-
 finalize 做：
 
 ```text
-1. 先在本地对 top-k output 应用 weight_and_reduce；
-2. 再 get_ep_group().combine(out, ...)
-3. copy 回 output。
+1. 在本地对 top-k output 应用 weight_and_reduce；
+2. 通过 _allocate_combine_input() 准备 combine buffer；
+3. get_ep_group().combine_into_output(out, output, ...)；
+4. 写回 output。
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/prepare_finalize/naive_dp_ep.py:187`
+`combine_into_output()` 允许 backend 直接写入调用方的 output buffer，减少一次拷贝。
 
 ### 13.3 monolithic NaiveDPEP
 
@@ -944,24 +921,25 @@ monolithic 版本处理 router logits，而不是预先算好的 topk ids / weig
 
 ```text
 prepare：dispatch hidden_states + router_logits
+prepare_routed：dispatch topk_weights + topk_ids
 finalize：combine fused_expert_output
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/prepare_finalize/naive_dp_ep.py:212`
+如果 kernel 支持 precomputed routing，会使用 `prepare_routed()`。
 
 ---
 
 ## 14. EP 通信最终落到哪里
 
-`GroupCoordinator` 暴露了 MoE 专用的三个接口：
+`GroupCoordinator` 暴露了 MoE 专用的接口：
 
 ```text
 dispatch_router_logits(...)
 dispatch(...)
 combine(...)
+allocate_combine_input(...)
+combine_into_output(...)
 ```
-
-源码位置：`vllm/vllm/distributed/parallel_state.py:1201`
 
 它们会转给当前 group 的 `device_communicator`：
 
@@ -971,7 +949,7 @@ GroupCoordinator
   → all2all_manager
 ```
 
-如果没有 device communicator，则退化为 no-op。
+如果没有 device communicator，则退化为 no-op / copy。
 
 ### 14.1 device communicator 什么时候启用 all2all manager
 
@@ -979,18 +957,22 @@ GroupCoordinator
 
 ```text
 self.is_ep_communicator = unique_name.split(":")[0] == "ep"
-self.use_all2all = self.is_ep_communicator and use_ep
+self.use_all2all = self.is_ep_communicator and use_all2all
 ```
 
-其中 `use_ep` 当前根据 `parallel_config.data_parallel_size > 1` 设置。
+其中 `use_all2all` 由 `ParallelConfig.use_all2all` 传入：
 
-源码位置：`vllm/vllm/distributed/device_communicators/base_device_communicator.py:163`
+```text
+data_parallel_size > 1
+or use_sequence_parallel_moe
+or (enable_expert_parallel and prefill_context_parallel_size > 1)
+```
+
+即 EP 通信不只发生在 DP>1 时，MoE sequence parallel 或 EP+PCP 也会启用。
 
 ### 14.2 CUDA communicator 如何选择 all2all manager
 
 CUDA 下，如果 `use_all2all=True`，会根据 `all2all_backend` 创建 manager。
-
-源码位置：`vllm/vllm/distributed/device_communicators/cuda_communicator.py:121`
 
 大致映射：
 
@@ -1004,11 +986,17 @@ deepep_high_throughput：
 deepep_low_latency：
   DeepEPLLAll2AllManager
 
-mori_high_throughput / mori_low_latency：
-  MoriAll2AllManager
-
 deepep_v2：
   DeepEPV2All2AllManager
+
+mori / mori_high_throughput / mori_low_latency：
+  MoriAll2AllManager 或 MoriEPv2All2AllManager
+
+moonep：
+  MoonEPAll2AllManager
+
+mooncake_ep：
+  MooncakeEPAll2AllManager
 
 nixl_ep：
   NixlEPAll2AllManager
@@ -1018,6 +1006,9 @@ flashinfer_nvlink_two_sided：
 
 flashinfer_nvlink_one_sided：
   FlashInferNVLinkOneSidedManager
+
+passthrough：
+  PassThroughAll2AllManager
 ```
 
 ### 14.3 AgRsAll2AllManager 的语义
@@ -1025,6 +1016,9 @@ flashinfer_nvlink_one_sided：
 默认 `allgather_reducescatter` 的实现是：
 
 ```text
+dispatch_router_logits：
+  all_gatherv(hidden_states, router_logits, extras)
+
 dispatch：
   all_gatherv(hidden_states, topk_weights, topk_ids, extras)
 
@@ -1032,20 +1026,21 @@ combine：
   reduce_scatterv(hidden_states)
 ```
 
-源码位置：`vllm/vllm/distributed/device_communicators/all2all.py:42`
-
 `dispatch()` 会根据当前 batch 的 DP chunk sizes 做 all-gatherv：
 
 ```text
 sizes = dp_metadata.get_chunk_sizes_across_dp_rank()
-dist_group = get_ep_group() if is_sequence_parallel else get_dp_group()
 ```
 
-源码位置：`vllm/vllm/distributed/device_communicators/all2all.py:85`
+通信组由 `_get_comm_group()` 决定：
 
-`combine()` 会用相同 sizes 做 reduce-scatterv。
+```text
+is_sequence_parallel=True → get_ep_group()
+dp_world_size > 1 → get_dp_group()（EP+PCP+TP>1 时是 get_ep_group()）
+否则 → get_pcp_group()
+```
 
-源码位置：`vllm/vllm/distributed/device_communicators/all2all.py:125`
+`combine()` 会用相同 sizes 做 reduce-scatterv；`combine_into_output()` 直接写入目标 buffer。
 
 ---
 
@@ -1064,7 +1059,7 @@ prepare_finalize：
 对于朴素路径：
 
 ```text
-prepare_finalize 调 get_ep_group().dispatch/combine；
+prepare_finalize 调 get_ep_group().dispatch / combine_into_output；
 get_ep_group 再转到 all2all_manager。
 ```
 
@@ -1081,6 +1076,7 @@ prepare_finalize 可能直接使用对应高性能 kernel 的格式和异步接�
 no_dp_ep.py
 naive_dp_ep.py
 batched.py
+alltoall_batched.py
 ```
 
 也有：
@@ -1092,7 +1088,11 @@ deepep_v2.py
 flashinfer_nvlink_one_sided.py
 flashinfer_nvlink_two_sided.py
 mori.py
+mori_epv2.py
+moonep.py
+mooncake_ep.py
 nixl_ep.py
+passthrough.py
 ```
 
 这些文件不是 MoE expert GEMM 本身，而是“MoE 输入准备 + EP 通信 + 输出回收”的不同实现。
@@ -1151,6 +1151,8 @@ EP group 按 pipeline stage 隔离。
 不同 PP stage 的 MoE layers 不共享同一组 experts。
 ```
 
+elastic EP 当前不支持 PP，因此 `enable_elastic_ep` 要求 `pipeline_parallel_size == 1`。
+
 ### 16.4 EP + PCP
 
 `FusedMoEParallelConfig` 把 PCP 当成类似 DP 的维度参与 EP 展平。
@@ -1161,16 +1163,12 @@ EP group 按 pipeline stage 隔离。
 PCP serves the same function as DP here.
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/config.py:1135`
-
-MoERunner 中如果 `pcp_size > 1`，会额外：
+MoERunner 中如果 `pcp_size > 1` 且没有使用 all2all kernels，会额外：
 
 ```text
 forward 前 all_gather hidden_states / router_logits；
 forward 后 reduce_scatter hidden_states。
 ```
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:745`
 
 ---
 
@@ -1180,18 +1178,11 @@ forward 后 reduce_scatter hidden_states。
 
 `MoERunner` 中 shared experts 由 `SharedExperts` 包装。
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:277`
-
 shared experts 的输出和 routed experts 的输出最后相加：
 
 ```text
-if shared_output is not None:
-  result = shared_output + fused_output
-else:
-  result = fused_output
+result = fused_output if shared_output is None else shared_output + fused_output
 ```
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:709`
 
 ### 17.1 shared expert 的通信时机
 
@@ -1201,25 +1192,17 @@ else:
 _maybe_reduce_shared_expert_output()
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:411`
-
 否则会先把 shared + routed 加起来，再统一 all-reduce：
 
 ```text
 _maybe_reduce_final_output()
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:431`
-
-这两条 all-reduce 路径互斥。
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:683`
+这两条 all-reduce 路径互斥，由 `_fused_output_is_reduced` 控制。
 
 ### 17.2 shared experts 可以和 all2all overlap
 
 modular kernel 的异步 prepare/finalize 支持让 shared experts 和 dispatch/combine 重叠。
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/modular_kernel.py:1104`
 
 如果 prepare/finalize 支持 async：
 
@@ -1227,6 +1210,8 @@ modular kernel 的异步 prepare/finalize 支持让 shared experts 和 dispatch/
 prepare_async / finalize_async
   → 可以在等待通信时执行 shared experts
 ```
+
+`MoERunner` 在 `_forward_impl()` 中先调用 `_shared_experts.maybe_forward_async()`，随后在 `_apply_quant_method()` 中等待结果。
 
 ---
 
@@ -1241,27 +1226,18 @@ EPLB 的目标是：
 
 ### 18.1 EPLB 在构造阶段做什么
 
-`FusedMoE()` 中：
+`FusedMoEFactory()` 中：
 
 ```text
 if enable_eplb:
   eplb_state = EplbLayerState()
 ```
 
-并且要求：
-
-```text
-use_ep=True
-如果 global_num_experts % ep_size != 0，会报错
-```
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/layer.py:233`
+如果 `use_ep=True` 且 `global_num_experts % ep_size != 0`，会报错，因为 EPLB 只支持 experts 在 EP ranks 间均匀分布。
 
 ### 18.2 EPLB 在 router 阶段做什么
 
 router 先产生 logical expert ids，然后 `_apply_eplb_mapping()` 转成 physical expert ids，并记录 expert load。
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/router/base_router.py:181`
 
 CUDA-like 平台下，这个 mapping + record 是一个 Triton kernel：
 
@@ -1276,8 +1252,6 @@ _eplb_map_and_record_i32_kernel
 2. atomic_add 记录 physical expert 的 token load。
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/router/base_router.py:17`
-
 ### 18.3 EPLB state 如何注册到每一层
 
 `MoERunner.set_eplb_state()` 会把当前 MoE layer 的：
@@ -1290,7 +1264,7 @@ logical_replica_count
 
 注册到 router 的 `EplbLayerState`。
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:959`
+`EplbLayerState` / `EplbState` / `EplbModelState` 定义在 `vllm/distributed/eplb/eplb_state.py`；`EplbModelState` 维护 physical ↔ logical expert 映射、replica 计数和 expert load，`ExpertMapManager` 负责 global ↔ physical ↔ local 的运行时映射。
 
 ---
 
@@ -1306,11 +1280,7 @@ if local_id == -1:
   skip
 ```
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/routed_experts.py:592`
-
 如果启用 `enable_ep_weight_filter`，则可以在模型加载阶段更早跳过非本地 expert 权重，减少 I/O。
-
-配置说明位置：`vllm/vllm/config/parallel.py:164`
 
 它对下面这种权重特别有意义：
 
@@ -1322,15 +1292,23 @@ checkpoint 里所有 experts 是 3D fused tensor：
   过滤收益有限或不适用。
 ```
 
+启用 EPLB 时，每个 rank 还会读取 initial placement 中冗余 slot 所复制的 experts；elastic EP 则会加载所有 expert，因为后续可能扩缩到任意 rank。
+
 ---
 
 ## 20. sequence parallel / LoRA / DBO 的挂接点
 
 ### 20.1 sequence parallel
 
-`MoERunner._sequence_parallel_context()` 会从 forward context 里拿 DP metadata，并建立 SP local size 上下文。
+`MoERunner._sequence_parallel_context()` 会从 forward context 里拿 DP metadata，并建立 SP local size 上下文：
 
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py:585`
+```text
+ctx.dp_metadata.sp_local_sizes(
+    self.moe_config.sp_size,
+    pcp_size=self.moe_config.pcp_size,
+    use_ep=self.moe_config.use_ep,
+)
+```
 
 dispatch/combine 时会把 `is_sequence_parallel` 传给 EP group：
 
@@ -1339,15 +1317,11 @@ get_ep_group().dispatch(..., is_sequence_parallel=True/False)
 get_ep_group().combine(..., is_sequence_parallel=True/False)
 ```
 
-对应 all2all manager 会在 sequence parallel 时选择 EP group，否则常规 DP group。
-
-源码位置：`vllm/vllm/distributed/device_communicators/all2all.py:68`
+对应 all2all manager 会在 sequence parallel 时选择 EP group，否则按 DP / PCP 拓扑选择通信组。
 
 ### 20.2 LoRA
 
 NaiveDPEP prepare 支持把 per-token LoRA mapping 作为 `extra_tensors` 一起 dispatch。
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/prepare_finalize/naive_dp_ep.py:136`
 
 这样本地 expert rank 收到 token 后，也能知道每个 token 对应哪个 LoRA。
 
@@ -1361,8 +1335,6 @@ finalize_async()
 dbo_register_recv_hook()
 dbo_yield()
 ```
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/modular_kernel.py:1117`
 
 这让 MoE all2all 通信可以和其他计算重叠。
 
@@ -1409,8 +1381,6 @@ fallback MoE
 - batch invariance；
 - activation format。
 ```
-
-源码位置：`vllm/vllm/model_executor/layers/fused_moe/modular_kernel.py:536`
 
 ---
 
@@ -1513,9 +1483,8 @@ output: [M_local, H]
 日志里常见线索：
 
 ```text
-[EP Rank x/y] Expert parallelism is enabled...
 Using xxx all2all manager.
-rank ... is assigned as DP rank, PP rank, PCP rank, TP rank, EP rank, EPLB rank
+rank ... is assigned as DP rank ..., PP rank ..., PCP rank ..., TP rank ..., ETP rank ..., EP rank ..., EPLB rank ...
 ```
 
 ---
@@ -1541,7 +1510,7 @@ token 根据 expert id 发生跨 rank shuffle。
 ```text
 - dp_size / tp_size / pcp_size 是否形成 ep_size > 1；
 - quant method 是否支持 internal modular kernel；
-- all2all_backend；
+- all2all_backend 是 auto 还是显式指定；
 - prepare_finalize 是否被替换为 DeepEP / FlashInfer / NIXL 等实现；
 - 当前 device 和量化格式是否被 kernel 支持。
 ```
@@ -1599,10 +1568,11 @@ topk_ids 会被映射为 physical expert replica。
 | 路由 | `router/` | `FusedMoERouter`、`topk_ids`、`topk_weights` | 每个 token 选择 top-k expert |
 | 权重容器 | `routed_experts.py` | `RoutedExperts` | 持有本 rank experts 并加载权重 |
 | forward 编排 | `runner/moe_runner.py` | `MoERunner` | 串起 dispatch、routing、expert compute、combine |
-| 通信抽象 | `modular_kernel.py` | `PrepareAndFinalize` | 把量化、dispatch、combine 抽象成可替换组件 |
+| 通信抽象 | `modular_kernel.py` | `FusedMoEPrepareAndFinalizeModular` | 把量化、dispatch、combine 抽象成可替换组件 |
 | 默认通信 | `all2all.py` | `AgRsAll2AllManager` | all-gather dispatch + reduce-scatter combine |
-| 高性能通信 | `prepare_finalize/*`、`all2all.py` | DeepEP / FlashInfer / MoRI / NIXL | 更专用的 all2all / batched / async EP 路径 |
-| 负载均衡 | `eplb_state`、`base_router.py` | logical→physical map | 通过 redundant experts 做负载均衡 |
+| 高性能通信 | `prepare_finalize/*`、`all2all.py` | DeepEP / FlashInfer / MoRI / NIXL / MoonEP / Mooncake | 更专用的 all2all / batched / async EP 路径 |
+| 负载均衡 | `distributed/eplb/eplb_state.py`、`router/base_router.py` | `EplbState`、logical→physical map | 通过 redundant experts 做负载均衡 |
+| 弹性 EP | `distributed/elastic_ep/` | stateless group、`ElasticEPScalingState` | 不停机扩缩 DP / EP |
 
 ---
 
@@ -1616,7 +1586,8 @@ ExpertMapManager 决定每个 expert 在哪个 rank；
 Router 决定每个 token 去哪些 experts；
 Prepare/Finalize 和 all2all backend 负责把 token 发过去再收回来；
 RoutedExperts / quant method 负责本地 expert 计算；
-EPLB 可以在 logical expert 和 physical expert replica 之间动态重映射。
+EPLB 可以在 logical expert 和 physical expert replica 之间动态重映射；
+elastic EP 通过 stateless group 支持不停机扩缩。
 ```
 
 如果只记住一条主线，就是：

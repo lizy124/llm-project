@@ -2,13 +2,11 @@
 
 源码位置：
 
-- `vllm/vllm/v1/executor/abstract.py`
-- `vllm/vllm/v1/executor/uniproc_executor.py`
-- `vllm/vllm/v1/executor/multiproc_executor.py`
-- `vllm/vllm/v1/executor/ray_executor.py`
-- `vllm/vllm/v1/executor/ray_executor_v2.py`
-- `vllm/vllm/v1/engine/core.py`
-- `vllm/vllm/v1/worker/worker_base.py`
+- `vllm/v1/executor/abstract.py`
+- `vllm/v1/executor/uniproc_executor.py`
+- `vllm/v1/executor/multiproc_executor.py`
+- `vllm/v1/executor/ray_executor_v2.py`
+- `vllm/v1/engine/core.py`
 
 这个问题关注：`Executor` 在 vLLM V1 的执行链路里到底处于哪一层、负责什么、不负责什么；它如何根据配置选择单进程 / 多进程 / Ray 后端；它如何把 `SchedulerOutput` 送到 Worker；它如何把 Worker 的结果取回来；以及 profile、sleep、LoRA、KV transfer、distributed control 等控制面能力如何统一通过它转发。
 
@@ -73,7 +71,7 @@ EngineCore / 外层 Engine
 
 ## 3. Executor 的抽象定义
 
-核心抽象在：`vllm/v1/executor/abstract.py:37`
+核心抽象在 `vllm/v1/executor/abstract.py` 的 `Executor`：
 
 ```python
 class Executor(ABC):
@@ -82,30 +80,35 @@ class Executor(ABC):
     An executor is responsible for executing the model on one device,
     or it can be a distributed executor that can execute the model on multiple devices.
     """
+
+    uses_ray: bool = False  # whether the executor uses Ray for orchestration.
+    supports_pp: bool = False  # whether the executor supports PP
 ```
 
 这里有两个关键信息：
 
 1. `Executor` 是抽象基类，不是具体执行后端；
-2. 它既可以表示单设备执行，也可以表示分布式执行。
+2. 它既可以表示单设备执行，也可以表示分布式执行；
+3. 能力由两个类属性声明：`uses_ray` 和 `supports_pp`。
 
 ### 3.1 初始化时拿到的配置
 
 `Executor.__init__()` 会把 `VllmConfig` 中的关键子配置缓存到成员变量里：
 
-```text
-self.model_config
-self.cache_config
-self.lora_config
-self.load_config
-self.parallel_config
-self.scheduler_config
-self.device_config
-self.speculative_config
-self.observability_config
+```python
+self.vllm_config = vllm_config
+self.model_config = vllm_config.model_config
+self.cache_config = vllm_config.cache_config
+self.lora_config = vllm_config.lora_config
+self.load_config = vllm_config.load_config
+self.parallel_config = vllm_config.parallel_config
+self.scheduler_config = vllm_config.scheduler_config
+self.device_config = vllm_config.device_config
+self.speculative_config = vllm_config.speculative_config
+self.observability_config = vllm_config.observability_config
 ```
 
-位置：`abstract.py:95` 到 `abstract.py:110`
+随后调用子类实现的 `_init_executor()`。
 
 这说明 Executor 并不是“纯转发器”，它需要理解：
 
@@ -119,13 +122,25 @@ self.observability_config
 
 Executor 还维护一些运行态：
 
-```text
-is_sleeping
-sleeping_tags
-kv_output_aggregator
+```python
+self.sleeping_tags: set[str] = set()
+self.kv_output_aggregator: KVOutputAggregator | None = None
+self.ec_output_aggregator: ECOutputAggregator | None = None
 ```
 
-位置：`abstract.py:110` 到 `abstract.py:113`
+模块级常量声明了可睡眠的资源标签：
+
+```python
+SLEEP_TAGS = frozenset(("weights", "kv_cache"))
+```
+
+`is_sleeping` 不是独立字段，而是由 `sleeping_tags` 推导出来的属性：
+
+```python
+@property
+def is_sleeping(self) -> bool:
+    return bool(self.sleeping_tags)
+```
 
 这说明它除了执行，还承担一部分 lifecycle 状态管理。
 
@@ -133,28 +148,27 @@ kv_output_aggregator
 
 ## 4. Executor 怎么选具体后端
 
-入口是：
+入口是静态方法：
 
 ```python
 Executor.get_class(vllm_config)
 ```
-
-位置：`abstract.py:47`
 
 它根据 `parallel_config.distributed_executor_backend` 选择实现。
 
 ### 4.1 选择规则
 
 ```text
-- type 是 Executor 子类 → 直接使用
-- "ray" → RayDistributedExecutor 或 RayExecutorV2
-- "mp" → MultiprocExecutor
-- "uni" → UniProcExecutor
+- type 且是 Executor 子类 → 直接使用
+- "ray"     → RayExecutorV2
+- "mp"      → MultiprocExecutor
+- "uni"     → UniProcExecutor
 - "external_launcher" → ExecutorWithExternalLauncher
-- 其他字符串 → 按 qualname 动态解析
+- 其他字符串 → 按 qualname 动态解析，并校验是 Executor 子类
+- 其他类型 → 抛 ValueError
 ```
 
-对应源码：`abstract.py:48` 到 `abstract.py:92`
+对应实现位于 `Executor.get_class`：它会按需 import 具体后端类，避免顶层循环依赖。
 
 ### 4.2 这意味着什么
 
@@ -179,23 +193,26 @@ VllmConfig.parallel_config.distributed_executor_backend
 ```text
 - driver 和 worker 在同一进程；
 - 通过 WorkerWrapperBase 直接调用；
-- execute_model / sample_tokens 可直接同步或异步返回；
+- collective_rpc 用 run_method 同步执行，支持 single_value；
+- 若返回 AsyncModelRunnerOutput，用 AsyncOutputFuture 延迟取回；
 - supports_async_scheduling() = True
 ```
 
-初始化里会：
+`_init_executor()` 的顺序是：
 
 ```text
-1. 创建 driver_worker；
-2. 计算 distributed init 参数；
-3. init_worker();
-4. init_device();
-5. load_model();
+1. 创建 driver_worker = WorkerWrapperBase(rpc_rank=0)；
+2. _distributed_args() 计算 distributed_init_method / rank / local_rank；
+3. set_worker_net_device(local_rank, vllm_config)；
+4. init_worker(all_kwargs=[kwargs])；
+5. init_device()；
+6. load_model()（elastic EP 扩缩容场景走 elastic_ep_execute("load_model")）；
+7. current_platform.update_block_size_for_backend()。
 ```
 
-位置：`uniproc_executor.py:45` 到 `uniproc_executor.py:70`
-
 这条路径最简单，适合单机单进程或轻量部署。
+
+`UniProcExecutor` 还覆写了 `execute_model()` / `sample_tokens()` / `take_draft_token_ids()`，传入 `single_value=True`，让 `collective_rpc` 返回单值而不是列表。
 
 ### 5.2 MultiprocExecutor：多进程执行
 
@@ -204,8 +221,8 @@ VllmConfig.parallel_config.distributed_executor_backend
 它的特点是：
 
 ```text
-- 每个 Worker 在独立进程中；
-- 通过 MessageQueue / shared memory / pipe 做控制面通信；
+- 每个 Worker 在独立进程中（WorkerProc）；
+- 通过 MessageQueue 做控制面通信；
 - 支持 TP / PP / PCP / DP 相关并行拓扑；
 - 有 worker monitor 监控子进程存活；
 - supports_pp = True
@@ -214,65 +231,50 @@ VllmConfig.parallel_config.distributed_executor_backend
 初始化时会：
 
 ```text
-1. 计算 world size / TP / PP / PCP；
-2. 创建 broadcast MQ 和 response MQ；
-3. 启动多个 WorkerProc；
-4. 等待 worker ready；
-5. 初始化 worker 后端；
-6. 计算 output_rank。
+1. 计算 world size / TP / PP / PCP，并断言 world_size == tp * pp * pcp；
+2. 由 DP leader 创建 broadcast MessageQueue，导出 scheduler_output_handle；
+3. 启动多个 WorkerProc 进程；
+4. wait_for_ready 等待 worker ready，构造 WorkerProcHandle；
+5. 收集 response_mqs，等待队列就绪；
+6. 建立 futures_queue；
+7. _post_init_executor()；
+8. 计算 output_rank。
 ```
-
-位置：`multiproc_executor.py:103` 到 `multiproc_executor.py:260`
 
 这是 vLLM 里最典型的多进程执行后端。
 
-### 5.3 RayDistributedExecutor：Ray actor 后端
-
-源码：`vllm/v1/executor/ray_executor.py`
-
-它的特点是：
-
-```text
-- 通过 Ray actor 管理 worker；
-- 用 compiled DAG / Ray 调度执行；
-- 适配 Ray 生态；
-- 可处理 KV connector 场景；
-- uses_ray = True, supports_pp = True
-```
-
-它会在初始化时：
-
-```text
-1. 初始化 Ray cluster；
-2. 创建 workers；
-3. 计算是否使用 sampler；
-4. 初始化 KV / EC transfer 相关状态；
-5. 保存 scheduler_output 供后续 sample_tokens 使用。
-```
-
-位置：`ray_executor.py:64` 到 `ray_executor.py:99`，以及 `ray_executor.py:389` 之后
-
-### 5.4 RayExecutorV2：基于 MessageQueue 的 Ray 方案
+### 5.3 RayExecutorV2：Ray actor 后端
 
 源码：`vllm/v1/executor/ray_executor_v2.py`
 
-它复用 `MultiprocExecutor` 的 MQ 通信思路，但 worker 运行在 Ray actor 里。
-
-重点特征：
+它继承 `MultiprocExecutor`，复用同一套 MQ 控制面和 NCCL 数据面，只是把 Worker 放进 Ray actor 里：
 
 ```text
-- 继承 MultiprocExecutor；
-- Ray actor + MQ；
-- 支持 async scheduling；
-- 处理 placement group、bundle index、worker rank 重排；
-- 面向更复杂的分布式部署。
+- class RayExecutorV2(MultiprocExecutor)；
+- uses_ray = True, supports_pp = True；
+- 继承 MultiprocExecutor 的 async scheduling 能力；
+- RayWorkerProc 继承 WorkerProc，但把初始化拆成两步：
+  1) actor 创建时只保存参数，不做 device / model 初始化；
+  2) 拿到 GPU 后调用 initialize_worker() 完成完整初始化。
 ```
 
-位置：`ray_executor_v2.py:219` 起
+`_init_executor()` 的主线：
 
-### 5.5 ExecutorWithExternalLauncher
+```text
+1. initialize_ray_cluster(parallel_config)；
+2. 从 placement_group 生成 bundle 分配（或按 VLLM_RAY_BUNDLE_INDICES）；
+3. 创建 rpc_broadcast_mq；
+4. 把 RayWorkerProc actor 放进对应 placement group bundle；
+5. 发现每个 worker 的 node_id / physical_gpu_ids；
+6. 传入 assigned_physical_gpu_ids 完成 initialize_worker()；
+7. 计算 output_rank。
+```
 
-在 `uniproc_executor.py` 中定义。
+它不在 actor 创建时改写 `CUDA_VISIBLE_DEVICES`，而是在布局确定后把逻辑到物理的 GPU 映射传给 worker，这样多个 vLLM 实例可以共存于同一节点。
+
+### 5.4 ExecutorWithExternalLauncher
+
+在 `uniproc_executor.py` 中定义，继承 `UniProcExecutor`。
 
 它主要面向：
 
@@ -282,7 +284,14 @@ VllmConfig.parallel_config.distributed_executor_backend
 - 要求 deterministic execution。
 ```
 
-位置：`uniproc_executor.py:150` 到 `uniproc_executor.py:197`
+特点是：
+
+```text
+- 要求 VLLM_ENABLE_V1_MULTIPROCESSING=0；
+- distributed_init_method 固定为 "env://"，从 RANK / LOCAL_RANK 读取 rank；
+- determine_available_memory() 会对所有 rank 取 min；
+- shutdown() 额外调用 destroy_model_parallel()。
+```
 
 ---
 
@@ -290,7 +299,7 @@ VllmConfig.parallel_config.distributed_executor_backend
 
 从接口上看，Executor 负责以下几类事。
 
-### 6.1 创建和初始化 Worker
+### 6.1 初始化 Worker 与 KV cache 容量
 
 典型入口：
 
@@ -298,17 +307,26 @@ VllmConfig.parallel_config.distributed_executor_backend
 initialize_from_config(kv_cache_configs)
 ```
 
-位置：`abstract.py:118`
+它只是把每个 worker 的 `initialize_from_config` 通过 collective RPC 发下去：
 
-它会：
-
-```text
-1. 调用 workers 的 initialize_from_config();
-2. 调用 compile_or_warm_up_model();
-3. 收集 compilation time，并回写到 config。
+```python
+self.collective_rpc("initialize_from_config", args=(kv_cache_configs,))
 ```
 
-这是 Executor 进入“真正可运行状态”的关键步骤。
+真正收集编译时间的是另一个接口：
+
+```python
+compile_or_warm_up_model() -> list[CompilationTimes]
+```
+
+它会调用所有 worker 的 `compile_or_warm_up_model`，并把各 worker 的编译时间取 max 回写到 `vllm_config.compilation_config`：
+
+```text
+compilation_time = max(worker 的 language_model 编译时间)
+encoder_compilation_time = max(worker 的 encoder 编译时间)
+```
+
+extensible KV cache 场景下，EngineCore 在 warmup 后还会调用 `extend_kv_cache(num_blocks)` 提交最终容量。
 
 ### 6.2 分发模型执行
 
@@ -318,20 +336,16 @@ initialize_from_config(kv_cache_configs)
 execute_model(scheduler_output, non_block=False)
 ```
 
-位置：`abstract.py:210`
-
-它把 SchedulerOutput 传给所有 worker。
-
-在抽象实现里：
+抽象实现是：
 
 ```python
-output = self.collective_rpc("execute_model", args=(scheduler_output,), non_block=non_block)
+output = self.collective_rpc(
+    "execute_model", args=(scheduler_output,), non_block=non_block
+)
 return output[0]
 ```
 
-位置：`abstract.py:221` 到 `abstract.py:227`
-
-说明对大多数后端来说，Executor 只关心“发给 worker 并拿回结果”。
+也就是说，抽象层只取第一个 worker 的返回结果；具体后端会决定“第一个”是谁，以及是否要先聚合各 rank 的 connector 输出。
 
 ### 6.3 采样阶段
 
@@ -341,7 +355,7 @@ return output[0]
 sample_tokens(grammar_output, non_block=False)
 ```
 
-位置：`abstract.py:229` 到 `abstract.py:247`
+它的参数类型是 `GrammarOutput | None`。
 
 这个接口的存在说明：
 
@@ -350,23 +364,30 @@ execute_model() 不一定总是直接返回最终输出；
 sample_tokens() 可能需要单独调用。
 ```
 
-这一点在 Ray 后端尤其明显：
-
-```text
-execute_model() 先记录 scheduler_output；
-sample_tokens() 再真正执行 DAG 并生成输出。
-```
-
 ### 6.4 运行时控制
 
 Executor 还统一提供：
 
 ```text
+initialize_from_config()
+compile_or_warm_up_model()
+determine_available_memory()
+get_kv_cache_layer_configs()
+set_mamba_block_size()
+get_supported_kv_cache_layouts()
+set_kv_cache_layout()
+extensible_kv_cache_unsupported_reason()
+disable_extensible_kv_cache()
+extend_kv_cache()
+get_kv_connector_handshake_metadata()
 profile()
-execute_dummy_batch()
 save_sharded_state()
+execute_dummy_batch()
+probe_forward()
+take_draft_token_ids()
 sleep()
 wake_up()
+discard()
 shutdown()
 check_health()
 add_lora()
@@ -376,17 +397,16 @@ list_loras()
 reset_mm_cache()
 reset_encoder_cache()
 reinitialize_distributed()
+supports_draft_weight_updates()
 ```
 
-这些方法本质上都是把控制命令发给 Worker。
+这些方法本质上都是把控制命令发给 Worker，或在本地做少量汇总。
 
 ---
 
 ## 7. collective_rpc 是什么
 
-`collective_rpc()` 是 Executor 的核心底层接口。
-
-位置：`abstract.py:152` 到 `abstract.py:203`
+`collective_rpc()` 是 Executor 的核心底层接口，在抽象层声明为抽象方法。
 
 它的语义是：
 
@@ -404,6 +424,13 @@ timeout     超时
 non_block   是否异步返回 Future
 ```
 
+具体实现还会增加后端特有参数：
+
+```text
+UniProcExecutor:   single_value
+MultiprocExecutor: unique_reply_rank / kv_output_aggregator / ec_output_aggregator
+```
+
 ### 7.2 为什么它重要
 
 因为 Executor 的大多数能力都可以归纳成：
@@ -418,8 +445,8 @@ non_block   是否异步返回 Future
 ```text
 initialize_from_config()
 determine_available_memory()
-get_kv_cache_specs()
-get_supported_tasks()
+get_kv_cache_layer_configs()
+compile_or_warm_up_model()
 shutdown()
 profile()
 sleep()
@@ -434,9 +461,9 @@ wake_up()
 具体实现里可能：
 
 ```text
-- 返回单个值；
-- 返回 Future；
-- 聚合多个 worker 的输出；
+- 返回单个值（single_value / unique_reply_rank）；
+- 返回 Future（non_block=True）；
+- 聚合多个 worker 的 connector 输出；
 - 只取 output_rank 的结果。
 ```
 
@@ -464,29 +491,30 @@ Executor 的工作不是做 forward，而是把一轮 `SchedulerOutput` 送到 w
 
 直接调用本地 worker：
 
-```text
+```python
 run_method(self.driver_worker, "execute_model", args, kwargs)
 ```
 
-如果返回 `AsyncModelRunnerOutput`，还会通过 `AsyncOutputFuture` 延迟取回。
+如果返回 `AsyncModelRunnerOutput`，会先 `get_output()` 或包装成 `AsyncOutputFuture`。
 
 #### MultiprocExecutor
 
-通过 MQ 广播到所有 worker，然后从响应队列收结果。
+通过 `rpc_broadcast_mq` 广播到所有 worker，然后从 `response_mqs` 收结果。
 
-并且它支持：
+它的 `execute_model()` 明确指定：
 
-```text
-unique_reply_rank
-kv_output_aggregator
-output_rank
+```python
+unique_reply_rank=self.output_rank
+kv_output_aggregator=self.kv_output_aggregator
+ec_output_aggregator=self.ec_output_aggregator
+timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS
 ```
 
 因此适合真正的分布式环境。
 
-#### RayDistributedExecutor / RayExecutorV2
+#### RayExecutorV2
 
-会把 execute_model 变成 Ray actor 上的分布式执行任务，可能还会在 `sample_tokens()` 阶段再取结果。
+完全复用 `MultiprocExecutor` 的这一套 execute_model / sample_tokens 逻辑，只是 worker 进程变成 Ray actor。
 
 ### 8.3 一个关键细节：`None`
 
@@ -498,7 +526,7 @@ output_rank
 当前还没有最终 ModelRunnerOutput，需要紧接着调用 sample_tokens()。
 ```
 
-这个设计在异步 scheduling / structured output / pipeline 场景里很重要。
+这个设计在异步 scheduling / structured output / pipeline parallel 场景里很重要。
 
 ---
 
@@ -608,18 +636,14 @@ ModelRunner = model execution
 
 ### 11.1 `initialize_from_config()`
 
-位置：`abstract.py:118` 起
-
-这一步本质上是：
+它只做一件事：把每个 rank 的 `KVCacheConfig` 通过 collective RPC 交给对应 worker。
 
 ```text
-先把 KV cache 和模型 warmup 跑起来，
-让 worker 进入真正可服务状态。
+先把 KV cache 分配下去，
+让 worker 进入真正可服务状态的前置条件。
 ```
 
 ### 11.2 `determine_available_memory()`
-
-位置：`abstract.py:146`
 
 它通过 worker 计算可用显存，用于：
 
@@ -627,23 +651,25 @@ ModelRunner = model execution
 KV cache 大小估计 / profiling / auto-fit。
 ```
 
-### 11.3 `get_kv_cache_specs()`
+### 11.3 `get_kv_cache_layer_configs()`
 
-位置：`abstract.py:149`
-
-这是 EngineCore 初始化 KV cache 的关键输入之一。
+这是 EngineCore 初始化 KV cache 的关键输入之一。它按 rank 返回每层 KV cache 的 spec，EngineCore 据此生成 `KVCacheConfig`。
 
 ### 11.4 `EngineCore` 如何使用它
 
-在 `engine/core.py` 里：
+在 `vllm/v1/engine/core.py` 的 `_initialize_kv_caches` 中：
 
 ```python
-kv_cache_specs = self.model_executor.get_kv_cache_specs()
+layer_configs = self.model_executor.get_kv_cache_layer_configs()
 available_gpu_memory = self.model_executor.determine_available_memory()
+kv_cache_configs = get_kv_cache_configs(
+    vllm_config, layer_configs, available_gpu_memory, global_kv_cache_groups
+)
 self.model_executor.initialize_from_config(kv_cache_configs)
+compilation_times = self.model_executor.compile_or_warm_up_model()
+...
+self.model_executor.extend_kv_cache(num_blocks)
 ```
-
-位置：`engine/core.py:240` 到 `engine/core.py:348`
 
 也就是说，Executor 是 EngineCore 初始化模型执行环境的直接接口。
 
@@ -662,7 +688,7 @@ pin_lora(lora_id)
 list_loras()
 ```
 
-位置：`abstract.py:292` 到 `abstract.py:308`
+`add_lora` / `remove_lora` / `pin_lora` 用 `all(...)` 合并各 worker 的布尔结果；`list_loras` 断言所有 worker 的集合一致后返回。
 
 Executor 只负责转发，具体实现由 Worker / ModelRunner 完成。
 
@@ -675,8 +701,6 @@ reset_mm_cache()
 reset_encoder_cache()
 ```
 
-位置：`abstract.py:310` 到 `abstract.py:316`
-
 这说明 Executor 也要照顾多模态和 encoder cache 的控制接口。
 
 ### 12.3 profile
@@ -684,29 +708,25 @@ reset_encoder_cache()
 接口：
 
 ```text
-profile(is_start=True, profile_prefix=None)
+profile(is_start=True, profile_prefix=None, *,
+        delay_iterations=None, max_iterations=None, profiler_kwargs=None)
 ```
 
-位置：`abstract.py:256`
+当传入可选参数时，Executor 会先用 `_check_worker_profile_kwargs()` 检查 worker 的 `profile` 签名能否接受这些 override，再统一广播，避免失败后留下未读的 worker 回复。
 
-对 worker 统一开启或关闭 profiler。
+### 12.4 save_sharded_state / sleep / wake_up / discard
 
-### 12.4 save_sharded_state / sleep / wake_up
+`save_sharded_state(path, pattern, max_size)` 通过 collective RPC 转发到 worker 保存分片权重状态。
 
-`save_sharded_state()` 位于 `abstract.py:259` 到 `abstract.py:268`，通过 collective RPC 转发到 worker 保存分片权重状态。
-
-`sleep()` / `wake_up()` 位于 `abstract.py:318` 到 `abstract.py:357`
-
-Executor 的睡眠逻辑是：
+`sleep()` / `wake_up()` / `discard()` 的逻辑是：
 
 ```text
-1. 广播 sleep 到所有 worker；
-2. 记录 sleeping tags；
-3. 标记 executor 为 sleeping；
-4. wake_up 时按 tag 唤醒。
+1. sleep：广播 sleep(level)，并把 SLEEP_TAGS 记入 sleeping_tags；
+2. wake_up：广播 wake_up(tags)，成功后从 sleeping_tags 移除对应 tag；
+3. discard：广播 discard(tags)，把对应 tag 记为 sleeping。
 ```
 
-`UniProcExecutor` 和 `Worker` 侧分别会把这个控制落到内存池、权重、KV cache 等资源层。
+`Worker` 侧会把这个控制落到内存池、权重、KV cache 等资源层。
 
 ### 12.5 shutdown
 
@@ -715,8 +735,6 @@ Executor 的睡眠逻辑是：
 ```python
 shutdown()
 ```
-
-位置：`abstract.py:276`
 
 抽象层只要求广播 shutdown；
 多进程实现还要负责真正杀 worker 进程和回收队列。
@@ -739,35 +757,31 @@ shutdown()
 
 ### 13.1 worker 监控
 
-如果 worker 异常退出，会：
+如果 worker 异常退出，`start_worker_monitor()` 会：
 
 ```text
-1. 标记 executor failed;
-2. shutdown executor;
+1. 标记 executor is_failed；
+2. shutdown executor；
 3. 调用 failure callback。
 ```
-
-位置：`multiproc_executor.py:268` 到 `multiproc_executor.py:305`
 
 ### 13.2 结果收集策略
 
 `collective_rpc()` 会：
 
 ```text
-- 通过广播队列发送命令；
-- 从 response queue 接收结果；
+- 通过广播队列发送 (call_id, method, args, kwargs, output_rank)；
+- 从 response_mqs 接收结果；
 - 支持 unique_reply_rank；
-- 支持 kv_output_aggregator；
-- 支持 FutureWrapper 异步返回。
+- 支持 kv_output_aggregator / ec_output_aggregator；
+- 支持 FutureWrapper 异步返回与 poll()。
 ```
-
-位置：`multiproc_executor.py:343` 到 `multiproc_executor.py:405`
 
 ### 13.3 为什么要有 output_rank
 
 在 TP / PP 场景里，不是每个 worker 的结果都要回传给上层。
 
-例如 `ModelRunnerOutput` 往往只需要从：
+`ModelRunnerOutput` 往往只需要从：
 
 ```text
 last PP stage + first TP rank
@@ -775,7 +789,11 @@ last PP stage + first TP rank
 
 取回。
 
-所以 Executor 会在分布式拓扑中选一个输出 rank。
+`MultiprocExecutor._get_output_rank()` 因此计算：
+
+```python
+self.world_size - tensor_parallel_size * prefill_context_parallel_size
+```
 
 ---
 
@@ -783,32 +801,32 @@ last PP stage + first TP rank
 
 Ray 路径的特点和 multiprocessing 略不同。
 
-### 14.1 RayDistributedExecutor
+### 14.1 RayExecutorV2
 
 它强调：
 
 ```text
 - Ray cluster 初始化
-- actor 创建
-- compiled DAG 执行
-- scheduler_output 暂存
-- sample_tokens() 触发真正的 DAG 执行
+- placement group / bundle index 决定 worker 落点
+- actor 创建与 device 初始化分离
+- 复用 MultiprocExecutor 的 MQ 广播与 FutureWrapper
+- 复用同一套 execute_model / sample_tokens 语义
 ```
 
 ### 14.2 为什么 execute_model 和 sample_tokens 分开
 
-因为 Ray 后端里，某些情况下：
+因为执行层里，某些情况下：
 
 ```text
-execute_model() 只是设置状态；
-sample_tokens() 才真正触发 DAG 并返回结果。
+execute_model() 可能只完成 forward / logits 并返回 None；
+sample_tokens() 才真正完成采样并返回结果。
 ```
 
 这与 async scheduling 配合得比较紧。
 
 ### 14.3 KV connector 场景
 
-RayExecutorV2 / RayDistributedExecutor 还要考虑：
+MultiprocExecutor / RayExecutorV2 都要考虑：
 
 ```text
 - connector 是否存在
@@ -824,17 +842,49 @@ RayExecutorV2 / RayDistributedExecutor 还要考虑：
 
 ### 15.1 EngineCore 怎么依赖 Executor
 
-在 `engine/core.py` 中，EngineCore 用 Executor 做这些事：
+在 `vllm/v1/engine/core.py` 中，EngineCore 用 Executor 做这些事：
 
 ```text
-get_kv_cache_specs()
+get_kv_cache_layer_configs()
+set_mamba_block_size()
+get_supported_kv_cache_layouts()
+set_kv_cache_layout()
+extensible_kv_cache_unsupported_reason()
+disable_extensible_kv_cache()
 determine_available_memory()
 initialize_from_config()
+compile_or_warm_up_model()
+extend_kv_cache()
+supported_tasks
 execute_model()
 sample_tokens()
-get_kv_connector_handshake_metadata()
-execute_dummy_batch()
 take_draft_token_ids()
+execute_dummy_batch()
+probe_forward()
+profile()
+reset_mm_cache()
+reset_encoder_cache()
+get_kv_connector_handshake_metadata()
+sleep()
+wake_up()
+discard()
+is_sleeping
+add_lora() / remove_lora() / pin_lora() / list_loras()
+supports_draft_weight_updates()
+shutdown()
+```
+
+`EngineCore.step()` 的主链路是：
+
+```python
+scheduler_output = self.scheduler.schedule(...)
+future = self.model_executor.execute_model(scheduler_output, non_block=True)
+grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
+model_output = self._wait_for_output(future)
+if model_output is None:
+    model_output = self.model_executor.sample_tokens(grammar_output)
+self._process_aborts_queue()
+engine_core_outputs = self.scheduler.update_from_output(scheduler_output, model_output)
 ```
 
 ### 15.2 这说明什么
@@ -889,6 +939,10 @@ Executor 负责把 execute 这一步真正落到 worker 上。
 不是。
 
 它是 Executor 的统一抽象，即便单进程后端也会沿用同样的接口语义。
+
+### 16.5 `get_kv_cache_layer_configs()` 是什么？
+
+当前代码里 Executor 暴露的是 `get_kv_cache_layer_configs()`，返回每层的 `KVCacheLayerConfig`；ModelRunner 侧对应的也是 `get_kv_cache_layer_configs()`。
 
 ---
 

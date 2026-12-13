@@ -8,7 +8,7 @@
 
 ```text
 waiting 请求第一次被调度时，Scheduler 先查本地 prefix cache，
-再把本地命中 token 数传给 KV Connector 查询外部额外命中，
+再把 block 对齐后的本地命中 token 数传给 KV Connector 查询外部额外命中，
 最终用：
 
 num_computed_tokens = num_new_local_computed_tokens + num_external_computed_tokens
@@ -42,8 +42,8 @@ if request.num_computed_tokens == 0:
 ```text
 waiting request
   → 查询本地 prefix cache
-  → 得到 num_new_local_computed_tokens
-  → 如果有 KV Connector，查询外部 KV cache
+  → 得到 num_new_local_computed_tokens 和 shared_prefix_boundary
+  → 如果有 KV Connector，用 block 对齐的本地命中查询外部 KV cache
   → 得到 num_external_computed_tokens 和 load_kv_async
   → 合并为 num_computed_tokens
   → 用 request.num_tokens - num_computed_tokens 计算剩余要 prefill 的 token
@@ -54,13 +54,16 @@ waiting request
 核心源码是：
 
 ```python
-new_computed_blocks, num_new_local_computed_tokens, shared_prefix_boundary = (
-    self.kv_cache_manager.get_computed_blocks(request)
-)
+(
+    new_computed_blocks,
+    num_new_local_computed_tokens,
+    request.shared_prefix_boundary,
+    hit_diverged,
+) = self._get_local_prefix_cache_hit(request, max_cache_hit_length)
 
 ext_tokens, load_kv_async = (
     self.connector.get_num_new_matched_tokens(
-        request, num_new_local_computed_tokens
+        request, block_aligned_local
     )
 )
 
@@ -68,7 +71,6 @@ num_computed_tokens = (
     num_new_local_computed_tokens + num_external_computed_tokens
 )
 ```
-
 
 最终效果是：
 
@@ -96,7 +98,6 @@ request.num_tokens_with_spec + request.num_output_placeholders - request.num_com
 if request.num_computed_tokens == 0:
 ```
 
-
 这里的含义是：
 
 ```text
@@ -114,8 +115,8 @@ else:
     new_computed_blocks = self.kv_cache_manager.empty_kv_cache_blocks
     num_new_local_computed_tokens = 0
     num_computed_tokens = request.num_computed_tokens
+    effective_computed_tokens = num_computed_tokens
 ```
-
 
 也就是说：
 
@@ -134,16 +135,17 @@ request.num_computed_tokens > 0：
 普通本地 prefix cache 查询是：
 
 ```python
-new_computed_blocks, num_new_local_computed_tokens, shared_prefix_boundary = (
-    self.kv_cache_manager.get_computed_blocks(request)
+blocks, num_local, shared_prefix_boundary = (
+    self.kv_cache_manager.get_computed_blocks(request, max_cache_hit_length)
 )
 ```
-
 
 `KVCacheManager.get_computed_blocks()` 当前返回三个值：
 
 ```python
-def get_computed_blocks(self, request: Request) -> tuple[KVCacheBlocks, int, int]:
+def get_computed_blocks(
+    self, request: Request, max_cache_hit_length: int | None = None
+) -> tuple[KVCacheBlocks, int, int]:
 ```
 
 源码文件：`vllm/v1/core/kv_cache_manager.py`
@@ -154,7 +156,7 @@ def get_computed_blocks(self, request: Request) -> tuple[KVCacheBlocks, int, int
 |---|---|
 | `new_computed_blocks` | 本地 prefix cache 命中的 KV blocks |
 | `num_new_local_computed_tokens` | 本地 prefix cache 命中的 token 数 |
-| `shared_prefix_boundary` | 稀疏保留组（如 Mamba/SWA）需要保留的共享前缀边界；普通模型通常为 0 |
+| `shared_prefix_boundary` | 稀疏保留组（Mamba / sliding window）尚未缓存、需要在 chunk 边界停下的共享前缀位置；普通模型为 0 |
 
 函数注释说：
 
@@ -162,15 +164,18 @@ def get_computed_blocks(self, request: Request) -> tuple[KVCacheBlocks, int, int
 # A tuple containing:
 # - A list of blocks that are computed for the request.
 # - The number of computed tokens.
-# - The shared prefix boundary for sparse KV groups.
+# - `shared_prefix_boundary`: the block-aligned token position of
+#   a shared prefix that a sparse-retention group (Mamba / sliding
+#   window) has not cached yet (Marconi-style APC), or 0 if none.
 ```
-
 
 因此，本地 prefix cache 的回答是：
 
 ```text
 这个请求的前缀中，有多少 token 的 KV 已经在本地 vLLM KV Cache 里，可以直接复用。
 ```
+
+`_get_local_prefix_cache_hit()` 是 Scheduler 侧的薄封装：普通模型直接把 `get_computed_blocks()` 的结果补一个 `hit_diverged=False` 返回；只有 connector 声明支持 divergent local hybrid hit 时，才走 `get_computed_blocks_for_connector()`。
 
 ---
 
@@ -179,16 +184,22 @@ def get_computed_blocks(self, request: Request) -> tuple[KVCacheBlocks, int, int
 `get_computed_blocks()` 里有一个前置判断：
 
 ```python
-if not self.enable_caching or request.skip_reading_prefix_cache:
-    return self.empty_kv_cache_blocks, 0
+if not self.prefix_cache_lookup_enabled(request):
+    return self.empty_kv_cache_blocks, 0, 0
 ```
 
+`prefix_cache_lookup_enabled()` 的定义是：
+
+```python
+return self.enable_caching and request.prefix_cache_hit_limit != 0
+```
 
 也就是说，以下情况本地 prefix cache 命中直接为 0：
 
 ```text
 1. prefix caching 没启用；
-2. request 被标记为 skip_reading_prefix_cache。
+2. request.prefix_cache_hit_limit == 0，
+   即 sampling / pooling 参数里开启了 skip_reading_prefix_cache。
 ```
 
 源码注释解释了 `skip_reading_prefix_cache` 的典型来源：
@@ -198,6 +209,7 @@ if not self.enable_caching or request.skip_reading_prefix_cache:
 # or calls a pooling model with all pooling
 ```
 
+`Request.get_prefix_cache_hit_limit()` 会把这类请求映射为 0；prompt logprobs / prompt logprob token ids 场景则会映射为首个需要打分的 prompt 行。
 
 所以即使 KV Cache 里可能存在相同前缀，如果该请求不能读 prefix cache，也会返回：
 
@@ -210,12 +222,18 @@ num_new_local_computed_tokens = 0
 
 ## 5. 为什么 full cache hit 也要重算最后一个 token
 
-本地 prefix cache 查询时，会设置：
+本地 prefix cache 查询时，最大命中长度由：
 
 ```python
-max_cache_hit_length = request.num_tokens - 1
+max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
 ```
 
+`Request.get_max_cache_hit_length()` 的定义是：
+
+```python
+limits = (self.num_tokens - 1, self.prefix_cache_hit_limit, bound)
+return min(limit for limit in limits if limit is not None)
+```
 
 注释解释：
 
@@ -223,7 +241,6 @@ max_cache_hit_length = request.num_tokens - 1
 # When all tokens hit the cache, we must recompute the last token
 # to obtain logits. Thus, set max_cache_hit_length to prompt_length - 1.
 ```
-
 
 意思是：
 
@@ -260,26 +277,34 @@ request.num_tokens
 普通路径中，`get_computed_blocks()` 调用：
 
 ```python
-computed_blocks, num_new_computed_tokens = (
+computed_blocks, num_new_computed_tokens, num_uncached = (
     self.coordinator.find_longest_cache_hit(
-        request.block_hashes, max_cache_hit_length
+        request.block_hashes, max_cache_hit_length, request.num_tokens
     )
 )
 ```
-
 
 这里的输入是：
 
 | 参数 | 含义 |
 |---|---|
 | `request.block_hashes` | 请求 token 按 block 形成的 hash，用于 prefix cache 查找 |
-| `max_cache_hit_length` | 最多允许命中的 token 长度，通常是 `request.num_tokens - 1` |
+| `max_cache_hit_length` | 最多允许命中的 token 长度，通常是 `request.num_tokens - 1`，并受 `prefix_cache_hit_limit` 与外部 bound 收紧 |
+| `request.num_tokens` | 请求长度，用于在 hybrid / sparse 场景下判断共享前缀边界 |
 
 输出是：
 
 ```text
 从请求开头开始，最长连续可复用的本地 KV blocks，
-以及它们对应的 token 数。
+它们对应的 token 数，以及尚未被稀疏保留组缓存的共享前缀长度。
+```
+
+`shared_prefix_boundary` 由这两部分相加得到：
+
+```python
+shared_prefix_boundary = (
+    num_new_computed_tokens + num_uncached if num_uncached else 0
+)
 ```
 
 注意是“prefix” cache，所以它关心的是从开头连续命中，而不是任意中间片段命中。
@@ -288,28 +313,29 @@ computed_blocks, num_new_computed_tokens = (
 
 ## 7. prefix cache stats 如何记录
 
-如果开启 stats：
+Scheduler 在 block 分配成功后，通过 KV Cache Manager 记录本地 prefix cache 统计：
 
 ```python
-if self.log_stats:
-    self.prefix_cache_stats.record(
-        num_tokens=request.num_tokens,
-        num_hits=num_new_computed_tokens,
-        preempted=request.num_preemptions > 0,
+if did_prefix_cache_lookup:
+    self.kv_cache_manager.record_prefix_cache_stats(
+        request, num_new_local_computed_tokens
     )
 ```
 
-
-Scheduler 侧在 hybrid 特殊路径中也会记录类似统计：
+源码文件：`vllm/v1/core/kv_cache_manager.py`
 
 ```python
-self.kv_cache_manager.prefix_cache_stats.record(
-    num_tokens=request.num_tokens,
-    num_hits=num_new_local_computed_tokens,
-    preempted=request.num_preemptions > 0,
-)
+def record_prefix_cache_stats(self, request: Request, num_hits: int) -> None:
+    # Don't count a request that skipped the cache lookup.
+    if not self.collect_stats or not self.prefix_cache_lookup_enabled(request):
+        return
+    assert self.prefix_cache_stats is not None
+    self.prefix_cache_stats.record(
+        num_tokens=request.num_tokens,
+        num_hits=num_hits,
+        preempted=request.num_preemptions > 0,
+    )
 ```
-
 
 这里统计的是：
 
@@ -336,86 +362,90 @@ PREEMPTED / num_computed_tokens = 0
 
 ## 8. Hybrid + Mamba + Connector 的特殊本地命中路径
 
-Scheduler 中有一个特殊分支：
+当配置了 KV Connector，并且 connector 声明支持 divergent local hybrid hit 时，Scheduler 会走：
 
 ```python
-if (
-    self.connector is not None
-    and self.has_mamba_layers
-    and isinstance(
-        self.kv_cache_manager.coordinator,
-        HybridKVCacheCoordinator,
+if connector is not None and connector.supports_divergent_local_hybrid_hits:
+    return self.kv_cache_manager.get_computed_blocks_for_connector(
+        request, max_cache_hit_length
     )
+```
+
+`get_computed_blocks_for_connector()` 只在 Hybrid + Mamba 且存在 full-attention group 时才做特殊处理：
+
+```python
+coordinator = self.coordinator
+if not (
+    self.kv_cache_config.has_mamba_layers
+    and isinstance(coordinator, HybridKVCacheCoordinator)
+    and coordinator.full_attention_group_id is not None
 ):
-    computed, per_group_hits = (
-        self.kv_cache_manager.coordinator.find_longest_cache_hit_per_group(
-            request.block_hashes,
-            request.num_tokens - 1,
-        )
-    )
+    return *self.get_computed_blocks(request, max_cache_hit_length), False
 ```
 
-
-这个路径用于 Hybrid + Mamba 模型，并且配置了 KV Connector 的场景。
-
-这里不是只返回一个全局命中长度，而是返回每个 KV cache group 的命中：
+否则它按 group 独立查询：
 
 ```python
-computed, per_group_hits
+computed, per_group_hits = coordinator.find_longest_cache_hit_per_group(
+    request.block_hashes, max_cache_hit_length, request.num_tokens
+)
 ```
 
-然后：
+然后取 full-attention group 的命中长度作为本地命中：
 
 ```python
-num_new_local_computed_tokens = max(per_group_hits)
+num_local = per_group_hits[fa_group_id]
 ```
-
 
 源码注释解释：
 
-```python
-# For Mamba hybrid models,
-# num_new_local_computed_tokens should be the FA hit
-# length. This value is passed to the connector's
-# get_num_new_matched_tokens which computes:
-# external = total - local_computed.
+```text
+Report the full-attention hit as the local prefix - the connector
+transfers the remaining suffix and the Mamba state is transferred
+unconditionally by nixl's `_apply_prefix_caching`.
 ```
-
 
 这里的关键点是：
 
 ```text
 Hybrid/Mamba 下，不同 group 的 cache 命中可能不同；
-Scheduler 要给 connector 一个本地已经命中的 token 数，
+Scheduler 用 full-attention 命中长度告诉 connector 本地已经命中了多少，
 connector 再基于它计算外部还需要补多少。
+避免重新传输 D-side 已经缓存的 FA blocks；
+Mamba state 仍由 worker 侧 _apply_prefix_caching 无条件处理。
 ```
 
-新 commit 的注释还明确了这个值取 FA hit length 的原因：避免重新传输 D-side 已经缓存的 FA blocks；Mamba state 仍由 worker 侧 `_apply_prefix_caching` 无条件处理。
+如果某个 lagging group 的命中反而比 full attention 更深，说明 full-attention blocks 已被驱逐，此时会回退到所有 group 都能同意的边界：
+
+```python
+if any(hit > per_group_hits[fa_group_id] for hit in per_group_hits):
+    return *self.get_computed_blocks(request, max_cache_hit_length), False
+```
+
+返回值第四个字段 `hit_diverged` 表示 `min(per_group_hits) < num_local`，即更深的本地命中需要 connector 补 Mamba state 才有效。
 
 这属于特殊模型路径，普通 decoder-only full attention 模型一般走 `get_computed_blocks()`。
 
 ---
 
-## 9. Mamba 下的 uncached common prefix hint
+## 9. Mamba 下的 shared prefix boundary
 
-在 Hybrid / Mamba 场景中，Scheduler 还会读取一个 hint：
+在 Hybrid / Mamba 场景中，`get_computed_blocks()` 会把 `shared_prefix_boundary` 写回请求：
 
 ```python
-if self.has_mamba_layers:
-    num_uncached_common_prefix_tokens = getattr(
-        self.kv_cache_manager.coordinator,
-        "num_uncached_common_prefix_tokens",
-        0,
-    )
+request.shared_prefix_boundary
 ```
-
 
 这个值后续传给：
 
 ```python
-self._mamba_block_aligned_split(..., num_uncached_common_prefix_tokens)
+self._mamba_block_aligned_split(
+    request,
+    num_new_tokens,
+    num_new_local_computed_tokens,
+    num_external_computed_tokens,
+)
 ```
-
 
 它不是外部 KV 命中数，而是 Mamba / Marconi-style APC 逻辑使用的提示：
 
@@ -424,6 +454,8 @@ self._mamba_block_aligned_split(..., num_uncached_common_prefix_tokens)
 Scheduler 可以把本轮 chunk 切到公共前缀边界，
 优先把公共前缀缓存起来。
 ```
+
+在 `_mamba_block_aligned_split()` 内部，这个位置作为 `junction`，并在 `start < junction < end` 时成为 chunk 的强制停止点（按 block 对齐或按 prompt 内 junction 处理）。
 
 因此它属于 prefix cache 调度优化的辅助信息。
 
@@ -434,14 +466,16 @@ Scheduler 可以把本轮 chunk 切到公共前缀边界，
 如果配置了 KV Connector，Scheduler 会在本地 prefix cache 之后查询外部 KV cache：
 
 ```python
-if self.connector is not None:
-    ext_tokens, load_kv_async = (
-        self.connector.get_num_new_matched_tokens(
-            request, num_new_local_computed_tokens
-        )
+partial_tail = num_new_local_computed_tokens % self.block_size
+block_aligned_local = num_new_local_computed_tokens - partial_tail
+ext_tokens, load_kv_async = (
+    self.connector.get_num_new_matched_tokens(
+        request, block_aligned_local
     )
+)
+if request.skip_reading_external_kv:
+    ext_tokens, load_kv_async = 0, False
 ```
-
 
 这个接口返回两个值：
 
@@ -453,17 +487,43 @@ if self.connector is not None:
 注意，传给 connector 的第二个参数是：
 
 ```text
-num_new_local_computed_tokens
+block_aligned_local
 ```
 
-也就是本地 prefix cache 已经命中的 token 数。
+也就是本地 prefix cache 已经命中的 token 数，向下对齐到 block 边界。
 
 这非常关键：
 
 ```text
 外部 KV cache 不应该重复计算本地已经命中的部分；
 它返回的是相对本地命中之外的额外命中。
+向下对齐是为了让严格更长的远端命中可以覆盖本地 sub-block tail，
+而不触发 copy-on-write。
 ```
+
+`request.skip_reading_external_kv` 在 `prefix_cache_hit_limit` 非空时为真，即被限制读缓存长度的请求只复用本地 prefix cache，不查外部 KV。
+
+### 10.1 partial tail 的三种处理
+
+拿到 `ext_tokens` 后，Scheduler 会结合本地命中是否落在 block 中间做决策：
+
+```text
+partial_tail 且 ext_tokens > partial_tail：
+  远端命中严格超过完整本地命中，
+  用 truncate_computed_blocks() 截掉本地 partial block，
+  num_new_local_computed_tokens 回退到 block 对齐值，
+  num_external_computed_tokens = ext_tokens。
+
+partial_tail 且 ext_tokens <= partial_tail：
+  保留本地 sub-block tail，不加载外部 KV，
+  num_external_computed_tokens = 0，
+  load_kv_async 清零。
+
+没有 partial tail：
+  num_external_computed_tokens = ext_tokens。
+```
+
+如果 `hit_diverged` 且最终 `num_external_computed_tokens == 0`，Scheduler 会重新用 `get_computed_blocks()` 把边界调和到所有 group 都同意的位置，避免更深本地命中的 resume 边界没有有效 Mamba state。
 
 ---
 
@@ -475,7 +535,6 @@ Scheduler 拿到 connector 返回值后：
 num_external_computed_tokens = ext_tokens
 ```
 
-
 之后合并：
 
 ```python
@@ -483,7 +542,6 @@ num_computed_tokens = (
     num_new_local_computed_tokens + num_external_computed_tokens
 )
 ```
-
 
 这里把外部 KV cache 命中的 token 也叫 computed tokens，因为从 Scheduler 的角度看：
 
@@ -515,26 +573,19 @@ Scheduler 对应处理是：
 
 ```python
 if ext_tokens is None:
-    request_queue.pop_request()
-    step_skipped_waiting.prepend_request(request)
+    # The request cannot be scheduled because
+    # the KVConnector couldn't determine
+    # the number of matched tokens.
+    skip_request(request_queue)
     continue
 ```
-
-
-源码注释说：
-
-```python
-# the KVConnector couldn't determine
-# the number of matched tokens.
-```
-
 
 含义：
 
 ```text
 connector 暂时还不能回答这个请求外部命中了多少 token；
 Scheduler 不会猜测，也不会阻塞整个 waiting 队列；
-而是把请求临时放入 skipped_waiting，后续再问。
+而是把请求临时放回原队列，后续再问。
 ```
 
 这类请求不一定是 blocked status。它可能仍然是：
@@ -558,30 +609,39 @@ connector_prefix_cache_queries = (
 connector_prefix_cache_hits = num_external_computed_tokens
 ```
 
-
-含义：
+含义是：
 
 ```text
 外部 KV cache 查询范围 = request.num_tokens - 本地已命中 token 数；
 外部 KV cache 命中数 = connector 返回的额外命中 token 数。
 ```
 
-分配 block 成功后，如果统计对象存在，会记录：
+分配 block 成功后，如果统计对象存在且本轮不是 deferred load，会记录：
 
 ```python
 self.connector_prefix_cache_stats.record(
     num_tokens=connector_prefix_cache_queries,
     num_hits=connector_prefix_cache_hits,
-    preempted=request.num_preemptions > 0,
+    preempted=preempted,
+    hits_by_source=(
+        self.connector.get_external_cache_hit_sources(
+            request, connector_prefix_cache_hits
+        )
+        if connector_prefix_cache_hits and not preempted
+        else None
+    ),
 )
 ```
 
+其中 `preempted = request.num_preemptions > 0`，`hits_by_source` 让 connector 进一步报告命中来自哪一层缓存。
 
 这说明外部 KV cache 的统计是在：
 
 ```text
 查询得到确定命中数，并且本轮 block 分配成功后记录。
 ```
+
+如果本轮走了 async scheduling 下的 deferred load，这条统计会推迟到 `_drain_deferred_loads()` 中补记。
 
 ---
 
@@ -601,7 +661,7 @@ Scheduler 先得到：
 num_new_local_computed_tokens = 3000
 ```
 
-然后调用 connector：
+3000 是 block 对齐的，因此调用 connector：
 
 ```python
 get_num_new_matched_tokens(request, 3000)
@@ -632,7 +692,6 @@ num_new_tokens = 10000 - 8000 = 2000
 assert num_computed_tokens <= request.num_tokens
 ```
 
-
 这保证：
 
 ```text
@@ -656,10 +715,11 @@ get_num_new_matched_tokens(request, local_hit)
 
 ## 16. prefill stats 如何记录 local / external 命中
 
-如果请求带有 prefill stats：
+如果请求带有 prefill stats，并且这是首次调度（未被抢占过）：
 
 ```python
-if request.prefill_stats is not None:
+# Track first scheduled prefill, not post-preemption repeat prefills
+if request.prefill_stats and request.num_preemptions <= 0:
     assert num_computed_tokens <= request.num_prompt_tokens
     request.prefill_stats.set(
         num_prompt_tokens=request.num_prompt_tokens,
@@ -668,7 +728,6 @@ if request.prefill_stats is not None:
     )
 ```
 
-
 这说明 Scheduler 会把三类信息记录到请求统计里：
 
 ```text
@@ -676,13 +735,6 @@ prompt 总 token 数；
 本地 prefix cache 命中的 token 数；
 外部 KV cache 命中的 token 数。
 ```
-
-注释特别说明：
-
-```python
-# Track first scheduled prefill, not post-preemption repeat prefills
-```
-
 
 也就是说，这里的 prefill stats 更关注第一次进入 prefill 时的 cache 命中，而不是每次被抢占后重复 prefill 的命中。
 
@@ -695,7 +747,6 @@ prompt 总 token 数；
 ```python
 num_new_tokens = request.num_tokens - num_computed_tokens
 ```
-
 
 所以：
 
@@ -741,10 +792,10 @@ Scheduler 会走特殊路径：
 
 ```python
 if load_kv_async:
+    # KVTransfer: loading remote KV, do not allocate for new work.
     assert num_external_computed_tokens > 0
     num_new_tokens = 0
 ```
-
 
 含义：
 
@@ -756,7 +807,14 @@ if load_kv_async:
 
 这时虽然不消耗 token budget 做计算，但仍然需要分配 KV blocks。
 
-新 commit 里 async KV load 还会临时禁用 speculative lookahead slots，避免本地和远端 block 计数不一致；并在分配前用 `_inflight_prefill_reserved_blocks()` 计算其他 in-flight prefill 需要保留的 blocks，作为 `reserved_blocks` 传入分配逻辑，避免 async load 占满可用空间。
+async KV load 还会做两件事：
+
+```text
+临时禁用 speculative lookahead slots：
+  effective_lookahead_tokens = 0；
+在分配前用 _inflight_prefill_reserved_blocks() + _spec_decode_step_blocks
+计算 reserved_blocks，避免 async load 占满可用空间。
+```
 
 后续分配时会传：
 
@@ -764,12 +822,13 @@ if load_kv_async:
 delay_cache_blocks=load_kv_async
 ```
 
-
 表示：
 
 ```text
 这些 blocks 是给异步 KV transfer 用的，暂时延迟正式 cache。
 ```
+
+同时会传 `skip_zeroing_group_ids`，让 async load 将要写入的 group 不被并发清零。
 
 ---
 
@@ -778,21 +837,21 @@ delay_cache_blocks=load_kv_async
 async load 分配 block 成功后：
 
 ```python
-request = request_queue.pop_request()
 if load_kv_async:
     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
-    step_skipped_waiting.prepend_request(request)
+    self._kv_transfer_req_ids.add(request.request_id)
     request.num_computed_tokens = num_computed_tokens
-    self._inflight_prefills.add(request)
+    self._reserve_parked(request)
+    self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
+    skip_request(request_queue)
     continue
 ```
-
 
 也就是说：
 
 ```text
 外部 KV async load 请求不会 append 到 self.running；
-它会进入 WAITING_FOR_REMOTE_KVS，并被放回 skipped_waiting。
+它会进入 WAITING_FOR_REMOTE_KVS，并由 skip_request() 放回 kv_holding_waiting。
 ```
 
 它的状态迁移是：
@@ -803,10 +862,12 @@ WAITING
   → load_kv_async=True
   → allocate_slots(delay_cache_blocks=True)
   → WAITING_FOR_REMOTE_KVS
-  → skipped_waiting
+  → kv_holding_waiting
 ```
 
-Worker 完成加载后，会在后续输出中报告 `finished_recving`，Scheduler 再把请求状态恢复成 `WAITING` 或 `PREEMPTED`。这里恢复的是 `request.status`；队列位置不一定立即搬回 `self.waiting`，可能仍从 `skipped_waiting` 队头继续尝试调度。
+Worker 完成加载后，会在后续输出中报告 `finished_recving`，Scheduler 再把请求状态恢复成 `WAITING` 或 `PREEMPTED`。这里恢复的是 `request.status`；请求仍从 `kv_holding_waiting` 队头继续尝试调度。
+
+`_kv_transfer_req_ids` 非空会让 `SchedulerOutput.has_pending_kv_transfers` 为真，提示 Worker 在 step 之间轮询 connector 的传输完成情况。
 
 ---
 
@@ -818,13 +879,21 @@ Worker 完成加载后，会在后续输出中报告 `finished_recving`，Schedu
 _update_waiting_for_remote_kv(request)
 ```
 
-
 这个函数里会真正 cache blocks：
 
 ```python
 self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens)
 ```
 
+如果加载失败（请求在 `failed_recving_kv_req_ids` 中），`request.num_computed_tokens` 已在 `_update_requests_with_invalid_blocks()` / `_handle_failed_recving()` 中修正：
+
+```text
+num_computed_tokens > 0：
+  只 cache 已成功加载的部分，并按需记录剩余 block 需要清零。
+
+num_computed_tokens == 0：
+  释放已分配的 blocks，允许重试时命中本地 cache。
+```
 
 如果完整 prompt 都从远端命中，还要回退一个 token：
 
@@ -833,7 +902,6 @@ if request.num_computed_tokens == request.num_tokens:
     request.num_computed_tokens = request.num_tokens - 1
 ```
 
-
 原因和本地 full prefix hit 一样：
 
 ```text
@@ -841,7 +909,7 @@ if request.num_computed_tokens == request.num_tokens:
 为了采样下一个 token，也需要重新计算最后一个 token 的 logits。
 ```
 
-如果 KV load 失败，则会根据已成功加载的 token 数修正 `request.num_computed_tokens`，并只缓存有效部分。
+另外，如果启用了 SWA bounded replay 且这次 load 没有带回窗口，`_mark_prefix_replay()` 会把命中末尾的 replay 窗口计为需要重算，并回退 `num_computed_tokens`。
 
 ---
 
@@ -852,28 +920,33 @@ if request.num_computed_tokens == request.num_tokens:
 waiting 请求调用：
 
 ```python
+num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)
 new_blocks = self.kv_cache_manager.allocate_slots(
     request,
-    num_new_tokens,
+    num_tokens_past_hit,
     num_new_computed_tokens=num_new_local_computed_tokens,
     new_computed_blocks=new_computed_blocks,
     num_lookahead_tokens=effective_lookahead_tokens,
     num_external_computed_tokens=num_external_computed_tokens,
     delay_cache_blocks=load_kv_async,
-    ...
+    skip_zeroing_group_ids=(...),
+    num_encoder_tokens=num_encoder_tokens,
+    full_sequence_must_fit=self.scheduler_reserve_full_isl,
+    reserved_blocks=reserved_blocks,
+    has_scheduled_reqs=bool(self.running),
 )
 ```
-
 
 这些参数的含义是：
 
 | 参数 | 含义 |
 |---|---|
-| `num_new_tokens` | 本轮需要本地模型实际计算的 token 数 |
+| `num_tokens_past_hit` | 本轮需要本地模型实际计算、且落在命中范围之外的 token 数 |
 | `num_new_computed_tokens` | 本地 prefix cache 命中的 token 数 |
 | `new_computed_blocks` | 本地 prefix cache 命中的 KV blocks |
 | `num_external_computed_tokens` | 外部 KV cache 额外命中的 token 数 |
 | `delay_cache_blocks` | 是否异步加载外部 KV，延迟正式 cache blocks |
+| `skip_zeroing_group_ids` | 会被 async load 写入的 group，暂不清零 |
 
 所以 `allocate_slots()` 不是只为未命中 token 分配 block。它还要把：
 
@@ -882,6 +955,8 @@ new_blocks = self.kv_cache_manager.allocate_slots(
 为外部命中的 token 分配接收 blocks；
 为本轮新计算 token 分配新 blocks。
 ```
+
+当 chunk 完全落在 replay 范围内时，`num_tokens_past_hit` 可以是 0，此时分配仍然有效，因为它需要“接管”已命中的 computed blocks。
 
 ---
 
@@ -898,6 +973,8 @@ def allocate_new_computed_blocks(
     new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
     num_local_computed_tokens: int,
     num_external_computed_tokens: int,
+    num_tokens_main_model: int,
+    skip_zeroing_group_ids: tuple[int, ...] = (),
 ) -> None:
 ```
 
@@ -915,8 +992,14 @@ manager.add_local_computed_blocks(...)
 
 ```python
 if num_external_computed_tokens > 0:
-    for manager in self.single_type_managers:
-        manager.allocate_external_computed_blocks(...)
+    for i, manager in enumerate(self.single_type_managers):
+        manager.allocate_external_computed_blocks(
+            request_id,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+            record_for_zeroing=i not in skip_zeroing_group_ids,
+            num_tokens_main_model=num_tokens_main_model,
+        )
 ```
 
 对应实现：`KVCacheCoordinator`
@@ -963,7 +1046,8 @@ def add_local_computed_blocks(
 关键代码包括：
 
 ```python
-self.block_pool.touch(new_computed_blocks)
+if self.enable_caching:
+    self.block_pool.touch(new_computed_blocks)
 req_blocks.extend([self._null_block] * num_skipped_blocks)
 req_blocks.extend(new_computed_blocks)
 self.num_cached_block[request_id] = len(req_blocks)
@@ -991,6 +1075,8 @@ def allocate_external_computed_blocks(
     request_id: str,
     num_local_computed_tokens: int,
     num_external_computed_tokens: int,
+    record_for_zeroing: bool = True,
+    num_tokens_main_model: int = 0,
 ) -> None:
 ```
 
@@ -1006,12 +1092,17 @@ num_total_computed_tokens = (
 
 对应实现：`SingleTypeKVCacheManager`
 
-然后为外部 computed tokens 对应的 block 范围分配新 blocks：
+然后先补齐 leading null blocks，再为外部 computed tokens 对应的 block 范围分配新 blocks：
 
 ```python
-allocated_blocks = self.block_pool.get_new_blocks(
-    cdiv(num_total_computed_tokens, self.block_size) - len(req_blocks)
-)
+num_computed_blocks = cdiv(num_total_computed_tokens, self.block_size)
+num_null_blocks = min(
+    self._num_unbacked_leading_blocks(num_tokens_main_model),
+    num_computed_blocks,
+) - len(req_blocks)
+req_blocks.extend([self._null_block] * max(num_null_blocks, 0))
+num_new_blocks = max(0, num_computed_blocks - len(req_blocks))
+allocated_blocks = self.block_pool.get_new_blocks(num_new_blocks)
 req_blocks.extend(allocated_blocks)
 ```
 
@@ -1022,17 +1113,19 @@ req_blocks.extend(allocated_blocks)
 ```text
 本地 prefix hit 使用已有 cached blocks；
 外部 KV hit 需要本地新 blocks 承接远端 KV；
-这些 blocks 后续由 connector / worker load KV，或者在同步路径中变成可用 KV。
+leading null block 是 attention 跳过的位置，connector 会跳过它们只加载有 backing 的 block。
 ```
 
-如果当前 manager 需要记录新 block id，外部分配出来的新 block id 会追加到 `new_block_ids`，后续可用于需要 zeroing 的新 block 处理：
+如果当前 manager 需要记录新 block id，外部分配出来的新 block id 会追加到 `new_block_ids`，后续用于需要 zeroing 的新 block 处理：
 
 ```python
-if self._record_new_block_ids:
+if self._record_new_block_ids and record_for_zeroing:
     self.new_block_ids.extend(b.block_id for b in allocated_blocks)
 ```
 
 对应实现：`SingleTypeKVCacheManager`
+
+这些 id 最终会通过 `SchedulerOutput.new_block_ids_to_zero` 下发给 Worker。
 
 ---
 
@@ -1047,7 +1140,6 @@ self.connector.update_state_after_alloc(
     num_external_computed_tokens,
 )
 ```
-
 
 这一步的作用是：
 
@@ -1084,11 +1176,13 @@ build_connector_meta()
   → 把 load metadata 放进 SchedulerOutput 给 Worker
 ```
 
+如果本轮的 `update_state_after_alloc()` 需要推迟到某个 GPU step 之后（`defer_async_loads`），Scheduler 会先把参数记入 `self.deferred_loads`，由 `_drain_deferred_loads()` 在 fence 通过后补调。
+
 ---
 
-## 26. SimpleCPUOffload 的例子
+## 26. SimpleCPUOffloadScheduler 的例子
 
-以 `SimpleCPUOffload` 为例，connector scheduler 的查询函数是：
+以 `SimpleCPUOffloadScheduler` 为例，connector scheduler 的查询函数是：
 
 ```python
 def get_num_new_matched_tokens(
@@ -1098,14 +1192,21 @@ def get_num_new_matched_tokens(
 
 源码文件：`vllm/v1/simple_kv_offload/manager.py`
 
-它会根据本地已经 computed 的 token 数跳过前面的 hashes：
+它会先处理“不能读外部 KV”的情况：
+
+```python
+if request.skip_reading_external_kv:
+    return 0, False
+```
+
+然后根据本地已经 computed 的 token 数跳过前面的 hashes：
 
 ```python
 num_skipped_hashes = num_computed_tokens // self.hash_block_size
 remaining_hashes = request.block_hashes[num_skipped_hashes:]
 ```
 
-对应实现：`SimpleCPUOffload`
+对应实现：`SimpleCPUOffloadScheduler`
 
 然后设置最大命中长度：
 
@@ -1113,32 +1214,38 @@ remaining_hashes = request.block_hashes[num_skipped_hashes:]
 max_hit_len = request.num_tokens - 1 - num_computed_tokens
 ```
 
-对应实现：`SimpleCPUOffload`
+对应实现：`SimpleCPUOffloadScheduler`
 
 这和本地 prefix cache 的逻辑一致：即使全命中，也要保留最后 token 重新计算 logits。
 
 如果 CPU cache 命中：
 
 ```python
-cpu_hit_blocks, hit_length = self.cpu_coordinator.find_longest_cache_hit(
-    remaining_hashes, max_hit_len
+cpu_hit_blocks, hit_length, num_uncached = (
+    self.cpu_coordinator.find_longest_cache_hit(remaining_hashes, max_hit_len)
 )
 ```
 
-对应实现：`SimpleCPUOffload`
+对应实现：`SimpleCPUOffloadScheduler`
 
 命中后会 pin 住 CPU blocks，避免在 `update_state_after_alloc()` 前被 LRU 回收：
 
 ```python
-self.cpu_block_pool.touch(pin_blocks)
-self._pending_cpu_hits[request.request_id] = (
-    cpu_hit_blocks,
-    hit_length,
-)
-return hit_length, True
+if hit_length > 0:
+    pin_blocks = [
+        blk for grp in cpu_hit_blocks for blk in grp if not blk.is_null
+    ]
+    self.cpu_block_pool.touch(pin_blocks)
+    self._pending_cpu_hits[request.request_id] = (
+        cpu_hit_blocks,
+        hit_length,
+        num_computed_tokens,
+    )
+    return hit_length, True
+return 0, False
 ```
 
-对应实现：`SimpleCPUOffload`
+对应实现：`SimpleCPUOffloadScheduler`
 
 这个例子说明：
 
@@ -1156,7 +1263,10 @@ Offloading connector 的 scheduler 接口是：
 
 ```python
 def get_num_new_matched_tokens(
-    self, request: Request, num_computed_tokens: int
+    self,
+    request: Request,
+    num_computed_tokens: int,
+    max_num_new_tokens: int | None = None,
 ) -> tuple[int | None, bool]:
 ```
 
@@ -1182,13 +1292,18 @@ req_status.num_locally_computed_tokens = num_computed_tokens
 
 对应实现：`OffloadingConnector scheduler`
 
-然后查询外部命中；如果请求被标记为 `skip_reading_prefix_cache`，则直接视为 0 命中：
+然后查询外部命中；如果请求被标记为不能读外部 KV，或此前加载失败、manager 不可读，则直接视为 0 命中：
 
 ```python
-if request.skip_reading_prefix_cache:
+if (
+    request.skip_reading_external_kv
+    or req_status.load_failed
+    or not self._offloading_enabled
+    or not self.access_mode.can_read
+):
     num_hit_tokens = 0
 else:
-    num_hit_tokens = self._lookup(req_status)
+    num_hit_tokens = self._lookup(req_status, max_num_new_tokens, probe=probe)
 ```
 
 对应实现：`OffloadingConnector scheduler`
@@ -1196,12 +1311,15 @@ else:
 最后返回：
 
 ```python
-return num_hit_tokens, bool(num_hit_tokens)
+sync_load = self._reserve_sync_load(
+    req_status, num_computed_tokens, num_hit_tokens
+)
+return num_hit_tokens, bool(num_hit_tokens) and not sync_load
 ```
 
 对应实现：`OffloadingConnector scheduler`
 
-也就是说，在这个实现里，只要有外部命中，就会走 async load。
+也就是说，在这个实现里，外部命中不一定走 async load：能一次性同步加载时 `sync_load=True`，第二个返回值为 False。
 
 ---
 
@@ -1219,13 +1337,11 @@ request.num_computed_tokens == request.num_tokens
 request.num_computed_tokens = request.num_tokens - 1
 ```
 
-
 这和本地 prefix cache 的：
 
 ```python
 max_cache_hit_length = request.num_tokens - 1
 ```
-
 
 是一致的。
 
@@ -1254,7 +1370,6 @@ cache 命中最终影响的是本轮 `num_new_tokens`。
 ```python
 num_new_tokens = request.num_tokens - num_computed_tokens
 ```
-
 
 所以：
 
@@ -1302,6 +1417,7 @@ request.status: WAITING / PREEMPTED → RUNNING
 request.num_computed_tokens = num_computed_tokens
 ```
 
+同步外部命中还会让 `SchedulerOutput.has_sync_kv_loads` 为真。
 
 然后 `_update_after_schedule()` 再加上本轮调度 token。
 
@@ -1313,8 +1429,7 @@ request.num_computed_tokens = num_computed_tokens
 request.status: WAITING / PREEMPTED → WAITING_FOR_REMOTE_KVS
 ```
 
-
-请求不会进入 running，而是放入 skipped_waiting，等待 Worker 报告 KV load 完成。
+请求不会进入 running，而是放回 `kv_holding_waiting`，等待 Worker 报告 KV load 完成。
 
 ---
 
@@ -1327,7 +1442,7 @@ prefix / external KV 命中结果会影响多个输出字段。
 ```text
 num_scheduled_tokens[request_id]
 req_to_new_blocks[request_id]
-scheduled_new_reqs / scheduled_resumed_reqs
+scheduled_new_reqs
 scheduled_cached_reqs
 ```
 
@@ -1337,19 +1452,36 @@ scheduled_cached_reqs
 scheduler_output.kv_connector_metadata = meta
 ```
 
-
 这个 metadata 来自：
 
 ```python
 meta = self._build_kv_connector_meta(self.connector, scheduler_output)
 ```
 
-
 作用是：
 
 ```text
 把本轮需要 load / save 的 KV transfer 信息传给 Worker。
 ```
+
+此外还有两个与外部 KV 直接相关的布尔字段：
+
+```python
+has_sync_kv_loads=has_sync_kv_loads,
+has_pending_kv_transfers=bool(self._kv_transfer_req_ids),
+```
+
+含义是：
+
+```text
+has_sync_kv_loads：
+  本轮有请求消费了 connector 在本 step 内同步加载的 KV。
+
+has_pending_kv_transfers：
+  还有 async KV load / send 在途，Worker 需要在 step 之间轮询 connector。
+```
+
+如果 async load 写入的 block 需要避免与其他路径竞争清零，还会通过 `new_block_ids_to_zero` 和 `kv_cache_block_copies` 等字段下发 block 级信息。
 
 ---
 
@@ -1471,7 +1603,7 @@ Scheduler 会：
 2. connector.update_state_after_alloc(...)；
 3. request.status = WAITING_FOR_REMOTE_KVS；
 4. request.num_computed_tokens = 9999；
-5. 请求进入 skipped_waiting；
+5. 请求进入 kv_holding_waiting；
 6. 本轮不进入 running。
 ```
 
@@ -1485,10 +1617,10 @@ Scheduler 会：
 
 不是。
 
-Scheduler 传给 connector 的参数是本地已经命中的 token 数：
+Scheduler 传给 connector 的参数是本地已经命中的 token 数（向下对齐到 block 边界）：
 
 ```python
-get_num_new_matched_tokens(request, num_new_local_computed_tokens)
+get_num_new_matched_tokens(request, block_aligned_local)
 ```
 
 connector 应返回的是：
@@ -1620,17 +1752,20 @@ async external KV load 则把“计算”变成“加载”，请求先进入 WA
 ```text
 本地 prefix cache 查询：
   new_computed_blocks, num_new_local_computed_tokens, shared_prefix_boundary =
-      kv_cache_manager.get_computed_blocks(request)
+      kv_cache_manager.get_computed_blocks(request, max_cache_hit_length)
+  （connector 支持 divergent local hybrid hit 时走
+    get_computed_blocks_for_connector，额外返回 hit_diverged）
 
 外部 KV cache 查询：
+  block_aligned_local = num_new_local_computed_tokens - partial_tail
   ext_tokens, load_kv_async = connector.get_num_new_matched_tokens(
       request,
-      num_new_local_computed_tokens,
+      block_aligned_local,
   )
 
 外部查询不确定：
   if ext_tokens is None:
-      move request to step_skipped_waiting
+      skip_request(request_queue)
       continue
 
 合并命中：
@@ -1648,7 +1783,7 @@ async external KV load：
       num_new_tokens = 0
       allocate_slots(..., delay_cache_blocks=True)
       request.status = WAITING_FOR_REMOTE_KVS
-      step_skipped_waiting.prepend_request(request)
+      skip_request(request_queue)
 
 进入 running 前：
   request.num_computed_tokens = num_computed_tokens

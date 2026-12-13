@@ -562,7 +562,7 @@ if request.abort_immediately:
 
 ```text
 requests dict；
-waiting / skipped_waiting；
+waiting / kv_holding_waiting / async_kv_waiting；
 running；
 ```
 

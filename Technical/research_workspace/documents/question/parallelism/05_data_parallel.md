@@ -2,18 +2,21 @@
 
 源码位置：
 
-- `vllm/vllm/config/parallel.py`
-- `vllm/vllm/distributed/parallel_state.py`
-- `vllm/vllm/v1/engine/async_llm.py`
-- `vllm/vllm/v1/engine/input_processor.py`
-- `vllm/vllm/v1/engine/core_client.py`
-- `vllm/vllm/v1/engine/core.py`
-- `vllm/vllm/v1/engine/coordinator.py`
-- `vllm/vllm/v1/engine/utils.py`
-- `vllm/vllm/v1/executor/`
-- `vllm/vllm/v1/worker/dp_utils.py`
-- `vllm/vllm/v1/worker/gpu_worker.py`
-- `vllm/vllm/v1/worker/gpu_model_runner.py`
+- `vllm/config/parallel.py`
+- `vllm/config/vllm.py`
+- `vllm/distributed/parallel_state.py`
+- `vllm/forward_context.py`
+- `vllm/v1/engine/async_llm.py`
+- `vllm/v1/engine/input_processor.py`
+- `vllm/v1/engine/core_client.py`
+- `vllm/v1/engine/core.py`
+- `vllm/v1/engine/coordinator.py`
+- `vllm/v1/engine/utils.py`
+- `vllm/v1/executor/`
+- `vllm/v1/worker/gpu/dp_utils.py`
+- `vllm/v1/worker/dp_utils.py`
+- `vllm/v1/worker/gpu_worker.py`
+- `vllm/v1/worker/gpu/model_runner.py`
 
 本问题关注：Data Parallel 在 vLLM V1 中如何把请求分给不同 DP replica；每个 DP replica 内部如何继续使用 TP / PP / PCP / DCP / EP；EngineCore、Executor、Worker、DP coordinator 如何协同；以及 DP 下 SchedulerOutput、KV cache、batch padding、cudagraph、load balancing、MoE wave coordination 分别在哪里处理。
 
@@ -58,7 +61,7 @@ internal LB / external LB / hybrid LB 有什么区别？
 MoE DP 为什么还需要 wave coordination 和 dummy batch？
 DP 下 KV cache 是否 replica-local？
 SchedulerOutput / ModelRunnerOutput 在 DP 下如何归属？
-GPUModelRunner 为什么还要 coordinate_batch_across_dp？
+GPUModelRunner 为什么还要跨 DP 同步 batch descriptor 和 padding？
 ```
 
 ---
@@ -103,21 +106,19 @@ DP 不是把一个 SchedulerOutput 切成多份给多个 replica，而是每个 
 
 ### 4.1 TP / PP / CP 是副本内部并行
 
-`ParallelConfig.world_size` 先描述单个 DP replica 内部需要多少 worker rank；当前实现里，它不是这里显式定义的方法，而是由 `world_size_across_dp()` 用作“副本内 world size”的乘数项。
-
-位置：`vllm/vllm/config/parallel.py:517`
+`ParallelConfig.world_size` 在 `__post_init__()` 中计算为：
 
 ```text
-world_size_across_dp = world_size * data_parallel_size
+world_size = pipeline_parallel_size * tensor_parallel_size * prefill_context_parallel_size
 ```
 
-也就是说，这里的 `world_size` 语义仍然是单个 DP replica 内部的 `PP × TP × PCP` worker 数。
+external_launcher 下还会再乘 `data_parallel_size`。
+
+也就是说，普通部署中 `world_size` 的语义是单个 DP replica 内部的 `PP × TP × PCP` worker 数。
 
 ### 4.2 DP 把这个副本复制多份
 
 `world_size_across_dp` 才把 DP 算进去：
-
-位置：`vllm/vllm/config/parallel.py:517`
 
 ```text
 world_size_across_dp = world_size * data_parallel_size
@@ -136,8 +137,6 @@ world_size_across_dp = world_size * data_parallel_size
 
 `initialize_model_parallel()` 的注释给了全局 rank 维度顺序：
 
-位置：`vllm/vllm/distributed/parallel_state.py:1713`
-
 ```text
 ExternalDP x DP x PP x PCP x TP
 ```
@@ -147,16 +146,15 @@ ExternalDP x DP x PP x PCP x TP
 | group | 维度含义 |
 |---|---|
 | TP | tensor parallel group |
+| ETP | engram tensor parallel group，默认复用 TP |
 | PP | pipeline parallel group |
 | PCP | prefill context parallel group |
-| DCP | decode context parallel group，复用 TP 维度 |
+| DCP | decode context parallel group，PCP=1 时复用 TP 维度 |
 | DP | data parallel group |
-| EP | expert parallel group，MoE 时通常会组合 DP / TP / PCP |
+| EP | expert parallel group，MoE 时组合 DP / PCP / TP |
 | EPLB | expert parallel load balancing 专用 group |
 
-DP group 的构造在：
-
-位置：`vllm/vllm/distributed/parallel_state.py:1874`
+DP group 的构造在 `initialize_model_parallel()` 中：
 
 ```text
 all_ranks.transpose(1, 4)
@@ -170,21 +168,21 @@ all_ranks.transpose(1, 4)
 同一个 TP/PP/PCP 坐标上的不同 DP rank 会组成一个 DP group。
 ```
 
+elastic EP 下 DP / EP group 用 `_init_stateless_group()` 创建，便于动态扩缩。
+
 ### 4.4 EP 和 DP 的关系
 
 `ParallelConfig.data_parallel_size` 的字段说明里明确提到：
 
-位置：`vllm/vllm/config/parallel.py:126`
-
 ```text
 MoE layers will be sharded according to the product of
-the tensor parallel size and data parallel size.
+the tensor, prefill-context, and data parallel sizes.
 ```
 
 所以对 MoE 模型，DP 不只是“多份完全独立副本”这么简单：
 
 ```text
-MoE expert parallel 可能把 expert 维度和 DP 维度组合起来，
+MoE expert parallel 会把 expert 维度和 DP / PCP / TP 维度组合起来，
 这会带来跨 DP rank 的 collective 约束。
 ```
 
@@ -195,8 +193,6 @@ MoE expert parallel 可能把 expert 维度和 DP 维度组合起来，
 ## 5. DP 相关配置
 
 核心配置集中在 `ParallelConfig`。
-
-位置：`vllm/vllm/config/parallel.py:117`
 
 ### 5.1 data_parallel_size
 
@@ -212,8 +208,6 @@ data_parallel_size：DP replica 总数。
 data_parallel_size_local：当前进程 / 当前节点本地管理的 DP engine 数。
 ```
 
-位置：`vllm/vllm/config/parallel.py:129`
-
 它还有一个特殊值：
 
 ```text
@@ -224,10 +218,8 @@ data_parallel_size_local：当前进程 / 当前节点本地管理的 DP engine 
 
 ```text
 data_parallel_rank：当前 DP rank 的全局编号。
-data_parallel_rank_local：当前 DP rank 在本地进程 / 节点内的编号。
+data_parallel_rank_local：当前 DP rank 在本地进程 / 节点内的编号，SPMD 模式下才设置。
 ```
-
-位置：`vllm/vllm/config/parallel.py:133`
 
 `data_parallel_rank` 会影响：
 
@@ -240,13 +232,13 @@ data_parallel_rank_local：当前 DP rank 在本地进程 / 节点内的编号�
 - MoE DP wave 协调。
 ```
 
+`data_parallel_index` 在 `run_engine_core()` 中先设为传入的 `dp_rank`，即使 dense 模型后来把 `data_parallel_size` 重置为 1，它仍保留原始 DP engine 语义。
+
 ### 5.4 data_parallel_backend
 
 ```text
 data_parallel_backend = "mp" | "ray"
 ```
-
-位置：`vllm/vllm/config/parallel.py:144`
 
 它控制 DP EngineCore 的启动方式：
 
@@ -268,8 +260,6 @@ distributed_executor_backend：单个 engine 内部 worker/executor 怎么分布
 data_parallel_external_lb：外部负载均衡模式。
 ```
 
-位置：`vllm/vllm/config/parallel.py:146`
-
 典型语义是：
 
 ```text
@@ -277,15 +267,13 @@ data_parallel_external_lb：外部负载均衡模式。
 跨 rank 的请求分流由外部 LB 做。
 ```
 
-在这种模式下，vLLM 内部不会在所有 DP rank 之间做完整 internal LB。
+该模式只支持在线 MoE 部署；dense 模型应使用多个独立 vLLM 实例，而不是 `--data-parallel-*` 参数。显式给 `vllm serve` 传 `--data-parallel-rank` 时也会隐式进入 external LB。
 
 ### 5.6 data_parallel_hybrid_lb
 
 ```text
 data_parallel_hybrid_lb：混合负载均衡模式。
 ```
-
-位置：`vllm/vllm/config/parallel.py:153`
 
 语义是：
 
@@ -297,8 +285,6 @@ data_parallel_hybrid_lb：混合负载均衡模式。
 ### 5.7 local_engines_only
 
 `local_engines_only` 是一个派生属性：
-
-位置：`vllm/vllm/config/parallel.py:531`
 
 ```text
 local_engines_only = data_parallel_external_lb or data_parallel_hybrid_lb
@@ -315,8 +301,6 @@ external / hybrid LB：client 只管理本地 EngineCores。
 
 如果不是通过 engine args 显式指定 DP，`__post_init__()` 会从环境变量读取：
 
-位置：`vllm/vllm/config/parallel.py:849`
-
 ```text
 VLLM_DP_SIZE
 VLLM_DP_RANK
@@ -331,8 +315,6 @@ VLLM_DP_MASTER_PORT
 Offline data parallel mode is not supported/useful for dense models.
 ```
 
-位置：`vllm/vllm/config/parallel.py:857`
-
 ---
 
 ## 6. EngineCore 是如何按 DP 拆分的
@@ -340,8 +322,6 @@ Offline data parallel mode is not supported/useful for dense models.
 ### 6.1 每个 DP rank 对应一个 EngineCore 进程 / actor
 
 `launch_core_engines()` 根据 DP 配置启动 engine。
-
-位置：`vllm/vllm/v1/engine/utils.py:1072`
 
 它会读取：
 
@@ -362,11 +342,19 @@ local_engines_only = external/hybrid LB
 - 本地启动哪些 EngineCoreProc。
 ```
 
+`DPCoordinator` 的启动条件是：
+
+```text
+vllm_config.needs_dp_coordinator
+and not offline_mode
+and dp_rank == 0
+```
+
+`needs_dp_coordinator` 对 MoE DP>1 始终为真（即使 external LB，也需要 wave coordination）；对 dense 模型只在 internal / hybrid LB 下为真。
+
 ### 6.2 CoreEngineProcManager 启动本地 DP engines
 
 `CoreEngineProcManager` 会为每个本地 DP rank 启动一个子进程。
-
-位置：`vllm/vllm/v1/engine/utils.py:120`
 
 核心启动参数是：
 
@@ -377,8 +365,6 @@ EngineCoreProc.run_engine_core(
 )
 ```
 
-位置：`vllm/vllm/v1/engine/utils.py:164`
-
 这意味着：
 
 ```text
@@ -388,24 +374,30 @@ EngineCore 内部再创建自己的 Executor / Worker。
 
 ### 6.3 EngineCoreProc.run_engine_core 如何选择普通 EngineCore 还是 DPEngineCoreProc
 
-位置：`vllm/vllm/v1/engine/core.py:1152`
-
 核心逻辑是：
 
 ```text
 data_parallel = data_parallel_size > 1 or dp_rank > 0
+parallel_config.data_parallel_index = dp_rank
 
-if data_parallel and model is MoE:
+if data_parallel and model_config.is_moe:
     parallel_config.data_parallel_rank = dp_rank
     engine_core = DPEngineCoreProc(...)
 else:
-    # Non-MoE DP ranks are completely independent
-    parallel_config.data_parallel_size = 1
-    parallel_config.data_parallel_rank = 0
+    # Non-MoE DP ranks are completely independent, so treat like DP=1.
+    parallel_config.reconfigure_for_independent_dp_rank()
     engine_core = EngineCoreProc(..., engine_index=dp_rank)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:1186`
+`reconfigure_for_independent_dp_rank()` 会把：
+
+```text
+data_parallel_size = 1
+data_parallel_size_local = 1
+data_parallel_rank = 0
+```
+
+但保留 `nnodes_within_dp` / `node_rank_within_dp`，并保留 `data_parallel_index` 作为原始 DP engine 编号。
 
 这点非常关键。
 
@@ -431,21 +423,15 @@ else:
 
 `AsyncLLM.add_request()` 有参数：
 
-位置：`vllm/vllm/v1/engine/async_llm.py:280`
-
 ```text
 data_parallel_rank: int | None = None
 ```
 
 它会继续传给 `InputProcessor.process_inputs()`。
 
-位置：`vllm/vllm/v1/engine/async_llm.py:349`
-
 ### 7.2 EngineCoreRequest 会保存 data_parallel_rank
 
 `InputProcessor.process_inputs()` 会校验这个 rank 是否在可管理范围内。
-
-位置：`vllm/vllm/v1/engine/input_processor.py:259`
 
 ```text
 num_ranks = data_parallel_size_local if local_engines_only else data_parallel_size
@@ -455,8 +441,6 @@ if data_parallel_rank is not None and not 0 <= data_parallel_rank < num_ranks:
 ```
 
 然后写入请求：
-
-位置：`vllm/vllm/v1/engine/input_processor.py:370`
 
 ```text
 EngineCoreRequest(..., data_parallel_rank=data_parallel_rank)
@@ -473,8 +457,6 @@ EngineCoreRequest(..., data_parallel_rank=data_parallel_rank)
 
 `EngineCoreClient.make_async_mp_client()` 会根据 DP 配置选择 client。
 
-位置：`vllm/vllm/v1/engine/core_client.py:126`
-
 ```text
 if data_parallel_size > 1:
     if data_parallel_external_lb:
@@ -486,18 +468,20 @@ if data_parallel_size > 1:
 
 | 模式 | client 类型 | 路由方式 |
 |---|---|---|
-| external LB | `DPAsyncMPClient` | 当前 client 默认只面向外部 LB 分到的本地 rank |
+| external LB | `DPAsyncMPClient` | 每个 DP rank 一个 client，只面向外部 LB 分到的本地 rank |
 | internal / hybrid LB | `DPLBAsyncMPClient` | vLLM 根据各 engine 负载选择 rank |
 | DP=1 | `AsyncMPClient` | 单 engine |
 
 ### 7.4 DPLBAsyncMPClient 的内部负载均衡策略
 
-`DPLBAsyncMPClient.get_core_engine_for_request()` 会先看请求是否指定 `data_parallel_rank`。
-
-位置：`vllm/vllm/v1/engine/core_client.py:1413`
+`DPLBAsyncMPClient.get_core_engine_for_request()` 会先处理请求亲和性。
 
 ```text
-if request.data_parallel_rank is not None:
+if request 已有 in-flight engine:
+    复用该 engine（streaming input session affinity）
+elif request.data_parallel_rank 不为空:
+    使用指定 engine
+elif late-interaction pooling 指定了 engine:
     使用指定 engine
 else:
     根据 lb_engines 选择 score 最小的 engine
@@ -506,10 +490,18 @@ else:
 评分公式是：
 
 ```text
-score = waiting * 4 + running
+score = max(client_count * inflight, waiting + running)
+if waiting:
+    score += waiting * 6.0 * max(0.0, kv_cache_usage - 0.5)
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:1429`
+也就是说：
+
+```text
+coordinator 的 waiting + running 快照和本 client 的精确 in-flight 计数取较大值；
+KV cache 使用率超过 50% 后，waiting 队列会被额外惩罚；
+扫描起点从 client_index 轮转，减少空闲时的固定偏置。
+```
 
 选择后还会本地把 waiting count 增加，减少 stats 更新间隔内的倾斜：
 
@@ -517,13 +509,9 @@ score = waiting * 4 + running
 current_counts[eng_index][0] += client_count
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:1436`
-
 ### 7.5 请求发送前会带 current_wave
 
 DP client 在发送请求前会写入：
-
-位置：`vllm/vllm/v1/engine/core_client.py:1359`
 
 ```text
 request.current_wave = self.current_wave
@@ -531,13 +519,13 @@ request.client_index = self.client_index
 chosen_engine = self.get_core_engine_for_request(request)
 ```
 
-如果 engines 当前处于 paused 状态，还会通知 coordinator：
+`request.current_wave` 让被选中的 engine 能判断是否要唤醒其他 paused engine。
+
+engine 收到新请求后如果发现当前不在 running，会自己设置 `engines_running = True`，并向 coordinator 发送：
 
 ```text
-("FIRST_REQ", chosen_engine)
+EngineCoreOutputs(start_wave=self.current_wave)
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:1367`
 
 这部分只在 MoE / coordinated DP 场景里特别重要。
 
@@ -559,8 +547,6 @@ kv_cache_config = self._initialize_kv_caches(vllm_config)
 self.scheduler = Scheduler(...)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:123`
-
 这意味着每个 DP rank 有自己的：
 
 ```text
@@ -575,13 +561,12 @@ self.scheduler = Scheduler(...)
 `DPCoordinator` 不做真正调度。它只维护：
 
 ```text
-- 每个 engine 的 waiting / running 数；
+- 每个 engine 的 waiting / running / kv_cache_usage；
 - 当前 request wave；
 - engines 是否 running；
-- START_DP_WAVE 广播。
+- START_DP_WAVE 广播；
+- elastic EP 的扩缩容通知。
 ```
-
-位置：`vllm/vllm/v1/engine/coordinator.py:23`
 
 所以不能把 DP 理解成“一个全局 Scheduler 把一个 batch 切给多个 replica”。更准确是：
 
@@ -598,12 +583,10 @@ self.scheduler = Scheduler(...)
 
 `EngineCore.step()` 的主链路没有因为 DP 改变基本结构：
 
-位置：`vllm/vllm/v1/engine/core.py:479`
-
 ```text
-scheduler_output = self.scheduler.schedule(...)
+scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
 future = self.model_executor.execute_model(scheduler_output, non_block=True)
-model_output = future.result()
+model_output = self._wait_for_output(future)
 if model_output is None:
     model_output = self.model_executor.sample_tokens(grammar_output)
 engine_core_outputs = self.scheduler.update_from_output(
@@ -612,6 +595,8 @@ engine_core_outputs = self.scheduler.update_from_output(
 ```
 
 这个 `scheduler_output` 只包含当前 EngineCore 所拥有请求的执行计划。
+
+`DPEngineCoreProc` 会覆盖 `_should_throttle_prefills()`，按 `step_counter` 和 `prefill_schedule_interval` 对齐各 DP rank 的 prefill 节奏。
 
 ### 9.2 Executor 不负责跨 DP 分发请求
 
@@ -645,20 +630,17 @@ Executor 处理的是一个 replica 内部的 TP / PP worker 分发。
 
 `DPCoordinator` 的 docstring 已经说明了几个核心职责。
 
-位置：`vllm/vllm/v1/engine/coordinator.py:23`
-
 ```text
-1. 收集每个 DP engine 的 waiting / running queue lengths；
+1. 收集每个 DP engine 的 waiting / running queue lengths（以及 KV cache 使用率）；
 2. 发布这些 stats 给 frontends，用于 load balancing；
 3. 维护 DP request wave 和 engines running 状态；
-4. 广播 START_DP_WAVE，让 paused engines 重新进入 running 状态。
+4. 广播 START_DP_WAVE，让 paused engines 重新进入 running 状态；
+5. 处理 elastic EP 的 SCALE_ELASTIC_EP 扩缩容通知。
 ```
 
 ### 10.2 coordinator 何时启动
 
 `launch_core_engines()` 中：
-
-位置：`vllm/vllm/v1/engine/utils.py:1106`
 
 ```text
 run_coordinator = (
@@ -668,6 +650,14 @@ run_coordinator = (
 )
 ```
 
+启动时传入：
+
+```text
+enable_wave_coordination=vllm_config.model_config.is_moe
+```
+
+即 dense 模型的 coordinator 只做 stats 发布，不做 wave coordination；MoE 模型还需要 wave coordination。
+
 启动后会把 coordinator 的 socket 地址写回：
 
 ```text
@@ -676,13 +666,9 @@ addresses.coordinator_output
 addresses.frontend_stats_publish_address
 ```
 
-位置：`vllm/vllm/v1/engine/utils.py:1114`
-
 ### 10.3 internal / hybrid LB 才发布 request stats
 
 `EngineCoreProc.__init__()` 里：
-
-位置：`vllm/vllm/v1/engine/core.py:947`
 
 ```text
 internal_dp_balancing = has_coordinator and not data_parallel_external_lb
@@ -694,22 +680,20 @@ publish_dp_lb_stats = internal_dp_balancing
 ```text
 internal LB：发布 stats；
 hybrid LB：发布本地相关 stats；
-external LB：不依赖 vLLM 内部 stats 做跨 rank 分流。
+external LB：不依赖 vLLM 内部 stats 做跨 rank 分流，但 coordinator 仍负责 wave。
 ```
 
 ### 10.4 coordinator 如何发布 stats
 
 `DPEngineCoreProc._maybe_publish_request_counts()` 会从 Scheduler 读取：
 
-位置：`vllm/vllm/v1/engine/core.py:1901`
-
 ```text
 counts = self.scheduler.get_request_counts()
 stats = SchedulerStats(
-    num_waiting_reqs,
-    num_running_reqs,
-    step_counter,
-    current_wave,
+    *counts,
+    kv_cache_usage=...,
+    step_counter=self.step_counter,
+    current_wave=self.current_wave,
 )
 ```
 
@@ -718,10 +702,8 @@ stats = SchedulerStats(
 Coordinator 收到后更新对应 engine 的：
 
 ```text
-request_counts = [waiting, running]
+request_counts = [waiting, running, kv_cache_usage]
 ```
-
-位置：`vllm/vllm/v1/engine/coordinator.py:371`
 
 再定期发布给前端：
 
@@ -729,7 +711,7 @@ request_counts = [waiting, running]
 (engine_req_counts_list, current_wave, engines_running)
 ```
 
-位置：`vllm/vllm/v1/engine/coordinator.py:276`
+发布间隔是 `stats_update_interval_ms`（默认 100ms）；stats 没变化时每 5 秒发布一次。wave coordination 开启时，还会等待至少 50ms，让同一 step 的各 rank stats 到齐。
 
 ---
 
@@ -740,8 +722,6 @@ request_counts = [waiting, running]
 对 dense 模型，每个 DP engine 可以基本独立地跑。
 
 但对 MoE / expert parallel，DP 维度可能参与 expert sharding 和 all-to-all collective。源码里也写明：
-
-位置：`vllm/vllm/v1/engine/core.py:1191`
 
 ```text
 Non-MoE DP ranks are completely independent, so treat like DP=1.
@@ -759,8 +739,6 @@ MoE DP ranks 不能完全独立停止 / 前进。
 
 `DPEngineCoreProc._init_data_parallel()` 会创建 stateless DP process group：
 
-位置：`vllm/vllm/v1/engine/core.py:1795`
-
 ```text
 dp_group, dp_store = parallel_config.stateless_init_dp_group(return_store=True)
 self.dp_group = dp_group
@@ -768,8 +746,6 @@ self.dp_store = dp_store
 ```
 
 `ParallelConfig.stateless_init_dp_group()` 使用 gloo，因为 engine process 可能没有 CUDA device。
-
-位置：`vllm/vllm/config/parallel.py:590`
 
 ### 11.3 run_busy_loop 的 DP 特殊逻辑
 
@@ -781,8 +757,6 @@ process engine step
 ```
 
 `DPEngineCoreProc.run_busy_loop()` 多了几件事。
-
-位置：`vllm/vllm/v1/engine/core.py:1923`
 
 核心流程：
 
@@ -800,8 +774,6 @@ process engine step
 
 如果某个 rank 本轮没有 ready request，但其他 DP rank 还在跑，源码会执行：
 
-位置：`vllm/vllm/v1/engine/core.py:1950`
-
 ```text
 self.execute_dummy_batch()
 ```
@@ -813,25 +785,29 @@ self.execute_dummy_batch()
 避免 MoE / EP 的跨 rank collective 不匹配。
 ```
 
+如果本 rank 没有本地未完成请求且 `engines_running` 也为 False，则直接 continue，不执行 dummy batch；睡眠中的 executor 也不执行。
+
 ### 11.5 全局 unfinished 状态同步
 
-`DPEngineCoreProc._has_global_unfinished_reqs()` 每 32 step 做一次 DP all-reduce。
-
-位置：`vllm/vllm/v1/engine/core.py:1982`
+`DPEngineCoreProc._has_global_unfinished_reqs()` 按 `dp_sync_interval`（默认 16）做一次 DP all-reduce，且 step 1 一定同步。
 
 底层调用：
 
 ```text
-ParallelConfig.sync_dp_state(dp_group, has_unfinished, pending_pause)
+ParallelConfig.sync_dp_state(
+    dp_group,
+    has_unfinished=local_unfinished,
+    pending_pause=self.pending_pause,
+    scheduler_state=self.scheduler.collect_dp_state(),
+)
 ```
 
-位置：`vllm/vllm/config/parallel.py:699`
-
-`sync_dp_state()` 用一个 2 元 tensor 做 SUM all-reduce：
+`sync_dp_state()` 用一个 2 元（可选追加 scheduler state）tensor 做 SUM all-reduce：
 
 ```text
 [0] = 本 rank 是否还有 unfinished work
 [1] = 本 rank 是否 pending_pause
+其余 = 各 rank 的 scheduler state（可选）
 ```
 
 得到：
@@ -839,34 +815,44 @@ ParallelConfig.sync_dp_state(dp_group, has_unfinished, pending_pause)
 ```text
 has_unfinished_global = 任意 rank 还有工作，或 pause 还没达成共识
 pause_consensus = 所有 rank 都 pending_pause
+scheduler_states = 各 rank 的 scheduler state
 ```
+
+`pause_consensus` 成立时会设置 `ignore_start_dp_wave = True`，并清除 `pending_pause`，让 stale 的 START_DP_WAVE 不能把 engine 重新唤醒。
+
+`resume_scheduler()` 还会调用 `ParallelConfig.has_unfinished_dp()`，用 MAX all-reduce 做一次恢复屏障。
 
 ### 11.6 START_DP_WAVE 如何唤醒 engines
 
-如果 engines 已经 paused，而某个 frontend 发送第一个新请求，`DPAsyncMPClient` 会发：
+如果 engines 已经 paused，某个 engine 收到第一个新请求时，如果 scheduler 处于 UNPAUSED，会在 `add_request()` 中：
 
 ```text
-("FIRST_REQ", chosen_engine)
+self.engines_running = True
+self.output_queue.put_nowait((-1, EngineCoreOutputs(start_wave=self.current_wave)))
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:1367`
-
-Coordinator 收到后广播：
+Coordinator 收到 `start_wave` 后广播：
 
 ```text
 EngineCoreRequestType.START_DP_WAVE
 ```
 
-位置：`vllm/vllm/v1/engine/coordinator.py:444`
-
-`DPEngineCoreProc._handle_client_request()` 接到后设置：
+请求内容为：
 
 ```text
-self.current_wave = new_wave
-self.engines_running = True
+(new_wave, exclude_eng_index)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:1881`
+`DPEngineCoreProc._handle_client_request()` 接到后：
+
+```text
+if not ignore_start_dp_wave:
+    当 new_wave >= current_wave 且不是被排除的 engine:
+        self.current_wave = new_wave
+        self.engines_running = True
+```
+
+如果已经达成 pause consensus，`ignore_start_dp_wave=True`，直接丢弃 stale wave。
 
 这就是 DP wave 的完整闭环。
 
@@ -874,7 +860,7 @@ self.engines_running = True
 
 ## 12. Worker / GPUModelRunner 中的 DP 同步
 
-### 12.1 EngineCore wave 同步不等于 batch padding 同步
+### 12.1 EngineCore wave 同步不等于 batch descriptor 同步
 
 MoE DP 的 wave coordination 解决的是：
 
@@ -888,19 +874,28 @@ MoE DP 的 wave coordination 解决的是：
 不同 DP rank 本轮 token 数不同，cudagraph / ubatching / DBO 如何保持一致？
 ```
 
-这由 `coordinate_batch_across_dp()` 处理。
+这由 `vllm/v1/worker/gpu/dp_utils.py` 的 `dispatch_cg_and_sync_dp()` / `sync_cudagraph_and_dp_padding()` 处理。
 
-### 12.2 coordinate_batch_across_dp 的入口
+### 12.2 dispatch_cg_and_sync_dp 的入口
 
-`GPUModelRunner._determine_batch_execution_and_padding()` 中：
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:3882`
+`GPUModelRunner.execute_model()` 中：
 
 ```text
-if data_parallel_size > 1:
-    should_ubatch, num_tokens_across_dp, synced_cudagraph_mode = (
-        coordinate_batch_across_dp(...)
-    )
+batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
+    self.cudagraph_manager,
+    num_reqs,
+    num_toks,
+    uniform_tok_count,
+    self.dp_size,
+    self.dp_rank,
+    max_query_len=max_query_len,
+    need_eager=is_profile or skip_compiled,
+    num_active_loras=num_active_loras,
+    parallel_config=self.parallel_config,
+    allow_ubatching=...,
+    uniform_decode=...,
+    allow_skip_drafts=scheduler_output.skip_drafts,
+)
 ```
 
 它发生在：
@@ -911,99 +906,81 @@ if data_parallel_size > 1:
 真正构建 attention metadata 和 forward 前。
 ```
 
+如果传入了之前同一 batch 的 `dp_sync_state`，可以复用已有协议，不再做 collective。
+
 ### 12.3 all-reduce 交换哪些信息
 
-`dp_utils._run_ar()` 构造一个形状为 `[4, dp_size]` 的 tensor。
-
-位置：`vllm/vllm/v1/worker/dp_utils.py:36`
+`sync_cudagraph_and_dp_padding()` 构造一个形状为 `[7, dp_size]` 的 CPU int32 tensor。
 
 每个 rank 写入自己的列：
 
 ```text
-row 0：orig_num_tokens_per_ubatch
-row 1：padded_num_tokens_per_ubatch
-row 2：是否想 ubatch
-row 3：cudagraph_mode
+row 0：num_tokens
+row 1：desired cudagraph_mode
+row 2：uniform_token_count（0 表示 None）
+row 3：max_query_len（-1 表示 None）
+row 4：是否允许 ubatching
+row 5：num_reqs
+row 6：是否允许 skip drafts
 ```
 
-然后对 DP group 做 all-reduce。
+然后对 DP group 的 CPU group 做 SUM all-reduce；如果处于 standalone / `skip_dp_coordination()` 上下文，则只复制本 rank 的列。
 
 ### 12.4 同步后的决策
 
-`coordinate_batch_across_dp()` 返回：
-
-位置：`vllm/vllm/v1/worker/dp_utils.py:164`
+`DPSyncState` 包含：
 
 ```text
-should_ubatch
-num_tokens_after_padding
-synced_cudagraph_mode
+num_tokens_across_dp
+uniform_token_count
+max_query_len
+eager
+num_reqs
+skip_drafts
 ```
 
-它的规则是：
+规则是：
 
 ```text
-1. ubatching 必须所有 DP ranks 都同意；
-2. cudagraph_mode 取所有 rank 的最小值；
-3. 如果 synced_cudagraph_mode != NONE 或 should_ubatch，
-   所有 DP ranks pad 到相同 token 数；
-4. 否则保留各 rank 自己的 token 数。
+1. 所有 rank 都没有 token → 返回 num_tokens=0，不做 forward；
+2. uniform token count 必须所有 rank 一致，否则置 None；
+3. max_query_len 所有 rank 都给定时取最大值；
+4. ubatching 必须所有 DP ranks 都同意，且通过 ubatch threshold；
+5. cudagraph_mode 取所有 rank 的最小值；
+6. 如果 synced_cg_mode != NONE，所有 DP ranks pad 到同一个 token 数；
+7. 否则保留各 rank 自己的 token 数，走 eager。
 ```
-
-位置：`vllm/vllm/v1/worker/dp_utils.py:139`
 
 ### 12.5 num_tokens_across_dp 是什么
 
-`num_tokens_across_dp` 是一个长度为 `dp_size` 的 CPU tensor：
+`num_tokens_across_dp` 是一个长度为 `dp_size` 的 tensor：
 
 ```text
 [num_tokens_rank0, num_tokens_rank1, ..., num_tokens_rankN]
 ```
 
-如果需要 DP padding，它里面每个值都是全局最大 token 数。
+如果需要 DP padding，它里面每个值都是全局约定的 token 数；如果走 eager，则是各 rank 自己的 token 数。
 
-`GPUModelRunner` 会取当前 rank 对应的值：
-
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:3897`
-
-```text
-dp_rank = self.parallel_config.data_parallel_rank
-num_tokens_padded = int(num_tokens_across_dp[dp_rank].item())
-```
-
-然后重新 dispatch cudagraph，确保 batch descriptor 和 DP 同步后的 token 数一致。
+`GPUModelRunner` 把 `dp_sync_state.num_tokens_across_dp` 写入 forward context。
 
 ### 12.6 为什么 forward context 还要带 num_tokens_across_dp
 
 `set_forward_context()` 会收到：
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4306`
-
 ```text
-num_tokens=num_tokens_padded
-num_tokens_across_dp=num_tokens_across_dp
+num_tokens=input_batch.num_tokens_after_padding
+num_tokens_across_dp=dp_sync_state and dp_sync_state.num_tokens_across_dp
 ```
 
-这个字段给后续 compiled / ubatch / DP-aware 路径使用，确保不同 DP rank 对 batch 形状和 token 对齐有一致视图。
+这个字段用于构造 `DPMetadata`，给后续 compiled / ubatch / MoE EP 路径使用，确保不同 DP rank 对 batch 形状和 token 对齐有一致视图。
 
-### 12.7 0-token 也可能需要 dummy run
+如果调用方没有显式传入 `num_tokens_across_dp`，`forward_context` 会调用 `vllm/v1/worker/dp_utils.py` 的 `coordinate_batch_across_dp()`，只做 token 数同步，不做 padding / microbatching。
 
-`GPUModelRunner.execute_model()` 中，如果本轮没有 scheduled tokens，通常会直接返回 empty output。
+### 12.7 0-token 时不会进入 DP 同步
 
-但有一个特殊情况：
+`GPUModelRunner.execute_model()` 中，如果 `scheduler_output.total_num_scheduled_tokens == 0`，会直接返回 empty output，不调用 `dispatch_cg_and_sync_dp()`。
 
-位置：`vllm/vllm/v1/worker/gpu_model_runner.py:4099`
-
-```text
-external_launcher + data_parallel_size > 1 + num_scheduled_tokens == 0
-  → self._dummy_run(1)
-```
-
-注释说明原因是：
-
-```text
-确保 coordinate_batch_across_dp 被调用，避免 DP ranks 之间 out of sync。
-```
+如果所有 DP rank 都返回 0 token，`dispatch_cg_and_sync_dp()` 也会返回 `num_tokens=0` 的 descriptor，各 rank 一起跳过 forward。
 
 ---
 
@@ -1011,22 +988,25 @@ external_launcher + data_parallel_size > 1 + num_scheduled_tokens == 0
 
 ### 13.1 GPUWorker 会按 DP local rank 偏移 local_rank
 
-`GPUWorker.init_device()` 中：
-
-位置：`vllm/vllm/v1/worker/gpu_worker.py:249`
-
-如果不是 Ray / external launcher，并且 DP backend 也不是 Ray，会做：
+`GPUWorker.init_device()` 中调用：
 
 ```text
-dp_local_rank = data_parallel_rank_local
-             or data_parallel_index
-
-tp_pp_world_size = pipeline_parallel_size * tensor_parallel_size * prefill_context_parallel_size
-
-self.local_rank += dp_local_rank * tp_pp_world_size
+self.local_rank = parallel_config.get_local_gpu_index(self.local_rank)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_worker.py:261`
+`ParallelConfig.get_local_gpu_index()` 在以下条件成立时做偏移：
+
+```text
+distributed_executor_backend not in ("ray", "external_launcher")
+and data_parallel_backend != "ray"
+and nnodes_within_dp == 1
+```
+
+偏移量是：
+
+```text
+local_rank + dp_local_rank * world_size
+```
 
 这表示单机多 DP 时，设备布局大致是：
 
@@ -1041,10 +1021,16 @@ DP2 使用 local ranks: 2*TP*PP*PCP..3*TP*PP*PCP-1
 `CoreEngineProcManager` 启动进程前，会在需要时调用：
 
 ```text
-set_assigned_physical_gpu_ids_for_dp_rank(...)
+set_assigned_physical_gpu_ids_for_dp_rank(
+    vllm_config, local_dp_rank, user_assigned_gpu_ids
+)
 ```
 
-位置：`vllm/vllm/v1/engine/utils.py:183`
+触发条件是：
+
+```text
+is_dp and (not (cuda_alike or xpu) or parallel_config.use_ray)
+```
 
 它的作用是：
 
@@ -1060,8 +1046,6 @@ set_assigned_physical_gpu_ids_for_dp_rank(...)
 ### 14.1 KV cache 是 replica-local 的
 
 每个 EngineCore 初始化时都会调用 `_initialize_kv_caches()`。
-
-位置：`vllm/vllm/v1/engine/core.py:239`
 
 它会从本 EngineCore 的 model executor 收集 KV cache specs，并构造本地 scheduler 用的 `KVCacheConfig`。
 
@@ -1088,13 +1072,11 @@ DP rank 1 的 KV cache 和 block pool 只服务 rank 1 的请求。
 
 `EngineCoreProc.run_engine_core()` 中，如果是 DP 且有 `kv_transfer_config`，会改写 engine_id：
 
-位置：`vllm/vllm/v1/engine/core.py:1175`
-
 ```text
-engine_id = f"{engine_id}_dp{local_dp_rank}"
+engine_id = f"{engine_id}_dp{dp_rank}"
 ```
 
-这是为了避免不同 DP rank 的 KV transfer 身份冲突。
+这里用的是全局 `dp_rank`，避免不同 DP rank 的 KV transfer 身份冲突。
 
 ---
 
@@ -1103,8 +1085,6 @@ engine_id = f"{engine_id}_dp{local_dp_rank}"
 ### 15.1 每个 EngineCore 都有自己的 Executor
 
 `EngineCore.__init__()` 中：
-
-位置：`vllm/vllm/v1/engine/core.py:123`
 
 ```text
 self.model_executor = executor_class(vllm_config)
@@ -1156,15 +1136,15 @@ Worker / ModelRunner：执行本轮 forward / sampling。
 
 ### 16.1 internal LB
 
-前端看到所有 DP engines，根据 coordinator 发布的 waiting / running 数选择 rank。
+前端看到所有 DP engines，根据 coordinator 发布的 waiting / running / KV cache 使用率选择 rank。
 
-最小评分：
+评分：
 
 ```text
-score = waiting * 4 + running
+score = max(client_count * inflight, waiting + running)
+if waiting:
+    score += waiting * 6.0 * max(0.0, kv_cache_usage - 0.5)
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:1429`
 
 ### 16.2 external LB
 
@@ -1172,15 +1152,11 @@ score = waiting * 4 + running
 
 源码上 `make_async_mp_client()` 会选择 `DPAsyncMPClient`，而不是 `DPLBAsyncMPClient`。
 
-位置：`vllm/vllm/v1/engine/core_client.py:126`
-
 ### 16.3 hybrid LB
 
 hybrid 模式下，外部 LB 只负责节点间流量，节点内多个本地 DP engines 仍可由 vLLM 选择。
 
 `local_engines_only` 会让 client 只管理本地 DP engines。
-
-位置：`vllm/vllm/config/parallel.py:531`
 
 ---
 
@@ -1189,8 +1165,6 @@ hybrid 模式下，外部 LB 只负责节点间流量，节点内多个本地 DP
 ### 17.1 EngineHandshakeMetadata
 
 EngineCore 启动时会通过 ZMQ handshake 收到：
-
-位置：`vllm/vllm/v1/engine/utils.py:78`
 
 ```text
 EngineHandshakeMetadata(
@@ -1201,28 +1175,27 @@ EngineHandshakeMetadata(
 
 DP coordinated 场景会下发：
 
-位置：`vllm/vllm/v1/engine/utils.py:1313`
-
 ```text
 data_parallel_master_ip
 data_parallel_master_port
 _data_parallel_master_port_list
+_coord_store_port
 data_parallel_size
 ```
 
+local_engines_only 且 `data_parallel_rank > 0` 的 engine 不会收到这份 payload。
+
 ### 17.2 READY 阶段会校验 parallel_config hash
 
-`EngineCoreProc._perform_handshake()` 在 READY 消息里带上：
-
-位置：`vllm/vllm/v1/engine/core.py:1105`
+`EngineCoreProc._perform_handshakes()` 在 READY 消息里带上：
 
 ```text
-parallel_config_hash = parallel_config.compute_hash()
+parallel_config_hash = hash_config(vllm_config.parallel_config)
 ```
 
-`wait_for_engine_startup()` 对 coordinated DP 会校验所有 worker hash 一致。
+只有 `data_parallel_size > 1` 时才带这个字段。
 
-位置：`vllm/vllm/v1/engine/utils.py:1333`
+`wait_for_engine_startup()` 对 coordinated DP 会校验所有 worker hash 一致。
 
 目的：
 
@@ -1231,16 +1204,15 @@ parallel_config_hash = parallel_config.compute_hash()
 否则可能在 MoE / EP collective 中 hang。
 ```
 
-### 17.3 compute_hash 会忽略 rank / port 等运行时差异
+### 17.3 compile_factors 会忽略 rank / port 等运行时差异
 
-`ParallelConfig.compute_hash()` 会排除：
-
-位置：`vllm/vllm/config/parallel.py:735`
+`ParallelConfig.compile_factors()` 会排除：
 
 ```text
 data_parallel_rank
 data_parallel_rank_local
 data_parallel_size_local
+data_parallel_index
 data_parallel_backend
 data_parallel_external_lb
 data_parallel_hybrid_lb
@@ -1248,7 +1220,7 @@ data_parallel_master_ip / port
 rank / node_rank / worker_cls / placement_group 等
 ```
 
-保留的是会影响计算图或 collective 语义的配置。
+保留的是会影响计算图或 collective 语义的配置，例如 `enable_eplb`、`eplb_config`、`all2all_backend`。
 
 ---
 
@@ -1275,22 +1247,18 @@ torch distributed rank：会按 DP rank、TP/PP rank 组合成全局 rank。
 
 `init_distributed_environment()` 会在 DP 场景把 rank 偏移：
 
-位置：`vllm/vllm/distributed/parallel_state.py:1566`
-
 ```text
 rank = data_parallel_rank * world_size + rank
 world_size = world_size_across_dp
 ```
 
+backend 不是 external_launcher，且 `nnodes > 1` 或 `data_parallel_size > 1` 时才做这个调整；elastic EP 使用 stateless group，不走这条偏移。
+
 ### 18.3 data_parallel_index 和 data_parallel_rank 有什么区别？
 
-`data_parallel_index` 默认等于 `data_parallel_rank`。
+`data_parallel_index` 在 `__post_init__()` 末尾默认等于 `data_parallel_rank`。
 
-位置：`vllm/vllm/config/parallel.py:863`
-
-但 dense DP 下，`run_engine_core()` 可能把 `data_parallel_size` 和 `data_parallel_rank` 重置成单 replica 视角，同时保留 `data_parallel_index` 表示原始 DP engine index。
-
-位置：`vllm/vllm/v1/engine/core.py:1186`
+但 dense DP 下，`run_engine_core()` 会调用 `reconfigure_for_independent_dp_rank()` 把 `data_parallel_size` 和 `data_parallel_rank` 重置成单 replica 视角，同时保留 `data_parallel_index` 表示原始 DP engine index。
 
 所以：
 
@@ -1364,8 +1332,8 @@ MoE / EP collective 需要 DP ranks 以一致节奏进入某些通信路径。
 | Scheduler | replica-local 调度 | `Scheduler.schedule()` |
 | Executor | replica 内 worker 分发 | `Executor.execute_model()` |
 | Worker | 设备初始化和 local rank 偏移 | `GPUWorker.init_device()` |
-| ModelRunner | DP batch padding / cudagraph / ubatch 同步 | `coordinate_batch_across_dp()` |
-| distributed groups | 构造 TP/DCP/PCP/PP/DP/EP/EPLB groups | `initialize_model_parallel()` |
+| ModelRunner | DP batch descriptor / cudagraph / ubatch 同步 | `dispatch_cg_and_sync_dp()` |
+| distributed groups | 构造 TP/DCP/ETP/PCP/PP/DP/EP/EPLB groups | `initialize_model_parallel()` |
 
 ---
 
@@ -1385,7 +1353,7 @@ launch_core_engines()
 
 AsyncLLM.add_request()
   → InputProcessor 写入 request.data_parallel_rank
-  → DPLBAsyncMPClient 根据指定 rank 或 stats 选择 EngineCore
+  → DPLBAsyncMPClient 根据指定 rank / 亲和性 / stats 选择 EngineCore
   → 请求进入对应 DP replica
 
 每个 DP replica 内部
@@ -1404,8 +1372,8 @@ MoE coordinated DP 额外有
   → sync_dp_state all-reduce
 
 GPUModelRunner 额外有
-  → coordinate_batch_across_dp()
-  → 同步 ubatch / cudagraph / token padding
+  → dispatch_cg_and_sync_dp()
+  → 同步 cudagraph / ubatch / token padding
   → num_tokens_across_dp 写入 forward context
 ```
 
@@ -1420,7 +1388,7 @@ Data Parallel 在 vLLM 中本质是“多个 EngineCore replica 的请求级扩�
 每个 replica 独立调度、独立维护 KV cache、独立执行 SchedulerOutput；
 TP / PP / CP / EP 是 replica 内部的模型并行；
 MoE DP 由于跨 DP collective，需要额外的 coordinator、wave 和 dummy batch；
-GPUModelRunner 还要用 coordinate_batch_across_dp 对齐 cudagraph / ubatching / padding。
+GPUModelRunner 还要用 dispatch_cg_and_sync_dp 对齐 cudagraph / ubatching / padding。
 ```
 
 如果只记住一句话：

@@ -2,16 +2,18 @@
 
 源码位置：
 
-- `code/vllm/vllm/model_executor\layers\attention\kv_transfer_utils.py`
-- `code/vllm/vllm/model_executor\layers\attention\attention.py`
-- `code/vllm/vllm/forward_context.py`
-- `code/vllm/vllm/v1\worker\kv_connector_model_runner_mixin.py`
-- `code/vllm/vllm/v1\worker\gpu_model_runner.py`
-- `code/vllm/vllm/distributed\kv_transfer\kv_transfer_state.py`
-- `code/vllm/vllm/distributed\kv_transfer\kv_connector\v1\base.py`
-- `code/vllm/vllm/v1\outputs.py`
+- `vllm/model_executor/layers/attention/kv_transfer_utils.py`
+- `vllm/model_executor/layers/attention/attention.py`
+- `vllm/model_executor/layers/attention/mla_attention.py`
+- `vllm/forward_context.py`
+- `vllm/v1/worker/gpu/kv_connector.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/distributed/kv_transfer/kv_transfer_state.py`
+- `vllm/distributed/kv_transfer/kv_connector/v1/base.py`
+- `vllm/v1/outputs.py`
+- `vllm/v1/core/sched/output.py`
 
-本文用于梳理 KV Connector 为什么挂在 attention layer 边界，`start_load_kv()` / `wait_for_layer_load()` / `save_kv_layer()` / `wait_for_save()` 如何与 `GPUModelRunner.execute_model()`、`set_forward_context()`、`unified_attention_with_output()` 和 backend attention forward 配合。
+本文用于梳理 KV Connector 为什么挂在 attention layer 边界，`pre_forward()` / `finish_forward()` / `post_forward()` / `finalize_step()` / `no_forward()` 如何与 `GPUModelRunner.execute_model()`、`set_forward_context()`、`unified_attention_with_output()` 和 backend attention forward 配合，以及 `start_load_kv()` / `wait_for_layer_load()` / `save_kv_layer()` / `wait_for_save()` 的实际调用时机。
 
 ---
 
@@ -19,16 +21,18 @@
 
 ```text
 KV Connector 在 vLLM V1 中解决什么问题？
+KVConnector 与 ActiveKVConnector 分别是什么？
 KV connector metadata 如何从 SchedulerOutput 进入 worker-side connector？
-为什么 start_load_kv() 在 model forward 前调用？
-为什么 wait_for_layer_load() 挂在 attention layer entry？
-为什么 save_kv_layer() 挂在 attention layer exit？
+pre_forward() 在 model forward 前做什么？
+start_load_kv() 什么时候调用？同步 load 和异步 load 为什么时机不同？
+wait_for_layer_load() 为什么挂在 attention layer entry？
+save_kv_layer() 为什么挂在 attention layer exit？
 maybe_transfer_kv_layer 装饰器做了什么？
-maybe_get_kv_connector_output() 如何包住整个 forward？
-no-forward / 0-token step 如何推进 KV connector？
-spec decode 下为什么要 defer finalize？
-KVConnectorOutput 如何把 finished / invalid block / stats 回传 Scheduler？
-KV connector 如何影响 KV cache layout、CUDA graph 和 attention forward？
+post_forward() 如何收集 KVConnectorOutput？
+no_forward / 0-token step 如何推进 KV connector？
+spec decode 下为什么 defer_finalize？
+KVConnectorOutput 如何回传 Scheduler？
+KV connector 如何影响 CUDA graph 和 attention forward？
 ```
 
 ---
@@ -39,10 +43,13 @@ KV Connector hook 分两层挂进执行链路：
 
 ```text
 1. ModelRunner 级别
-   maybe_get_kv_connector_output() 包住整个 model forward，负责 bind metadata、start_load_kv、wait_for_save、收集 KVConnectorOutput、clear metadata。
+   KVConnector / ActiveKVConnector 包住整个 execute step：
+   handle_preemptions → pre_forward → finish_forward → post_forward → finalize_step。
 
 2. Attention layer 级别
-   maybe_transfer_kv_layer 包住 unified_attention_with_output()，在每层 attention 入口 wait_for_layer_load(layer_name)，在每层 attention 结束后 save_kv_layer(layer_name, kv_cache, attn_metadata)。
+   maybe_transfer_kv_layer 包住 unified_attention_with_output()：
+   每层 attention 入口 wait_for_layer_load(layer_name)，
+   每层 attention 结束后 save_kv_layer(layer_name, kv_cache, attn_metadata)。
 ```
 
 它挂在 attention layer 边界的原因是：
@@ -57,20 +64,28 @@ KV Connector hook 分两层挂进执行链路：
 ```text
 SchedulerOutput.kv_connector_metadata
   → GPUModelRunner.execute_model()
-  → handle_preemptions(...)
+  → kv_connector.handle_preemptions(scheduler_output)
+  → gather_batch_req_state / dispatch_cg_and_sync_dp
+  → prepare_inputs / prepare_attn
   → set_forward_context(...)
-  → maybe_get_kv_connector_output(...)
+  → kv_connector.pre_forward(scheduler_output, input_batch, attn_metadata)
       → bind_connector_metadata(...)
-      → start_load_kv(get_forward_context())
-      → model forward
-          → Attention.forward()
-          → unified_attention_with_output()
-              → maybe_transfer_kv_layer wrapper
-                  → wait_for_layer_load(layer_name)
-                  → backend impl.forward(...)
-                  → save_kv_layer(layer_name, kv_cache, attn_metadata)
+      → 如果 has_sync_kv_loads：start_load_kv(get_forward_context(), **load_kwargs)
+      → 否则延后到 post_forward 提交异步 load
+  → model forward
+      → Attention.forward()
+      → unified_attention_with_output()
+          → maybe_transfer_kv_layer wrapper
+              → wait_for_layer_load(layer_name)
+              → backend impl.forward(...)
+              → save_kv_layer(layer_name, kv_cache, attn_metadata)
+  → kv_connector.finish_forward()
+  → sample_tokens()
+  → kv_connector.post_forward(finished_req_ids, defer_finalize=...)
+      → 未提交的 start_load_kv
       → wait_for_save()
-      → get_finished() / invalid_block_ids / stats / events / worker_meta
+      → get_transfer_results(...) / get_block_ids_with_load_errors()
+      → stats / events / worker_meta / mrope deltas / kv checksums
       → clear_connector_metadata()
   → ModelRunnerOutput.kv_connector_output
   → Scheduler update_connector_output(...)
@@ -88,14 +103,14 @@ ModelRunner 级 hook 管 connector 的“每步生命周期”，attention layer
 
 ### 3.1 KV transfer group
 
-全局 KV connector agent 存在于：`code/vllm/vllm/distributed/kv_transfer/kv_transfer_state.py`
+全局 KV connector agent 存在于：`vllm/distributed/kv_transfer/kv_transfer_state.py`
 
 关键函数：
 
 ```text
 get_kv_transfer_group()
 has_kv_transfer_group()
-is_v1_kv_transfer_group()
+is_v1_kv_transfer_group(connector=None)
 ensure_kv_transfer_initialized(...)
 ensure_kv_transfer_shutdown()
 ```
@@ -110,8 +125,6 @@ KVConnectorFactory.create_connector(
 )
 ```
 
-位置：`code/vllm/vllm/distributed/kv_transfer/kv_transfer_state.py:72`
-
 所以 worker 侧执行链路中看到的：
 
 ```text
@@ -120,13 +133,70 @@ get_kv_transfer_group()
 
 就是当前 worker 进程的 KV connector agent。
 
-### 3.2 KVConnectorBase_V1
+### 3.2 KVConnector / ActiveKVConnector
 
-V1 connector 抽象定义在：`code/vllm/vllm/distributed/kv_transfer/kv_connector/v1/base.py:171`
+ModelRunner 不直接调用 `KVConnectorBase_V1`，而是通过 `vllm/v1/worker/gpu/kv_connector.py` 中的包装层：
 
-它分成两组接口。
+```text
+KVConnector
+  ModelRunner 使用的接口基类，所有方法默认 no-op。
 
-Scheduler-side：
+ActiveKVConnector
+  真正持有 get_kv_transfer_group() 的实现。
+
+NO_OP_KV_CONNECTOR
+  没有 KV transfer group 时使用的实例。
+
+get_kv_connector(vllm_config, kv_cache_config, kv_caches_dict, output_copy_stream)
+  有 KV transfer group 时返回 ActiveKVConnector，否则返回 NO_OP_KV_CONNECTOR。
+```
+
+`KVConnector` 的接口是：
+
+```text
+handle_preemptions(scheduler_output)
+pre_forward(scheduler_output, input_batch=None, attn_metadata=None)
+finish_forward()
+post_forward(finished_req_ids, defer_finalize=False)
+finalize_step()
+no_forward(scheduler_output)
+record_mrope_position_delta(req_id, delta)
+add_kv_checksums(output)
+transfer_results_taker()
+next_poll_time()
+poll()
+set_disabled(disabled)
+reset_capture_state()
+```
+
+### 3.3 KVConnectorBase_V1
+
+V1 connector 抽象定义在：`vllm/distributed/kv_transfer/kv_connector/v1/base.py`
+
+Worker-side 接口：
+
+```text
+bind_connector_metadata()
+clear_connector_metadata()
+has_connector_metadata()
+register_kv_caches()
+set_host_xfer_buffer_ops()
+finish_forward()
+reset_capture_state()
+handle_preemptions()
+start_load_kv()
+wait_for_layer_load()
+save_kv_layer()
+wait_for_save()
+get_finished()
+get_transfer_results()
+get_block_ids_with_load_errors()
+get_kv_connector_stats()
+get_kv_connector_kv_cache_events()
+build_connector_worker_meta()
+```
+
+Scheduler-side 接口：
 
 ```text
 get_num_new_matched_tokens()
@@ -137,30 +207,11 @@ request_finished()
 take_events()
 ```
 
-Worker-side：
-
-```text
-bind_connector_metadata()
-clear_connector_metadata()
-handle_preemptions()
-start_load_kv()
-wait_for_layer_load()
-save_kv_layer()
-wait_for_save()
-get_finished()
-get_block_ids_with_load_errors()
-get_kv_connector_stats()
-get_kv_connector_kv_cache_events()
-build_connector_worker_meta()
-```
-
 本文重点是 worker-side 接口如何和 attention forward 接上。
 
-### 3.3 KVConnectorMetadata 和 KVConnectorOutput
+### 3.4 KVConnectorMetadata 和 KVConnectorOutput
 
 `KVConnectorMetadata` 是 Scheduler 侧构造、Worker 侧消费的 metadata。
-
-位置：`code/vllm/vllm/distributed/kv_transfer/kv_connector/v1/base.py:141`
 
 它会通过：
 
@@ -170,26 +221,36 @@ SchedulerOutput.kv_connector_metadata
 
 传到 worker。
 
-`KVConnectorOutput` 是 Worker 侧回传 Scheduler 的结果。
-
-位置：`code/vllm/vllm/v1/outputs.py:196`
-
-核心字段：
+`KVConnectorOutput` 是 Worker 侧回传 Scheduler 的结果，定义在 `vllm/v1/outputs.py`：
 
 ```text
 finished_sending
 finished_recving
+failed_recving
+invalid_block_ids
 kv_connector_stats
 kv_cache_events
 kv_connector_worker_meta
-invalid_block_ids
+mrope_position_deltas
 expected_finished_count
+kv_checksums
 ```
 
 它最终挂在：
 
 ```text
 ModelRunnerOutput.kv_connector_output
+```
+
+`SchedulerOutput` 中与本流程相关的字段是：
+
+```text
+kv_connector_metadata
+has_sync_kv_loads
+has_pending_kv_transfers
+kv_checksum_scheduled
+kv_connector_block_state
+kv_checksums_to_send
 ```
 
 ---
@@ -201,28 +262,36 @@ ModelRunnerOutput.kv_connector_output
 ```text
 GPUModelRunner.execute_model()
   │
-  ├─ 如果 has_kv_transfer_group():
-  │    └─ get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
+  ├─ kv_connector.handle_preemptions(scheduler_output)
   │
-  ├─ 准备 input / slot_mapping / attn_metadata
+  ├─ 更新 request state / block table
   │
-  ├─ with set_forward_context(...):
-  │    └─ with maybe_get_kv_connector_output(...):
-  │         ├─ bind_connector_metadata(scheduler_output.kv_connector_metadata)
-  │         ├─ start_load_kv(get_forward_context())
-  │         ├─ yield KVConnectorOutput 给 model forward
-  │         │    └─ attention layer 内部：
-  │         │         ├─ wait_for_layer_load(layer_name)
-  │         │         ├─ backend attention forward
-  │         │         └─ save_kv_layer(layer_name, kv_cache, attn_metadata)
-  │         ├─ wait_for_save()
-  │         ├─ get_finished(...)
-  │         ├─ get_block_ids_with_load_errors()
-  │         ├─ get stats / events / worker_meta
-  │         └─ clear_connector_metadata()
+  ├─ gather_batch_req_state / dispatch_cg_and_sync_dp
   │
-  ├─ postprocess / logits / sample state
-  └─ ModelRunnerOutput(kv_connector_output=...)
+  ├─ prepare_inputs / prepare_attn
+  │
+  ├─ FULL graph 路径：
+  │    kv_connector.pre_forward(...)
+  │    cudagraph_manager.run_fullgraph(batch_desc)
+  │
+  ├─ PIECEWISE / eager 路径：
+  │    with set_forward_context(...):
+  │         kv_connector.pre_forward(...)
+  │         model forward
+  │             └─ attention layer 内部：
+  │                  ├─ wait_for_layer_load(layer_name)
+  │                  ├─ backend attention forward
+  │                  └─ save_kv_layer(layer_name, kv_cache, attn_metadata)
+  │
+  ├─ kv_connector.finish_forward()
+  │
+  └─ sample_tokens()
+       └─ kv_connector.post_forward(finished_req_ids, defer_finalize=...)
+            ├─ 未提交的 start_load_kv
+            ├─ wait_for_save（未 defer）
+            ├─ get_transfer_results / get_block_ids_with_load_errors
+            ├─ stats / events / worker_meta / mrope / kv_checksums
+            └─ clear_connector_metadata（未 defer）
 ```
 
 这个生命周期横跨三层：
@@ -235,100 +304,85 @@ Attention layer：逐层等待 load、逐层触发 save。
 
 ---
 
-## 5. KV cache 初始化时先把真实 KV tensor 注册给 connector
+## 5. KV cache 初始化时把真实 KV tensor 注册给 connector
 
 KV connector 要能 load/save KV，首先要知道本 worker 上每层 KV cache tensor 在哪里。
 
-`GPUModelRunner.initialize_kv_cache()` 中，在创建 KV cache tensor 后会注册给 connector。
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:7515`
+`GPUModelRunner.initialize_kv_cache()` 在创建 KV cache tensor 后调用：
 
 ```text
-if has_kv_transfer_group() and not is_profiling:
-    kv_transfer_group = get_kv_transfer_group()
-    if self.cross_layers_kv_cache is not None:
-        kv_transfer_group.register_cross_layers_kv_cache(
-            self.cross_layers_kv_cache,
-            self.cross_layers_attn_backend,
-        )
-    else:
-        kv_transfer_group.register_kv_caches(kv_caches)
-    kv_transfer_group.set_host_xfer_buffer_ops(copy_kv_blocks)
+self.kv_connector = get_kv_connector(
+    self.vllm_config,
+    self.kv_cache_config,
+    kv_caches_dict,
+    self.output_copy_stream,
+)
 ```
 
-这一步完成三件事：
+`ActiveKVConnector.__init__()` 完成：
 
 ```text
-1. register_kv_caches(kv_caches)
+1. self.kv_connector.register_kv_caches(kv_caches_dict)
    connector 获得 layer_name → kv_cache tensor 的映射。
 
-2. register_cross_layers_kv_cache(...)
-   如果使用跨层连续 KV cache layout，connector 获得一个包含所有层的统一 KV tensor。
-
-3. set_host_xfer_buffer_ops(copy_kv_blocks)
+2. self.kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
    connector 获得 host/device block copy 的平台操作。
+
+3. create_kv_checksum_worker(...)
+   按需创建 KV checksum worker。
 ```
 
-### 5.1 uniform / cross-layer KV cache layout
-
-`KVConnectorModelRunnerMixin.use_uniform_kv_cache()` 判断是否使用跨层统一 KV cache。
-
-位置：`code/vllm/vllm/v1/worker/kv_connector_model_runner_mixin.py:115`
-
-它要求：
+profiling 路径不创建真实 connector：
 
 ```text
-1. 存在 KV transfer group；
-2. connector.prefer_cross_layer_blocks 为 True；
-3. KV cache config 只有一个 group，且 attention group 也只有一个；
-4. KV cache spec 是 AttentionSpec；
-5. backend 支持带 num_layers 维度的 stride order。
+if is_profiling:
+    self.kv_connector = NO_OP_KV_CONNECTOR
 ```
 
-为什么 connector 会偏好 cross-layer blocks？
+### 5.1 KV cache layout 由 connector 声明
+
+当前 connector 不再通过“跨层统一 KV tensor”注册。它只声明对 layout 的要求：
 
 ```text
-如果同一个 block number 下所有 layer 的 KV 数据在内存中更连续，
-connector 可以更高效地一次传输某个 block 的跨层 KV。
+KVConnectorBase_V1.get_required_kvcache_layout(vllm_config) -> str | None
 ```
 
-但这个布局必须同时被 attention backend 支持，否则 attention kernel 无法正确解释 KV cache tensor。
+返回值可以是 `HND`、`NHD` 等；ModelRunner / KV cache 分配按该要求选择 layout。
 
 ---
 
 ## 6. execute_model 开头：先处理 preemption / eviction
 
-`GPUModelRunner.execute_model()` 开头有：
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4128`
+`GPUModelRunner.execute_model()` 的第一行 connector 操作是：
 
 ```text
-if has_kv_transfer_group():
-    kv_connector_metadata = scheduler_output.kv_connector_metadata
-    assert kv_connector_metadata is not None
-    get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
+self.kv_connector.handle_preemptions(scheduler_output)
 ```
 
-`handle_preemptions()` 的接口说明在：`code/vllm/vllm/distributed/kv_transfer/kv_connector/v1/base.py:285`
-
-它用于：
+`ActiveKVConnector.handle_preemptions()` 做：
 
 ```text
-在 preempted requests 或 evicted blocks 被覆盖之前处理它们。
+if self._disabled:
+    return
+kv_connector_metadata = scheduler_output.kv_connector_metadata
+assert kv_connector_metadata is not None
+self.kv_connector.handle_preemptions(kv_connector_metadata)
 ```
 
-典型原因：
+接口说明：
 
 ```text
-有些 connector 会异步保存被抢占或被驱逐的 KV；
-如果等 block 被新请求覆盖后再处理，就来不及拿到旧 KV 内容。
+Handle preempted requests or evicted blocks BEFORE they are overwritten.
+The model runner calls this before updating request state, including
+steps with no scheduled tokens.
+Connectors with asynchronous saves must ensure their reads complete before page reuse.
 ```
 
 因此这一步必须在：
 
 ```text
-_update_states()
-_prepare_inputs()
+update_requests / free_states
+prepare_inputs / prepare_attn
 attention forward
 ```
 
@@ -336,64 +390,53 @@ attention forward
 
 ---
 
-## 7. maybe_get_kv_connector_output() 包住整个 forward
+## 7. pre_forward() / finish_forward() 包住 model forward
 
-`KVConnectorModelRunnerMixin` 定义在：`code/vllm/vllm/v1/worker/kv_connector_model_runner_mixin.py:33`
-
-入口：
+`ActiveKVConnector.pre_forward()` 做四件事：
 
 ```text
-maybe_get_kv_connector_output(scheduler_output, defer_finalize=False)
+1. 记录本轮是否有 pending transfers、当前线程、step 时间。
+2. bind_connector_metadata(scheduler_output.kv_connector_metadata)。
+3. 构造并缓存 start_load_kv 的 kwargs。
+4. 如果 scheduler_output.has_sync_kv_loads：立即 _start_load_kv()。
 ```
 
-位置：`kv_connector_model_runner_mixin.py:50`
-
-如果没有 KV transfer group，它返回 `nullcontext()`。
-
-如果有 KV transfer group，它进入：
+`_build_load_kwargs()` 的内容是：
 
 ```text
-_get_kv_connector_output(...)
+scheduler_output=scheduler_output
+request_state_indices=input_batch.idx_mapping
+request_ids=input_batch.req_ids
+num_tokens=input_batch.num_tokens
+attn_metadata=attn_metadata        # 非 None 时
 ```
 
-### 7.1 _get_kv_connector_output() 的进入阶段
+如果本轮没有 forward（`input_batch is None`），kwargs 为空。
 
-位置：`kv_connector_model_runner_mixin.py:77`
-
-进入 context 时：
+### 7.1 同步 load 与异步 load 的时机差异
 
 ```text
-output = KVConnectorOutput()
-kv_connector = get_kv_transfer_group()
-kv_connector.bind_connector_metadata(scheduler_output.kv_connector_metadata)
-kv_connector.start_load_kv(get_forward_context())
-yield output
+同步 load（has_sync_kv_loads=True）
+  → pre_forward() 内立即 start_load_kv()，必须在本轮 forward 前完成。
+
+异步 load（has_sync_kv_loads=False）
+  → 不在 pre_forward() 提交，而是留到 post_forward() 里提交，
+    把提交开销移出 forward 的关键路径。
 ```
 
-这里有两个关键点。
+所以不能简单理解为“start_load_kv 永远在 model forward 前调用”。
 
-第一，metadata 每个 execute step 都重新绑定：
+### 7.2 _start_load_kv() 使用 ForwardContext
 
 ```text
-bind_connector_metadata(...)
+if is_forward_context_available():
+    self.kv_connector.start_load_kv(get_forward_context(), **load_kwargs)
+else:
+    with set_forward_context(None, self.vllm_config):
+        self.kv_connector.start_load_kv(get_forward_context(), **load_kwargs)
 ```
 
-它告诉 worker-side connector：
-
-```text
-本轮哪些请求需要 load；
-哪些请求需要 save；
-哪些 block / layer / token 范围参与 transfer；
-哪些异步状态需要推进。
-```
-
-第二，`start_load_kv()` 接收当前 `ForwardContext`：
-
-```text
-start_load_kv(get_forward_context())
-```
-
-这意味着 connector 可以看到：
+connector 从 `ForwardContext` 看到：
 
 ```text
 attn_metadata
@@ -402,63 +445,82 @@ batch_descriptor
 ubatch_slices
 cudagraph_runtime_mode
 no_compile_layers
+is_padding
 ```
 
 从而按当前 forward 的真实 attention layout 启动 KV load。
 
-### 7.2 为什么 start_load_kv() 在 model forward 前
-
-`start_load_kv()` 的接口说明：
-
-位置：`code/vllm/vllm/distributed/kv_transfer/kv_connector/v1/base.py:292`
+### 7.3 finish_forward()
 
 ```text
-Start loading the KV cache from the connector to vLLM's paged KV buffer.
-This is called from the forward context before the forward pass to enable async loading during model execution.
+self.kv_connector.finish_forward()
 ```
 
-目的不是马上阻塞到所有层加载完，而是：
+接口说明：
 
 ```text
-尽早启动异步 load；
-让远端 KV copy 和模型前几层计算尽量重叠；
-后续到某一层 attention 前，再精确 wait 这一层。
+Notify the connector that the model no longer reads this step's KV.
 ```
 
-所以 V1 connector 的设计是 layer-by-layer pipelining：
-
-```text
-start_load_kv()：启动整轮或多层异步 load；
-wait_for_layer_load(layer_name)：只在当前层 attention 入口阻塞到本层可用。
-```
-
-### 7.3 _get_kv_connector_output() 的退出阶段
-
-context 退出时：
-
-```text
-if wait_for_save and not defer_finalize:
-    kv_connector.wait_for_save()
-
-output.finished_sending, output.finished_recving = kv_connector.get_finished(...)
-output.invalid_block_ids = kv_connector.get_block_ids_with_load_errors()
-output.kv_connector_stats = kv_connector.get_kv_connector_stats()
-output.kv_cache_events = kv_connector.get_kv_connector_kv_cache_events()
-output.kv_connector_worker_meta = kv_connector.build_connector_worker_meta()
-
-if not defer_finalize:
-    kv_connector.clear_connector_metadata()
-```
-
-位置：`kv_connector_model_runner_mixin.py:99`
-
-这说明 `KVConnectorOutput` 是在 forward context 退出时被填充的。
+它在 model forward 结束后调用，标记本 step 的读取阶段结束。
 
 ---
 
-## 8. maybe_transfer_kv_layer 挂在 attention layer 边界
+## 8. post_forward() 收集 KVConnectorOutput
 
-文件：`code/vllm/vllm/model_executor/layers/attention/kv_transfer_utils.py`
+`ActiveKVConnector.post_forward(finished_req_ids, defer_finalize=False)` 做：
+
+```text
+1. 如果 pre_forward 期间没有提交 load：_start_load_kv()。
+2. 清除 polls_paused；如果 poll 期间有异常，在这里抛出。
+3. 如果未 defer：kv_connector.wait_for_save()。
+4. transfer_results = kv_connector.get_transfer_results(finished_req_ids)。
+5. 构造 KVConnectorOutput：
+     finished_sending / finished_recving / failed_recving / invalid_block_ids。
+6. output.kv_connector_worker_meta = build_connector_worker_meta()。
+7. 如果启用 polling：结果先挂起，返回空 KVConnectorOutput。
+8. 填充 kv_connector_stats / kv_cache_events / mrope_position_deltas。
+9. 如果启用了 KV checksum worker：post_forward 并记录 kv_checksums。
+10. 如果未 defer：kv_connector.clear_connector_metadata()。
+```
+
+这说明 `KVConnectorOutput` 在 forward 之后、sample 阶段被填充。
+
+`ActiveKVConnector.finalize_step()` 则只做：
+
+```text
+kv_connector.wait_for_save()
+kv_connector.clear_connector_metadata()
+```
+
+用于 spec decode 延迟收尾。
+
+### 8.1 polling
+
+`ActiveKVConnector` 支持在 engine idle 或异步调度期间轮询传输结果：
+
+```text
+next_poll_time()
+poll()
+transfer_results_taker()
+```
+
+条件包括：
+
+```text
+kv_connector.supports_transfer_polling
+没有 kv_checksum_worker
+pipeline_parallel_size == 1
+model_config.runner_type != "pooling"
+```
+
+轮询得到的结果不会立刻回传，而是挂在 `_held_results`，由后续输出通过 `transfer_results_taker()` 取走。
+
+---
+
+## 9. maybe_transfer_kv_layer 挂在 attention layer 边界
+
+文件：`vllm/model_executor/layers/attention/kv_transfer_utils.py`
 
 核心装饰器：
 
@@ -468,8 +530,6 @@ maybe_transfer_kv_layer(func)
 
 它被用于：
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:811`
-
 ```python
 @eager_break_during_capture
 @maybe_transfer_kv_layer
@@ -477,9 +537,18 @@ def unified_attention_with_output(...):
     ...
 ```
 
-也就是说，所有走 `unified_attention_with_output()` 的标准 attention backend 都会经过这个 hook。
+以及 MLA 路径：
 
-### 8.1 装饰器什么时候 no-op
+```python
+@eager_break_during_capture
+@maybe_transfer_kv_layer
+def unified_mla_attention_with_output(...):
+    ...
+```
+
+也就是说，所有走统一 attention op 的标准 backend（包括 MLA）都会经过这个 hook。
+
+### 9.1 装饰器什么时候 no-op
 
 进入 wrapper 后先判断：
 
@@ -488,11 +557,9 @@ if not has_kv_transfer_group() or not is_v1_kv_transfer_group():
     return func(*args, **kwargs)
 ```
 
-位置：`kv_transfer_utils.py:39`
-
 所以它只对 V1 KV connector 生效。
 
-随后它取出 `layer_name`，并调用：
+随后它解析 `layer_name`，并调用：
 
 ```text
 attn_metadata, _, kv_cache, _ = get_attention_context(layer_name)
@@ -510,15 +577,13 @@ attn_metadata is None
 
 这保证 profile / dummy run / no metadata 场景不会误触发 KV transfer。
 
-### 8.2 attention entry：wait_for_layer_load(layer_name)
+### 9.2 attention entry：wait_for_layer_load(layer_name)
 
 如果 connector 可用且 metadata 已绑定：
 
 ```text
 connector.wait_for_layer_load(layer_name)
 ```
-
-位置：`kv_transfer_utils.py:51`
 
 它发生在真正 attention forward 之前。
 
@@ -538,15 +603,13 @@ layer_name 可以让 connector 只等待当前层，而不是等待所有层。
 模型计算和 KV transfer 有机会重叠。
 ```
 
-### 8.3 attention exit：save_kv_layer(layer_name, kv_cache, attn_metadata)
+### 9.3 attention exit：save_kv_layer(layer_name, kv_cache, attn_metadata)
 
 attention 执行后：
 
 ```text
 connector.save_kv_layer(layer_name, kv_cache, attn_metadata)
 ```
-
-位置：`kv_transfer_utils.py:57`
 
 为什么是 attention exit？
 
@@ -557,29 +620,28 @@ attn_metadata 告诉 connector 本轮哪些 request / token / block 是有效的
 此时可以启动异步 save，而不用等整个模型 forward 结束。
 ```
 
-这同样支持 layer-by-layer save pipelining：
-
-```text
-第 i 层 attention 结束后，第 i 层 KV 可以开始保存；
-模型继续跑第 i+1 层；
-save 和后续计算重叠。
-```
+这同样支持 layer-by-layer save pipelining。
 
 ---
 
-## 9. unified_attention_with_output 是 hook 的挂载点
+## 10. unified_attention_with_output 是 hook 的挂载点
 
-`unified_attention_with_output()` 位于：`code/vllm/vllm/model_executor/layers/attention/attention.py:811`
-
-它的主逻辑是：
+`unified_attention_with_output()` 的主逻辑是：
 
 ```text
-1. 根据 layer_name 调 get_attention_context(layer_name)；
-2. 得到 attn_metadata、self、kv_cache；
-3. 调 self.impl.forward(..., kv_cache, attn_metadata, output=output)。
+1. 解析 layer_name；
+2. 调 get_attention_context(layer_name)；
+3. 得到 attn_metadata、self、kv_cache、slot_mapping；
+4. 调 self.impl.forward(self, query, key, value, kv_cache, attn_metadata,
+                        output=output, output_scale=..., output_block_scale=...)。
 ```
 
-位置：`attention.py:827`
+它注册为 custom op：
+
+```text
+op_name="unified_attention_with_output"
+mutates_args=["output", "output_block_scale"]
+```
 
 因为这里同时具备三类信息：
 
@@ -613,7 +675,7 @@ attn_metadata：本轮有效 request / block / slot / seq lens 信息。
 
 ---
 
-## 10. KV connector metadata 如何进入 ForwardContext
+## 11. connector metadata 如何进入 ForwardContext
 
 严格说，connector metadata 本身不存进 `ForwardContext`。
 
@@ -622,10 +684,8 @@ attn_metadata：本轮有效 request / block / slot / seq lens 信息。
 ```text
 SchedulerOutput.kv_connector_metadata
   → kv_connector.bind_connector_metadata(...)
-  → connector 内部保存 _connector_metadata
+  → connector 内部保存 metadata
 ```
-
-位置：`code/vllm/vllm/distributed/kv_transfer/kv_connector/v1/base.py:211`
 
 `ForwardContext` 保存的是 attention 执行所需的 batch runtime 信息：
 
@@ -636,11 +696,11 @@ batch_descriptor
 ubatch_slices
 cudagraph_runtime_mode
 no_compile_layers
+is_padding
+skip_compiled
 ```
 
-位置：`code/vllm/vllm/forward_context.py:128`
-
-connector 通过 `start_load_kv(get_forward_context())` 读取这些 runtime 信息。
+connector 通过 `start_load_kv(get_forward_context(), **load_kwargs)` 读取这些 runtime 信息。
 
 所以更准确的关系是：
 
@@ -650,7 +710,7 @@ attention metadata 进入 ForwardContext；
 connector 在 start_load_kv() 中同时使用两者。
 ```
 
-### 10.1 has_connector_metadata()
+### 11.1 has_connector_metadata()
 
 attention hook 中会检查：
 
@@ -658,51 +718,36 @@ attention hook 中会检查：
 connector.has_connector_metadata()
 ```
 
-位置：`kv_transfer_utils.py:47`
+它对应 connector 内部 metadata 是否已绑定。
 
-它对应：
-
-```text
-self._connector_metadata is not None
-```
-
-位置：`base.py:243`
-
-这保证只有在 `_get_kv_connector_output()` 已经 bind metadata 的 forward 作用域内，layer hook 才真正执行 load/save。
+这保证只有在 `pre_forward()` 已经 bind metadata 的 forward 作用域内，layer hook 才真正执行 load/save。
 
 ---
 
-## 11. no-forward / 0-token step 如何处理
+## 12. no-forward / 0-token step 如何处理
 
 如果本轮没有 scheduled tokens：
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4149`
-
 ```text
-if not num_scheduled_tokens:
-    if not has_kv_transfer_group():
-        return EMPTY_MODEL_RUNNER_OUTPUT
-    return self.kv_connector_no_forward(scheduler_output, self.vllm_config)
+if scheduler_output.total_num_scheduled_tokens == 0:
+    empty_output = self.kv_connector.no_forward(scheduler_output)
+    output = self._merge_ec_connector_no_forward(scheduler_output, empty_output)
+    return self.kv_connector.add_kv_checksums(output)
 ```
 
-这说明：
+`ActiveKVConnector.no_forward()` 做：
 
 ```text
-没有模型 forward，不代表没有 KV connector 工作。
-```
+if self._disabled:
+    return EMPTY_MODEL_RUNNER_OUTPUT
 
-### 11.1 kv_connector_no_forward()
-
-位置：`code/vllm/vllm/v1/worker/kv_connector_model_runner_mixin.py:35`
-
-它做：
-
-```text
-with set_forward_context(None, vllm_config),
-     _get_kv_connector_output(scheduler_output, wait_for_save=False):
-    pass
-
-return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
+self.pre_forward(scheduler_output)
+self.finish_forward()
+kv_connector_output = self.post_forward(scheduler_output.finished_req_ids)
+output = ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
+if self._polls:
+    self._take_transfer_results(output)
+return output
 ```
 
 这条路径的意义是：
@@ -712,61 +757,32 @@ return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
 Scheduler 仍然需要知道 finished_recving、invalid_block_ids、worker_meta 等信息。
 ```
 
-### 11.2 为什么 wait_for_save=False
-
-no-forward 场景没有新的 attention layer 执行，也就通常没有本轮新触发的 per-layer `save_kv_layer()`。
-
-因此它传：
-
-```text
-wait_for_save=False
-```
-
-避免无意义等待。
-
-但 `_get_kv_connector_output()` 仍然会收集：
-
-```text
-finished_sending
-finished_recving
-invalid_block_ids
-stats
-events
-worker_meta
-```
+这里 `pre_forward()` 拿不到 `input_batch`，因此 `start_load_kv` 的 kwargs 为空，只推进 connector 自身状态。
 
 ---
 
-## 12. spec decode 下为什么 defer finalize
+## 13. spec decode 下为什么 defer finalize
 
-在 `GPUModelRunner.execute_model()` 中：
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4354`
+在 `GPUModelRunner.sample_tokens()` 中：
 
 ```text
-defer_kv_connector_finalize = self.speculative_config is not None
+defer_kv_finalize = self.speculator is not None
+model_runner_output.kv_connector_output = self.kv_connector.post_forward(
+    finished_req_ids, defer_finalize=defer_kv_finalize
+)
 ```
 
-然后传给：
-
-```text
-maybe_get_kv_connector_output(..., defer_finalize=defer_kv_connector_finalize)
-```
-
-如果 `defer_finalize=True`，`_get_kv_connector_output()` 退出时不会：
+如果 `defer_finalize=True`，`post_forward()` 退出时不会：
 
 ```text
 wait_for_save()
 clear_connector_metadata()
 ```
 
-对应逻辑在：`kv_connector_model_runner_mixin.py:99`
-
-原因写在注释里：
+原因写在代码注释里：
 
 ```text
-When spec decode is enabled, defer connector finalization
-(wait_for_save + clear metadata) until after draft model runs.
+Collect KV transfer results now; finalize saves after the drafter runs.
 ```
 
 也就是说：
@@ -774,38 +790,36 @@ When spec decode is enabled, defer connector finalization
 ```text
 target model forward 后，draft model 可能还要继续使用同一 connector metadata 保存自己的 KV；
 如果此时清掉 metadata，draft model 的 KV save/load 就失去上下文；
-所以 finalize 延后到 sample_tokens() 中 draft model 相关逻辑之后。
+所以 finalize 延后到 drafter 运行之后。
 ```
 
-最终在 `sample_tokens()` 后段：
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4687`
+最终在 drafter 结束后：
 
 ```text
-if spec_config is not None:
-    self.finalize_kv_connector()
+if defer_kv_finalize:
+    self.kv_connector.finalize_step()
 ```
 
-`finalize_kv_connector()` 做：
+`finalize_step()` 执行：
 
 ```text
 kv_connector.wait_for_save()
 kv_connector.clear_connector_metadata()
 ```
 
-位置：`kv_connector_model_runner_mixin.py:64`
+此外，如果 `self.kv_connector.requires_step_completion` 为 True（connector 有 delivery 或 unordered loads），sample 阶段会等待主 stream，确保 draft KV 写入完成后输出才被取走。
 
 ---
 
-## 13. KVConnectorOutput 如何回到 Scheduler
+## 14. KVConnectorOutput 如何回到 Scheduler
 
-`_get_kv_connector_output()` 会填充 `KVConnectorOutput`。
+`post_forward()` 会填充 `KVConnectorOutput`。
 
 字段来源：
 
 ```text
-finished_sending, finished_recving
-  ← kv_connector.get_finished(scheduler_output.finished_req_ids)
+finished_sending, finished_recving, failed_recving
+  ← kv_connector.get_transfer_results(finished_req_ids)
 
 invalid_block_ids
   ← kv_connector.get_block_ids_with_load_errors()
@@ -818,27 +832,20 @@ kv_cache_events
 
 kv_connector_worker_meta
   ← kv_connector.build_connector_worker_meta()
+
+mrope_position_deltas
+  ← record_mrope_position_delta() 累积的值
+
+kv_checksums
+  ← kv_checksum_worker.post_forward(...)
 ```
 
-位置：`kv_connector_model_runner_mixin.py:102`
-
-随后在 generation 路径中，`GPUModelRunner` 把它保存到：
+随后在 `sample_tokens()` 中：
 
 ```text
-self.kv_connector_output
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4402`
-
-在 `sample_tokens()` 构造 `ModelRunnerOutput` 时：
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4693`
-
-```text
-kv_connector_output = self.kv_connector_output
-self.kv_connector_output = None
-...
-ModelRunnerOutput(kv_connector_output=kv_connector_output)
+model_runner_output.kv_connector_output = self.kv_connector.post_forward(
+    finished_req_ids, defer_finalize=defer_kv_finalize
+)
 ```
 
 如果是 no-forward 路径，则直接：
@@ -847,13 +854,14 @@ ModelRunnerOutput(kv_connector_output=kv_connector_output)
 ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
 ```
 
-### 13.1 finished_sending / finished_recving
+### 14.1 finished_sending / finished_recving / failed_recving
 
-这两个字段用于告诉 Scheduler：
+这三个字段用于告诉 Scheduler：
 
 ```text
 哪些请求的异步 send/save 已完成；
-哪些请求的异步 recv/load 已完成。
+哪些请求的异步 recv/load 已完成；
+哪些请求的异步 recv/load 失败。
 ```
 
 Scheduler 侧 connector 可以用它更新等待状态，例如：
@@ -863,11 +871,9 @@ WAITING_FOR_REMOTE_KVS → 可以继续调度；
 异步 saving 完成 → block 可以真正释放或状态可以收尾。
 ```
 
-### 13.2 invalid_block_ids
+### 14.2 invalid_block_ids
 
 `invalid_block_ids` 表示外部计算或外部加载的 KV block 出现 load error。
-
-接口说明在：`code/vllm/vllm/distributed/kv_transfer/kv_connector/v1/base.py:375`
 
 语义：
 
@@ -876,14 +882,14 @@ WAITING_FOR_REMOTE_KVS → 可以继续调度；
 不能继续相信这些外部 KV。
 ```
 
-它需要和 `get_finished()` 配合：
+它需要和 `get_transfer_results()` 配合：
 
 ```text
 即使 load 失败，请求也必须通过 finished_recving 通知完成这次异步加载流程；
 失败的 block ids 最迟要在同一 pass 出现在 invalid_block_ids。
 ```
 
-### 13.3 stats / events / worker_meta
+### 14.3 stats / events / worker_meta
 
 这些字段用于：
 
@@ -895,15 +901,13 @@ kv_connector_worker_meta：worker → scheduler 的 connector 自定义元信息
 
 `KVConnectorWorkerMetadata` 支持跨 worker 聚合：
 
-位置：`code/vllm/vllm/distributed/kv_transfer/kv_connector/v1/base.py:150`
-
 ```text
 aggregate(other)
 ```
 
 ---
 
-## 14. attention hook 和 backend KV update 的关系
+## 15. attention hook 和 backend KV update 的关系
 
 attention hook 包在 `unified_attention_with_output()` 外层。
 
@@ -921,7 +925,7 @@ Attention.forward()
 
 这里要注意两种 KV update 模式。
 
-### 14.1 backend forward 内更新 KV cache
+### 15.1 backend forward 内更新 KV cache
 
 抽象基类默认：
 
@@ -937,14 +941,15 @@ impl.forward()
 
 `save_kv_layer()` 在 `impl.forward()` 之后调用，因此能看到更新后的 KV cache。
 
-但当前很多 V1 backend 会显式覆盖为 `False`，例如 FlashAttention、FlashInfer、Triton、Flex、CPU、ROCm、TurboQuant 等。追踪这些 backend 时，应按 separate KV update 路径理解。
+例如 `HPC_ATTN` 仍保持 `True`。
 
-### 14.2 separate KV update backend
+### 15.2 separate KV update backend
 
-常见 V1 backend：
+多数 V1 backend 显式覆盖为 `False`：
 
 ```text
-forward_includes_kv_cache_update=False
+FlashAttention / FlashInfer / FlashInferTS / Triton / FlexAttention /
+CPUAttention / ROCm attention / TurboQuant / B12X / XPU attention
 ```
 
 此时 `Attention.forward()` 会先调用：
@@ -976,11 +981,29 @@ wait_for_layer_load 等的是 connector 需要加载到本地的远端 / 外部�
 attention kernel 执行前，两者都必须就位。
 ```
 
-同时 `kv_cache_dummy_dep` 会保证编译器不把 attention forward 重排到 KV update 前面。
+同时 `kv_cache_dummy_dep` 会保证编译器不把 attention forward 重排到 KV update 前面：
+
+```text
+kv_cache_dummy_dep 不被使用，但作为数据依赖，
+确保 torch.compile 保持 KV cache update 在 attention forward 之前。
+```
+
+### 15.3 use_direct_call
+
+`Attention.forward()` 根据平台选择调用方式：
+
+```text
+self.use_direct_call = not current_platform.opaque_attention_op()
+```
+
+- 直接调用：`unified_kv_cache_update(...)` / `unified_attention_with_output(...)`
+- custom op 调用：`torch.ops.vllm.unified_kv_cache_update(...)` / `torch.ops.vllm.unified_attention_with_output(...)`
+
+两条路径传入的依赖关系一致。
 
 ---
 
-## 15. 为什么 hook 不直接放进 backend impl
+## 16. 为什么 hook 不直接放进 backend impl
 
 如果把 connector hook 写进每个 backend impl，会出现几个问题：
 
@@ -1010,7 +1033,7 @@ unified_attention_with_output 是 attention backend 的统一门面，也是 KV 
 
 ---
 
-## 16. CUDA graph / compile 对 KV connector hook 的影响
+## 17. CUDA graph / compile 对 KV connector hook 的影响
 
 KV connector 的 layer-by-layer load/save 是 Python / runtime 侧同步点，不适合被完整捕获进 full CUDA graph。
 
@@ -1019,8 +1042,6 @@ KV connector 的 layer-by-layer load/save 是 Python / runtime 侧同步点，�
 ```text
 requires_piecewise_for_cudagraph(extra_config)
 ```
-
-位置：`code/vllm/vllm/distributed/kv_transfer/kv_connector/v1/base.py:609`
 
 接口说明：
 
@@ -1034,13 +1055,15 @@ PIECEWISE mode allows Python code to execute between graph pieces,
 ensuring proper synchronization.
 ```
 
-也就是说：
+`VllmConfig` 初始化时会检查 connector class：
 
 ```text
-如果 connector 依赖每层 wait/save，full graph replay 可能跳过 Python hook；
-这会导致 attention kernel 读取尚未 load 完的 KV，或 KV 被覆盖前 save 未完成；
-因此这类 connector 需要 PIECEWISE CUDA graph，让 Python hook 能在 graph pieces 之间执行。
+connector_cls.requires_piecewise_for_cudagraph(
+    self.kv_transfer_config.kv_connector_extra_config
+)
 ```
+
+为 True 时会 warning，提示该 connector 需要 PIECEWISE CUDA graph。
 
 `unified_attention_with_output()` 上还有：
 
@@ -1048,17 +1071,15 @@ ensuring proper synchronization.
 @eager_break_during_capture
 ```
 
-位置：`code/vllm/vllm/model_executor/layers/attention/attention.py:811`
-
 这也体现了 attention 边界是 compile / graph 的特殊边界。
 
 ---
 
-## 17. KV connector 和 KV cache layout 的关系
+## 18. KV connector 和 KV cache layout 的关系
 
 KV connector 不只是运行时 hook，也会影响 KV cache layout。
 
-### 17.1 connector 可以要求特定 KV cache layout
+### 18.1 connector 可以要求特定 KV cache layout
 
 `KVConnectorBase_V1` 提供：
 
@@ -1066,9 +1087,13 @@ KV connector 不只是运行时 hook，也会影响 KV cache layout。
 get_required_kvcache_layout(vllm_config)
 ```
 
-位置：`code/vllm/vllm/distributed/kv_transfer/kv_connector/v1/base.py:584`
+返回值例如：
 
-一些 connector 会 override 它，例如 NIXL、LMCache、Mooncake 等。
+```text
+HND
+NHD
+None（不要求）
+```
 
 这类要求通常与外部 KV 传输的数据布局有关：
 
@@ -1078,32 +1103,11 @@ connector 需要更容易按 block / layer / head 维度 copy；
 attention backend 也必须能解释对应 layout。
 ```
 
-### 17.2 connector 可以偏好 cross-layer blocks
-
-`prefer_cross_layer_blocks` 默认是 False。
-
-位置：`base.py:176`
-
-如果 connector 返回 True，ModelRunner 可能尝试使用 cross-layer KV cache：
-
-```text
-register_cross_layers_kv_cache(kv_cache, attn_backend)
-```
-
-这样 connector 可以一次处理跨层连续 block。
-
-但是否可用取决于：
-
-```text
-模型是否只有统一 attention group；
-backend 是否支持带 num_layers 维度的 stride order；
-KV cache spec 是否是 AttentionSpec；
-connector 是否明确 prefer_cross_layer_blocks。
-```
+当前 connector 不为跨层统一 KV tensor 单独注册入口；KV cache 按 layer 注册，layout 由 `get_required_kvcache_layout()` 约束。
 
 ---
 
-## 18. async load / WAITING_FOR_REMOTE_KVS 的执行含义
+## 19. async load / WAITING_FOR_REMOTE_KVS 的执行含义
 
 Scheduler-side connector 可能通过：
 
@@ -1118,30 +1122,27 @@ get_num_new_matched_tokens(request, num_computed_tokens)
 这些 token 是否会异步加载。
 ```
 
-位置：`base.py:453`
-
 如果返回 async load，Scheduler 可能让请求进入类似：
-
-```text
-WAITING_FOR_REMOTE_KVS
-```
-
-的等待状态，并通过后续 `SchedulerOutput.kv_connector_metadata` 通知 worker 继续推进 load。
+`WAITING_FOR_REMOTE_KVS` 的等待状态，并通过后续 `SchedulerOutput.kv_connector_metadata` 通知 worker 继续推进 load。
 
 Worker 侧对应逻辑是：
 
 ```text
-有 token：正常 forward，start_load_kv + layer wait/save；
-无 token：kv_connector_no_forward()，只推进 connector output；
-load 完成：finished_recving 回传 Scheduler；
-load 失败：invalid_block_ids 回传 Scheduler，触发 recompute。
+有 token：
+  同步 load → pre_forward 内 start_load_kv
+  异步 load → post_forward 提交 start_load_kv
+  正常 forward + layer wait/save
+无 token：
+  kv_connector.no_forward()，只推进 connector output
+load 完成：finished_recving 回传 Scheduler
+load 失败：failed_recving / invalid_block_ids 回传 Scheduler，触发 recompute
 ```
 
 所以 KV connector 不是普通“forward 后处理”，它会参与调度状态机。
 
 ---
 
-## 19. 与 attention metadata 的关系
+## 20. 与 attention metadata 的关系
 
 `save_kv_layer(layer_name, kv_cache, attn_metadata)` 接收的是 backend-specific `AttentionMetadata`。
 
@@ -1153,7 +1154,7 @@ load 失败：invalid_block_ids 回传 Scheduler，触发 recompute。
 block table 和 slot mapping 如何解释；
 哪些 token 是 prefill / decode / spec decode；
 哪些 padded token 不应保存；
-cascade / DCP / cross attention 等特殊路径如何影响 KV 范围。
+DCP / cross attention 等特殊路径如何影响 KV 范围。
 ```
 
 不同 backend 的 metadata 结构不同，但 connector 接口统一拿到：
@@ -1164,7 +1165,7 @@ AttentionMetadata
 
 具体 connector 可以根据自己支持的 backend / metadata 类型解释它。
 
-### 19.1 attn_metadata is None 时跳过
+### 20.1 attn_metadata is None 时跳过
 
 `maybe_transfer_kv_layer` 中：
 
@@ -1173,13 +1174,11 @@ if attn_metadata is None or not connector.has_connector_metadata():
     return func(*args, **kwargs)
 ```
 
-位置：`kv_transfer_utils.py:47`
-
 这避免了 profile run / dummy run / no metadata path 中误触发 KV load/save。
 
 ---
 
-## 20. 一个完整例子：远端 KV load + 普通 decode
+## 21. 一个完整例子：远端 KV load + 普通 decode
 
 假设：
 
@@ -1187,7 +1186,8 @@ if attn_metadata is None or not connector.has_connector_metadata():
 请求命中外部 KV cache；
 Scheduler 已经分配本地 blocks 用于接收远端 KV；
 本轮需要执行 decode；
-connector 支持异步 layer-by-layer load。
+connector 支持异步 layer-by-layer load；
+本轮没有 sync loads。
 ```
 
 链路：
@@ -1196,42 +1196,48 @@ connector 支持异步 layer-by-layer load。
 1. Scheduler 构造 SchedulerOutput.kv_connector_metadata。
 
 2. GPUModelRunner.execute_model() 开头：
-   handle_preemptions(kv_connector_metadata)。
+   kv_connector.handle_preemptions(scheduler_output)。
 
-3. ModelRunner 准备 input、slot_mapping、attn_metadata。
+3. ModelRunner 更新 request state，准备 input / block table / slot mapping。
 
-4. set_forward_context(attn_metadata, slot_mapping, ...)。
+4. dispatch_cg_and_sync_dp 选择执行形态。
 
-5. maybe_get_kv_connector_output 进入：
-   bind_connector_metadata(kv_connector_metadata)
-   start_load_kv(get_forward_context())
+5. prepare_inputs / prepare_attn 构造 attn_metadata。
 
-6. model forward 到第 i 层 attention：
+6. set_forward_context(attn_metadata, ...)。
+
+7. kv_connector.pre_forward(scheduler_output, input_batch, attn_metadata)：
+   bind_connector_metadata(...)；
+   本轮是 async load，暂不 start_load_kv。
+
+8. model forward 到第 i 层 attention：
    unified_attention_with_output(...)
    → maybe_transfer_kv_layer
    → wait_for_layer_load(layer_i)
 
-7. 第 i 层 backend impl.forward：
+9. 第 i 层 backend impl.forward：
    读取本地 paged KV，其中包含已 load 的远端 KV；
-   写入本轮新 token KV；
    计算 attention output。
 
-8. 第 i 层 attention exit：
-   save_kv_layer(layer_i, kv_cache, attn_metadata)
-   启动本层 KV save / export。
+10. 第 i 层 attention exit：
+    save_kv_layer(layer_i, kv_cache, attn_metadata)
+    启动本层 KV save / export。
 
-9. 所有层 forward 后：
-   wait_for_save()
-   get_finished(...)
-   get_block_ids_with_load_errors()
-   clear_connector_metadata()
+11. 所有层 forward 后：
+    kv_connector.finish_forward()。
 
-10. ModelRunnerOutput.kv_connector_output 回到 Scheduler。
+12. sample_tokens() 中 post_forward：
+    提交延迟的 start_load_kv；
+    wait_for_save()；
+    get_transfer_results / get_block_ids_with_load_errors；
+    clear_connector_metadata()。
+
+13. ModelRunnerOutput.kv_connector_output 回到 Scheduler。
 ```
 
 ---
 
-## 21. 一个完整例子：0-token async load 推进
+## 22. 一个完整例子：0-token async load 推进
 
 假设某些请求正在等待外部 KV 异步 load，本轮没有 token 需要模型 forward。
 
@@ -1239,21 +1245,19 @@ connector 支持异步 layer-by-layer load。
 
 ```text
 1. GPUModelRunner.execute_model()
-   num_scheduled_tokens = 0。
+   scheduler_output.total_num_scheduled_tokens == 0。
 
-2. 如果没有 KV connector：
-   返回 EMPTY_MODEL_RUNNER_OUTPUT。
+2. kv_connector.no_forward(scheduler_output)。
 
-3. 如果有 KV connector：
-   kv_connector_no_forward(scheduler_output, vllm_config)。
+3. no_forward 内部：
+   pre_forward(scheduler_output)（input_batch=None，load kwargs 为空）
+   finish_forward()
+   post_forward(finished_req_ids)
+   ModelRunnerOutput.with_kv_conn_output_only(...)
 
-4. kv_connector_no_forward 内部：
-   set_forward_context(None, vllm_config)
-   _get_kv_connector_output(..., wait_for_save=False)
+4. 如果启用 polling，把 held results 挂到输出。
 
-5. connector 可以推进 start_load_kv / get_finished / invalid_block_ids / stats。
-
-6. 返回 ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)。
+5. Scheduler 收到 finished_recving / invalid_block_ids / stats。
 ```
 
 这说明：
@@ -1264,7 +1268,7 @@ KV connector 可以让 engine 在没有模型 token 的 step 中仍然推进外�
 
 ---
 
-## 22. 一个完整例子：spec decode defer finalize
+## 23. 一个完整例子：spec decode defer finalize
 
 假设启用了 speculative decoding。
 
@@ -1272,17 +1276,21 @@ KV connector 可以让 engine 在没有模型 token 的 step 中仍然推进外�
 
 ```text
 1. target model forward：
-   maybe_get_kv_connector_output(..., defer_finalize=True)
+   kv_connector.pre_forward(...)
+   ...
+   kv_connector.finish_forward()
 
-2. context 退出时：
-   收集 KVConnectorOutput；
-   不 wait_for_save；
-   不 clear_connector_metadata。
+2. sample_tokens()：
+   defer_kv_finalize = self.speculator is not None
+   post_forward(finished_req_ids, defer_finalize=True)
+   → 收集 KVConnectorOutput；
+   → 不 wait_for_save；
+   → 不 clear_connector_metadata。
 
 3. draft model / proposer 继续运行，可能也触发 KV save。
 
-4. sample_tokens() 后段：
-   finalize_kv_connector()
+4. drafter 结束后：
+   kv_connector.finalize_step()
      → wait_for_save()
      → clear_connector_metadata()
 ```
@@ -1296,19 +1304,28 @@ target model 和 draft model 的 KV connector 操作共享同一轮 connector me
 
 ---
 
-## 23. 容易疑惑的点
+## 24. 容易疑惑的点
 
-### 23.1 KV connector metadata 是放在 ForwardContext 里吗？
+### 24.1 KV connector metadata 是放在 ForwardContext 里吗？
 
 不是。
 
 ```text
 KVConnectorMetadata 绑定到 connector 自己内部；
 ForwardContext 保存 attention metadata / slot mapping / batch runtime；
-connector.start_load_kv(get_forward_context()) 同时利用两者。
+connector.start_load_kv(get_forward_context(), **load_kwargs) 同时利用两者。
 ```
 
-### 23.2 为什么 wait_for_layer_load 不在 model forward 前一次性等待？
+### 24.2 start_load_kv 一定在 model forward 前调用吗？
+
+不一定。
+
+```text
+同步 load：pre_forward 内、forward 前调用；
+异步 load：post_forward 内、forward 后提交。
+```
+
+### 24.3 为什么 wait_for_layer_load 不在 model forward 前一次性等待？
 
 因为一次性等待会损失流水线机会。
 
@@ -1316,77 +1333,88 @@ connector.start_load_kv(get_forward_context()) 同时利用两者。
 layer-by-layer wait 可以让后续层 KV load 与前面层计算重叠。
 ```
 
-### 23.3 save_kv_layer 保存的是哪个 KV？
+### 24.4 save_kv_layer 保存的是哪个 KV？
 
 它拿到的是当前 attention layer 的 `kv_cache` tensor 和当前层 `attn_metadata`。
 
 connector 根据 metadata 判断应该保存哪些 request / block / token 范围。
 
-### 23.4 no-forward step 为什么还需要 connector？
+### 24.5 no-forward step 为什么还需要 connector？
 
-因为异步 KV load / recv / send 的状态可能仍在推进，Scheduler 需要收到 `finished_recving`、`finished_sending` 或 `invalid_block_ids`。
+因为异步 KV load / recv / send 的状态可能仍在推进，Scheduler 需要收到 `finished_recving`、`finished_sending`、`failed_recving` 或 `invalid_block_ids`。
 
-### 23.5 KV connector hook 会影响所有 backend 吗？
+### 24.6 KV connector hook 会影响所有 backend 吗？
 
-只要 backend 走标准 `unified_attention_with_output()`，就会经过 `maybe_transfer_kv_layer`。
+只要 backend 走标准 `unified_attention_with_output()` 或 `unified_mla_attention_with_output()`，就会经过 `maybe_transfer_kv_layer`。
 
-如果某个特殊路径绕过该统一入口，就需要自己保证 KV connector 语义。
+如果某个特殊路径绕过统一入口，就需要自己保证 KV connector 语义。
 
-### 23.6 attn_metadata 为 None 时为什么不 hook？
+### 24.7 attn_metadata 为 None 时为什么不 hook？
 
 profile / dummy run 中可能没有真实 metadata，也不应该触发真实 KV transfer。
 
-### 23.7 connector 为什么要知道 attention metadata？
+### 24.8 connector 为什么要知道 attention metadata？
 
 因为 KV cache tensor 只是物理内存，metadata 才说明本轮哪些 slot / block / request 是有效 KV。
 
-### 23.8 full CUDA graph 为什么可能和 connector 冲突？
+### 24.9 full CUDA graph 为什么可能和 connector 冲突？
 
 因为 layer-by-layer `wait_for_layer_load()` / `save_kv_layer()` 是 Python runtime 同步点，如果被 full graph replay 跳过，就可能出现数据 race。
 
 这类 connector 应通过 `requires_piecewise_for_cudagraph()` 要求 PIECEWISE 模式。
 
+### 24.10 set_disabled() 做了什么？
+
+```text
+kv_transfer_state._KV_CONNECTOR_AGENT = None if disabled else self.kv_connector
+```
+
+把全局 agent 置空后，attention layer 内的 `maybe_transfer_kv_layer` 会直接 no-op，从而在不需要 transfer 的阶段停掉 layer hook。
+
 ---
 
-## 24. 最终可以记成一张表
+## 25. 最终可以记成一张表
 
 | 阶段 | 主要函数 / 类 | 核心输入 | 核心输出 | 作用 |
 |---|---|---|---|---|
 | connector 初始化 | `ensure_kv_transfer_initialized()` | `kv_transfer_config`、`kv_cache_config` | worker-side connector | 创建全局 KV transfer group |
-| KV tensor 注册 | `initialize_kv_cache()` | `kv_caches` / `cross_layers_kv_cache` | connector 内部 KV 引用 | 让 connector 知道每层 KV buffer |
-| preemption 处理 | `handle_preemptions()` | `kv_connector_metadata` | connector 内部状态 | block 覆盖前处理 evicted/preempted KV |
-| forward context | `set_forward_context()` | `attn_metadata`、slot_mapping | `ForwardContext` | 给 connector 和 attention layer 提供 runtime batch 信息 |
-| 绑定 metadata | `bind_connector_metadata()` | `SchedulerOutput.kv_connector_metadata` | connector `_connector_metadata` | 设置本轮 connector 指令 |
-| 启动 load | `start_load_kv()` | `ForwardContext` | 异步 load work | 在 model forward 前启动 KV load |
+| 包装层 | `get_kv_connector()` | vllm_config、kv_caches_dict | `ActiveKVConnector` 或 no-op | 给 ModelRunner 统一接口 |
+| KV tensor 注册 | `register_kv_caches()` | `kv_caches_dict` | connector 内部 KV 引用 | 让 connector 知道每层 KV buffer |
+| preemption 处理 | `handle_preemptions()` | `scheduler_output` | connector 内部状态 | block 覆盖前处理 evicted/preempted KV |
+| 绑定 metadata | `bind_connector_metadata()` | `SchedulerOutput.kv_connector_metadata` | connector 内部 metadata | 设置本轮 connector 指令 |
+| forward 前 | `pre_forward()` | scheduler_output、input_batch、attn_metadata | 绑定 metadata、同步 load | 同步 load 必须在 forward 前完成 |
+| 启动 load | `start_load_kv()` | `ForwardContext` + load kwargs | 异步 load work | 同步在 pre_forward，异步在 post_forward |
 | 层入口等待 | `wait_for_layer_load()` | `layer_name` | 当前层 KV ready | attention kernel 读 KV 前同步 |
 | attention 执行 | `impl.forward()` | Q/K/V、KV cache、metadata | attention output | 真实读写 paged KV 并计算 attention |
 | 层退出保存 | `save_kv_layer()` | `layer_name`、`kv_cache`、`attn_metadata` | 异步 save work | 当前层 KV 可导出时启动保存 |
-| forward 退出 | `wait_for_save()` | pending saves | save 完成 | 防止 KV buffer 被覆盖前 save 未完成 |
-| 输出收集 | `get_finished()` 等 | finished req ids | `KVConnectorOutput` | 回传 finished / invalid / stats / events |
+| forward 结束 | `finish_forward()` | 无 | 标记读取阶段结束 | 告诉 connector 本 step 不再读 KV |
+| 输出收集 | `post_forward()` | finished req ids、defer flag | `KVConnectorOutput` | 回传 finished / failed / invalid / stats |
+| 延迟收尾 | `finalize_step()` | 无 | 完成 save 并清 metadata | spec decode 下等 drafter 结束 |
 | 清理 metadata | `clear_connector_metadata()` | connector state | None | 结束本轮 connector 生命周期 |
 
 ---
 
-## 25. 总结
+## 26. 总结
 
 Attention 和 KV Connector 的衔接可以压缩成下面这条线：
 
 ```text
 Scheduler builds KVConnectorMetadata
-  → ModelRunner binds metadata
-  → ModelRunner starts async KV load before forward
+  → ModelRunner handle_preemptions
+  → ModelRunner pre_forward binds metadata
+  → 同步 load 在 forward 前启动，异步 load 在 post_forward 启动
   → attention layer waits for current layer KV before kernel
   → backend attention forward reads/writes paged KV cache
   → attention layer starts saving current layer KV after kernel
-  → ModelRunner waits save and collects KVConnectorOutput
-  → Scheduler consumes finished / invalid / stats / worker_meta
+  → ModelRunner finish_forward + post_forward
+  → Scheduler consumes finished / failed / invalid / stats / worker_meta
 ```
 
 职责边界是：
 
 ```text
 Scheduler-side connector：决定外部 KV 命中、构造 metadata、消费 worker output；
-ModelRunner connector mixin：管理每个 execute step 的 connector 生命周期；
+ModelRunner 侧 KVConnector/ActiveKVConnector：管理每个 execute step 的 connector 生命周期；
 attention hook：提供每层 load/save 同步点；
 backend impl：仍然只负责解释 metadata、读写 KV cache、执行 attention kernel。
 ```

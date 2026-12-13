@@ -2,21 +2,22 @@
 
 源码位置：
 
-- `code/vllm/vllm/config/lora.py`
-- `code/vllm/vllm/lora/request.py`
-- `code/vllm/vllm/lora/worker_manager.py`
-- `code/vllm/vllm/lora/model_manager.py`
-- `code/vllm/vllm/lora/lora_model.py`
-- `code/vllm/vllm/lora/lora_weights.py`
-- `code/vllm/vllm/lora/peft_helper.py`
-- `code/vllm/vllm/lora/utils.py`
-- `code/vllm/vllm/lora/layers/`
-- `code/vllm/vllm/v1/worker/lora_model_runner_mixin.py`
-- `code/vllm/vllm/v1/worker/gpu_input_batch.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/v1/worker/gpu_worker.py`
-- `code/vllm/vllm/v1/executor/abstract.py`
-- `code/vllm/vllm/v1/core/sched/scheduler.py`
+- `vllm/config/lora.py`
+- `vllm/lora/request.py`
+- `vllm/lora/worker_manager.py`
+- `vllm/lora/model_manager.py`
+- `vllm/lora/lora_model.py`
+- `vllm/lora/lora_weights.py`
+- `vllm/lora/peft_helper.py`
+- `vllm/lora/utils.py`
+- `vllm/lora/layers/`
+- `vllm/v1/worker/lora_model_runner_mixin.py`
+- `vllm/v1/worker/gpu/lora_utils.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/mm/lora.py`
+- `vllm/v1/worker/gpu_worker.py`
+- `vllm/v1/executor/abstract.py`
+- `vllm/v1/core/sched/scheduler.py`
 
 本问题关注：vLLM V1 中 LoRA adapter 从请求携带 `LoRARequest`，到 Worker 侧加载 checkpoint、注册到 CPU cache、激活到 GPU slot、建立本轮 token 到 adapter 的映射，再到卸载、LRU 淘汰、pin 和查询的完整生命周期。
 
@@ -32,8 +33,8 @@ LoRA manager 是 Worker / ModelRunner 侧的 adapter 资源管理器。
 请求携带 LoRARequest
   → Scheduler 保证本轮不同 LoRA 数不超过 max_loras
   → SchedulerOutput 把 lora_request 传给 Worker
-  → InputBatch 记录 req_index -> lora_id
-  → GPUModelRunner.set_active_loras()
+  → LoraState 记录 req_index -> lora_id
+  → GPUModelRunner.prepare_inputs()
   → WorkerLoRAManager 加载缺失 adapter
   → LoRAModelManager 注册 LoRAModel 到 CPU cache
   → activate_adapter() 把权重写入 LoRA layer 的 GPU slot
@@ -46,7 +47,7 @@ LoRA manager 是 Worker / ModelRunner 侧的 adapter 资源管理器。
 ```text
 WorkerLoRAManager 负责“adapter 请求级生命周期”；
 LoRAModelManager 负责“模型包装、CPU cache、GPU slots、LoRA layer 权重写入”；
-InputBatch / ModelRunner 负责“本轮 batch 哪些 token 使用哪个 LoRA”。
+LoraState / ModelRunner 负责“本轮 batch 哪些 token 使用哪个 LoRA”。
 ```
 
 ---
@@ -55,7 +56,7 @@ InputBatch / ModelRunner 负责“本轮 batch 哪些 token 使用哪个 LoRA”
 
 ### 2.1 `LoRARequest`
 
-源码位置：`code/vllm/vllm/lora/request.py:8`
+源码位置：`vllm/lora/request.py` 的 `LoRARequest`
 
 它是一次请求引用 LoRA adapter 的描述对象。
 
@@ -75,17 +76,12 @@ lora_path:
 base_model_name:
   可选的基础模型名。
 
-tensorizer_config_dict:
-  可选 tensorizer 加载配置。
-
 load_inplace:
   如果为 True，即使同 id adapter 已经在 cache 中，也强制重新加载并替换。
 
 is_3d_lora_weight:
   MoE LoRA 权重格式标记，配合 enable_mixed_moe_lora_format 使用。
 ```
-
-位置：`request.py:14` 到 `request.py:37`
 
 它还提供统一 adapter 接口：
 
@@ -95,11 +91,11 @@ name = lora_name
 path = lora_path
 ```
 
-位置：`request.py:46` 到 `request.py:56`
+`__eq__` / `__hash__` 同时使用 `lora_name` 和 `lora_int_id`。
 
 ### 2.2 `WorkerLoRAManager`
 
-源码位置：`code/vllm/vllm/lora/worker_manager.py:25`
+源码位置：`vllm/lora/worker_manager.py` 的 `WorkerLoRAManager`
 
 它是 Worker / ModelRunner 侧面向请求和控制面的管理器。
 
@@ -117,13 +113,13 @@ path = lora_path
 
 普通 `WorkerLoRAManager` 的语义比较严格：每次 `_apply_adapters()` 会移除不在本轮请求集合里的 adapter。
 
-位置：`worker_manager.py:194` 到 `worker_manager.py:219`
+定义：`vllm/lora/worker_manager.py` 的 `WorkerLoRAManager._apply_adapters`
 
 V1 实际加载模型时使用的是 LRU 版本。
 
 ### 2.3 `LRUCacheWorkerLoRAManager`
 
-源码位置：`worker_manager.py:231`
+源码位置：`vllm/lora/worker_manager.py` 的 `LRUCacheWorkerLoRAManager`
 
 它继承 `WorkerLoRAManager`，底层 manager 换成 `LRUCacheLoRAModelManager`。
 
@@ -137,11 +133,11 @@ V1 实际加载模型时使用的是 LRU 版本。
 - 不会每轮主动卸载非本轮 adapter，而是让 LRU cache 保留它们。
 ```
 
-对应源码：`worker_manager.py:258` 到 `worker_manager.py:307`
+对应源码：`LRUCacheWorkerLoRAManager._apply_adapters` / `add_adapter`
 
 ### 2.4 `LoRAModelManager`
 
-源码位置：`code/vllm/vllm/lora/model_manager.py:64`
+源码位置：`vllm/lora/model_manager.py` 的 `LoRAModelManager`
 
 它是真正和模型结构、LoRA layer、CPU/GPU cache 打交道的对象。
 
@@ -149,12 +145,12 @@ V1 实际加载模型时使用的是 LRU 版本。
 
 ```text
 _registered_adapters:
-  adapter_id -> LoRAModel
-  这是 CPU 侧已注册 adapter cache。
+  AdapterLRUCache[int, LoRAModel]
+  这是 CPU 侧已注册 adapter cache，容量 max_cpu_loras。
 
 _active_adapters:
-  adapter_id -> None
-  表示已经被激活进 GPU LoRA slot 的 adapter。
+  AdapterLRUCache[int, None]
+  表示已经被激活进 GPU LoRA slot 的 adapter，容量 max_loras。
 
 lora_index_to_id:
   list[int | None]
@@ -170,13 +166,14 @@ packed_modules:
 
 punica_wrapper_mapping:
   不同模型前缀对应的 Punica wrapper，用于 language / multimodal tower / connector LoRA kernel metadata。
-```
 
-位置：`model_manager.py:88` 到 `model_manager.py:137`
+_last_mapping / _last_slot_layout:
+  上一次下发的 mapping 和 slot 布局，用于判断 metadata 是否需要更新。
+```
 
 ### 2.5 `LoRAModel`
 
-源码位置：`code/vllm/vllm/lora/lora_model.py:60`
+源码位置：`vllm/lora/lora_model.py` 的 `LoRAModel`
 
 它是单个 adapter 加载后的内存表示。
 
@@ -193,11 +190,13 @@ loras:
   module_name -> LoRALayerWeights
   每个目标模块对应的 LoRA A/B 权重。
 
+modules_to_save:
+  module_name -> LoRAFullModuleWeights
+  分类头等需要整权重保存的模块。
+
 is_3d_lora_weight:
   MoE adapter 权重格式标记。
 ```
-
-位置：`lora_model.py:63` 到 `lora_model.py:89`
 
 ---
 
@@ -215,13 +214,16 @@ GPU active slots:
   容量由 max_loras 控制。
 ```
 
-配置定义在：`code/vllm/vllm/config/lora.py:30`
+配置定义在：`vllm/config/lora.py` 的 `LoRAConfig`
 
 关键字段：
 
 ```text
 max_lora_rank:
   最大 LoRA rank，默认 16。
+
+max_expert_lora_rank:
+  routed MoE experts 的 LoRA slot rank，默认等于 max_lora_rank，且不能超过它。
 
 max_loras:
   单个 batch 中最多同时使用多少个 LoRA，也是 GPU slot 数量。
@@ -238,24 +240,36 @@ lora_dtype:
 target_modules:
   限制哪些目标模块启用 LoRA。
 
+enable_embedding_modules:
+  是否对 input embedding 和 lm_head 启用 LoRA。
+
 enable_tower_connector_lora:
   是否对 multimodal tower / connector 启用 LoRA，实验特性。
 
 enable_mixed_moe_lora_format:
   是否允许 2D / 3D MoE LoRA 格式混用。
+
+enable_moe_shared_loras:
+  是否按 shared-outer 布局加载 MoE expert adapter。
 ```
 
-配置校验：`lora.py:108` 到 `lora.py:125`
+配置校验：`LoRAConfig._validate_lora_config`（`model_validator(mode="after")`）
 
-`LoRAModelManager` 里对应关系是：
+`LoRAModelManager` 里对应关系是属性：
 
 ```python
-capacity = lora_config.max_cpu_loras
-lora_slots = lora_config.max_loras
-adapter_slots = lora_slots
-```
+@property
+def capacity(self) -> int:
+    return self.lora_config.max_cpu_loras
 
-位置：`model_manager.py:273` 到 `model_manager.py:283`
+@property
+def lora_slots(self) -> int:
+    return self.lora_config.max_loras
+
+@property
+def adapter_slots(self) -> int:
+    return self.lora_slots
+```
 
 所以：
 
@@ -270,7 +284,7 @@ max_loras 控制“一轮 forward 最多能同时激活多少个 adapter”。
 
 V1 的入口在 `LoRAModelRunnerMixin.load_lora_model()`。
 
-源码位置：`code/vllm/vllm/v1/worker/lora_model_runner_mixin.py:31`
+源码位置：`vllm/v1/worker/lora_model_runner_mixin.py` 的 `LoRAModelRunnerMixin.load_lora_model`
 
 流程是：
 
@@ -286,15 +300,13 @@ self.lora_manager = LRUCacheWorkerLoRAManager(
 return self.lora_manager.create_lora_manager(model, vllm_config)
 ```
 
-位置：`lora_model_runner_mixin.py:31` 到 `lora_model_runner_mixin.py:46`
-
 `GPUModelRunner.load_model()` 加载 base model 后，如果 `lora_config` 存在，会调用：
 
 ```python
 self.model = self.load_lora_model(self.model, self.vllm_config, self.device)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5167` 到 `gpu_model_runner.py:5170`
+定义：`vllm/v1/worker/gpu/model_runner.py` 的 `GPUModelRunner.load_model`
 
 这一步做了两件事：
 
@@ -320,7 +332,7 @@ self.model = self.load_lora_model(self.model, self.vllm_config, self.device)
 8. 把 self 挂到 model.lora_manager。
 ```
 
-入口：`code/vllm/vllm/lora/model_manager.py:67`
+入口：`vllm/lora/model_manager.py` 的 `LoRAModelManager.__init__`
 
 ### 5.1 支持模块发现
 
@@ -328,13 +340,13 @@ self.model = self.load_lora_model(self.model, self.vllm_config, self.device)
 self.supported_lora_modules = get_supported_lora_modules(self.model)
 ```
 
-位置：`model_manager.py:88` 到 `model_manager.py:92`
+定义：`vllm/lora/utils.py` 的 `get_supported_lora_modules`
 
 如果模型不支持任何 LoRA module，会直接 assert。
 
 ### 5.2 Punica wrapper 初始化
 
-入口：`model_manager.py:139`
+入口：`LoRAModelManager._init_punica_wrapper`
 
 普通语言模型会创建一个默认 wrapper：
 
@@ -342,29 +354,25 @@ self.supported_lora_modules = get_supported_lora_modules(self.model)
 DEFAULT_LANGUAGE_WRAPPER_KEY = "language_model"
 ```
 
-位置：`model_manager.py:139` 到 `model_manager.py:163`
-
 multimodal 模型会根据 `model.get_mm_mapping()` 创建 language / tower / connector 对应 wrapper。
 
-位置：`model_manager.py:164` 到 `model_manager.py:269`
+定义：`LoRAModelManager._maybe_init_mm`
 
 这就是为什么 multimodal tower connector LoRA 需要特殊 mapping：不同阶段的 token 数和 wrapper 前缀不同。
 
 ### 5.3 替换模型模块
 
-核心入口：`model_manager.py:375`
+核心入口：`LoRAModelManager._create_lora_modules`
 
 `_create_lora_modules()` 遍历 `model.named_modules()`，对匹配模块调用：
 
 ```python
-replace_submodule(..., from_layer(...))
+new_module = replace_submodule(self.model, module_name, new_module)
 ```
-
-位置：`model_manager.py:385` 到 `model_manager.py:501`
 
 被替换后的模块必须是 `BaseLayerWithLoRA`，否则根据配置报错或 warning。
 
-位置：`model_manager.py:481` 到 `model_manager.py:497`
+定义：`LoRAModelManager._create_lora_modules`
 
 最后：
 
@@ -372,8 +380,6 @@ replace_submodule(..., from_layer(...))
 self.register_module(module_name, new_module)
 new_module.set_mapping(punica_wrapper)
 ```
-
-位置：`model_manager.py:497` 到 `model_manager.py:501`
 
 这一步之后，模型 forward 路径中的原始 Linear / Embedding / MoE 等模块已经具备 LoRA 权重槽位和 LoRA mapping 能力。
 
@@ -383,7 +389,7 @@ new_module.set_mapping(punica_wrapper)
 
 请求或控制面调用 `add_lora()` 后，最终会进入 `WorkerLoRAManager._load_adapter()`。
 
-入口：`code/vllm/vllm/lora/worker_manager.py:99`
+入口：`vllm/lora/worker_manager.py` 的 `WorkerLoRAManager._load_adapter`
 
 流程是：
 
@@ -395,20 +401,20 @@ new_module.set_mapping(punica_wrapper)
 5. 校验 LoRA config 是否符合当前部署限制；
 6. 读取模型上的 hf_to_vllm_mapper 和 lora_skip_prefixes；
 7. 调用 LoRAModel.from_local_checkpoint()；
-8. 标记 is_3d_lora_weight；
+8. 标记 is_3d_lora_weight，并做 MoE 格式 / classification head 校验；
 9. 返回 LoRAModel。
 ```
-
-对应源码：`worker_manager.py:99` 到 `worker_manager.py:162`
 
 ### 6.1 PEFT 配置校验
 
 ```python
-peft_helper = PEFTHelper.from_local_dir(...)
+peft_helper = PEFTHelper.from_local_dir(
+    lora_path, self.max_position_embeddings
+)
 peft_helper.validate_legal(self.lora_config)
 ```
 
-位置：`worker_manager.py:114` 到 `worker_manager.py:122`
+定义：`vllm/lora/peft_helper.py` 的 `PEFTHelper.from_local_dir` / `validate_legal`
 
 这一步会在真正加载权重前确认 rank、target modules 等配置是否合法。
 
@@ -420,18 +426,15 @@ peft_helper.validate_legal(self.lora_config)
 adapter_model.safetensors
 adapter_model.bin
 adapter_model.pt
-tensorizer adapter_model.tensors
 ```
 
-入口：`code/vllm/vllm/lora/lora_model.py:167`
-
-文件路径判断：`lora_model.py:205` 到 `lora_model.py:295`
+入口：`vllm/lora/lora_model.py` 的 `LoRAModel.from_local_checkpoint`
 
 ### 6.3 unexpected modules 校验
 
 加载 safetensors / bin / pt 时会检查 checkpoint 中的 LoRA module 是否在 expected modules 内。
 
-位置：`lora_model.py:212` 到 `lora_model.py:242`
+定义：`LoRAModel._validate_lora_modules`
 
 如果 checkpoint 里有当前模型不期望的 LoRA module，会抛出 `ValueError`。
 
@@ -443,11 +446,9 @@ tensorizer adapter_model.tensors
 module_name -> LoRALayerWeights
 ```
 
-入口：`lora_model.py:117`
+入口：`vllm/lora/lora_model.py` 的 `LoRAModel.from_lora_tensors`
 
 它会跳过 base embedding 权重，处理 model-defined skip prefixes，并检查 embedding LoRA vocab size 是否和 base model 一致。
-
-位置：`lora_model.py:131` 到 `lora_model.py:164`
 
 ---
 
@@ -455,7 +456,7 @@ module_name -> LoRALayerWeights
 
 V1 默认使用 `LRUCacheWorkerLoRAManager.add_adapter()`。
 
-入口：`code/vllm/vllm/lora/worker_manager.py:273`
+入口：`vllm/lora/worker_manager.py` 的 `LRUCacheWorkerLoRAManager.add_adapter`
 
 核心逻辑：
 
@@ -472,8 +473,6 @@ else:
     activate_adapter(lora_int_id)
 ```
 
-位置：`worker_manager.py:273` 到 `worker_manager.py:307`
-
 这里有一个重要设计：
 
 ```text
@@ -481,8 +480,6 @@ else:
 ```
 
 源码注释说明这会让已加载 LoRA 数短暂超过 `max_cpu_loras`，但可以避免因为新 adapter 无效而先把旧 adapter 淘汰掉。
-
-位置：`worker_manager.py:279` 到 `worker_manager.py:287`
 
 ### 7.1 注册到 CPU cache
 
@@ -493,22 +490,25 @@ else:
 - 如果已经存在：touch LRU 顺序；
 ```
 
-位置：`model_manager.py:1196` 到 `model_manager.py:1206`
+定义：`vllm/lora/model_manager.py` 的 `LRUCacheLoRAModelManager.add_adapter`
 
 `_add_adapter()` 会：
 
 ```python
+self._validate_moe_lora_format(lora)
 self._create_merged_loras_inplace(lora)
 self._registered_adapters[lora.id] = lora
 ```
 
-位置：`model_manager.py:333` 到 `model_manager.py:335`
+定义：`LoRAModelManager._add_adapter`
+
+基类 `LoRAModelManager.add_adapter()` 在容量已满时会直接抛 `RuntimeError("No free adapter slots.")`；LRU 子类不做这个检查，由 worker manager 先淘汰。
 
 ### 7.2 合并 packed LoRA 权重
 
 `_create_merged_loras_inplace()` 会处理 qkv / gate_up / MoE experts 等 packed module，把多个 checkpoint module 的 LoRA 权重合并成 LoRA layer 实际需要的格式。
 
-入口：`model_manager.py:724`
+入口：`vllm/lora/model_manager.py` 的 `LoRAModelManager._create_merged_loras_inplace`
 
 它还会：
 
@@ -517,11 +517,10 @@ self._registered_adapters[lora.id] = lora
 - 处理 FusedMoE / FusedMoE3D；
 - expert parallel 下裁剪本 rank local experts；
 - mixed MoE format 下做 3D -> 2D 转换；
+- 检查 max_expert_lora_rank 是否足够；
 - 对 LoRA weights 做 optimize()；
 - 在 CPU 且平台支持时 pin_memory。
 ```
-
-位置：`model_manager.py:724` 到 `model_manager.py:815`
 
 ### 7.3 激活到 GPU slot
 
@@ -531,22 +530,22 @@ self._registered_adapters[lora.id] = lora
 self._adapter_manager.activate_adapter(lora_request.lora_int_id)
 ```
 
-位置：`worker_manager.py:306`
-
 `LoRAModelManager.activate_adapter()` 会：
 
 ```text
 1. 如果 adapter 已经 active，直接返回 False；
 2. 找到第一个空 GPU slot；
-3. _active_adapters[lora_id] = None；
-4. lora_index_to_id[slot] = lora_id；
-5. 遍历所有 LoRA wrapped modules；
-6. 取该 adapter 在该 module 上的 LoRA weights；
-7. module.set_lora(slot, lora_a, lora_b) 写入 LoRA layer 的 slot；
-8. 如果该 module 没有 LoRA weights，module.reset_lora(slot)。
+3. 遍历所有 LoRA wrapped modules；
+4. 取该 adapter 在该 module 上的 LoRA weights；
+5. module.set_lora(slot, lora_a, lora_b) 写入 LoRA layer 的 slot；
+6. 如果该 module 没有 LoRA weights，module.reset_lora(slot)；
+7. _active_adapters[lora_id] = None；
+8. lora_index_to_id[slot] = lora_id。
 ```
 
-位置：`model_manager.py:285` 到 `model_manager.py:324`
+定义：`vllm/lora/model_manager.py` 的 `LoRAModelManager.activate_adapter`
+
+如果没有空 slot，且不是 LRU manager，会抛 `ValueError("No free lora slots")`。
 
 这一步才是真正让 adapter 可被 forward kernels 使用。
 
@@ -556,14 +555,14 @@ self._adapter_manager.activate_adapter(lora_request.lora_int_id)
 
 ### 8.1 两个 LRU cache
 
-`LRUCacheLoRAModelManager` 初始化时会把两个 dict 换成 LRU cache：
+`LoRAModelManager.__init__()` 中就把两个 dict 换成了 `AdapterLRUCache`：
 
 ```python
-self._registered_adapters = LoRALRUCache(self.capacity, self.deactivate_adapter)
-self._active_adapters = LoRALRUCache(self.lora_slots, self._deactivate_adapter)
+self._registered_adapters = AdapterLRUCache(self.capacity, self.deactivate_adapter)
+self._active_adapters = AdapterLRUCache(self.lora_slots, self._deactivate_adapter)
 ```
 
-位置：`model_manager.py:1185` 到 `model_manager.py:1190`
+定义：`vllm/lora/model_manager.py` 的 `LoRAModelManager.__init__`
 
 含义：
 
@@ -581,7 +580,7 @@ _active_adapters:
 
 `AdapterLRUCache._on_remove()` 会调用传入的 `deactivate_fn`。
 
-位置：`model_manager.py:53` 到 `model_manager.py:61`
+定义：`vllm/lora/model_manager.py` 的 `AdapterLRUCache._on_remove`
 
 所以 CPU cache 淘汰 adapter 时，会先从 active 状态中移除；GPU active LRU 淘汰 adapter 时，会清掉对应 slot。
 
@@ -594,38 +593,42 @@ if len(self._adapter_manager) + 1 > self._adapter_manager.capacity:
     self._adapter_manager.remove_oldest_adapter()
 ```
 
-位置：`worker_manager.py:293` 到 `worker_manager.py:297`
-
 `remove_oldest_adapter()` 会移除 registered adapters 中最旧的条目。
 
-位置：`model_manager.py:1222` 到 `model_manager.py:1226`
+定义：`vllm/lora/model_manager.py` 的 `LRUCacheLoRAModelManager.remove_oldest_adapter`
 
 ### 8.4 GPU active slot 淘汰
 
 `LRUCacheLoRAModelManager.activate_adapter()` 中：
 
 ```python
-if lora_id not in _active_adapters and len(_active_adapters) >= lora_slots:
-    _active_adapters.remove_oldest()
+if (
+    lora_id not in self._active_adapters
+    and len(self._active_adapters) >= self.lora_slots
+):
+    self._active_adapters.remove_oldest()
+result = super().activate_adapter(lora_id)
+self._active_adapters.touch(lora_id)
 ```
 
-位置：`model_manager.py:1208` 到 `model_manager.py:1220`
+定义：`vllm/lora/model_manager.py` 的 `LRUCacheLoRAModelManager.activate_adapter`
 
-然后再调用父类 `activate_adapter()` 把当前 adapter 写入空出来的 slot。
+先淘汰最旧的 active adapter 腾出 slot，再调用父类 `activate_adapter()` 把当前 adapter 写入空出来的 slot。
 
 ### 8.5 touch 行为
 
 如果 adapter 已注册但再次被请求：
 
 ```python
-loaded = self._adapter_manager.get_adapter(lora_request.lora_int_id) is not None
+loaded = (
+    self._adapter_manager.get_adapter(lora_request.lora_int_id)
+    is not None
+)
 ```
 
-位置：`worker_manager.py:300` 到 `worker_manager.py:305`
+定义：`vllm/lora/worker_manager.py` 的 `LRUCacheWorkerLoRAManager.add_adapter`
 
 对 LRU manager 来说，`get_adapter()` 访问 registered cache 会刷新 LRU 顺序；`activate_adapter()` 后也会 touch active cache。
-
-位置：`model_manager.py:1217` 到 `model_manager.py:1219`
 
 ---
 
@@ -641,22 +644,24 @@ Executor.pin_lora()
   → LRUCacheLoRAModelManager.pin_adapter()
 ```
 
-入口：
+对应符号：
 
-- `code/vllm/vllm/v1/executor/abstract.py:300`
-- `code/vllm/vllm/v1/worker/gpu_worker.py:967`
-- `code/vllm/vllm/v1/worker/lora_model_runner_mixin.py:282`
-- `code/vllm/vllm/lora/worker_manager.py:180`
-- `code/vllm/vllm/lora/model_manager.py:1228`
+- `vllm/v1/executor/abstract.py` 的 `Executor.pin_lora`
+- `vllm/v1/worker/gpu_worker.py` 的 `Worker.pin_lora`
+- `vllm/v1/worker/lora_model_runner_mixin.py` 的 `LoRAModelRunnerMixin.pin_lora`
+- `vllm/lora/worker_manager.py` 的 `WorkerLoRAManager.pin_adapter`
+- `vllm/lora/model_manager.py` 的 `LRUCacheLoRAModelManager.pin_adapter`
 
 `LRUCacheLoRAModelManager.pin_adapter()` 会同时 pin 两层：
 
 ```python
-self._pin_lora_in_cpu_cache(lora_id)
+if lora_id not in self._registered_adapters:
+    raise ValueError(f"Pinning failed. LoRA {lora_id} is not registered.")
 self._pin_lora_in_gpu_cache(lora_id)
+self._pin_lora_in_cpu_cache(lora_id)
 ```
 
-位置：`model_manager.py:1228` 到 `model_manager.py:1232`
+注意顺序是先 GPU、后 CPU。
 
 CPU cache pin：
 
@@ -670,16 +675,12 @@ _registered_adapters.pin(lora_id)
 Pinning failed. LoRA {lora_id} is not registered.
 ```
 
-位置：`model_manager.py:1234` 到 `model_manager.py:1240`
-
 GPU cache pin：
 
 ```text
 如果 adapter 不在 active adapters，先 activate_adapter(lora_id)；
 然后 _active_adapters.pin(lora_id)。
 ```
-
-位置：`model_manager.py:1242` 到 `model_manager.py:1247`
 
 所以 pin 的语义是：
 
@@ -715,17 +716,17 @@ Executor.remove_lora(lora_id)
 4. 返回 True。
 ```
 
-位置：`model_manager.py:1144` 到 `model_manager.py:1149`
+定义：`vllm/lora/model_manager.py` 的 `LoRAModelManager.remove_adapter`
 
 `deactivate_adapter()` 会：
 
 ```text
 - 如果 adapter 不 active，返回 False；
-- 清 lora_index_to_id 中的 slot；
+- 通过 _deactivate_adapter() 清 lora_index_to_id 中的 slot；
 - 从 _active_adapters 移除。
 ```
 
-位置：`model_manager.py:1123` 到 `model_manager.py:1128`
+定义：`LoRAModelManager.deactivate_adapter` / `_deactivate_adapter`
 
 ### 10.2 list_loras
 
@@ -739,7 +740,7 @@ Executor.list_loras()
   → 返回第一个集合
 ```
 
-位置：`code/vllm/vllm/v1/executor/abstract.py:304` 到 `abstract.py:308`
+定义：`vllm/v1/executor/abstract.py` 的 `Executor.list_loras`
 
 Worker / ModelRunner / Manager 最终返回 registered adapters 的 id 集合：
 
@@ -747,11 +748,9 @@ Worker / ModelRunner / Manager 最终返回 registered adapters 的 id 集合：
 return set(self._adapter_manager.list_adapters())
 ```
 
-位置：`worker_manager.py:227` 到 `worker_manager.py:228`
+定义：`vllm/lora/worker_manager.py` 的 `WorkerLoRAManager.list_adapters`
 
-对于 LRU manager，`list_adapters()` 返回 `_registered_adapters.cache` 的拷贝。
-
-位置：`model_manager.py:1192` 到 `model_manager.py:1194`
+对于 LRU manager，`LoRAModelManager.list_adapters()` 返回 `dict(self._registered_adapters.cache)` 的拷贝；worker manager 再转成 set。
 
 ---
 
@@ -759,7 +758,7 @@ return set(self._adapter_manager.list_adapters())
 
 Executor 层的 LoRA 控制面都是 collective RPC。
 
-位置：`code/vllm/vllm/v1/executor/abstract.py:292` 到 `abstract.py:308`
+定义：`vllm/v1/executor/abstract.py` 的 `Executor.add_lora` 等方法
 
 ```python
 add_lora(...):
@@ -791,27 +790,26 @@ list_loras():
 
 LoRA manager 虽然有 `max_loras` GPU slot 限制，但 Scheduler 会提前避免同一轮调度超过这个限制。
 
-在 `Scheduler.schedule()` 中，running 请求会先收集本轮已调度请求的 LoRA id：
+在 `Scheduler.schedule()` 中，先收集所有 running 请求的 LoRA id：
 
 ```python
 scheduled_loras = set(
     req.lora_request.lora_int_id
-    for req in scheduled_running_reqs
+    for req in self.running
     if req.lora_request and req.lora_request.lora_int_id > 0
 )
 assert len(scheduled_loras) <= self.lora_config.max_loras
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:614` 到 `scheduler.py:622`
+定义：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.schedule`
 
 调度 waiting 请求时，如果加入新请求会让本轮不同 LoRA 数超过 `max_loras`，就跳过该请求：
 
 ```text
-len(scheduled_loras) == max_loras
+request.lora_request
+and len(scheduled_loras) == max_loras
 and request.lora_request.lora_int_id not in scheduled_loras
 ```
-
-位置：`scheduler.py:651` 到 `scheduler.py:664`
 
 所以：
 
@@ -822,38 +820,36 @@ LoRAModelManager 控制“当前 worker cache 里最多注册/激活多少 LoRA�
 
 ---
 
-## 13. InputBatch 如何保存请求到 LoRA 的映射
+## 13. LoraState 如何保存请求到 LoRA 的映射
 
-`InputBatch` 是执行期把 request state 变成 tensor / mapping 的地方。
+`LoraState` 是执行期把 request state 变成 tensor / mapping 的地方。
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_input_batch.py`
+源码位置：`vllm/v1/worker/gpu/lora_utils.py` 的 `LoraState`
 
-初始化时有三个 LoRA 相关字段：
+初始化时有两个 LoRA 相关字段：
 
 ```python
-self.request_lora_mapping = np.zeros((self.max_num_reqs,), dtype=np.int64)
-self.lora_id_to_request_ids: dict[int, set[str]] = {}
-self.lora_id_to_lora_request: dict[int, LoRARequest] = {}
+self.lora_ids = np.zeros(max_num_reqs, dtype=np.int32)
+self.lora_ids.fill(NO_LORA_ID)
+# req_id -> lora_request
+self.lora_requests: dict[str, LoRARequest] = {}
 ```
-
-位置：`gpu_input_batch.py:244` 到 `gpu_input_batch.py:247`
 
 ### 13.1 add_request
 
 当新请求进入 batch，如果它有 `lora_request`：
 
 ```text
-request_lora_mapping[req_index] = lora_id
-lora_id_to_request_ids[lora_id].add(req_id)
-lora_id_to_lora_request[lora_id] = request.lora_request
+lora_requests[req_id] = lora_request
+lora_ids[req_index] = lora_request.lora_int_id
 ```
 
-位置：`gpu_input_batch.py:468` 到 `gpu_input_batch.py:479`
+定义：`LoraState.add_request`
 
 如果请求没有 LoRA：
 
 ```text
-request_lora_mapping[req_index] = 0
+lora_ids[req_index] = NO_LORA_ID
 ```
 
 这里的 `0` 表示无 LoRA。
@@ -863,18 +859,15 @@ request_lora_mapping[req_index] = 0
 请求从 batch 移除时：
 
 ```text
-- 找到 req_index 对应 lora_id；
-- 从 lora_id_to_request_ids[lora_id] 移除 req_id；
-- 如果这个 lora_id 已经没有请求引用，从 batch 的两个映射字典删除；
-- request_lora_mapping[req_index] = 0。
+- lora_requests.pop(req_id, None)
 ```
 
-位置：`gpu_input_batch.py:530` 到 `gpu_input_batch.py:538`
+定义：`LoraState.remove_request`
 
 注意：
 
 ```text
-这只清理 batch 内部的引用，
+这只清理 batch 内部的请求引用，
 不会直接从 LoRAModelManager 的 CPU cache 或 GPU active slots 删除 adapter。
 ```
 
@@ -885,17 +878,22 @@ adapter 是否继续留在 cache，取决于 LRU / remove_lora / pin_lora。
 执行前，ModelRunner 调用：
 
 ```python
-input_batch.make_lora_inputs(num_scheduled_tokens, num_sampled_tokens)
+lora_inputs = self.lora_state.make_lora_inputs(
+    input_batch.req_ids,
+    input_batch.idx_mapping_np,
+    input_batch.num_scheduled_tokens,
+    np.diff(input_batch.cu_num_logits_np),
+)
 ```
 
-入口：`gpu_input_batch.py:976`
+定义：`LoraState.make_lora_inputs`
 
 返回三个对象：
 
 ```text
 prompt_lora_mapping:
-  size = sum(num_sampled_tokens)
-  第 i 个 sampled token 使用哪个 LoRA id。
+  size = sum(num_logits)
+  第 i 个 logits / sampled token 位置使用哪个 LoRA id。
 
 token_lora_mapping:
   size = sum(num_scheduled_tokens)
@@ -905,8 +903,6 @@ active_lora_requests:
   当前 batch 中相关 LoRARequest 集合。
 ```
 
-位置：`gpu_input_batch.py:976` 到 `gpu_input_batch.py:999`
-
 这三个对象会进入 `LoRAMapping`。
 
 ---
@@ -915,28 +911,31 @@ active_lora_requests:
 
 `GPUModelRunner` 在准备输入阶段会设置 active LoRA。
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2193` 到 `gpu_model_runner.py:2201`
+定义：`vllm/v1/worker/gpu/model_runner.py` 的 `GPUModelRunner.prepare_inputs`
 
 ```python
 if self.lora_config:
-    self.set_active_loras(
-        self.input_batch, num_scheduled_tokens, num_sampled_tokens
+    # Activate LoRA adapters.
+    lora_inputs = self.lora_state.make_lora_inputs(
+        input_batch.req_ids,
+        input_batch.idx_mapping_np,
+        input_batch.num_scheduled_tokens,
+        np.diff(input_batch.cu_num_logits_np),
     )
+    self._set_active_loras(*lora_inputs)
 ```
 
-`set_active_loras()` 定义在 mixin：`code/vllm/vllm/v1/worker/lora_model_runner_mixin.py:73`
+`_set_active_loras()` 定义在 mixin：`vllm/v1/worker/lora_model_runner_mixin.py` 的 `LoRAModelRunnerMixin._set_active_loras`
 
 流程是：
 
 ```text
-1. InputBatch.make_lora_inputs() 生成 prompt_lora_mapping / token_lora_mapping / lora_requests；
+1. LoraState.make_lora_inputs() 生成 prompt_lora_mapping / token_lora_mapping / lora_requests；
 2. 构造 LoRAMapping；
 3. WorkerLoRAManager.set_active_adapters(lora_requests, lora_mapping)；
 4. manager 确保这些 adapter 已加载并 active；
 5. LoRAModelManager.set_adapter_mapping() 更新 Punica wrapper metadata。
 ```
-
-关键代码：`lora_model_runner_mixin.py:73` 到 `lora_model_runner_mixin.py:91`
 
 `_set_active_loras()` 中：
 
@@ -950,24 +949,23 @@ lora_mapping = LoRAMapping(
 self.lora_manager.set_active_adapters(lora_requests, lora_mapping)
 ```
 
-位置：`lora_model_runner_mixin.py:48` 到 `lora_model_runner_mixin.py:67`
-
 `WorkerLoRAManager.set_active_adapters()` 会：
 
 ```python
 self._apply_adapters(requests)
-self._adapter_manager.set_adapter_mapping(mapping)
+if mapping is not None:
+    self._adapter_manager.set_adapter_mapping(mapping)
 ```
 
-位置：`code/vllm/vllm/lora/worker_manager.py:183` 到 `worker_manager.py:186`
+定义：`vllm/lora/worker_manager.py` 的 `WorkerLoRAManager.set_active_adapters`
 
 ---
 
 ## 15. LoRA mapping 如何进入 kernel metadata
 
-`LoRAModelManager.set_adapter_mapping()` 会在 mapping 变化时调用 `_set_adapter_mapping()`。
+`LoRAModelManager.set_adapter_mapping()` 会在 mapping 或 slot 布局变化时调用 `_set_adapter_mapping()`。
 
-位置：`code/vllm/vllm/lora/model_manager.py:1139` 到 `model_manager.py:1142`
+定义：`vllm/lora/model_manager.py` 的 `LoRAModelManager.set_adapter_mapping`
 
 `_set_adapter_mapping()` 会根据 mapping 类型选择对应 wrapper：
 
@@ -982,7 +980,7 @@ CONNECTOR:
   multimodal connector wrapper。
 ```
 
-位置：`model_manager.py:344` 到 `model_manager.py:367`
+定义：`LoRAModelManager._set_adapter_mapping`
 
 最后调用：
 
@@ -994,8 +992,6 @@ punica_wrapper.update_metadata(
     self.vocab_size,
 )
 ```
-
-位置：`model_manager.py:362` 到 `model_manager.py:367`
 
 这一步把两个信息交给 LoRA kernel wrapper：
 
@@ -1010,36 +1006,34 @@ punica_wrapper.update_metadata(
 
 ## 16. multimodal tower / connector LoRA 特殊路径
 
-普通 language LoRA 在 `_prepare_inputs()` 里通过 `set_active_loras()` 设置。
+普通 language LoRA 在 `prepare_inputs()` 里通过 `_set_active_loras()` 设置。
 
-multimodal tower / connector LoRA 发生在 `_execute_mm_encoder()` 中，因为 encoder batch 的组织和 language token batch 不一样。
+multimodal tower / connector LoRA 发生在 `prepare_inputs()` 里对 scheduled encoder inputs 的处理中，因为 encoder batch 的组织和 language token batch 不一样。
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2941` 到 `gpu_model_runner.py:3008`
+定义：`vllm/v1/worker/gpu/mm/lora.py` 的 `set_active_mm_loras`，由 `GPUModelRunner.prepare_inputs` 调用
 
 触发条件：
 
 ```python
-if self.lora_config and self.lora_manager.supports_tower_connector_lora():
+if (
+    not scheduled_encoder_inputs
+    or encoder_cache is None
+    or not lora_manager.supports_tower_connector_lora()
+):
+    return
 ```
-
-位置：`gpu_model_runner.py:2941`
 
 流程是：
 
 ```text
 1. 遍历本轮 scheduled encoder inputs；
-2. 根据 req_id 找 input_batch 中的 lora_id；
+2. 根据 req_id 找 LoraState 中的 lora_id；
 3. 为 tower encoder tokens 构造 token_lora_mapping / prompt_lora_mapping；
 4. 收集相关 lora_requests；
 5. 构造 LoRAMapping(type=TOWER)；
 6. lora_manager.set_active_adapters(..., tower_mapping)；
 7. 如果模型有 connector，再构造 LoRAMapping(type=CONNECTOR) 并设置。
 ```
-
-关键位置：
-
-- tower mapping：`gpu_model_runner.py:2941` 到 `gpu_model_runner.py:2973`
-- connector mapping：`gpu_model_runner.py:2975` 到 `gpu_model_runner.py:3008`
 
 这说明：
 
@@ -1062,7 +1056,7 @@ maybe_select_dummy_loras()
 maybe_dummy_run_with_lora()
 ```
 
-位置：`code/vllm/vllm/v1/worker/lora_model_runner_mixin.py:93` 到 `lora_model_runner_mixin.py:272`
+位置：`vllm/v1/worker/lora_model_runner_mixin.py`
 
 ### 17.1 dummy LoRA 创建
 
@@ -1075,11 +1069,11 @@ maybe_dummy_run_with_lora()
 4. context 退出时根据 remove_lora 决定是否 remove_all_adapters()。
 ```
 
-位置：`lora_model_runner_mixin.py:93` 到 `lora_model_runner_mixin.py:131`
+定义：`LoRAModelRunnerMixin.maybe_setup_dummy_loras`
 
-`WorkerLoRAManager.add_dummy_lora()` 会调用底层 manager 的 `create_dummy_lora()`。
+`WorkerLoRAManager.add_dummy_lora()` 会调用底层 manager 的 `create_dummy_lora()`（或克隆已缓存的 dummy model）。
 
-位置：`code/vllm/vllm/lora/worker_manager.py:164` 到 `worker_manager.py:175`
+定义：`vllm/lora/worker_manager.py` 的 `WorkerLoRAManager.add_dummy_lora`
 
 ### 17.2 dummy rank
 
@@ -1089,29 +1083,27 @@ maybe_dummy_run_with_lora()
 min(max_lora_rank, 8)
 ```
 
-然后会调用 `get_dummy_lora_warmup_rank()`，在 fully sharded MoE 场景下调整到 tensor parallel size 的倍数。
+然后会调用 `get_dummy_lora_warmup_rank()`：在有 `FusedMoEWithLoRA` 且配置了 `max_expert_lora_rank` 时先以它为上界；若启用 `fully_sharded_loras`，则把 dummy rank 向上取整到各 fully sharded 模块 `tp_size` 的最小公倍数的倍数，且不得超过 slot rank 上限。
 
-位置：
-
-- `lora_model_runner_mixin.py:103` 到 `lora_model_runner_mixin.py:109`
-- `model_manager.py:640` 到 `model_manager.py:670`
+定义：`LoRAModelRunnerMixin.maybe_setup_dummy_loras` 与 `LoRAModelManager.get_dummy_lora_warmup_rank`
 
 ### 17.3 dummy mapping
 
 `maybe_select_dummy_loras()` 会构造模拟的 prompt / token LoRA mapping，用于 capture 不同 active LoRA 数量的图。
 
-位置：`lora_model_runner_mixin.py:132` 到 `lora_model_runner_mixin.py:235`
+定义：`LoRAModelRunnerMixin.maybe_select_dummy_loras`
 
 这也是为什么 LoRA 会影响 CUDA graph specialization：active LoRA 数量会进入 dispatch / capture key。
 
-`GPUModelRunner` 中计算 active LoRA 数：
+`GPUModelRunner` 中通过 `get_num_active_loras_for_dispatch()` 计算 active LoRA 数：
 
 ```python
-num_active_loras = len(self.input_batch.lora_id_to_lora_request)
-has_lora = num_active_loras > 0
+num_active_loras = get_num_active_loras_for_dispatch(
+    self.lora_config, self.lora_state, req_ids, dummy_run
+)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3845` 到 `gpu_model_runner.py:3851`
+定义：`vllm/v1/worker/gpu/lora_utils.py` 的 `get_num_active_loras_for_dispatch`
 
 ---
 
@@ -1132,12 +1124,12 @@ Engine / API 层
   → activate_adapter()
 ```
 
-关键源码：
+关键符号：
 
-- Executor：`abstract.py:292` 到 `abstract.py:294`
-- Worker：`gpu_worker.py:958` 到 `gpu_worker.py:959`
-- ModelRunner mixin：`lora_model_runner_mixin.py:274` 到 `lora_model_runner_mixin.py:276`
-- Worker manager：`worker_manager.py:273` 到 `worker_manager.py:307`
+- Executor：`vllm/v1/executor/abstract.py` 的 `Executor.add_lora`
+- Worker：`vllm/v1/worker/gpu_worker.py` 的 `Worker.add_lora`
+- ModelRunner mixin：`vllm/v1/worker/lora_model_runner_mixin.py` 的 `LoRAModelRunnerMixin.add_lora`
+- Worker manager：`vllm/lora/worker_manager.py` 的 `LRUCacheWorkerLoRAManager.add_adapter`
 
 ### 18.2 remove_lora
 
@@ -1152,12 +1144,12 @@ Executor.remove_lora(lora_id)
   → 从 registered cache 删除
 ```
 
-关键源码：
+关键符号：
 
-- Executor：`abstract.py:296` 到 `abstract.py:298`
-- Worker：`gpu_worker.py:961` 到 `gpu_worker.py:962`
-- ModelRunner mixin：`lora_model_runner_mixin.py:278` 到 `lora_model_runner_mixin.py:280`
-- Model manager：`model_manager.py:1123` 到 `model_manager.py:1149`
+- Executor：`Executor.remove_lora`
+- Worker：`Worker.remove_lora`
+- ModelRunner mixin：`LoRAModelRunnerMixin.remove_lora`
+- Model manager：`LoRAModelManager.remove_adapter`
 
 ### 18.3 pin_lora
 
@@ -1168,15 +1160,15 @@ Executor.pin_lora(lora_id)
   → ModelRunner.pin_lora(lora_id)
   → WorkerLoRAManager.pin_adapter(lora_id)
   → LRUCacheLoRAModelManager.pin_adapter(lora_id)
-  → pin CPU cache + pin GPU active cache
+  → pin GPU active cache + pin CPU cache
 ```
 
-关键源码：
+关键符号：
 
-- Executor：`abstract.py:300` 到 `abstract.py:302`
-- Worker：`gpu_worker.py:967` 到 `gpu_worker.py:968`
-- ModelRunner mixin：`lora_model_runner_mixin.py:282` 到 `lora_model_runner_mixin.py:284`
-- Model manager：`model_manager.py:1228` 到 `model_manager.py:1247`
+- Executor：`Executor.pin_lora`
+- Worker：`Worker.pin_lora`
+- ModelRunner mixin：`LoRAModelRunnerMixin.pin_lora`
+- Model manager：`LRUCacheLoRAModelManager.pin_adapter`
 
 ### 18.4 list_loras
 
@@ -1190,12 +1182,12 @@ Executor.list_loras()
   → Executor 断言所有 worker 集合一致
 ```
 
-关键源码：
+关键符号：
 
-- Executor：`abstract.py:304` 到 `abstract.py:308`
-- Worker：`gpu_worker.py:964` 到 `gpu_worker.py:965`
-- ModelRunner mixin：`lora_model_runner_mixin.py:286` 到 `lora_model_runner_mixin.py:288`
-- Worker manager：`worker_manager.py:227` 到 `worker_manager.py:228`
+- Executor：`Executor.list_loras`
+- Worker：`Worker.list_loras`
+- ModelRunner mixin：`LoRAModelRunnerMixin.list_loras`
+- Worker manager：`WorkerLoRAManager.list_adapters`
 
 ---
 
@@ -1221,43 +1213,31 @@ Scheduler.schedule()
   → NewRequestData.from_request() 把 lora_request 发给 Worker
 ```
 
-`NewRequestData` 字段位置：`code/vllm/vllm/v1/core/sched/output.py:31` 到 `output.py:65`
-
 ### 19.2 Worker 建立 batch 状态
 
-`GPUModelRunner._update_states()` 创建 `CachedRequestState` 时保存 `lora_request`。
+`GPUModelRunner.add_requests()` 把 `lora_request` 写入 `LoraState`。
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:1232` 到 `gpu_model_runner.py:1237`
-
-`InputBatch.add_request()` 记录：
+`LoraState.add_request()` 记录：
 
 ```text
-request_lora_mapping[req_index] = 7
-lora_id_to_request_ids[7].add(R1)
-lora_id_to_lora_request[7] = LoRARequest(...)
+lora_ids[req_index] = 7
+lora_requests[req_id] = LoRARequest(...)
 ```
-
-位置：`gpu_input_batch.py:468` 到 `gpu_input_batch.py:477`
 
 ### 19.3 执行前激活 LoRA
 
 `GPUModelRunner` 准备输入时：
 
 ```text
-InputBatch.make_lora_inputs()
+LoraState.make_lora_inputs()
   → token_lora_mapping 中 R1 的 scheduled tokens 都映射到 7
-  → prompt_lora_mapping 中 R1 的 sampled token 映射到 7
+  → prompt_lora_mapping 中 R1 的 logits 位置映射到 7
   → active_lora_requests = {LoRARequest(...)}
 
 LoRAModelRunnerMixin._set_active_loras()
   → LoRAMapping(...)
   → lora_manager.set_active_adapters(...)
 ```
-
-位置：
-
-- `gpu_input_batch.py:976` 到 `gpu_input_batch.py:999`
-- `lora_model_runner_mixin.py:48` 到 `lora_model_runner_mixin.py:67`
 
 ### 19.4 adapter 未加载时
 
@@ -1292,15 +1272,13 @@ punica_wrapper metadata 记录 token -> lora_id -> slot 的映射
 
 ### 19.6 请求结束后
 
-请求从 `InputBatch` 移除时：
+请求从 `LoraState` 移除时：
 
 ```text
-InputBatch.remove_request(R1)
-  → 从 lora_id_to_request_ids[7] 删除 R1
-  → 如果没有其他 request 使用 7，从 batch 引用字典删除 7
+GPUModelRunner._remove_request(req_id)
+  → LoraState.remove_request(req_id)
+  → lora_requests.pop(req_id, None)
 ```
-
-位置：`gpu_input_batch.py:530` 到 `gpu_input_batch.py:538`
 
 但 adapter 7 不会因此立刻从 LoRAModelManager 删除。
 
@@ -1325,13 +1303,11 @@ max_cpu_loras:
 
 如果 `max_cpu_loras` 不设置，默认等于 `max_loras`。
 
-位置：`config/lora.py:108` 到 `config/lora.py:116`
+定义：`LoRAConfig._validate_lora_config`
 
 ### 20.2 adapter 加载后一定 active 吗？
 
 通过 `add_adapter()` 加载的 adapter 会立即 `activate_adapter()`。
-
-位置：`worker_manager.py:306`
 
 但后续它可能因为 GPU active LRU 容量不足被 deactive；CPU registered cache 中仍可能保留。
 
@@ -1353,17 +1329,13 @@ active:
 
 Scheduler 在加入 waiting 请求前就跳过会超过 `max_loras` 的请求。
 
-位置：`scheduler.py:651` 到 `scheduler.py:664`
+定义：`Scheduler.schedule`
 
 ### 20.5 `lora_int_id=0` 表示什么？
 
 `LoRARequest.__post_init__()` 要求 id > 0。
 
-位置：`request.py:39` 到 `request.py:45`
-
-执行期 `InputBatch.request_lora_mapping` 中的 `0` 表示这个 request/token 不使用 LoRA。
-
-位置：`gpu_input_batch.py:477` 到 `gpu_input_batch.py:479`
+执行期 `LoraState.lora_ids` 中的 `0`（`NO_LORA_ID`）表示这个 request/token 不使用 LoRA。
 
 ### 20.6 `load_inplace=True` 用来做什么？
 
@@ -1371,21 +1343,15 @@ Scheduler 在加入 waiting 请求前就跳过会超过 `max_loras` 的请求。
 
 `load_inplace=True` 会强制重新从路径加载 adapter，并先移除旧 adapter，再注册新 adapter。
 
-位置：`request.py:19` 到 `request.py:22`，`worker_manager.py:279` 到 `worker_manager.py:292`
-
 ### 20.7 pin 后还能 remove_lora 吗？
 
 pin 的目的是防止 LRU 淘汰，不是禁止显式删除。
 
 显式 `remove_lora(lora_id)` 仍会调用 `LoRAModelManager.remove_adapter()`，先 deactivate 再从 registered cache 删除。
 
-位置：`model_manager.py:1144` 到 `model_manager.py:1149`
-
 ### 20.8 list_loras 返回 active 还是 registered？
 
 返回 registered adapters，也就是 CPU cache 中已加载的 adapter id 集合。
-
-位置：`worker_manager.py:227` 到 `worker_manager.py:228`，`model_manager.py:1192` 到 `model_manager.py:1194`
 
 ### 20.9 为什么 add_lora 要广播到所有 worker？
 
@@ -1393,17 +1359,11 @@ pin 的目的是防止 LRU 淘汰，不是禁止显式删除。
 
 Executor 用 `collective_rpc("add_lora")` 广播，并用 `all()` 汇总成功状态。
 
-位置：`abstract.py:292` 到 `abstract.py:294`
-
 ### 20.10 adapter path 加载失败会怎样？
 
-如果路径找不到 adapter，会从 `_load_adapter()` 抛出 `LoRAAdapterNotFoundError`。
+如果路径找不到 adapter，会从 `_load_adapter()` 抛出 `LoRAAdapterNotFoundError`（由 `FileNotFoundError` 包装）。
 
-位置：`worker_manager.py:150` 到 `worker_manager.py:158`
-
-如果 checkpoint module 不符合当前模型 expected modules，会在 `LoRAModel.from_local_checkpoint()` 中抛 `ValueError`。
-
-位置：`lora_model.py:236` 到 `lora_model.py:242`
+如果 checkpoint module 不符合当前模型 expected modules，会在 `LoRAModel._validate_lora_modules()` 中抛 `ValueError`。
 
 ---
 
@@ -1432,7 +1392,7 @@ Executor 用 `collective_rpc("add_lora")` 广播，并用 `all()` 汇总成功�
 请求执行
   → Scheduler 限制本轮 LoRA 数 <= max_loras
   → SchedulerOutput 携带 lora_request
-  → InputBatch 记录 req_index -> lora_id
+  → LoraState 记录 req_index -> lora_id
   → make_lora_inputs()
   → LoRAMapping(token_lora_mapping, prompt_lora_mapping)
   → set_active_adapters()
@@ -1441,11 +1401,11 @@ Executor 用 `collective_rpc("add_lora")` 广播，并用 `all()` 汇总成功�
   → forward kernels 根据 mapping 使用 LoRA slot
 
 回收和缓存
-  → request 从 InputBatch 移除，只清 batch 引用
+  → request 从 LoraState 移除，只清请求引用
   → adapter 继续留在 registered / active cache
   → CPU cache 超过 max_cpu_loras 时淘汰 oldest registered adapter
   → GPU active 超过 max_loras 时淘汰 oldest active adapter
-  → pin_lora 可 pin CPU + GPU cache
+  → pin_lora 可 pin GPU + CPU cache
   → remove_lora 显式删除 adapter
 ```
 
@@ -1453,4 +1413,4 @@ Executor 用 `collective_rpc("add_lora")` 广播，并用 `all()` 汇总成功�
 
 ## 22. 一句话总结
 
-LoRA manager 的核心不是简单“加载一个 adapter 文件”，而是一个两层缓存和一层映射协议：`LoRAModelManager` 把 checkpoint 变成 CPU cache 中的 `LoRAModel`，再把需要执行的 adapter 激活进有限的 GPU slots；`InputBatch` 和 `LoRAMapping` 告诉 LoRA kernels 每个 token 使用哪个 adapter；LRU、pin、remove 和 Scheduler 的 `max_loras` 约束共同保证 adapter 能被复用但不会超过执行容量。
+LoRA manager 的核心不是简单“加载一个 adapter 文件”，而是一个两层缓存和一层映射协议：`LoRAModelManager` 把 checkpoint 变成 CPU cache 中的 `LoRAModel`，再把需要执行的 adapter 激活进有限的 GPU slots；`LoraState` 和 `LoRAMapping` 告诉 LoRA kernels 每个 token 使用哪个 adapter；LRU、pin、remove 和 Scheduler 的 `max_loras` 约束共同保证 adapter 能被复用但不会超过执行容量。

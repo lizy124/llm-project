@@ -2,12 +2,16 @@
 
 源码位置：
 
-- `code/vllm/vllm/v1/core/sched/scheduler.py`
-- `code/vllm/vllm/v1/core/kv_cache_manager.py`
-- `code/vllm/vllm/v1/request.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/v1/worker/gpu_input_batch.py`
-- `code/vllm/vllm/v1/worker/gpu/block_table.py`
+- `vllm/v1/core/sched/scheduler.py`
+- `vllm/v1/core/sched/async_scheduler.py`
+- `vllm/v1/core/kv_cache_manager.py`
+- `vllm/v1/request.py`
+- `vllm/config/vllm.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/input_batch.py`
+- `vllm/v1/worker/gpu/block_table.py`
+- `vllm/v1/worker/gpu/states.py`
+- `vllm/v1/worker/gpu/model_states/mamba_hybrid.py`
 
 本问题关注：speculative decoding 中，draft tokens 被 target model 验证前后，`Request.num_computed_tokens`、`Request.output_token_ids`、KV cache block 分配、slot mapping、prefix cache、external KV connector、Mamba / hybrid state 如何保持一致；为什么 vLLM 会先“乐观推进”计算进度，再在 rejected tokens 出现时回滚；以及为什么 KV cache 只缓存 finalized tokens，而不是缓存所有被猜过的 draft tokens。
 
@@ -44,7 +48,7 @@
   → 09_output_recovery_and_scheduler_update.md
 ```
 
-本篇重点讲 KV cache 和计算进度的一致性，不重复展开 `SpecDecodeMetadata` 和 `RejectionSampler` 的内部算法。
+本篇重点讲 KV cache 和计算进度的一致性，不重复展开 draft 的 logits 行布局和 `RejectionSampler` 的内部算法。
 
 ---
 
@@ -87,7 +91,7 @@ spec decode 可以临时“计算”draft tokens，
 
 ## 2. 状态一致性到底要保证什么
 
-spec decode 下至少有 5 个状态必须一致：
+spec decode 下至少有 6 个状态必须一致：
 
 ```text
 Request.output_token_ids
@@ -99,11 +103,14 @@ Request.spec_token_ids
 Request.num_computed_tokens
   Scheduler 认为请求已经计算到的位置，可能经过乐观推进和回滚。
 
+Request.num_in_flight_tokens
+  已调度但输出尚未回收的 token 数，用来判断哪些进度还“在途”。
+
 KV cache blocks / slots
   target forward 实际写入过的 KV 物理空间。
 
-InputBatch.num_computed_tokens / positions / slot_mapping
-  Worker 侧本轮 forward 使用的 token 位置和 KV slot 映射。
+InputBatch / RequestState 的 num_computed_tokens
+  Worker 侧本轮 forward 使用的 token 位置和 KV slot 映射来源。
 ```
 
 如果这几个状态不一致，会出现：
@@ -126,16 +133,17 @@ InputBatch.num_computed_tokens / positions / slot_mapping
 
 ## 3. Request 侧三个长度概念
 
-`Request` 中的关键字段在 `code/vllm/vllm/v1/request.py:150` 到 `code/vllm/vllm/v1/request.py:168`：
+`Request` 中的关键字段在 `vllm/v1/request.py` 的 `Request.__init__` 中：
 
 ```python
 self.num_output_placeholders = 0
-self.async_tokens_to_discard = 0
+self.num_output_placeholder_steps = 0
+self.num_in_flight_tokens = 0
 self.spec_token_ids: list[int] = []
 self.num_computed_tokens = 0
 ```
 
-两个属性：
+三个属性：
 
 ```python
 @property
@@ -145,9 +153,11 @@ def num_tokens(self) -> int:
 @property
 def num_tokens_with_spec(self) -> int:
     return len(self._all_token_ids) + len(self.spec_token_ids)
-```
 
-位置：`code/vllm/vllm/v1/request.py:261` 到 `code/vllm/vllm/v1/request.py:267`
+@property
+def num_output_tokens(self) -> int:
+    return len(self._output_token_ids)
+```
 
 含义：
 
@@ -156,31 +166,35 @@ def num_tokens_with_spec(self) -> int:
 | `num_tokens` | prompt + accepted output | 不包含 |
 | `num_tokens_with_spec` | prompt + accepted output + pending draft | 包含 |
 | `num_computed_tokens` | Scheduler/Worker 认为已经计算到的位置 | schedule 后可能临时包含 |
+| `num_in_flight_tokens` | 已调度、输出尚未回收的 token 数 | 可包含 |
+| `num_output_placeholders` | async scheduling 下为在途输出预留的位置 | 可包含 |
 
 重要边界：
 
 ```text
 num_tokens 是真实 token 边界；
 num_tokens_with_spec 是调度候选边界；
-num_computed_tokens 是计算进度边界。
+num_computed_tokens 是计算进度边界；
+num_in_flight_tokens 是“已派出但还没对账”的进度差。
 ```
 
-spec decode 的核心就是让这三个边界在不同阶段有不同含义，但最终收敛到一致状态。
+spec decode 的核心就是让这几个边界在不同阶段有不同含义，但最终收敛到一致状态。
 
 ---
 
 ## 4. Scheduler 的统一 token 模型
 
-`schedule()` 的注释明确说明：
+`Scheduler.schedule()` 的注释明确说明：
 
 ```text
-There is no "decoding phase" nor "prefill phase" in the scheduler.
-Each request just has the num_computed_tokens and num_tokens_with_spec.
-num_tokens_with_spec =
-  len(prompt_token_ids) + len(output_token_ids) + len(spec_token_ids).
+There's no "decoding phase" nor "prefill phase" in the scheduler.
+Each request just has the num_computed_tokens and
+num_tokens_with_spec. num_tokens_with_spec =
+len(prompt_token_ids) + len(output_token_ids) + len(spec_token_ids).
+At each step, the scheduler tries to assign tokens to the requests
+so that each request's num_computed_tokens can catch up its
+num_tokens_with_spec.
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:433` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:444`
 
 这意味着 Scheduler 不单独建一个“spec decode 阶段”。
 
@@ -193,8 +207,6 @@ num_new_tokens = (
     - request.num_computed_tokens
 )
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:510` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:514`
 
 普通 decode 下：
 
@@ -210,6 +222,17 @@ num_tokens_with_spec = num_tokens + len(spec_token_ids)
 num_new_tokens 可能覆盖多个 draft verification tokens
 ```
 
+注意 `schedule()` 里还有一个 spec 专属的预算项：
+
+```python
+spec = self.vllm_config.speculative_config
+draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
+...
+input_budget -= num_new_tokens + draft_slots
+```
+
+它保证 autogressive draft model 这类需要额外一行输入的 drafter 也有输入预算，而不是只被 token budget 约束。
+
 ---
 
 ## 5. max_model_len 为什么要特别限制 spec decode
@@ -217,20 +240,14 @@ num_new_tokens 可能覆盖多个 draft verification tokens
 计算 `num_new_tokens` 后，会限制最大长度：
 
 ```python
+# Make sure the input position does not exceed the max model len.
+# This is necessary when using spec decoding.
 num_new_tokens = min(
     num_new_tokens,
     self.max_model_len
     - request.num_computed_tokens
     - self.num_sampled_tokens_per_step,
 )
-```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:519` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:526`
-
-注释写得很直接：
-
-```text
-This is necessary when using spec decoding.
 ```
 
 原因：
@@ -242,34 +259,67 @@ spec decode 一轮会验证 K 个 draft tokens，
 避免 positions 超过 max_model_len。
 ```
 
-这也是为什么接近最大长度时，ModelRunner 可能不再生成 draft tokens，而是 zero out drafts，避免 stale drafts 污染状态。
+`num_sampled_tokens_per_step` 在 `Scheduler.__init__` 中确定：
+
+```python
+self.num_sampled_tokens_per_step = (
+    0
+    if (
+        vllm_config.model_config.runner_type == "pooling"
+        or vllm_config.model_config.is_diffusion
+    )
+    else 1
+)
+```
+
+也就是说，只有真正会额外采样一个 token 的模型才预留 1 个位置；diffusion / pooling 不预留。
+
+接近最大长度时，Scheduler 还会通过 `SchedulerOutput.num_spec_tokens_to_schedule` / `skip_drafts` 减少或跳过本轮 draft，而不是继续消费旧 draft。
 
 ---
 
 ## 6. num_lookahead_tokens：为 spec decode 预留 KV slot
 
-Scheduler 初始化时：
+Scheduler 初始化时直接读 `VllmConfig` 的派生属性，不按 method 手写分支：
 
 ```python
-self.num_spec_tokens = vllm_config.num_speculative_tokens
-self.num_lookahead_tokens = 0
+self.num_spec_tokens = vllm_config.num_scheduled_spec_tokens
+self.num_lookahead_tokens = vllm_config.num_lookahead_tokens
+...
+self.can_skip_drafts = self.num_lookahead_tokens > 0
 ```
 
-如果启用某些 speculative 方法：
+`vllm/config/vllm.py` 中：
 
 ```python
-if speculative_config.use_eagle():
-    self.use_eagle = True
-    self.num_lookahead_tokens = self.num_spec_tokens
-if speculative_config.uses_draft_model():
-    self.num_lookahead_tokens = self.num_spec_tokens
-if speculative_config.use_dflash():
-    self.num_lookahead_tokens = self.num_spec_tokens + 1
-if speculative_config.use_dspark():
-    self.num_lookahead_tokens = self.num_spec_tokens
+@property
+def num_scheduled_spec_tokens(self) -> int:
+    """Draft tokens the speculator requests and the target can verify."""
+    speculative_config = self.speculative_config
+    if speculative_config is None:
+        return self.num_speculative_tokens
+    return min(
+        self.num_spec_tokens_for_verification,
+        speculative_config.speculator_config.num_scheduled_spec_tokens,
+    )
+
+@property
+def num_lookahead_tokens(self) -> int:
+    speculative_config = self.speculative_config
+    if speculative_config is None:
+        return 0
+    return speculative_config.speculator_config.num_lookahead_tokens
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:232` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:258`
+各 speculator 的 `num_lookahead_tokens` 由自己的 `SpeculatorConfig` 决定（基类返回 0）：
+
+| speculator | num_lookahead_tokens |
+|---|---|
+| EAGLE / EAGLE3 / MTP | `num_speculative_tokens` |
+| draft_model（standalone AR） | `num_speculative_tokens` |
+| DFlash | `num_query_tokens`，且 `num_scheduled_spec_tokens == 0` 时返回 0 |
+| DFly | `num_speculative_tokens + 1` |
+| ngram / suffix / extract_hidden_states 等 | 0 |
 
 调度时传给 KVCacheManager：
 
@@ -277,11 +327,13 @@ if speculative_config.use_dspark():
 new_blocks = self.kv_cache_manager.allocate_slots(
     request,
     num_new_tokens,
-    num_lookahead_tokens=self.num_lookahead_tokens,
+    num_new_computed_tokens=num_new_local_computed_tokens,
+    new_computed_blocks=new_computed_blocks,
+    num_lookahead_tokens=effective_lookahead_tokens,
+    num_external_computed_tokens=num_external_computed_tokens,
+    ...
 )
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:570` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:576`
 
 含义：
 
@@ -290,15 +342,15 @@ num_new_tokens：本轮 target model 真正要计算的 token 数；
 num_lookahead_tokens：为了 spec proposer / draft verification 额外预留的未来 slots。
 ```
 
+注意 `effective_lookahead_tokens`：async KV load 时会被压成 0，避免为一个尚未落地 KV 的请求同时预留 lookahead。
+
 这说明 spec decode 不只影响 sampler，也会影响 KV cache admission。
 
 ---
 
 ## 7. KVCacheManager.allocate_slots 的 block layout
 
-`allocate_slots()` 入口：`code/vllm/vllm/v1/core/kv_cache_manager.py:269`
-
-参数中：
+`allocate_slots()` 的参数中：
 
 ```python
 num_lookahead_tokens: int = 0
@@ -308,20 +360,20 @@ num_lookahead_tokens: int = 0
 
 ```text
 The number of speculative tokens to allocate.
-This is used by spec decode proposers with kv-cache such as eagle.
+This is used by spec decode proposers with kv-cache
+such as eagle.
 ```
-
-位置：`code/vllm/vllm/v1/core/kv_cache_manager.py:292` 到 `code/vllm/vllm/v1/core/kv_cache_manager.py:294`
 
 函数里的 block layout 注释非常关键：
 
 ```text
-| < comp > | < new_comp > | < ext_comp > | < new > | < lookahead > |
-                                              | < to be computed > |
-                                  | < to be allocated > |
+----------------------------------------------------------------------
+| < comp > | < new_comp > | < ext_comp >  | < new >  | < lookahead > |
+----------------------------------------------------------------------
+                                          |   < to be computed >     |
+----------------------------------------------------------------------
+                          |            < to be allocated >           |
 ```
-
-位置：`code/vllm/vllm/v1/core/kv_cache_manager.py:315` 到 `code/vllm/vllm/v1/core/kv_cache_manager.py:347`
 
 其中：
 
@@ -339,8 +391,6 @@ lookahead：spec decode 额外预留 token
 new = num_new_tokens, including unverified draft tokens
 ```
 
-位置：`code/vllm/vllm/v1/core/kv_cache_manager.py:345` 到 `code/vllm/vllm/v1/core/kv_cache_manager.py:346`
-
 这句话是本篇核心之一。
 
 ---
@@ -356,20 +406,21 @@ num_tokens_need_slot = min(
 )
 ```
 
-位置：`code/vllm/vllm/v1/core/kv_cache_manager.py:415` 到 `code/vllm/vllm/v1/core/kv_cache_manager.py:418`
-
 然后基于 `num_tokens_need_slot` 计算要分配多少 blocks：
 
 ```python
 num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
     request_id=request.request_id,
     num_tokens=num_tokens_need_slot,
-    ...
+    new_computed_blocks=new_computed_block_list,
+    num_encoder_tokens=num_encoder_tokens,
+    total_computed_tokens=num_local_computed_tokens
+    + num_external_computed_tokens,
+    num_local_computed_tokens=num_local_computed_tokens,
     num_tokens_main_model=num_tokens_main_model,
+    ...
 )
 ```
-
-位置：`code/vllm/vllm/v1/core/kv_cache_manager.py:435` 到 `code/vllm/vllm/v1/core/kv_cache_manager.py:443`
 
 最后真正分配：
 
@@ -382,8 +433,6 @@ new_blocks = self.coordinator.allocate_new_blocks(
 )
 ```
 
-位置：`code/vllm/vllm/v1/core/kv_cache_manager.py:467` 到 `code/vllm/vllm/v1/core/kv_cache_manager.py:472`
-
 这里的区别：
 
 ```text
@@ -391,6 +440,18 @@ num_tokens_need_slot：需要物理 slot 的范围，包含 lookahead；
 num_tokens_main_model：target model 本轮实际会计算到的范围，不含 lookahead；
 num_tokens_to_cache：可以提交到 prefix cache 的 finalized 范围。
 ```
+
+还有一个 spec decode 相关的细节：`remove_skipped_blocks()` 用的不是乐观的 `num_computed_tokens`，而是：
+
+```python
+self.coordinator.remove_skipped_blocks(
+    request.request_id,
+    max(0, total_computed_tokens - request.num_in_flight_tokens),
+    num_prompt_tokens=request.num_prompt_tokens,
+)
+```
+
+原因写在注释里：in-flight steps 的 attention window 仍要读乐观边界下方的 blocks，而 rejected spec tokens 会让边界回退。
 
 ---
 
@@ -404,19 +465,20 @@ tokens, we only cache the verified tokens (by capping the number at
 request.num_tokens).
 ```
 
-位置：`code/vllm/vllm/v1/core/kv_cache_manager.py:349` 到 `code/vllm/vllm/v1/core/kv_cache_manager.py:351`
-
 真正 cache 时：
 
 ```python
+# NOTE(woosuk): We want to commit (cache) up to num_local_computed_tokens
+# + num_external_computed_tokens + num_new_tokens, but must exclude
+# "non-committable" tokens (e.g., draft tokens that could be rejected).
+# Therefore, we cap the number at `request.num_tokens`, ensuring only
+# "finalized" tokens are cached.
 num_tokens_to_cache = min(
     total_computed_tokens + num_new_tokens,
     request.num_tokens,
 )
 self.coordinator.cache_blocks(request, num_tokens_to_cache)
 ```
-
-位置：`code/vllm/vllm/v1/core/kv_cache_manager.py:484` 到 `code/vllm/vllm/v1/core/kv_cache_manager.py:488`
 
 这表示：
 
@@ -451,30 +513,34 @@ Scheduler 构造 `SchedulerOutput` 后调用：
 self._update_after_schedule(scheduler_output)
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1175` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1178`
-
 核心逻辑：
 
 ```python
 for req_id, num_scheduled_token in num_scheduled_tokens.items():
     request = self.requests[req_id]
     request.num_computed_tokens += num_scheduled_token
-    ...
+    request.num_in_flight_tokens += num_scheduled_token
+    if self.defer_block_free:
+        request.last_sched_seq = self.sched_step_seq
     request.is_prefill_chunk = request.num_computed_tokens < (
         request.num_tokens + request.num_output_placeholders
     )
+    scheduler_output.has_structured_output_requests |= (
+        request.use_structured_output and not request.is_prefill_chunk
+    )
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1225` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1235`
 
 注释说明：
 
 ```text
-If some tokens (e.g. spec tokens) are rejected later,
-the number of computed tokens will be adjusted in update_from_output.
+1. The scheduler_output of the current step has to include the
+   original number of scheduled tokens to determine input IDs.
+2. Advance the number of computed tokens here allowing us to
+   schedule the prefill request again immediately in the next
+   scheduling step.
+3. If some tokens (e.g. spec tokens) are rejected later, the number of
+   computed tokens will be adjusted in update_from_output.
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1215` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1224`
 
 这叫“乐观推进”：
 
@@ -492,16 +558,53 @@ update 阶段再根据 rejection sampler 结果修正。
 4. rejected token 数只有 ModelRunner 采样后才知道。
 ```
 
+async scheduling 下，`AsyncScheduler._update_after_schedule()` 还会追加输出占位：
+
+```python
+cur_num_spec_tokens = len(spec_decode_tokens.get(req_id, ()))
+request.num_output_placeholders += (
+    self.num_sampled_tokens_per_step + cur_num_spec_tokens
+)
+request.num_output_placeholder_steps += 1
+# Add placeholders for the new draft/spec tokens.
+# We will update the actual spec token ids in the worker process.
+request.spec_token_ids = spec_token_placeholders
+```
+
+也就是说，乐观推进分两层：
+
+```text
+num_computed_tokens / num_in_flight_tokens：Scheduler 侧进度账本；
+num_output_placeholders：async 下为“还没回来的输出”预留的长度。
+```
+
 ---
 
 ## 11. update_from_output 如何回滚 rejected tokens
 
 模型返回后，Scheduler 在 `update_from_output()` 中处理 spec decode。
 
-先取本轮输出：
+先建 batch 顺序映射（Worker 的输出顺序跟随它的 batch，而不是 `num_scheduled_tokens` 的顺序）：
 
 ```python
-req_index = model_runner_output.req_id_to_index[req_id]
+req_indices = {
+    req_id: i for i, req_id in enumerate(model_runner_output.req_ids)
+}
+```
+
+先扣在途计数，并判断这条输出是否已经过期（抢占后回来的旧输出）：
+
+```python
+request.num_in_flight_tokens -= num_tokens_scheduled
+if request.num_stale_output_tokens > 0:
+    output_is_stale = True
+    request.num_stale_output_tokens -= num_tokens_scheduled
+```
+
+然后取本轮输出与调度 draft：
+
+```python
+req_index = req_indices[req_id]
 generated_token_ids = (
     sampled_token_ids[req_index] if sampled_token_ids else []
 )
@@ -511,36 +614,39 @@ scheduled_spec_token_ids = (
 )
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1632` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1639`
-
 如果本轮有 spec tokens：
 
 ```python
-num_draft_tokens = len(scheduled_spec_token_ids)
+num_draft_tokens = num_drafted_tokens_per_req[req_index]
+num_verified = num_verified_tokens_per_req[req_index]
 num_sampled = self.num_sampled_tokens_per_step
 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
-num_rejected = num_draft_tokens - num_accepted
+num_rejected = len(scheduled_spec_token_ids) - num_accepted
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1640` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1650`
+其中 `num_drafted_tokens_per_req` / `num_verified_tokens_per_req` 来自 `ModelRunnerOutput`；如果 runner 不上报（out-of-tree runner），Scheduler 退化成：
+
+```python
+num_draft_tokens = num_verified = len(scheduled_spec_token_ids)
+```
 
 然后回滚：
 
 ```python
-if request.num_computed_tokens > 0:
-    request.num_computed_tokens -= num_rejected
+if not output_is_stale:
+    if request.num_computed_tokens > 0:
+        request.num_computed_tokens -= num_rejected
+    if request.num_output_placeholders > 0:
+        request.num_output_placeholders -= num_rejected
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1651` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1657`
+注释说明了两点：
 
-如果 async scheduling 下有 placeholders：
-
-```python
-if request.num_output_placeholders > 0:
-    request.num_output_placeholders -= num_rejected
+```text
+Rejections roll back num_computed_tokens (and, under async
+scheduling, num_output_placeholders, which covers the spec tokens).
+A stale rejection count predates the preemption rollback and must not apply.
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1658` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1661`
 
 这就把乐观推进的计算进度修正为真实 accepted 进度。
 
@@ -552,15 +658,15 @@ if request.num_output_placeholders > 0:
 
 ```text
 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
-num_rejected = num_draft_tokens - num_accepted
+num_rejected = len(scheduled_spec_token_ids) - num_accepted
 ```
 
 其中：
 
 ```text
-num_draft_tokens：本轮验证了几个 draft tokens；
-num_sampled：正常采样 token 数，通常是 1；
-generated_token_ids：RejectionSampler 最终返回的真实 tokens。
+num_sampled：正常采样 token 数，通常是 1（diffusion / pooling 为 0）；
+generated_token_ids：RejectionSampler 最终返回的真实 tokens；
+scheduled_spec_token_ids：本轮实际送去验证的 draft tokens。
 ```
 
 为什么 `len(generated_token_ids)` 要减 `num_sampled`？
@@ -596,11 +702,9 @@ new_token_ids = generated_token_ids
 ...
 if new_token_ids:
     new_token_ids, stopped = self._update_request_with_output(
-        request, new_token_ids
+        request, new_token_ids, is_stale=output_is_stale
     )
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1674` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1687`
 
 `_update_request_with_output()` 中：
 
@@ -608,9 +712,17 @@ if new_token_ids:
 for num_new, output_token_id in enumerate(new_token_ids, 1):
     request.append_output_token_ids(output_token_id)
     stopped = check_stop(request, self.max_model_len)
-```
+    if stopped:
+        # num_computed_tokens covers all new tokens but the last one.
+        if not is_stale:
+            request.num_computed_tokens -= len(new_token_ids) - num_new
+        del new_token_ids[num_new:]
+        break
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1954` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1970`
+if not is_stale and request.num_output_placeholders > 0:
+    # Resolve all returned tokens, including those trimmed at a stop.
+    request.num_output_placeholders -= num_new_tokens
+```
 
 这说明：
 
@@ -619,110 +731,117 @@ for num_new, output_token_id in enumerate(new_token_ids, 1):
 scheduled_spec_decode_tokens 本身不会直接进入 output_token_ids。
 ```
 
+另外，`update_from_output()` 在输出落账后还会把已 finalized 的进度提交给 prefix cache：
+
+```python
+self.kv_cache_manager.cache_blocks(
+    request,
+    request.num_computed_tokens - request.num_in_flight_tokens,
+)
+```
+
+减掉 `num_in_flight_tokens` 是为了不把尚未对账的进度提前当成可缓存前缀。
+
 ---
 
-## 14. Worker 侧 CachedRequestState 如何表达进度
+## 14. Worker 侧 RequestState 如何表达进度
 
-Worker 侧 `CachedRequestState` 定义：
-
-```python
-@dataclass
-class CachedRequestState:
-    ...
-    block_ids: tuple[list[int], ...]
-    num_computed_tokens: int
-    output_token_ids: list[int]
-    ...
-    prev_num_draft_len: int = 0
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_input_batch.py:35` 到 `code/vllm/vllm/v1/worker/gpu_input_batch.py:61`
-
-它的 `num_tokens` 是：
+Worker 侧的请求状态是 `RequestState`（`vllm/v1/worker/gpu/states.py`）：
 
 ```python
-@property
-def num_tokens(self) -> int:
-    return self.num_prompt_tokens + len(self.output_token_ids)
+# Number of computed tokens.
+self.num_computed_prefill_tokens = np.zeros(self.max_num_reqs, dtype=np.int32)
+self.num_computed_tokens = StagedWriteTensor(
+    self.max_num_reqs, dtype=torch.int32, device=device
+)
+# Optimistic CPU mirror of num_computed_tokens (upper bound on GPU value).
+self.num_computed_tokens_np = np.zeros(self.max_num_reqs, dtype=np.int32)
+...
+self.total_len = StagedWriteTensor(...)
+self.draft_tokens = torch.zeros(
+    self.max_num_reqs,
+    self.num_speculative_steps,
+    dtype=torch.int64,
+    device=device,
+)
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_input_batch.py:75` 到 `code/vllm/vllm/v1/worker/gpu_input_batch.py:77`
 
 Worker 侧同样区分：
 
 ```text
-output_token_ids：正式输出；
-spec_token_ids：InputBatch 中的待验证 tokens；
-num_computed_tokens：本轮准备 positions / slot mapping 的进度基准；
-prev_num_draft_len：async spec decode 修正需要。
+all_token_ids / total_len：正式 token 与长度；
+draft_tokens：本轮待验证的 draft tokens（-1 表示空槽）；
+num_computed_tokens：GPU 上的进度基准；
+num_computed_tokens_np：CPU 上的乐观上界；
+num_computed_prefill_tokens：prefill 已算到的位置。
+```
+
+`total_len` 的注释直接给出了语义：
+
+```text
+total_len = prompt_len + output_len. It grows as the request progresses.
 ```
 
 ---
 
 ## 15. InputBatch 如何保存 spec tokens
 
-`InputBatch.update_req_spec_token_ids()` 入口：`code/vllm/vllm/v1/worker/gpu_input_batch.py:486`
-
-核心逻辑：
+V2 runner 不把 draft tokens 拷进 `InputBatch` 的 token 表，而是由 `combine_sampled_and_draft_tokens()` 在 GPU 上按 request 拼装本轮输入和 logits 行：
 
 ```python
-cur_spec_token_ids.clear()
-spec_token_ids = scheduled_spec_tokens.get(req_id, ())
-num_spec_tokens = len(spec_token_ids)
-request.prev_num_draft_len = num_spec_tokens
-if not spec_token_ids:
-    return
-
-start_index = self.num_tokens_no_spec[req_index]
-end_token_index = start_index + num_spec_tokens
-self.token_ids_cpu[req_index, start_index:end_token_index] = spec_token_ids
-self.is_token_ids[req_index, start_index:end_token_index] = True
-cur_spec_token_ids.extend(spec_token_ids)
+logits_indices = combine_sampled_and_draft_tokens(
+    self.input_buffers.input_ids,
+    idx_mapping,
+    self.req_states.last_sampled_tokens,
+    query_start_loc,
+    seq_lens,
+    self.req_states.prefill_len.gpu,
+    self.req_states.draft_tokens,
+    cu_num_logits,
+    total_num_logits,
+    self.model_state.num_new_sampled_tokens_per_step,
+)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_input_batch.py:486` 到 `code/vllm/vllm/v1/worker/gpu_input_batch.py:511`
-
-这里的 `num_tokens_no_spec` 是关键边界：
+每个请求的 logits 行数是：
 
 ```text
-num_tokens_no_spec 之前是真实 token；
-从 num_tokens_no_spec 开始追加本轮 spec tokens。
+num_logits = num_draft_tokens_per_req + num_bonus_tokens
+```
+
+并且代码里有断言守住布局：
+
+```python
+# combine_sampled_and_draft_tokens places a request's logits rows
+# at [query_end - num_logits, query_end). Fewer query rows than
+# that would silently select the preceding request's hidden states.
+assert (num_scheduled_tokens_np >= num_logits).all()
 ```
 
 也就是说：
 
 ```text
-spec tokens 被放进 token_ids_cpu 供 target forward 使用，
-但它们没有进入 output_token_ids 的真实边界。
+spec tokens 只参与本轮 target forward 与 logits 行布局，
+它们没有进入 all_token_ids 的真实边界。
 ```
 
 ---
 
 ## 16. ModelRunner 如何用 num_computed_tokens 生成 positions
 
-`_prepare_inputs()` 中先 gather input ids，然后计算 positions。
-
-CPU positions：
+`prepare_inputs()` 中先算 positions / seq_lens：
 
 ```python
-positions_np = (
-    self.input_batch.num_computed_tokens_cpu[req_indices]
-    + self.query_pos.np[: cu_num_tokens[-1]]
+prepare_pos_seq_lens(
+    idx_mapping,
+    query_start_loc,
+    self.req_states.num_computed_tokens.gpu,
+    self.input_buffers.positions,
+    self.input_buffers.seq_lens,
 )
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:1961` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:1964`
-
-GPU positions：
-
-```python
-self.positions[:total_num_scheduled_tokens] = (
-    self.num_computed_tokens[req_indices_gpu].to(torch.int64)
-    + self.query_pos.gpu[:total_num_scheduled_tokens]
-)
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2149` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2153`
+它对应 `input_batch.py` 里的 `_prepare_pos_seq_lens_kernel`：以每个请求 slot 的 `num_computed_tokens` 为起点，按 query 内偏移写 positions，同时写 seq_lens。
 
 这说明：
 
@@ -734,33 +853,29 @@ num_computed_tokens 决定本轮 scheduled tokens 的起始 position。
 
 ---
 
-## 17. optimistic_seq_lens：forward 先按乐观长度构造 metadata
+## 17. seq_lens 上界：forward 先按乐观长度构造 metadata
 
-`_prepare_inputs()` 中：
+`prepare_inputs()` 中还用 CPU 乐观值构造 seq_lens 上界：
 
 ```python
-torch.add(
-    self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs],
-    torch.from_numpy(num_scheduled_tokens),
-    out=self.optimistic_seq_lens_cpu[:num_reqs],
+# CPU upper bound on seq_lens; padded entries left at zero.
+num_computed_tokens_np = self.req_states.num_computed_tokens_np[idx_mapping_np]
+seq_lens_cpu_upper_bound_np = np.zeros(num_reqs_padded, dtype=np.int32)
+np.add(
+    num_computed_tokens_np,
+    num_scheduled_tokens_upper_bound,
+    out=seq_lens_cpu_upper_bound_np[:num_reqs],
 )
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2051` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2060`
-
-注释说明：
-
-```text
-Compute optimistic seq_lens (assumes all draft tokens from previous iteration accepted).
+seq_lens_cpu_upper_bound = torch.from_numpy(seq_lens_cpu_upper_bound_np)
 ```
 
 它用于：
 
 ```text
-1. _build_attention_metadata() 的 max_seq_len；
-2. discard_request_mask；
-3. attention backend 的 seq_lens_cpu_upper_bound；
-4. padded / CUDA graph 场景下的 metadata 上界。
+1. attention metadata 的 seq_lens 上界；
+2. padded / CUDA graph 场景下的 metadata 尺寸；
+3. logits processor 看到的 seq_lens_upper_bound_np；
+4. adaptive verification 裁剪 draft 后的行数校验。
 ```
 
 这也是乐观推进在 Worker 侧的体现。
@@ -769,25 +884,23 @@ Compute optimistic seq_lens (assumes all draft tokens from previous iteration ac
 
 ## 18. slot mapping：draft tokens 也会映射到 KV slots
 
-`_prepare_inputs()` 中计算 slot mapping：
+`prepare_attn()` 中计算 slot mapping：
 
 ```python
-self.input_batch.block_table.compute_slot_mapping(
-    num_reqs,
-    self.query_start_loc.gpu[: num_reqs + 1],
-    self.positions[:total_num_scheduled_tokens],
+slot_mappings = self.block_tables.compute_slot_mappings(
+    input_batch.idx_mapping,
+    ...,
+    input_batch.positions,
 )
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2167` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2171`
-
-随后 `execute_model()` 取 slot mappings：
+随后 `execute_model()` 生成按层拆分的映射：
 
 ```python
-slot_mappings_by_group, slot_mappings = self._get_slot_mappings(...)
+slot_mappings_by_layer = build_slot_mappings_by_layer(
+    slot_mappings, self.kv_cache_config
+)
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4297` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4321`
 
 含义：
 
@@ -804,95 +917,107 @@ slot 可写 ≠ token finalized ≠ prefix cache committed。
 
 ---
 
-## 19. async spec decode 的 GPU 侧 num_computed_tokens 修正
+## 19. GPU 侧 num_computed_tokens 修正
 
-async spec decode 下，CPU `num_computed_tokens` 可能是乐观值。
-
-`_prepare_inputs()` 中：
+V2 runner 在 GPU 上完成进度修正。采样后 `postprocess_sampled()` 调用 `post_update()`，其 kernel 的核心是：
 
 ```python
-if (
-    self.use_async_spec_decode
-    and self.valid_sampled_token_count_gpu is not None
-    and prev_req_id_to_index
-):
-    ...
-    update_num_computed_tokens_for_batch_change(
-        self.num_computed_tokens,
-        self.num_accepted_tokens.gpu[:num_reqs],
-        self.prev_positions.gpu[:num_reqs],
-        self.valid_sampled_token_count_gpu,
-        self.prev_num_draft_tokens.gpu,
-        cpu_values,
-    )
-else:
-    self.num_computed_tokens[:num_reqs].copy_(...)
+computed_delta = query_len - num_rejected
+if computed_delta != 0:
+    num_computed = tl.load(num_computed_tokens_ptr + req_state_idx)
+    tl.store(num_computed_tokens_ptr + req_state_idx, num_computed + computed_delta)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2127` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:2146`
+而 `num_rejected` 来自：
+
+```python
+num_rejected = num_logits - num_sampled
+num_rejected = tl.where(is_chunked_prefilling, 0, num_rejected)
+```
 
 目的：
 
 ```text
-在不等待 CPU 完整同步的情况下，
-用上一轮 valid sampled token count 修正当前 batch 的 GPU num_computed_tokens，
-保证 positions / seq_lens / slot mapping 使用正确进度。
+不依赖 CPU 侧对账，直接在 GPU 上把“本轮 query 行数 - 被拒绝的 draft 数”
+加到 num_computed_tokens，保证 positions / slot mapping 下一轮从正确位置开始。
 ```
 
-这对 async scheduling 很重要，因为下一轮输入准备可能与上一轮输出拷贝重叠。
+只有非最后 PP rank 会在拿到广播结果后调用简化版：
+
+```python
+# Optimistically update num_computed_tokens for entire batch here.
+# Will be adjusted for rejections if necessary in update_requests.
+self.postprocess_num_computed_tokens(input_batch)
+```
+
+它对应 `post_update_num_computed_tokens()`，只按 `query_start_loc` 推进，不做 rejection 修正。
 
 ---
 
-## 20. async scheduling 下 worker 侧的乐观 output_token_ids
+## 20. Worker 侧输出 token 落账与 stale 输出
 
-`_update_states()` 中，如果上一轮有 draft length 且 async scheduling 开启：
+`post_update()` 同时负责把本轮真实 token 写进 `all_token_ids`、推进 `total_len`、更新 `last_sampled_tokens`：
 
 ```python
-if req_state.prev_num_draft_len and self.use_async_scheduling:
-    ...
-    optimistic_num_accepted = req_state.prev_num_draft_len
-    req_state.output_token_ids.extend([-1] * optimistic_num_accepted)
-    deferred_spec_decode_corrections.append(...)
+total_len = tl.load(total_len_ptr + req_state_idx)
+num_sampled = tl.load(num_sampled_ptr + req_id)
+if num_sampled > 0:
+    token_id = tl.load(
+        sampled_tokens_ptr + req_id * sampled_tokens_stride + num_sampled - 1
+    )
+    tl.store(last_sampled_tokens_ptr + req_state_idx, token_id)
+    tl.store(total_len_ptr + req_state_idx, total_len + num_sampled)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:1333` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:1357`
-
-这表示：
+也就是说 Worker 侧写入的是：
 
 ```text
-Worker 侧为了保持 pipeline 流水，会先用 -1 占位模拟 draft tokens 全部接受；
-后续再根据真实 accepted 数修正。
+accepted draft prefix + recovered / bonus token
 ```
 
-这些 `-1` 不是用户输出，只是 worker-local bookkeeping 占位。
+被拒绝的 draft 不会写入 token 历史。
+
+抢占场景下，Scheduler 需要处理“已经派出去、但请求已被重置”的输出。`_preempt_request()` 中的做法是：
+
+```python
+request.drop_stale_output = drop_stale_output or (
+    request.drop_stale_output and request.num_stale_output_tokens > 0
+)
+request.num_stale_output_tokens = request.num_in_flight_tokens
+request.num_output_placeholders = 0
+request.num_output_placeholder_steps = 0
+```
+
+注释解释了原因：
+
+```text
+Its tokens are still delivered on return (dropping them would perturb
+spec-decode acceptance) but must not mutate the reset counters.
+```
 
 ---
 
 ## 21. Mamba / hybrid 模型为什么需要 num_accepted_tokens
 
-`_update_states_after_model_execute()` 专门处理 hybrid 模型：
+`MambaHybridModelState` 维护每个请求的 accepted token 数：
 
 ```python
-if not self.speculative_config or not self.model_config.is_hybrid:
-    return
-
-num_reqs = output_token_ids.size(0)
-self.num_accepted_tokens.gpu[:num_reqs] = (output_token_ids != -1).sum(dim=1)
+self.num_accepted_tokens_gpu = torch.ones(
+    self.max_num_reqs, dtype=torch.int32, device=self.device
+)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:1538` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:1557`
+`postprocess_state()` 用本轮真实采样数更新它：
 
-docstring 说明：
-
-```text
-This is used for MTP/EAGLE for hybrid models, as in linear attention,
-only the last token's state is kept. In MTP/EAGLE, for draft tokens
-the state are kept until we decide how many tokens are accepted for
-each sequence, and a shifting is done during the next iteration
-based on the number of accepted tokens.
+```python
+# Chunked prefill does not sample a token, so num_sampled can be 0.
+# Mamba treats num_accepted_tokens=1 as the neutral non-spec value.
+_scatter_num_accepted_kernel[(num_reqs,)](
+    idx_mapping,
+    num_sampled,
+    self.num_accepted_tokens_gpu,
+)
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:1538` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:1549`
 
 含义：
 
@@ -903,6 +1028,13 @@ based on the number of accepted tokens.
 下一轮才能把 state 移到正确位置。
 ```
 
+`add_request()` 里还会显式重置这个计数：
+
+```python
+# Must reset the speculative acceptance count in this idx which could be stale.
+self.num_accepted_tokens_gpu[req_index].fill_(1)
+```
+
 ---
 
 ## 22. Mamba align 模式的 preprocess / postprocess
@@ -910,37 +1042,45 @@ based on the number of accepted tokens.
 forward 前：
 
 ```python
-if self.cache_config.mamba_cache_mode == "align":
-    if deferred_state_corrections_fn:
-        deferred_state_corrections_fn()
-        deferred_state_corrections_fn = None
-    mamba_utils.preprocess_mamba(...)
+preprocess_mamba_align_fused_kernel[grid](
+    input_batch.idx_mapping,
+    self._mamba_state_idx_gpu,
+    num_computed_tokens,
+    input_batch.query_start_loc,
+    self.num_accepted_tokens_gpu,
+    self._mamba_src_col_gpu,
+    self._mamba_src_off_gpu,
+    num_reqs,
+    BLOCK_SIZE=block,
+    MAMBA_BLOCK_SIZE=ctx.block_size,
+)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4251` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:4270`
-
-注释说明：
+注释说明这一步做什么：
 
 ```text
-preprocess_mamba reads req_state.num_computed_tokens (CPU)
-to decide copy operations, so we must apply deferred corrections before it runs.
+Copy from the worker's previous live column to its actual new column.
 ```
 
 采样后：
 
 ```python
-mamba_utils.postprocess_mamba_align_gpu(
-    bufs=self._get_mamba_bufs(),
-    num_reqs=num_reqs,
-    num_accepted_tokens_gpu=self.num_accepted_tokens.gpu,
-    num_accepted_tokens_cpu_tensor=(
-        self.input_batch.num_accepted_tokens_cpu_tensor
-    ),
-    ...
+self._mamba_ctx.run_fused_postprocess_align(
+    num_reqs,
+    self.num_accepted_tokens_gpu,
+    self._mamba_state_idx_gpu,
+    num_computed_tokens,
+    idx_mapping,
 )
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:1563` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:1577`
+条件注释：
+
+```text
+Save the running state at a crossed block boundary when spec-decode
+acceptance leaves the sequence non-block-aligned.
+num_computed_tokens already holds the post-step advanced count.
+```
 
 这条链路说明：
 
@@ -959,6 +1099,7 @@ spec decode 的 accepted token 数会直接影响 Mamba state copy / align。
 ```python
 self._free_request_blocks(request)
 self.encoder_cache_manager.free(request)
+self._pending_encoder_input_ids.pop(request.request_id, None)
 self._inflight_prefills.discard(request)
 request.status = RequestStatus.PREEMPTED
 request.num_computed_tokens = 0
@@ -966,15 +1107,11 @@ if request.spec_token_ids:
     request.spec_token_ids = []
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1191` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1207`
-
 如果被抢占请求已经在本轮 scheduled_running_reqs 中，还要移除本轮 spec 输出：
 
 ```python
 scheduled_spec_decode_tokens.pop(preempted_req_id, None)
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:590` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:596`
 
 原因：
 
@@ -991,11 +1128,12 @@ preempt 后 block / computed state 都要重新建立；
 KV connector + overlapping batches 下可能启用 `defer_block_free`：
 
 ```python
-if multiple_inflight_batches and kv_transfer_config.is_kv_consumer:
+multiple_inflight_batches = self.vllm_config.max_concurrent_batches > 1
+if multiple_inflight_batches and (
+    kv_transfer_config.is_kv_consumer or self.connector.has_unordered_loads
+):
     self.defer_block_free = True
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:145` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:153`
 
 每个非空 step 会推进 fence：
 
@@ -1004,8 +1142,6 @@ if self.defer_block_free and total_num_scheduled_tokens > 0:
     self.sched_step_seq += 1
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1177` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1180`
-
 schedule 后记录 request 的 in-flight step：
 
 ```python
@@ -1013,30 +1149,31 @@ if self.defer_block_free:
     request.last_sched_seq = self.sched_step_seq
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1230` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1232`
-
 update 时 drain：
 
 ```python
 if self.defer_block_free and scheduler_output.total_num_scheduled_tokens > 0:
     self.processed_step_seq += 1
     self._drain_deferred_frees()
+    self._drain_deferred_loads()
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1565` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1569`
 
 释放逻辑：
 
 ```python
-if not self.defer_block_free or request.last_sched_seq <= self.processed_step_seq:
-    self.kv_cache_manager.free(request)
-    return
-blocks = self.kv_cache_manager.pop_blocks_for_free(request)
-if blocks:
-    self.deferred_frees.append((self.sched_step_seq, blocks))
-```
+def _request_blocks_can_be_freed(self, request: Request) -> bool:
+    return not self.defer_block_free or (
+        request.last_sched_seq <= self.processed_step_seq
+    )
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2197` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2210`
+def _free_request_blocks(self, request: Request):
+    if self._request_blocks_can_be_freed(request):
+        self.kv_cache_manager.free(request)
+        return
+    blocks = self.kv_cache_manager.pop_blocks_for_free(request)
+    if blocks:
+        self.deferred_frees.append((self.sched_step_seq, blocks))
+```
 
 这和 spec decode 的关系：
 
@@ -1049,21 +1186,19 @@ async / overlapping batches 下，释放 blocks 前必须确认相关 GPU writes
 
 ## 25. encoder cache free 为什么要考虑 placeholders
 
-`_free_encoder_inputs()` 中有 spec decode 相关注释：
+`_free_encoder_inputs()` 中有 spec decode 相关分支：
 
 ```python
 elif (
     start_pos + num_tokens
     <= request.num_computed_tokens - request.num_output_placeholders
 ):
-    # The encoder output is already processed and stored in the
-    # decoder's KV cache, and progress is far enough past the
-    # placeholder range that no pending draft-token rejection can
-    # roll num_computed_tokens back into it.
-    self.encoder_cache_manager.free_encoder_input(request, input_id)
+    # Processed, stored in the decoder KV cache, and past the
+    # placeholder range with no pending rejection that could roll
+    # back into it. The drafter only reads ahead of
+    # num_computed_tokens, so it cannot reference this input either.
+    self._free_encoder_input(request, input_id)
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1972` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2003`
 
 含义：
 
@@ -1083,23 +1218,29 @@ elif (
 
 ```python
 if kv_connector_output and kv_connector_output.invalid_block_ids:
-    failed_kv_load_req_ids = self._handle_invalid_blocks(
-        kv_connector_output.invalid_block_ids,
-        num_scheduled_tokens,
+    failed_kv_load_req_ids.update(
+        self._handle_invalid_blocks(
+            kv_connector_output.invalid_block_ids,
+            num_scheduled_tokens,
+        )
     )
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1578` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1586`
 
 `_update_requests_with_invalid_blocks()` 会把请求的 `num_computed_tokens` 截断到最长有效前缀：
 
 ```python
+# Truncate the computed tokens at the first failed block
 request.num_computed_tokens = idx * self.block_size
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2664` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2666`
-
 它还会统计需要 recompute 的 tokens，并收集要 evict 的 blocks。
+
+另外，`_handle_failed_recving()` 对声明式失败（`failed_recving`）的做法更直接：
+
+```python
+if self.recompute_kv_load_failures:
+    request.num_computed_tokens = 0
+```
 
 这不是 spec decode 专属逻辑，但和本篇主题一致：
 
@@ -1116,21 +1257,26 @@ num_computed_tokens 是可回退的进度账本；
 异步 KV 接收完成后：
 
 ```python
-if request.request_id in self.failed_recving_kv_req_ids:
-    # Request had KV load failures; num_computed_tokens was already
-    # updated in _update_requests_with_invalid_blocks
+load_failed = request.request_id in self.failed_recving_kv_req_ids
+if load_failed:
     if request.num_computed_tokens:
         self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens)
+        ...
     else:
         self.kv_cache_manager.free(request)
-...
 else:
     self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens)
-    if request.num_computed_tokens == request.num_tokens:
-        request.num_computed_tokens = request.num_tokens - 1
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2505` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2524`
+之后还有 replay / 回退最后一个 token 的处理：
+
+```python
+num_replay_tokens = self._mark_prefix_replay(...)
+if num_replay_tokens > 0:
+    request.num_computed_tokens -= num_replay_tokens
+elif request.num_computed_tokens == request.num_tokens:
+    request.num_computed_tokens = request.num_tokens - 1
+```
 
 这里体现同一个原则：
 
@@ -1141,29 +1287,34 @@ cache_blocks() 只能缓存当前确认可用的 computed prefix；
 
 ---
 
-## 28. routed experts：spec decode 下输出位于 scheduled range 开头
+## 28. routed experts：由 auxiliary output connector 切分
 
-在 `update_from_output()` 中，如果返回 routed experts：
+routed experts 现在通过 auxiliary output connector 交付。`update_from_output()` 中：
 
 ```python
-if scheduled_spec_token_ids:
-    # Spec decode: accepted tokens at the START of
-    # the scheduled range, rejected at the end.
-    routed_experts = routing_data[
-        req_offset : req_offset + len(new_token_ids)
-    ]
-else:
-    # Normal decode / re-prefill: token(s) at the END.
-    routed_experts = routing_data[end - len(new_token_ids) : end]
+should_emit_output = bool(
+    new_token_ids or pooler_output is not None or stopped
+)
+if self.aux_output_connector is not None and should_emit_output:
+    routed_experts = self.aux_output_connector.take_output(
+        request, model_runner_output.aux_output_connector_output
+    )
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1749` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1757`
+`AuxOutputConnector.take_output()` 用 finalized token 边界定位本轮可返回的行：
 
-这和 KV/进度语义一致：
+```python
+token_end = request.num_tokens - 1
+local_end = token_end - request_output.token_start
+...
+return request_output.rows[:local_end]
+```
+
+因为 `request.num_tokens` 只包含 accepted tokens，rejected draft 天然不在返回范围内。这与 KV/进度语义一致：
 
 ```text
 spec decode scheduled range 中，accepted tokens 在前，rejected tokens 在后；
-因此真实输出对应前缀，而不是普通 decode 中的末尾。
+aux 输出用 finalized token 边界截取，因此只返回真实输出的行。
 ```
 
 ---
@@ -1175,9 +1326,10 @@ spec decode scheduled range 中，accepted tokens 在前，rejected tokens 在�
 ```text
 num_tokens = 100
 num_computed_tokens = 100
+num_in_flight_tokens = 0
 spec_token_ids = [d1, d2, d3, d4]
 num_output_placeholders = 0
-num_lookahead_tokens = 4
+num_lookahead_tokens = 4（EAGLE 类 drafter）
 ```
 
 ### 29.1 schedule 阶段
@@ -1205,6 +1357,7 @@ scheduled_spec_decode_tokens[req] = [d1,d2,d3,d4]
 
 ```text
 request.num_computed_tokens = 104
+request.num_in_flight_tokens = 4
 ```
 
 ### 29.2 target forward 阶段
@@ -1294,14 +1447,15 @@ Scheduler 会把新分配且需要清零的 block ids 放入：
 SchedulerOutput.new_block_ids_to_zero
 ```
 
-Worker 侧 `_update_states()` 中：
+Worker 侧 `update_requests()` 中：
 
 ```python
+# Zero GPU memory for freshly allocated cache blocks to prevent
+# stale NaN/data from corrupting attention or SSM computation.
 if scheduler_output.new_block_ids_to_zero:
-    self._zero_block_ids(scheduler_output.new_block_ids_to_zero)
+    assert self.kv_block_zeroer is not None
+    self.kv_block_zeroer.zero_block_ids(scheduler_output.new_block_ids_to_zero)
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:1188` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:1191`
 
 这和 spec decode 的关系：
 
@@ -1316,13 +1470,17 @@ spec decode 可能使一次调度覆盖更多 KV slots；
 
 prefix cache 查找使用真实请求 token 序列，而不是 pending spec tokens。
 
-`KVCacheManager.get_computed_blocks()` 中最大命中长度：
+`KVCacheManager.get_computed_blocks()` 的最大命中长度来自 `Request`：
 
 ```python
-max_cache_hit_length = request.num_tokens - 1
+def get_max_cache_hit_length(self, bound: int | None = None) -> int:
+    """Longest prefix cache hit allowed, optionally tightened by bound."""
+    # The last token is always recomputed to produce logits.
+    limits = (self.num_tokens - 1, self.prefix_cache_hit_limit, bound)
+    return min(limit for limit in limits if limit is not None)
 ```
 
-位置：`code/vllm/vllm/v1/core/kv_cache_manager.py:226` 到 `code/vllm/vllm/v1/core/kv_cache_manager.py:235`
+`prefix_cache_hit_limit` 由采样参数决定（例如 prompt logprobs 或 `skip_reading_prefix_cache`）。
 
 这表示：
 
@@ -1370,8 +1528,8 @@ prefix cache commit 不能覆盖 unverified draft tokens。
 
 ```text
 用 num_tokens_with_spec 计算本轮 token 需求；
-把 num_lookahead_tokens 传给 KVCacheManager；
-在 _update_after_schedule() 乐观推进 num_computed_tokens；
+把 num_lookahead_tokens / max_num_new_slots_for_drafting 传给 KV 分配与预算；
+在 _update_after_schedule() 乐观推进 num_computed_tokens / num_in_flight_tokens；
 在 update_from_output() 根据 num_rejected 回滚；
 管理 preemption / deferred free / encoder cache free；
 在 external KV invalid blocks 时截断 num_computed_tokens。
@@ -1390,18 +1548,18 @@ free / pop blocks；
 ### 34.3 ModelRunner 负责
 
 ```text
-把 scheduled spec tokens 写入 InputBatch；
-用 num_computed_tokens 生成 positions；
+用 draft_tokens 拼装本轮输入与 logits 行；
+用 num_computed_tokens 生成 positions / seq_lens；
 用 block table 生成 slot mapping；
-用 optimistic seq_lens 构造 attention metadata；
-在 async spec decode 下 GPU 修正 num_computed_tokens；
+用 seq_lens_cpu_upper_bound 构造 attention metadata 上界；
+在 GPU 上按 num_rejected 修正 num_computed_tokens；
 在 hybrid/Mamba 下维护 num_accepted_tokens。
 ```
 
 ### 34.4 RejectionSampler 负责
 
 ```text
-输出 sampled_token_ids；
+输出 sampled_token_ids 与 num_sampled / num_rejected；
 其中 accepted draft tokens 和 replacement/bonus token 决定 Scheduler 如何计算 num_rejected。
 ```
 
@@ -1470,13 +1628,14 @@ num_computed_tokens：KV/计算进度账本，可能短暂乐观或回滚。
 
 最终调度目标是让 `num_computed_tokens` 追上真实需要计算的 token 边界。
 
-### 35.6 async spec decode 为什么要 GPU 修正？
+### 35.6 为什么要 num_in_flight_tokens？
 
-因为 CPU 侧输出拷贝和下一轮输入准备可能重叠。
+因为 async scheduling / PP 下 schedule 与 update 会交错。
 
 ```text
-不能总等 CPU 知道 accepted 数；
-所以用 valid_sampled_token_count_gpu 在 GPU 上修正 num_computed_tokens。
+num_computed_tokens 是乐观边界；
+num_in_flight_tokens 记录其中“还没对账”的那部分；
+cache_blocks / remove_skipped_blocks 只用扣掉在途后的 finalized 进度。
 ```
 
 ---
@@ -1494,7 +1653,7 @@ Spec decode 如何影响 KV cache 和 num_computed_tokens？
 ```text
 Spec decode 会让 Scheduler 把 pending draft tokens 纳入 num_tokens_with_spec，从而在 schedule() 中把它们作为本轮 num_new_tokens 的一部分调度出去。KVCacheManager.allocate_slots() 会把这些 new tokens 视为需要 target model 计算的 tokens，并结合 num_lookahead_tokens 为 speculative proposer 预留额外 KV slots。但 KVCacheManager 在 cache_blocks() 时会把可缓存范围 cap 到 request.num_tokens，确保未验证 draft tokens 不会进入 prefix cache。
 
-调度完成后，Scheduler._update_after_schedule() 会先把 num_scheduled_tokens 乐观加到 request.num_computed_tokens 上；ModelRunner 使用这个进度生成 positions、seq_lens、slot_mapping，让 target model forward 能验证 draft tokens。RejectionSampler 返回后，Scheduler.update_from_output() 根据 generated_token_ids 和 scheduled_spec_decode_tokens 计算 accepted / rejected 数量，并把 rejected tokens 从 num_computed_tokens 和 async output placeholders 中减掉。只有 generated_token_ids 中真正接受或采样出来的 tokens 会进入 Request.output_token_ids。
+调度完成后，Scheduler._update_after_schedule() 会先把 num_scheduled_tokens 乐观加到 request.num_computed_tokens / num_in_flight_tokens 上；ModelRunner 使用这个进度生成 positions、seq_lens、slot_mapping，让 target model forward 能验证 draft tokens。RejectionSampler 返回后，Scheduler.update_from_output() 根据 generated_token_ids 和 scheduled_spec_decode_tokens 计算 accepted / rejected 数量，并把 rejected tokens 从 num_computed_tokens 和 async output placeholders 中减掉；Worker 侧 post_update kernel 同样用 num_rejected 修正 GPU 上的 num_computed_tokens。只有 generated_token_ids 中真正接受或采样出来的 tokens 会进入 Request.output_token_ids。
 
 因此 spec decode 的 KV/进度一致性原则是：可以为 draft tokens 分配和写入临时 KV slots，但只有 accepted/finalized tokens 才能推进真实请求状态和 prefix cache。
 ```
@@ -1523,18 +1682,19 @@ Scheduler.schedule()
   │
   ├─ scheduled_spec_decode_tokens[req_id]
   └─ _update_after_schedule()
-       └─ request.num_computed_tokens += num_scheduled_tokens
+       ├─ request.num_computed_tokens += num_scheduled_tokens
+       └─ request.num_in_flight_tokens += num_scheduled_tokens
 
 ModelRunner.execute_model()
-  ├─ InputBatch.update_req_spec_token_ids()
-  ├─ positions = num_computed_tokens + query_pos
-  ├─ compute_slot_mapping(positions)
+  ├─ combine_sampled_and_draft_tokens() 拼装输入与 logits 行
+  ├─ prepare_pos_seq_lens(num_computed_tokens)
+  ├─ compute_slot_mappings(positions)
   ├─ target model forward writes KV
   └─ RejectionSampler outputs sampled_token_ids
 
 Scheduler.update_from_output()
   ├─ num_accepted = len(generated_token_ids) - num_sampled
-  ├─ num_rejected = num_draft_tokens - num_accepted
+  ├─ num_rejected = len(scheduled_spec_token_ids) - num_accepted
   ├─ request.num_computed_tokens -= num_rejected
   ├─ request.num_output_placeholders -= num_rejected
   └─ request.output_token_ids append generated_token_ids
@@ -1557,19 +1717,22 @@ Request.num_tokens
 Request.num_computed_tokens
   计算进度账本：schedule 后乐观推进，rejection 后回滚。
 
+Request.num_in_flight_tokens
+  在途进度：已调度但输出尚未回收的 token 数。
+
 KVCacheManager.allocate_slots(new, lookahead)
   为 target forward 和 speculative lookahead 分配物理 blocks。
 
 num_tokens_to_cache
   prefix cache 提交边界，被 cap 到 request.num_tokens。
 
-InputBatch.num_computed_tokens_cpu
-  Worker 准备 positions / slot mapping 的 CPU 进度。
+RequestState.num_computed_tokens / num_computed_tokens_np
+  Worker 侧 GPU 进度与 CPU 乐观上界。
 
-GPUModelRunner.num_computed_tokens
-  Worker 侧 GPU 进度，async spec decode 下可能用 GPU kernel 修正。
+RequestState.draft_tokens
+  每个请求的待验证 draft 槽位，-1 表示空槽。
 
-InputBatch.num_accepted_tokens_cpu / GPUModelRunner.num_accepted_tokens
+MambaHybridModelState.num_accepted_tokens_gpu
   hybrid / Mamba spec decode 中记录每个请求接受了几个 token。
 
 slot_mapping

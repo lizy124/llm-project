@@ -2,26 +2,34 @@
 
 源码位置：
 
-- `code/vllm/vllm/v1/engine/input_processor.py`
-- `code/vllm/vllm/v1/engine/output_processor.py`
-- `code/vllm/vllm/v1/core/sched/scheduler.py`
-- `code/vllm/vllm/v1/core/sched/output.py`
-- `code/vllm/vllm/v1/core/encoder_cache_manager.py`
-- `code/vllm/vllm/v1/core/kv_cache_manager.py`
-- `code/vllm/vllm/v1/request.py`
-- `code/vllm/vllm/v1/outputs.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/v1/worker/ec_connector_model_runner_mixin.py`
-- `code/vllm/vllm/v1/worker/gpu/mm/encoder_runner.py`
-- `code/vllm/vllm/v1/worker/gpu/mm/encoder_cache.py`
-- `code/vllm/vllm/multimodal/inputs.py`
-- `code/vllm/vllm/distributed/`
-- `code/vllm/vllm/lora/`
-- `code/vllm/vllm/v1/spec_decode/`
+- `vllm/v1/engine/input_processor.py`
+- `vllm/v1/engine/output_processor.py`
+- `vllm/v1/core/sched/scheduler.py`
+- `vllm/v1/core/sched/output.py`
+- `vllm/v1/core/encoder_cache_manager.py`
+- `vllm/v1/core/kv_cache_manager.py`
+- `vllm/v1/request.py`
+- `vllm/v1/outputs.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/mm/encoder_runner.py`
+- `vllm/v1/worker/gpu/mm/encoder_cache.py`
+- `vllm/v1/worker/gpu/mm/lora.py`
+- `vllm/v1/worker/gpu/ec_connector.py`
+- `vllm/v1/worker/gpu/kv_connector.py`
+- `vllm/v1/worker/gpu/model_states/default.py`
+- `vllm/v1/worker/gpu/model_states/encoder_decoder.py`
+- `vllm/v1/worker/gpu/pool/pooling_runner.py`
+- `vllm/v1/worker/gpu/spec_decode/speculator.py`
+- `vllm/v1/worker/encoder_cudagraph.py`
+- `vllm/v1/worker/mm_encoder_model_runner.py`
+- `vllm/multimodal/inputs.py`
+- `vllm/multimodal/encoder_budget.py`
+- `vllm/config/model.py`
+- `vllm/distributed/`
 
-本问题关注：多模态链路不是一条孤立支线。它从输入处理阶段进入 `Request.mm_features`，在 Scheduler 阶段影响 encoder input 调度和 encoder cache，在 ModelRunner 阶段影响 `_preprocess()` 和 `inputs_embeds`，然后重新汇入普通 forward、sampling、pooling、OutputProcessor、KV cache、parallelism、LoRA、spec decode、structured output、KV/EC transfer 等运行时能力。
+本文关注：多模态链路不是一条孤立支线。它从输入处理阶段进入 `Request.mm_features`，在 Scheduler 阶段影响 encoder input 调度和 encoder cache，在 ModelRunner 阶段影响 `ModelState.prepare_inputs_embeds()` 和 `inputs_embeds`，然后重新汇入普通 forward、sampling、pooling、OutputProcessor、KV cache、parallelism、LoRA、spec decode、structured output、KV/EC transfer 等运行时能力。
 
-本文按“先定边界，再走主链路，再拆交互点”的方式梳理。
+本文按“先定边界，再走主链路，再拆相互影响点”的方式梳理。
 
 ---
 
@@ -37,7 +45,7 @@
 3. Processor cache、Encoder cache、Decoder KV cache、Prefix cache 分别缓存什么？
 4. Scheduler 如何同时调度 decoder token 和 encoder input？
 5. ModelRunner 如何把多模态 embedding 合并进普通 forward？
-6. TP / PP / DP / CP / EP 场景下，多模态链路的边界在哪里？
+6. TP / PP / DP / CP / DCP / PCP 场景下，多模态链路的边界在哪里？
 7. LoRA、spec decode、structured output、KV transfer、EC transfer、CUDA graph 如何和多模态交互？
 8. 哪些能力只是“被多模态输入影响”，哪些能力真正“理解多模态”？
 ```
@@ -67,24 +75,31 @@
 
 ```text
 media / prompt
-  → renderer / InputPreprocessor
+  → renderer / parse_model_prompt
   → MultiModalFeatureSpec(mm_kwargs + placeholder + hash)
   → EngineCoreRequest / Request.mm_features
   → Scheduler.schedule()
+      → _try_schedule_encoder_inputs()
       → scheduled_encoder_inputs
       → EncoderCacheManager allocate / free
       → KVCacheManager allocate decoder slots
   → GPUModelRunner.execute_model()
-      → _update_states()
-      → _prepare_inputs()
-      → _build_attention_metadata()
-      → _preprocess()
-          → _execute_mm_encoder()
-          → _gather_mm_embeddings()
-          → embed_input_ids(..., multimodal_embeddings=..., is_multimodal=...)
-      → _model_forward(input_ids 或 inputs_embeds)
+      → free_states() / add_requests() / update_requests()
+      → encoder_cache.update_encoder_inputs(...)
+      → gather_batch_req_state()
+      → prepare_inputs()
+      → prepare_attn()
+      → model_state.prepare_attn()
+      → set_active_mm_loras()
+      → ec_connector.maybe_get_output()
+          → model_state.prepare_inputs_embeds()
+              → model_state.execute_mm_encoder()
+              → encoder_runner.gather_mm_embeddings()
+              → encoder_runner.get_inputs_embeds()
+      → model_state.prepare_inputs()
+      → model forward（input_ids 或 inputs_embeds / encoder_outputs）
       → logits / pooler output
-  → sample_tokens() 或 _pool()
+  → sample_tokens() 或 pooling_runner.pool()
   → ModelRunnerOutput
   → Scheduler.update_from_output()
   → OutputProcessor.process_outputs()
@@ -106,8 +121,6 @@ forward 后的 logits、pooling、sampling、stop、detokenize、RequestOutput �
 
 入口在 `InputProcessor.process_inputs()`。
 
-源码位置：`code/vllm/vllm/v1/engine/input_processor.py:242`
-
 当 `decoder_inputs["type"] == "multimodal"` 时，InputProcessor 会把 renderer / preprocessor 产生的三类信息合并起来：
 
 ```text
@@ -116,22 +129,22 @@ forward 后的 logits、pooling、sampling、stop、detokenize、RequestOutput �
 - decoder_mm_hashes：用于 processor cache / encoder cache 的 hash。
 ```
 
-然后按 placeholder 位置排序，构造 `MultiModalFeatureSpec`。
-
-源码位置：`code/vllm/vllm/v1/engine/input_processor.py:333`
+然后按 placeholder 位置排序（`argsort_mm_positions()`），构造 `MultiModalFeatureSpec`。
 
 结构含义：
 
 ```text
 MultiModalFeatureSpec
-  data        ：该多模态 item 的 processed kwargs；缓存命中或跨进程省传时可以是 None
-  modality    ：image / audio / video / prompt_embeds 等
-  identifier  ：encoder cache 的 key；启用 tower/connector LoRA 时会带 LoRA 前缀
-  mm_position ：placeholder 的 offset、length、is_embed mask
-  mm_hash     ：processor cache 的原始 hash；不带 LoRA 前缀
+  data             ：该多模态 item 的 processed kwargs；缓存命中或跨进程省传时可以是 None
+  modality         ：image / audio / video / prompt_embeds 等
+  identifier       ：encoder cache 的 key；启用 tower/connector LoRA 时会带 adapter hash 前缀
+  mm_position      ：placeholder 的 offset、length、is_embed mask
+  mm_hash          ：processor cache 的原始 hash；不带 LoRA 前缀
+  skip_mm_cache    ：该 item 是否跳过 mm cache
+  is_metadata_only ：该 item 是否只有元信息、没有实际 tensor
 ```
 
-对应定义：`code/vllm/vllm/multimodal/inputs.py:302`
+对应定义在 `vllm/multimodal/inputs.py`。
 
 一句话：
 
@@ -141,19 +154,13 @@ MultiModalFeatureSpec
 
 ### 2.2 `Request` 把多模态视为 encoder inputs
 
-`Request` 初始化时保存 `mm_features`。
-
-源码位置：`code/vllm/vllm/v1/request.py:171`
-
-它提供三个和后续调度强相关的属性：
+`Request` 初始化时保存 `mm_features`，并提供三个和后续调度强相关的属性：
 
 ```text
 num_encoder_inputs = len(mm_features)
 has_encoder_inputs = num_encoder_inputs > 0
 get_num_encoder_embeds(input_id) = mm_features[input_id].mm_position.get_num_embeds()
 ```
-
-源码位置：`code/vllm/vllm/v1/request.py:274`
 
 这说明 Scheduler 并不关心“这是图片还是音频”，它主要关心：
 
@@ -194,18 +201,14 @@ kv_transfer_params
 routed_experts
 ```
 
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:576`
-
 如果 `pooling_output is None`，它会走普通文本输出路径：
 
 ```text
 1. detokenizer.update(new_token_ids, ...)
-2. logprobs_processor.update_from_output(...)
+2. logprobs 相关处理
 3. RequestState.make_request_output(...)
 4. CompletionOutput / RequestOutput
 ```
-
-源码位置：`code/vllm/vllm/v1/engine/output_processor.py:635`
 
 所以：
 
@@ -216,15 +219,9 @@ routed_experts
 
 ### 3.2 pooling / embedding 请求仍然输出 `PoolingRequestOutput`
 
-如果模型 runner type 是 pooling，ModelRunner 会走 `_pool()`，最终在 `ModelRunnerOutput.pooler_output` 中回传 CPU 侧 pooling tensor。
+如果模型 runner type 是 pooling，ModelRunner 不会走 logits + sampler，而是走 `PoolingRunner.pool()`，最终在 `ModelRunnerOutput.pooler_output` 中回传 CPU 侧 pooling tensor。
 
-`OutputProcessor` 判断 `pooling_output is not None` 后，会构造 `PoolingOutput` 和 `PoolingRequestOutput`。
-
-源码位置：
-
-- `code/vllm/vllm/v1/engine/output_processor.py:312`
-- `code/vllm/vllm/v1/engine/output_processor.py:347`
-- `code/vllm/vllm/v1/engine/output_processor.py:413`
+`OutputProcessor` 判断 `pooling_output is not None` 后，会构造 `PoolingOutput` 和 `PoolingRequestOutput`（`RequestState.make_request_output()` / `_new_pooling_output()`）。
 
 链路可以记成：
 
@@ -239,11 +236,9 @@ multimodal inputs
 
 输出对象仍然只表达“模型输出的文本或向量”，不表达“输入的媒体对象”。
 
-### 3.3 `ModelRunnerOutput` 只多了 EC connector 状态
+### 3.3 `ModelRunnerOutput` 只多了 connector 相关状态
 
 `ModelRunnerOutput` 的核心字段仍然是 token / logprobs / pooler output / connector output。
-
-源码位置：`code/vllm/vllm/v1/outputs.py:231`
 
 其中和多模态直接相关的是：
 
@@ -251,13 +246,13 @@ multimodal inputs
 ec_connector_output: ECConnectorOutput | None
 ```
 
-源码位置：`code/vllm/vllm/v1/outputs.py:224`
-
-这个字段表示 encoder cache transfer 的完成状态：
+`ECConnectorOutput` 表示 encoder cache transfer 的状态：
 
 ```text
 finished_sending
 finished_recving
+ec_connector_stats
+ec_connector_worker_meta
 ```
 
 它不是用户可见的“多模态输出”，而是 Scheduler 和 connector 做状态闭环的运行时信号。
@@ -281,8 +276,6 @@ Processor cache 位于输入处理更前面，服务对象是 media processor �
 
 `InputProcessor.inject_into_mm_cache()` 可以把外部已经预处理过的 mm kwargs 注入 processor cache，避免后续重复 processor 处理。
 
-源码位置：`code/vllm/vllm/v1/engine/input_processor.py:183`
-
 它缓存的是：
 
 ```text
@@ -301,9 +294,9 @@ raw media / external processed tensor
 
 ### 4.2 Encoder cache
 
-Encoder cache 由 Scheduler 侧的 `EncoderCacheManager` 管状态，由 Worker / ModelRunner 侧的 `encoder_cache` 管实际 tensor。
+Encoder cache 由 Scheduler 侧的 `EncoderCacheManager` 管状态，由 Worker 侧的 `EncoderCache` 管实际 tensor。
 
-Scheduler 侧：
+Scheduler 侧（`vllm/v1/core/encoder_cache_manager.py`）：
 
 ```text
 EncoderCacheManager
@@ -311,26 +304,26 @@ EncoderCacheManager
   request_cached_ids: req_id -> set(input_id)
   freeable: mm_hash -> num_encoder_embeds
   freed: list[mm_hash]
+  events: ECCacheEvent 列表（可选）
 ```
 
-源码位置：`code/vllm/vllm/v1/core/encoder_cache_manager.py:17`
+另有 `EncoderDecoderCacheManager` 子类给 encoder-decoder 模型用。管理器实例由 `vllm_config.ec_manager_config.get_encoder_cache_manager_obj()` 决定，未配置时按 `is_encoder_decoder` 选默认实现。
 
-Worker 侧在 `GPUModelRunner` 中保存：
-
-```text
-self.encoder_cache: dict[str, torch.Tensor]
-```
-
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:533`
-
-新版拆分辅助类里也有同样的概念：
+Worker 侧在 `GPUModelRunner` 中保存（`vllm/v1/worker/gpu/mm/encoder_cache.py`）：
 
 ```text
 EncoderCache.mm_features: req_id -> list[MultiModalFeatureSpec]
-EncoderCache.encoder_outputs: mm_hash -> torch.Tensor
+EncoderCache.encoder_outputs: identifier -> torch.Tensor
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu/mm/encoder_cache.py:8`
+生命周期方法：
+
+```text
+add_request / remove_request / update_encoder_inputs
+free_encoder_cache(mm_hash)
+reset_encoder_cache()
+reset_mm_cache()
+```
 
 这类 cache 缓存的是：
 
@@ -343,8 +336,6 @@ image/audio/video/prompt_embeds item
 ### 4.3 Decoder KV cache
 
 Decoder KV cache 由 `KVCacheManager` 管理 block 分配、prefix hit、block 生命周期。
-
-源码位置：`code/vllm/vllm/v1/core/kv_cache_manager.py:110`
 
 它缓存的是 decoder self-attention 的 key/value：
 
@@ -368,9 +359,7 @@ decoder token positions
 
 ### 4.4 Prefix cache
 
-Prefix cache 是 `KVCacheManager.get_computed_blocks()` / coordinator 找到的 decoder KV cache hit。
-
-源码位置：`code/vllm/vllm/v1/core/kv_cache_manager.py:202`
+Prefix cache 是 `KVCacheManager.get_computed_blocks()` 找到的 decoder KV cache hit。
 
 它按 request block hashes 查找最长 prefix hit：
 
@@ -384,10 +373,9 @@ request.block_hashes
 
 ```text
 1. placeholder token 是 prompt token 序列的一部分，会影响 block hash；
-2. 启用 tower/connector LoRA 时，InputProcessor 会把 LoRA 信息加进 mm identifier，避免 encoder cache 错误命中。
+2. 启用 tower/connector LoRA 时，InputProcessor 会把 LoRA 信息加进 mm identifier，
+   避免 encoder cache 错误命中。
 ```
-
-源码位置：`code/vllm/vllm/v1/engine/input_processor.py:165`
 
 注意：
 
@@ -402,34 +390,33 @@ prefix cache 命中 decoder KV，不等于 encoder cache 命中。
 
 ### 5.1 Scheduler 初始化 encoder budget 和 cache manager
 
-Scheduler 初始化时会判断模型是否支持 multimodal inputs。
-
-源码位置：`code/vllm/vllm/v1/core/sched/scheduler.py:199`
-
-如果支持，则构造 `MultiModalBudget`，并计算：
+Scheduler 初始化时用 `vllm_config.model_config.supports_multimodal_inputs` 判断是否要建多模态预算：
 
 ```text
-max_num_encoder_input_tokens
+mm_budget = MultiModalBudget(vllm_config, mm_registry) if supports_mm_inputs else None
+self.max_num_encoder_input_tokens = mm_budget.encoder_compute_budget
+encoder_cache_size = mm_budget.encoder_cache_size
+self.encoder_cache_manager = manager_cls.create_manager(cache_size=encoder_cache_size, ...)
+```
+
+`MultiModalBudget` 定义在 `vllm/multimodal/encoder_budget.py`，它在构造时就调用了 `compute_mm_encoder_budget(scheduler_config, mm_max_toks_per_item)`：
+
+```text
+encoder_compute_budget
 encoder_cache_size
-encoder_cache_manager
 ```
-
-源码位置：`code/vllm/vllm/v1/core/sched/scheduler.py:217`
-
-对应 budget 计算在：
-
-```text
-compute_mm_encoder_budget(...)
-  → encoder_compute_budget
-  → encoder_cache_size
-```
-
-源码位置：`code/vllm/vllm/v1/core/encoder_cache_manager.py:269`
 
 这里的关键点是：
 
 ```text
 Scheduler 不执行 encoder；Scheduler 只决定本轮哪些 encoder input 可以被执行或复用。
+```
+
+相关派生量还有：
+
+```text
+self.max_mm_embeds_per_request   # 不支持 chunked prefill 时上报前端，用于拒绝超限请求
+self.is_mm_encoder_only          # encoder-only 实例
 ```
 
 ### 5.2 `SchedulerOutput` 携带多模态调度结果
@@ -439,10 +426,11 @@ Scheduler 不执行 encoder；Scheduler 只决定本轮哪些 encoder input 可�
 ```text
 scheduled_encoder_inputs: dict[str, list[int]]
 free_encoder_mm_hashes: list[str]
+encoder_input_updates: dict[str, dict[int, MultiModalKwargsItem | None]]
 ec_connector_metadata: ECConnectorMetadata | None
+encoder_cache_events: list[ECCacheEvent] | None
+encoder_cache_epoch: int
 ```
-
-源码位置：`code/vllm/vllm/v1/core/sched/output.py:180`
 
 含义是：
 
@@ -451,20 +439,21 @@ scheduled_encoder_inputs：
   req_id -> 本轮需要处理的 encoder input 下标。
 
 free_encoder_mm_hashes：
-  worker 侧可以从 encoder_cache 删除的 mm_hash。
+  worker 侧可以从 encoder cache 删除的 mm_hash。
+
+encoder_input_updates：
+  本轮要补进 worker 侧 mm_features 的 kwargs 数据。
 
 ec_connector_metadata：
   encoder cache transfer 需要的 connector 元数据。
+
+encoder_cache_events / encoder_cache_epoch：
+  EC cache 状态事件及其版本号。
 ```
 
 ### 5.3 `_try_schedule_encoder_inputs()` 决定本轮 encoder input
 
 Scheduler 在调度 running / waiting request 时，如果 `request.has_encoder_inputs`，会调用 `_try_schedule_encoder_inputs()`。
-
-源码位置：
-
-- `code/vllm/vllm/v1/core/sched/scheduler.py:480`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:1279`
 
 这个函数的判断条件是：
 
@@ -477,11 +466,9 @@ Scheduler 在调度 running / waiting request 时，如果 `request.has_encoder_
 - encoder cache 空间足够。
 ```
 
-源码注释对应：`code/vllm/vllm/v1/core/sched/scheduler.py:1291`
+函数 docstring 也明确写了这一点。
 
 如果当前 encoder input 因 budget/cache 不能调度，Scheduler 会缩短 `num_new_tokens`，让 decoder token 只推进到该多模态 placeholder 之前。
-
-源码位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1382`
 
 这就是多模态对调度最直接的影响：
 
@@ -500,20 +487,18 @@ encoder_cache_manager.allocate(request, input_id)
 ec_connector.update_state_after_alloc(request, input_id)  # 如果启用 EC connector
 ```
 
-源码位置：`code/vllm/vllm/v1/core/sched/scheduler.py:599`
-
 这一步只是状态分配：
 
 ```text
 Scheduler 预留 encoder cache 位置；
-ModelRunner 后续真正执行 encoder，并把 tensor 放进 worker 侧 encoder_cache。
+ModelRunner 后续真正执行 encoder，并把 tensor 放进 worker 侧 encoder_outputs。
 ```
+
+由于 `encoder_cache_manager.plan_evictions()` / `commit_evictions()` / `restore_unused_evictions()` 的存在，被淘汰的 hash 会在同一轮内通过 `free_encoder_mm_hashes` 通知 worker。
 
 ### 5.5 encoder cache 释放通过 `free_encoder_mm_hashes` 通知 worker
 
 当 encoder cache manager 决定淘汰某些无引用 entry 时，会把 mm_hash 放进 `freed`。
-
-源码位置：`code/vllm/vllm/v1/core/encoder_cache_manager.py:174`
 
 每轮 SchedulerOutput 会携带：
 
@@ -521,16 +506,12 @@ ModelRunner 后续真正执行 encoder，并把 tensor 放进 worker 侧 encoder
 free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes()
 ```
 
-源码位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1071`
-
-ModelRunner 在 `_update_states()` 中执行实际删除：
+ModelRunner 在 `free_states()` 中执行实际删除：
 
 ```text
 for mm_hash in scheduler_output.free_encoder_mm_hashes:
-    self.encoder_cache.pop(mm_hash, None)
+    self.encoder_cache.free_encoder_cache(mm_hash)
 ```
-
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:1158`
 
 这说明 encoder cache 的生命周期是两段式的：
 
@@ -541,60 +522,56 @@ Worker：保存和删除真实 GPU tensor。
 
 ---
 
-## 6. ModelRunner：多模态在 `_preprocess()` 汇入 forward
+## 6. ModelRunner：多模态在输入准备阶段汇入 forward
 
 ### 6.1 多模态执行发生在 forward 前
 
 `GPUModelRunner.execute_model()` 的主线是：
 
 ```text
-_update_states()
-_prepare_inputs()
-_determine_batch_execution_and_padding()
-_build_attention_metadata()
-_preprocess()
-_model_forward()
-postprocess logits / pooling
-sample_tokens()
+kv_connector.handle_preemptions()
+free_states() / add_requests() / update_requests()
+encoder_cache.update_encoder_inputs(...)
+gather_batch_req_state()
+dispatch_cg_and_sync_dp()
+prepare_inputs()
+prepare_attn()
+model_state.prepare_attn()
+set_active_mm_loras / ec_connector.maybe_get_output
+model_state.prepare_inputs_embeds()
+model_state.prepare_inputs()
+model forward
+postprocess / sample_tokens() 或 pooling_runner.pool()
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4044`
+多模态真正接入的位置是 `execute_model()` 里的一段：
 
-多模态真正接入的位置是 `_preprocess()`。
-
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3426`
+```text
+if self.uses_inputs_embeds and self.is_first_pp_rank:
+    ...
+```
 
 ### 6.2 decoder-only 多模态模型：统一转成 `inputs_embeds`
 
-当满足：
+`DefaultModelState.prepare_inputs_embeds()` 会：
 
 ```text
-supports_mm_inputs
-is_first_rank
-not is_encoder_decoder
+1. 若支持多模态：model_state.execute_mm_encoder(scheduled_encoder_inputs)
+2. 本轮无 token：返回 zero 化的 dummy buffer
+3. 取未 padding 的 input_ids
+4. gather_mm_embeddings(input_batch)
+5. 若有 mm_pruner：recompute 位置并 apply_staged_writes()
+6. encoder_runner.get_inputs_embeds(input_ids_unpadded, mm_embeds, is_mm_embed)
+7. PromptEmbedsState.apply(...) 覆盖 prompt embeds 行
+8. 返回 inputs_embeds[:num_tokens_after_padding]
 ```
 
-`_preprocess()` 会：
+之所以要取未 padding 的 input_ids，是因为：
 
 ```text
-1. maybe_get_ec_connector_output(...)
-2. _execute_mm_encoder(scheduler_output)
-3. _gather_mm_embeddings(scheduler_output)
-4. model.embed_input_ids(input_ids, multimodal_embeddings=mm_embeds, is_multimodal=is_mm_embed)
-5. 写入 self.inputs_embeds
-6. _prepare_mm_inputs(num_input_tokens)
-7. model_kwargs 合并 _init_model_kwargs() 和 _extract_mm_kwargs()
+is_mm_embed 的长度是 num_tokens，
+而 input_batch.input_ids 可能已经为 CUDA graph padding 到 num_tokens_after_padding。
 ```
-
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3447`
-
-注释里说得很清楚：
-
-```text
-为了统一 token ids 和 soft tokens，多模态模型总是使用 embeddings 作为输入，即使其中一部分输入是普通文本 token。
-```
-
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3456`
 
 所以普通文本模型和多模态模型的 forward 输入差异是：
 
@@ -606,54 +583,50 @@ decoder-only 多模态模型：
   inputs_embeds + positions → model forward
 ```
 
-### 6.3 `_execute_mm_encoder()` 执行或注入 encoder output
+### 6.3 `ModelState.execute_mm_encoder()` 执行或注入 encoder output
 
-`_execute_mm_encoder()` 先从 `SchedulerOutput.scheduled_encoder_inputs` 收集本轮要执行的 item。
+`ModelState.execute_mm_encoder()` 先从 `SchedulerOutput.scheduled_encoder_inputs` 收集本轮要执行的 item：
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2866`
+```text
+mm_hashes, mm_kwargs = self.encoder_runner.prepare_mm_inputs(scheduled_encoder_inputs)
+if mm_kwargs:
+    with self.encoder_runner.timed_encoder_operation(scheduled_encoder_inputs.keys()):
+        encoder_outputs = self.encoder_runner.execute_mm_encoder(mm_kwargs)
+    self.encoder_cache.encoder_outputs.update(zip(mm_hashes, encoder_outputs))
+```
 
-它会把每个 item 转成：
+它把每个 item 转成：
 
 ```text
 mm_hashes: list[str]
 mm_kwargs: list[(modality, MultiModalKwargsItem)]
-mm_lora_refs: list[(req_id, PlaceholderRange)]
 ```
 
 然后分三类处理：
 
 ```text
 prompt_embeds：
-  不跑 encoder，直接把 embedding tensor 放进 encoder_cache。
+  不跑 encoder，直接把 embedding tensor 放进 encoder_outputs。
 
 普通 image/audio/video：
-  按 modality batch 后调用 model.embed_multimodal(**mm_kwargs_batch)。
+  按 modality 排序 + 分组 batch 后调用 model.embed_multimodal(**mm_kwargs_batch)，
+  或走 encoder CUDA graph。
 
-需要特殊处理的视频 / pruning 场景：
-  可能拆成 micro-batch 或顺序执行，降低峰值内存。
+已在 encoder_outputs 中的 item：
+  直接跳过（scheduler 可能同一步淘汰又重分配，但 worker 仍持有 tensor）。
 ```
 
-源码位置：
-
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:2889`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:2899`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3013`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3032`
-
-执行后会按 `mm_hash` 写入 worker 侧 encoder cache：
+执行后会按 identifier 写入 worker 侧 encoder output：
 
 ```text
-self.encoder_cache[mm_hash] = output
-maybe_save_ec_to_connector(self.encoder_cache, mm_hash)
+encoder_cache.encoder_outputs[identifier] = output
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3092`
+producer 侧的新 cache 由 `ec_connector.maybe_get_output()` 在上下文退出时统一 `save_caches()`。
 
-### 6.4 `_gather_mm_embeddings()` 把 encoder output 对齐回 placeholder window
+### 6.4 `gather_mm_embeddings()` 把 encoder output 对齐回 placeholder window
 
-`_gather_mm_embeddings()` 遍历当前 persistent batch 的 request 顺序，用 `num_computed_tokens` 和本轮 `num_scheduled_tokens` 算出每个 request 本轮 token window。
-
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3100`
+`EncoderRunner.gather_mm_embeddings()` 遍历当前 persistent batch 的 request 顺序，用 `num_computed_tokens` 和本轮 `num_scheduled_tokens` 算出每个 request 本轮 token window。
 
 它用 `get_mm_features_in_window()` 找出和本轮 window 重叠的 `mm_features`，再用 `PlaceholderRange.get_embeds_indices_in_range()` 找出需要取 encoder output 的哪一段。
 
@@ -663,28 +636,39 @@ maybe_save_ec_to_connector(self.encoder_cache, mm_hash)
 mm_feature.mm_position.offset / length
   → 当前 chunk 与 placeholder 的交集
   → curr_embeds_start / curr_embeds_end
-  → encoder_cache[mm_hash][...]
+  → encoder_outputs[identifier][...]
   → mm_embeds.append(...)
   → is_mm_embed 对应位置置 True
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3123`
-
 如果 `is_embed` mask 存在，则不是 placeholder range 内所有位置都替换成 embedding，而是只替换 mask 标记的位置。
 
-源码位置：`code/vllm/vllm/multimodal/inputs.py:141`
+另外，非 realtime 模型会在纯 decode step 直接返回空：
+
+```text
+is_decode = num_computed_tokens >= prefill_lens
+if is_decode.all():
+    return [], is_mm_embed
+```
 
 ### 6.5 encoder-decoder 多模态模型：传 `encoder_outputs`
 
-如果是 encoder-decoder 模型，处理方式更接近传统 seq2seq：
+如果是 encoder-decoder 模型，`EncoderDecoderModelState` 的处理方式更接近传统 seq2seq：
 
 ```text
-if is_encoder_decoder and scheduler_output.scheduled_encoder_inputs:
-    encoder_outputs = self._execute_mm_encoder(scheduler_output)
-    model_kwargs.update({"encoder_outputs": encoder_outputs})
-```
+prepare_inputs_embeds():
+    if not scheduled_encoder_inputs:
+        self.encoder_outputs = []
+        return None
+    encoder_inputs = 按 input_batch.req_ids 顺序过滤
+    _, mm_kwargs = self.encoder_runner.prepare_mm_inputs(encoder_inputs)
+    self.encoder_outputs = self.encoder_runner.execute_mm_encoder(mm_kwargs)
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3552`
+prepare_inputs():
+    model_inputs = {"encoder_outputs": self.encoder_outputs}
+    self.encoder_outputs = []
+    return model_inputs
+```
 
 区别是：
 
@@ -693,7 +677,8 @@ decoder-only multimodal：
   把 mm encoder output splice 进 decoder input embeddings。
 
 encoder-decoder：
-  encoder output 作为 model_kwargs["encoder_outputs"] 传给 decoder。
+  encoder output 作为 encoder_outputs 传给 decoder；
+  首步写入 cross-attention KV cache，后续 decode step 直接读 cache。
 ```
 
 ---
@@ -702,11 +687,7 @@ encoder-decoder：
 
 ### 7.1 Scheduler 同时分配 decoder KV blocks
 
-在 schedule 阶段，encoder input 调度完成后，Scheduler 仍然要为 decoder token 分配 KV slots。
-
-源码位置：`code/vllm/vllm/v1/core/sched/scheduler.py:521`
-
-主调用是：
+在 schedule 阶段，encoder input 调度完成后，Scheduler 仍然要为 decoder token 分配 KV slots：
 
 ```text
 kv_cache_manager.allocate_slots(
@@ -727,23 +708,19 @@ kv_cache_manager.allocate_slots(
 
 ### 7.2 ModelRunner 构造 attention metadata 时已经看不到“媒体对象”
 
-`GPUModelRunner.execute_model()` 在 `_preprocess()` 前先 `_prepare_inputs()` 和 `_build_attention_metadata()`。
-
-源码位置：
-
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4128`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4255`
+`GPUModelRunner.execute_model()` 在 forward 前先准备 `InputBatch` 与 block table/slot mapping，再由 `model_state.prepare_attn()` 调用 `build_attn_metadata()`。
 
 attention backend 看到的是：
 
 ```text
 - positions
-- seq_lens
+- seq_lens / seq_lens_cpu_upper_bound
 - query_start_loc
 - block table
 - slot mapping
 - cascade attention prefix lengths
 - spec decode metadata
+- mm_req_doc_ranges（mm_prefix attention 模式下按 request 的 doc range）
 ```
 
 它不直接处理 image/audio/video；多模态只通过 token positions、placeholder 长度、inputs_embeds 和 encoder_outputs 间接影响 attention。
@@ -753,9 +730,9 @@ attention backend 看到的是：
 encoder cache：
 
 ```text
-key = mm_hash / identifier
+key = identifier（通常等于 mm_hash，LoRA 场景带 adapter 前缀）
 value = encoder output tensor
-释放 = Scheduler 生成 free_encoder_mm_hashes，Worker pop encoder_cache
+释放 = Scheduler 生成 free_encoder_mm_hashes，Worker pop encoder_outputs
 ```
 
 decoder KV cache：
@@ -789,12 +766,6 @@ model.embed_input_ids(input_ids, multimodal_embeddings=..., is_multimodal=...)
 model.compute_logits(hidden_states)
 ```
 
-源码位置：
-
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3085`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3472`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4355`
-
 也就是说：
 
 ```text
@@ -802,30 +773,26 @@ TP 是模型层和 distributed state 的职责；
 多模态 runtime 只保证把 mm kwargs / mm embeddings 送到正确的模型接口。
 ```
 
+另有一条显式的 encoder 并行模式：`multimodal_config.mm_encoder_tp_mode == "data"`。模型侧声明 `supports_encoder_tp_data = True` 才能启用，`ModelConfig` 在不支持时会告警并回退到 `weights`。Qwen2-VL 在 data 模式下走 `run_dp_sharded_mrope_vision_model(...)`。
+
 ### 8.2 Pipeline Parallel：首个 stage 处理输入，多模态主要在 first rank
 
-`_preprocess()` 里明确检查 `get_pp_group().is_first_rank`。
-
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3440`
+`GPUModelRunner` 明确记录 `is_first_pp_rank = get_pp_group().is_first_rank`，`encoder_cache` 和 `EncoderRunner` 只在 first rank 创建。
 
 decoder-only 多模态输入只在 first pipeline rank 上执行 encoder / embedding splice：
 
 ```text
-supports_mm_inputs and is_first_rank and not is_encoder_decoder
+self.uses_inputs_embeds and self.is_first_pp_rank
 ```
-
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3447`
 
 非 first rank 不重新处理多模态输入，而是接收前一 stage 的 intermediate tensors：
 
 ```text
-if is_first_rank:
-    intermediate_tensors = None
-else:
-    intermediate_tensors = sync_and_gather_intermediate_tensors(...)
+if not self.is_first_pp_rank:
+    model_inputs["input_ids"] = None
+    model_inputs["inputs_embeds"] = None
+    model_inputs["intermediate_tensors"] = self.pp_handler.prepare_intermediate_tensors(...)
 ```
-
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3544`
 
 所以 PP 下的边界是：
 
@@ -843,16 +810,12 @@ DP 下，每个 engine / rank 负责一部分请求。多模态 processor cache�
 
 输入阶段支持指定 `data_parallel_rank`，并校验 rank 范围。
 
-源码位置：`code/vllm/vllm/v1/engine/input_processor.py:259`
-
-ModelRunner 还会在 batch 执行中协调 DP batch 信息。
-
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:197`
+ModelRunner 在 `dispatch_cg_and_sync_dp()` 里协调 DP batch 信息，使用 `self.dp_size` / `self.dp_rank` 做跨 rank token 数同步。
 
 需要记住：
 
 ```text
-DP 不会天然让每个 rank 共享本地 encoder_cache。
+DP 不会天然让每个 rank 共享本地 encoder cache。
 如果要跨 engine / rank 复用 encoder output，需要 EC connector 这类 transfer 机制。
 ```
 
@@ -866,33 +829,24 @@ context parallel 关心的是 token 序列如何被切分、KV 如何分片、at
 - placeholder 占据的 token positions；
 - inputs_embeds 中的 multimodal embedding；
 - encoder-decoder 的 encoder_outputs；
-- attention metadata 的 seq_lens / slot mapping。
+- attention metadata 的 seq_lens / slot mapping / mm_req_doc_ranges。
 ```
 
 源码里相关状态包括：
 
 ```text
-decode_context_parallel_size
-prefill_context_parallel_size
-get_dcp_group()
-get_total_cp_world_size()
+parallel_config.prefill_context_parallel_size
+parallel_config.decode_context_parallel_size
+pcp_manager.maybe_build_pcp_manager(vllm_config, device, supports_mm_inputs, ...)
+input_batch.pcp / input_batch.dcp_local_seq_lens
+self.dcp_size / self.dcp_rank / self.cp_interleave
 ```
 
-源码位置：
-
-- `code/vllm/vllm/v1/core/sched/scheduler.py:166`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:44`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:197`
+`gather_mm_embeddings()` 里还专门处理了“空闲 PCP rank 保留请求但没有本地 token”的情况：`cur_query_start == cur_query_end` 直接跳过。
 
 ### 8.5 Expert Parallel / MoE：多模态不改变 routed experts 输出收集位置
 
-如果模型包含 MoE，routing 数据由 `RoutedExpertsCapturer` / routed experts 相关逻辑收集，最终放入 `ModelRunnerOutput.routed_experts`。
-
-源码位置：
-
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:60`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4625`
-- `code/vllm/vllm/v1/outputs.py:272`
+如果模型包含 MoE，routing 数据由 routed experts capturer 相关逻辑收集，最终放入 `ModelRunnerOutput` 的相应字段。
 
 多模态输入会影响 hidden states，从而可能影响专家路由结果；但 routed experts 的采集和回传仍是通用 MoE 运行时能力。
 
@@ -904,16 +858,15 @@ get_total_cp_world_size()
 
 `InputProcessor._get_mm_identifier()` 专门处理这个问题。
 
-源码位置：`code/vllm/vllm/v1/engine/input_processor.py:165`
-
 逻辑是：
 
 ```text
-如果未启用 tower/connector LoRA：
+如果未启用 tower/connector LoRA，或请求没有 LoRA：
   identifier = mm_hash
 
 如果启用 tower/connector LoRA 且请求带 LoRA：
-  identifier = f"{lora_name}:{mm_hash}"
+  adapter_hash = hash_factors({"lora_name": ..., "lora_path": ...})
+  identifier = f"{adapter_hash}:{mm_hash}"
 ```
 
 原因是：
@@ -923,13 +876,13 @@ get_total_cp_world_size()
 如果 encoder cache key 仍只用原始 mm_hash，就可能错误复用别的 LoRA 下的 encoder output。
 ```
 
+用 name + path 而不是只用 name，是为了避免同名但不同路径的 adapter 互相污染。
+
 ### 9.2 ModelRunner 会为 multimodal encoder 单独设置 LoRA mapping
 
-`_execute_mm_encoder()` 中，如果 LoRA manager 支持 tower / connector LoRA，会为 encoder batch 构造独立的 mapping。
+`GPUModelRunner.execute_model()` 在进入 EC connector 上下文之前调用 `set_active_mm_loras()`（`vllm/v1/worker/gpu/mm/lora.py`）。
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2941`
-
-这里区分两类：
+它只在 `lora_manager.supports_tower_connector_lora()` 为真时工作，并区分两类：
 
 ```text
 TOWER LoRA：
@@ -939,17 +892,14 @@ CONNECTOR LoRA：
   作用于 tower output 到 language embedding 空间之间的 connector/projector。
 ```
 
-源码位置：
-
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:2966`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:2979`
-
 关键点：
 
 ```text
 主 decoder batch 的 LoRA mapping 和 multimodal encoder batch 的 LoRA mapping 不是同一个形状。
 因为 encoder batch 按多模态 item 组织，而 decoder batch 按 request/token 组织。
 ```
+
+并且 `set_active_mm_loras()` 与 `EncoderRunner.prepare_mm_inputs()` 必须圈定同一批 item（都跳过 prompt_embeds、data 为 None、已在 encoder_outputs 中的 item），否则 LoRA kernel 会读写越界。
 
 ---
 
@@ -963,8 +913,6 @@ SchedulerOutput 同时有：
 scheduled_spec_decode_tokens
 scheduled_encoder_inputs
 ```
-
-源码位置：`code/vllm/vllm/v1/core/sched/output.py:197`
 
 这两个字段职责不同：
 
@@ -983,47 +931,41 @@ _try_schedule_encoder_inputs(...)
 然后处理 request.spec_token_ids
 ```
 
-源码位置：
-
-- `code/vllm/vllm/v1/core/sched/scheduler.py:480`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:581`
-
 ### 10.2 多模态必须先满足 encoder cache，spec decode 才能安全推进
 
 `_try_schedule_encoder_inputs()` 如果发现 encoder input 无法调度，会把 `num_new_tokens` 截断到 encoder input 前面，或者直接置 0。
-
-源码位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1382`
 
 这对 spec decode 很关键：
 
 ```text
 不能让 decoder / drafter 越过一个尚未准备好的 multimodal placeholder。
-否则 _gather_mm_embeddings() 会在 encoder_cache 中找不到对应 mm_hash。
+否则 gather_mm_embeddings() 会在 encoder_outputs 中找不到对应 identifier。
 ```
 
-ModelRunner 里确实会 assert：
+ModelRunner 里确实会抛：
 
 ```text
-encoder_output = self.encoder_cache.get(mm_hash, None)
-assert encoder_output is not None, f"Encoder cache miss for {mm_hash}."
+encoder_output = self.encoder_cache.encoder_outputs.get(mm_hash, None)
+if encoder_output is None:
+    if start_pos + draft_lookahead >= cur_query_end:
+        continue
+    raise RuntimeError(f"Encoder cache miss for {mm_hash}.")
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3149`
+其中 `start_pos + draft_lookahead >= cur_query_end` 这个分支正是为 drafter 的 +1 look-ahead 留的：该 feature 只有 draft 会看，可以回退到 token embedding。
 
 ### 10.3 draft proposer 发生在 sampling 后
 
-`sample_tokens()` 的顺序是：
+`sample_tokens()` 的顺序大致是：
 
 ```text
-1. apply_grammar_bitmask(...)
-2. _sample(logits, spec_decode_metadata)
-3. _update_states_after_model_execute(...)
-4. propose_draft_token_ids(...)
-5. _bookkeeping_sync(...)
-6. ModelRunnerOutput(...)
+1. grammar bitmask / sampler
+2. postprocess_sampled(...)
+3. 收集 mm_inputs（若 speculator 支持多模态）
+4. speculator.propose(...)
+5. 回写 draft tokens
+6. 组装 ModelRunnerOutput
 ```
-
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4422`
 
 所以 spec decode 的草稿 token 逻辑看到的是：
 
@@ -1037,18 +979,24 @@ assert encoder_output is not None, f"Encoder cache miss for {mm_hash}."
 
 从 runtime 边界看，多模态输入在 target model forward 前已经处理完成；但如果 speculative config 使用 draft model / EAGLE / MTP 等 proposer，是否能正确处理含多模态 prompt 的请求，需要看对应 proposer 和模型能力。
 
-源码入口包括：
+相关源码：
 
 ```text
-vllm/v1/spec_decode/draft_model.py
-vllm/v1/spec_decode/eagle.py
-vllm/v1/spec_decode/step3p5.py
-vllm/v1/spec_decode/gemma4.py
+vllm/v1/worker/gpu/spec_decode/speculator.py
+  → BaseSpeculator.supports_mm_inputs
+  → DraftModelSpeculator 根据 target_supports_mm and draft_supports_mm 设定
+vllm/v1/worker/gpu/spec_decode/eagle/
+vllm/v1/worker/gpu/spec_decode/mtp/
+vllm/v1/worker/gpu/spec_decode/draft_logits.py
 ```
 
-在 `GPUModelRunner.sample_tokens()` 里，draft proposer 消费的是 sampled token、hidden states、sample hidden states、spec decode metadata、attention metadata 和 slot mapping。
+在 `GPUModelRunner.sample_tokens()` 里，只有当 `self.speculator.supports_mm_inputs` 和 `self.model_state.supports_mm_inputs` 都为真时，才会为 draft forward 再收集一次多模态 embedding：
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4481`
+```text
+mm_inputs = self.model_state.gather_mm_embeddings(input_batch, draft_lookahead=1)
+```
+
+然后作为 `mm_inputs=` 参数传给 `self.speculator.propose(...)`。
 
 一句话：
 
@@ -1062,16 +1010,13 @@ vllm/v1/spec_decode/gemma4.py
 
 Structured output 的 grammar bitmask 在 `sample_tokens()` 里应用到 logits。
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4452`
-
 调用是：
 
 ```text
-apply_grammar_bitmask(
-  scheduler_output,
-  grammar_output,
-  input_batch,
-  logits,
+self.structured_outputs_worker.apply_grammar_bitmask(
+    logits,
+    grammar_output.structured_output_request_ids,
+    grammar_output.grammar_bitmask,
 )
 ```
 
@@ -1098,11 +1043,7 @@ structured output 只在 logits 层限制可采样 token。
 
 `KVConnectorOutput` 记录的是 decoder KV connector 的状态。
 
-源码位置：`code/vllm/vllm/v1/outputs.py:196`
-
-ModelRunner 在 forward 外层通过 `maybe_get_kv_connector_output()` 管理 KV connector。
-
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4315`
+ModelRunner 在每步开始和 forward 前后通过 `kv_connector` 的方法管理：`handle_preemptions()`、`no_forward()`、`pre_forward()`、`post_forward()`。
 
 这类 transfer 的对象是：
 
@@ -1114,34 +1055,26 @@ decoder KV blocks
 
 ### 12.2 EC transfer 是 encoder cache transfer
 
-EC connector 是专门给 encoder cache 用的。
+EC connector 是专门给 encoder cache 用的，实现在 `vllm/v1/worker/gpu/ec_connector.py`。
 
-`ECConnectorModelRunnerMixin` 提供两类方法：
-
-```text
-maybe_save_ec_to_connector(encoder_cache, mm_hash)
-maybe_get_ec_connector_output(scheduler_output, encoder_cache, ...)
-```
-
-源码位置：`code/vllm/vllm/v1/worker/ec_connector_model_runner_mixin.py:24`
-
-consumer 会在上下文里 load encoder cache：
+`ECConnector` / `ActiveECConnector` 提供：
 
 ```text
-if ec_connector.is_consumer:
-    ec_connector.start_load_caches(encoder_cache, **kwargs)
+maybe_get_output(scheduler_output)      上下文管理器
+no_forward(scheduler_output)            没有 forward 时也要完成 send/recv
+get_ec_connector(vllm_config, encoder_cache)
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/ec_connector_model_runner_mixin.py:67`
-
-结束时回传：
+上下文内部做的事：
 
 ```text
-finished_sending
-finished_recving
+producer：start_save_caches(encoder_cache=self.encoder_cache)
+consumer：start_load_caches(self.encoder_cache)
+退出时：对本次新增的 mm_hash 调 save_caches()；
+       回填 finished_sending / finished_recving / stats / worker_meta。
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/ec_connector_model_runner_mixin.py:74`
+`ActiveECConnector` 直接持有 `encoder_cache.encoder_outputs` 这层 dict，所以它读写的 key 就是 `identifier`。
 
 ### 12.3 KV transfer 和 EC transfer 是两条平行链路
 
@@ -1154,7 +1087,7 @@ KV transfer：
 
 EC transfer：
   multimodal encoder outputs
-  → 与 mm_hash / encoder cache / image/audio/video embedding 相关
+  → 与 identifier / encoder cache / image/audio/video embedding 相关
 ```
 
 在 `ModelRunnerOutput` 里也分成两个字段：
@@ -1163,8 +1096,6 @@ EC transfer：
 kv_connector_output
 ec_connector_output
 ```
-
-源码位置：`code/vllm/vllm/v1/outputs.py:262`
 
 ---
 
@@ -1184,15 +1115,16 @@ ec_connector_output
 - pruning / dynamic resolution 可能改变实际 embedding 数量。
 ```
 
-因此 `_execute_mm_encoder()` 中会处理 fixed feature size 和 dynamic feature size 两种输出形态。
-
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3062`
+因此 `EncoderRunner.execute_mm_encoder()` 会按 modality 分组 batch，避免把形状不一致的 item 硬拼在一起；`MultiModalBudget` 也会给出 `mm_max_toks_per_item` / `mm_max_items_per_batch` 供 profiling 和容量规划使用。
 
 ### 13.2 encoder CUDA graph 是单独优化点
 
-`_execute_mm_encoder()` 中，如果 `encoder_cudagraph_manager` 支持当前 modality，会优先尝试用 encoder CUDA graph 执行。
+`EncoderRunner.execute_mm_encoder()` 中，如果 `cudagraph_manager` 已捕获且支持当前 batch 形态，会优先尝试用 encoder CUDA graph 执行：
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3073`
+```text
+cg_manager.is_captured() and cg_manager.supports_batch(modality, mm_kwargs_batch)
+  → cg_manager.execute(mm_kwargs_batch)
+```
 
 如果不支持或返回 None，则回退到：
 
@@ -1200,31 +1132,27 @@ ec_connector_output
 model.embed_multimodal(**mm_kwargs_batch)
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:3085`
+`EncoderCudaGraphManager` 与 `EncoderCudaGraphConfig` 定义在 `vllm/v1/worker/encoder_cudagraph.py` / `vllm/v1/worker/encoder_cudagraph_defs.py`，由模型侧的 `SupportsEncoderCudaGraph` 提供模型特定信息。
 
 ### 13.3 encoder-decoder 首次 encoder 输入会 skip compiled
 
-ModelRunner 在设置 forward context 时会判断：
+ModelRunner 选择 batch 执行模式时会判断：
 
 ```text
-has_encoder_input = model_config.is_encoder_decoder and num_encoder_reqs > 0
-skip_compiled = has_encoder_input
+skip_compiled = False
+if self.is_encoder_decoder and scheduler_output.scheduled_encoder_inputs:
+    skip_compiled = True
 ```
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4290`
+然后把它作为 `need_eager` 传给 `dispatch_cg_and_sync_dp()`。
 
-原因是 encoder-decoder 模型第一步带 encoder input，纯 decode step 不带 encoder input，编译形态不同。
+原因是 encoder-decoder 模型第一步带 encoder input，会动态写入 cross-attention cache，和纯 decode step 的编译形态不同。
 
 ### 13.4 多模态模型通常用 `inputs_embeds`，会影响 graph capture 边界
 
 文本模型为了性能通常直接把 `input_ids` 送进模型，让 embedding layer 包在 CUDA graph 内。
 
-多模态模型为了合并 soft tokens，通常在 `_preprocess()` 里先构造 `inputs_embeds`，再 forward。
-
-源码位置：
-
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3456`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3527`
+多模态模型为了合并 soft tokens，通常在 forward 前先构造 `inputs_embeds`，再 forward。
 
 这就是为什么多模态和 prompt_embeds 场景经常对 CUDA graph / compilation 更敏感。
 
@@ -1234,11 +1162,7 @@ skip_compiled = has_encoder_input
 
 Pooling 模型在 request state 初始化时会读取并应用 pooling params。
 
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:1215`
-
-ModelRunner forward 后，如果 `self.is_pooling_model`，不会走 logits + sampler，而是直接 `_pool()`。
-
-源码位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4345`
+ModelRunner forward 后，如果 `self.is_pooling_model`，不会走 logits + sampler，而是走 `self.pooling_runner.pool(...)`。
 
 所以多模态 pooling 的链路是：
 
@@ -1251,13 +1175,7 @@ mm inputs
   → PoolingRequestOutput
 ```
 
-如果 late interaction runner 被启用，请求完成或注册时会维护额外状态，但它仍然属于 pooling / retrieval 类输出逻辑，不改变多模态 encoder 的基本边界。
-
-源码位置：
-
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:535`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:1138`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:1239`
+如果 late interaction runner 被启用，请求完成或注册时会维护额外状态（例如 query cache 的释放），但它仍然属于 pooling / retrieval 类输出逻辑，不改变多模态 encoder 的基本边界。
 
 ---
 
@@ -1273,14 +1191,16 @@ Scheduler：
   mm_features
     → _try_schedule_encoder_inputs()
     → scheduled_encoder_inputs
-    → EncoderCacheManager.allocate/free
-    → SchedulerOutput.free_encoder_mm_hashes
+    → EncoderCacheManager.allocate / plan_evictions / commit_evictions
+    → SchedulerOutput.free_encoder_mm_hashes / encoder_input_updates
 
 ModelRunner preprocess：
   scheduled_encoder_inputs
-    → _execute_mm_encoder()
-    → encoder_cache[mm_hash]
-    → _gather_mm_embeddings()
+    → model_state.execute_mm_encoder()
+    → encoder_runner.prepare_mm_inputs() / execute_mm_encoder()
+    → EncoderCache.encoder_outputs[identifier]
+    → encoder_runner.gather_mm_embeddings()
+    → encoder_runner.get_inputs_embeds()
     → inputs_embeds / encoder_outputs
 
 Forward：
@@ -1302,7 +1222,7 @@ Output：
 
 Cache：
   processor cache：mm_kwargs
-  encoder cache：mm_hash -> encoder output
+  encoder cache：identifier -> encoder output
   decoder KV cache：token positions -> KV blocks
   prefix cache：block hashes -> computed KV blocks
 
@@ -1342,9 +1262,7 @@ prefix cache 命中：
 
 `mm_hash` 是原始 processor cache hash。
 
-`identifier` 是 encoder cache key，在 tower/connector LoRA 场景可能加 LoRA 前缀。
-
-源码位置：`code/vllm/vllm/v1/engine/input_processor.py:165`
+`identifier` 是 encoder cache key，在 tower/connector LoRA 场景会加 adapter hash 前缀。
 
 ### 16.4 Scheduler 不执行 encoder
 
@@ -1353,14 +1271,19 @@ Scheduler 只生成：
 ```text
 scheduled_encoder_inputs
 free_encoder_mm_hashes
+encoder_input_updates
 ec_connector_metadata
 ```
 
-真正的 encoder forward 在 ModelRunner 的 `_execute_mm_encoder()`。
+真正的 encoder forward 在 ModelRunner 侧的 `ModelState.execute_mm_encoder()` → `EncoderRunner.execute_mm_encoder()`。
 
 ### 16.5 structured output 不约束多模态 encoder
 
 structured output 约束 logits 采样，不约束图片/audio/video 的 encoder output。
+
+### 16.6 `--mm-encoder-only` 实例没有 decoder 侧 cache
+
+`MMEncoderModelRunner` 不建 KV cache、不跑 sampler，只做请求状态更新和 `execute_mm_encoder()`，输出空 `ModelRunnerOutput`，把结果通过 EC connector 发布出去。
 
 ---
 
@@ -1372,6 +1295,7 @@ structured output 约束 logits 采样，不约束图片/audio/video 的 encoder
 vllm/v1/engine/input_processor.py
   → process_inputs()
   → _get_mm_identifier()
+  → argsort_mm_positions()
   → MultiModalFeatureSpec
   → EngineCoreRequest
   → Request.mm_features
@@ -1385,28 +1309,35 @@ vllm/v1/core/sched/scheduler.py
   → schedule()
   → _try_schedule_encoder_inputs()
   → EncoderCacheManager.allocate()
-  → SchedulerOutput.scheduled_encoder_inputs
+  → _get_encoder_input_updates()
+  → SchedulerOutput.scheduled_encoder_inputs / free_encoder_mm_hashes
 ```
 
 ### 17.3 从 ModelRunner 到 forward
 
 ```text
-vllm/v1/worker/gpu_model_runner.py
+vllm/v1/worker/gpu/model_runner.py
   → execute_model()
-  → _update_states()
-  → _prepare_inputs()
-  → _build_attention_metadata()
-  → _preprocess()
-  → _execute_mm_encoder()
-  → _gather_mm_embeddings()
-  → _model_forward()
+  → free_states() / add_requests() / update_requests()
+  → prepare_inputs()
+  → prepare_attn()
+  → set_active_mm_loras()
+  → ec_connector.maybe_get_output()
+
+vllm/v1/worker/gpu/model_states/default.py
+  → prepare_inputs_embeds()
+  → execute_mm_encoder()
+  → gather_mm_embeddings()
+
+vllm/v1/worker/gpu/mm/encoder_runner.py
+  → prepare_mm_inputs() / execute_mm_encoder() / gather_mm_embeddings() / get_inputs_embeds()
 ```
 
 ### 17.4 从 forward 到输出
 
 ```text
-vllm/v1/worker/gpu_model_runner.py
-  → logits / _pool()
+vllm/v1/worker/gpu/model_runner.py
+  → logits / pooling_runner.pool()
   → sample_tokens()
   → ModelRunnerOutput
 
@@ -1427,7 +1358,7 @@ vllm/v1/engine/output_processor.py
 ```text
 输入侧：把 media 变成 MultiModalFeatureSpec；
 调度侧：增加 encoder input budget / encoder cache / scheduled_encoder_inputs；
-执行侧：在 _preprocess() 中执行或复用 mm encoder output，并合并成 inputs_embeds 或 encoder_outputs；
+执行侧：在 execute_model() 的输入准备阶段执行或复用 mm encoder output，并合并成 inputs_embeds 或 encoder_outputs；
 输出侧：重新回到普通 logits / pooling / sampling / OutputProcessor 链路。
 ```
 

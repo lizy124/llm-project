@@ -2,21 +2,27 @@
 
 源码位置：
 
-- `vllm/vllm/distributed/communication_op.py`
-- `vllm/vllm/distributed/parallel_state.py`
-- `vllm/vllm/distributed/device_communicators/`
-- `vllm/vllm/distributed/device_communicators/base_device_communicator.py`
-- `vllm/vllm/distributed/device_communicators/cuda_communicator.py`
-- `vllm/vllm/distributed/device_communicators/all2all.py`
-- `vllm/vllm/v1/executor/abstract.py`
-- `vllm/vllm/v1/executor/multiproc_executor.py`
-- `vllm/vllm/v1/worker/gpu_worker.py`
-- `vllm/vllm/v1/worker/dp_utils.py`
-- `vllm/vllm/v1/worker/cp_utils.py`
-- `vllm/vllm/v1/attention/ops/common.py`
-- `vllm/vllm/v1/attention/ops/dcp_alltoall.py`
-- `vllm/vllm/v1/attention/ops/merge_attn_states.py`
-- `vllm/vllm/model_executor/layers/fused_moe/`
+- `vllm/distributed/communication_op.py`
+- `vllm/distributed/parallel_state.py`
+- `vllm/distributed/device_communicators/`
+- `vllm/distributed/device_communicators/base_device_communicator.py`
+- `vllm/distributed/device_communicators/cuda_communicator.py`
+- `vllm/distributed/device_communicators/all2all.py`
+- `vllm/distributed/pp_transport/`
+- `vllm/distributed/weight_transfer/`
+- `vllm/v1/executor/abstract.py`
+- `vllm/v1/executor/multiproc_executor.py`
+- `vllm/v1/worker/gpu_worker.py`
+- `vllm/v1/worker/dp_utils.py`
+- `vllm/v1/worker/gpu/dp_utils.py`
+- `vllm/v1/worker/cp_utils.py`
+- `vllm/v1/worker/gpu/cp_utils.py`
+- `vllm/v1/worker/gpu/block_table.py`
+- `vllm/v1/worker/gpu/pp_utils.py`
+- `vllm/v1/attention/ops/dcp.py`
+- `vllm/v1/attention/ops/merge_attn_states.py`
+- `vllm/v1/attention/backends/flash_attn.py`
+- `vllm/model_executor/layers/fused_moe/`
 
 本问题关注：vLLM 并行体系中常见通信原语分别解决什么问题，all-reduce / all-gather / reduce-scatter / all-to-all / broadcast / send-recv / barrier / collective_rpc 在哪些并行策略中出现，以及 NCCL、custom allreduce、Ray、multiprocessing、MoE all-to-all、DCP LSE merge 分别处在哪一层。
 
@@ -31,7 +37,7 @@
 ```text
 控制面通信：
   Executor.collective_rpc()
-  负责把 Python 控制命令发给 Worker，例如 init_device、load_model、execute_model。
+  负责把 Python 控制命令发给 Worker，例如 init_device、load_model、execute_model、sample_tokens。
 
 数据面通信：
   torch / NCCL / PyNccl / custom allreduce / all-to-all / send-recv
@@ -79,7 +85,7 @@ Executor.collective_rpc 和 torch collective 有什么区别？
 用于初始化、加载模型、执行一轮模型、profile、sleep、wake_up、shutdown 等控制命令。
 ```
 
-入口：`vllm/v1/executor/abstract.py:153`
+入口：`vllm/v1/executor/abstract.py` 中 `Executor.collective_rpc`。
 
 源码注释明确说：
 
@@ -98,7 +104,7 @@ collective_rpc 是控制面，不是模型 forward 中的 tensor collective。
 
 `GroupCoordinator` 是 vLLM 对 process group 的核心封装。
 
-位置：`vllm/distributed/parallel_state.py:358`
+位置：`vllm/distributed/parallel_state.py` 的 `GroupCoordinator`。
 
 它负责：
 
@@ -113,8 +119,6 @@ collective_rpc 是控制面，不是模型 forward 中的 tensor collective。
 ### 3.3 communication_op.py 的 TP 快捷函数
 
 `communication_op.py` 很薄，只是把常见 tensor parallel 通信转发到 TP group。
-
-位置：`vllm/distributed/communication_op.py:12`
 
 ```text
 tensor_model_parallel_all_reduce
@@ -152,15 +156,19 @@ CudaCommunicator
 XpuCommunicator
 CpuCommunicator
 custom allreduce
+QuickReduce
+FlashInfer all-reduce / PCIe IPC all-reduce
+AITER custom all-reduce
+symmetric memory communicator
 PyNccl
 All2AllManager
 ```
 
 等实现。
 
-Base 定义位置：`vllm/distributed/device_communicators/base_device_communicator.py:127`
+Base 定义位置：`vllm/distributed/device_communicators/base_device_communicator.py` 的 `DeviceCommunicatorBase`。
 
-CUDA 实现位置：`vllm/distributed/device_communicators/cuda_communicator.py:29`
+CUDA 实现位置：`vllm/distributed/device_communicators/cuda_communicator.py` 的 `CudaCommunicator`。
 
 ### 3.5 专用通信语义层
 
@@ -168,7 +176,10 @@ CUDA 实现位置：`vllm/distributed/device_communicators/cuda_communicator.py:
 
 ```text
 PP intermediate_tensors send / recv：
-  传的是 pipeline stage 之间的中间激活。
+  传的是 pipeline stage 之间的中间激活，由 PPTransport 抽象承载。
+
+PP sampled token broadcast：
+  传的是 last PP stage 的采样结果，由 PPHandler 用 PP 广播通道回传。
 
 MoE dispatch / combine：
   传的是按 expert 路由后的 token。
@@ -181,6 +192,8 @@ DP synchronization：
 ```
 
 这些不能只用“某个 all-reduce”简单解释，必须结合并行策略和数据语义看。
+
+另外，`vllm/distributed/weight_transfer/` 提供权重传输 engine（例如 NCCL、IPC、in-process 等后端），服务于模型权重更新，不属于 forward 热路径中的 tensor collective。
 
 ---
 
@@ -196,7 +209,7 @@ DP synchronization：
 | `gather` | `GroupCoordinator.gather()` | 收集到指定 rank | TP / logits 等场景 |
 | `broadcast` | `broadcast_object/tensor_dict` | 同步对象、metadata、tensor dict | 初始化 / TP / PP |
 | `send / recv` | `GroupCoordinator.send/recv` | 点对点 tensor 传输 | PP |
-| `isend / irecv tensor_dict` | `isend_tensor_dict/irecv_tensor_dict` | pipeline intermediate_tensors | PP |
+| `isend / irecv tensor_dict` | `isend_tensor_dict/irecv_tensor_dict` | pipeline intermediate_tensors 的 NCCL 承载 | PP |
 | `all-to-all` | `dist.all_to_all_single` 或 All2AllManager | token dispatch / DCP A2A | EP / CP |
 | `barrier` | `GroupCoordinator.barrier()` | 阶段同步 | 初始化 / teardown |
 | `collective_rpc` | `Executor.collective_rpc()` | 控制面 Worker 方法调用 | Executor / Worker |
@@ -226,20 +239,21 @@ rank_in_group：
   当前进程在这个 group 内的位置。
 
 cpu_group：
-  CPU 通信用 process group。
+  CPU 通信用 process group，gloo backend。
 
 device_group：
   GPU / XPU / 设备通信用 process group。
 
 device_communicator：
   设备侧高性能通信实现。
-```
 
-位置：`vllm/distributed/parallel_state.py:361` 到 `vllm/distributed/parallel_state.py:377`。
+mq_broadcaster：
+  可选的共享内存广播器；TP 和 DCP group 在创建时会启用。
+```
 
 ### 5.2 all_reduce
 
-入口：`vllm/distributed/parallel_state.py:641`
+入口：`GroupCoordinator.all_reduce()`。
 
 逻辑：
 
@@ -262,27 +276,31 @@ custom op 不直接接收 GroupCoordinator 对象；
 只传 group_name，再从注册表里找 group。
 ```
 
+`_all_reduce_out_place()` 对 TP group 还有一条 all-reduce-overlap 路径：在 DBO / microbatch 场景中，TP all-reduce 通过 `vllm/v1/worker/ubatching.py` 的 `dbo_switch_to_comm_sync` / `dbo_yield_and_switch_from_comm_to_compute` 切到通信流，与另一个 microbatch 的计算重叠。
+
 ### 5.3 all_gather / reduce_scatter
 
 入口：
 
 ```text
-GroupCoordinator.all_gather：vllm/distributed/parallel_state.py:670
-GroupCoordinator.reduce_scatter：vllm/distributed/parallel_state.py:701
+GroupCoordinator.all_gather
+GroupCoordinator.reduce_scatter
+GroupCoordinator.all_gatherv
+GroupCoordinator.reduce_scatterv
+GroupCoordinator.reduce_scatterv_into_output
 ```
 
 它们和 all_reduce 类似：
 
 ```text
-优先走 torch.ops.vllm 自定义 op；
+all_gather / reduce_scatter 优先走 torch.ops.vllm 自定义 op；
 否则走 device_communicator。
+
+all_gatherv / reduce_scatterv 直接走 device_communicator；
+DeviceCommunicatorBase 默认抛 NotImplementedError，CUDA communicator 提供实现。
 ```
 
-`DeviceCommunicatorBase.all_gather()` 使用 concat-style all-gather，而不是 stack-style all-gather。
-
-位置：`vllm/distributed/device_communicators/base_device_communicator.py:194`
-
-原因注释写明：
+`DeviceCommunicatorBase.all_gather()` 使用 concat-style all-gather，而不是 stack-style all-gather，原因注释写明：
 
 ```text
 stack-style all-gather has compatibility issues with torch.compile。
@@ -293,10 +311,15 @@ stack-style all-gather has compatibility issues with torch.compile。
 入口：
 
 ```text
-broadcast：vllm/distributed/parallel_state.py:745
-broadcast_object：vllm/distributed/parallel_state.py:760
-broadcast_tensor_dict：vllm/distributed/parallel_state.py:864
+broadcast
+broadcast_object
+broadcast_object_list
+broadcast_tensor_dict
 ```
+
+`broadcast()` 直接调用 `torch.distributed.broadcast`，使用 `device_group`。
+
+`broadcast_object()` 如果启用了 `mq_broadcaster`，走共享内存消息队列；否则用 `cpu_group` 做 `broadcast_object_list`。
 
 `broadcast_tensor_dict()` 会把 dict 拆成：
 
@@ -308,87 +331,97 @@ tensor_list：
   真正需要广播的 tensor。
 ```
 
-拆分函数位置：`vllm/distributed/parallel_state.py:81`。
+拆分由模块级函数 `_split_tensor_dict()` 完成。
 
-这样可以先用 CPU group 广播 metadata，再用 CPU / device group 广播 tensor 数据。
+这样可以先广播 metadata（TP group 可用共享内存消息队列，否则用 CPU group），再用 CPU / device group 广播 tensor 数据；`numel() == 0` 的 tensor 会跳过。
 
 ### 5.5 send / recv / tensor_dict send-recv
 
 入口：
 
 ```text
-send_object / recv_object：
-  vllm/distributed/parallel_state.py:801
-  vllm/distributed/parallel_state.py:828
-
-send_tensor_dict / recv_tensor_dict：
-  vllm/distributed/parallel_state.py:960
-  vllm/distributed/parallel_state.py:1055
-
-isend_tensor_dict / irecv_tensor_dict：
-  vllm/distributed/parallel_state.py:998
-  vllm/distributed/parallel_state.py:1093
-
-raw tensor send / recv：
-  vllm/distributed/parallel_state.py:1188
-  vllm/distributed/parallel_state.py:1195
+send_object / recv_object / isend_object
+send_tensor_dict / recv_tensor_dict
+isend_tensor_dict / irecv_tensor_dict
+send / recv
 ```
 
-`send_tensor_dict()` 有一个重要优化：
+`send_tensor_dict()` 本质是调用 `isend_tensor_dict()` 后等待全部 handle。
+
+`isend_tensor_dict()` 有一个重要优化：
 
 ```text
 all_gather_group：
-  如果提供，sender 可以只发送 TP group 中自己负责的 slice；
+  如果提供，sender 可以只发送 group 中自己负责的 slice；
   receiver 再通过 all-gather 重建完整 tensor。
 ```
 
-源码注释明确说这个 group 通常是 tensor-parallel group，位置：`vllm/distributed/parallel_state.py:964` 到 `vllm/distributed/parallel_state.py:977`。
+源码注释明确说这个 group 通常是 tensor-parallel group。
+
+默认规则是：tensor 元素数能被 `all_gather_group.world_size` 整除时启用该优化；调用方可以用 `all_gather_tensors` 按 key 覆盖，例如 sequence parallel 下 residual 并不在 TP group 内完全复制，需要显式关闭。
+
+`isend_tensor_dict()` 还会把 handle 和被发送的源 tensor 放进 `_pending_isends` FIFO 自保留，避免 fire-and-forget 调用方丢掉 handle 后缓冲区被提前释放；下一次发送时通过 `_reap_completed_isends()` 惰性回收。
+
+`irecv_tensor_dict()` 返回：
+
+```text
+tensor_dict
+handles
+postprocess
+```
+
+`recv_tensor_dict()` 负责等待 handle 并执行 postprocess。PP 的 `NcclTransport` 正是用这三个返回值构造 `AsyncIntermediateTensors`。
 
 ---
 
 ## 6. CUDA communicator 如何选择 all-reduce 后端
 
-CUDA 通信实现入口：`vllm/distributed/device_communicators/cuda_communicator.py:29`
+CUDA 通信实现入口：`vllm/distributed/device_communicators/cuda_communicator.py` 的 `CudaCommunicator`。
 
-### 6.1 custom allreduce 只用于 TP group
+### 6.1 TP 专用后端只用于 TP group
 
 初始化时判断：
 
 ```text
-if "tp" not in unique_name:
+if unique_name.split(":")[0] != "tp":
   use_custom_allreduce = False
   use_torch_symm_mem = False
   use_flashinfer_allreduce = False
+  use_flashinfer_pcie_ipc_allreduce = False
+  use_aiter_allreduce = False
 else:
   use_custom_allreduce = _ENABLE_CUSTOM_ALL_REDUCE
   use_torch_symm_mem = envs.VLLM_ALLREDUCE_USE_SYMM_MEM
-  use_flashinfer_allreduce = envs.VLLM_ALLREDUCE_USE_FLASHINFER
+  use_flashinfer_allreduce = envs.VLLM_ALLREDUCE_USE_FLASHINFER（batch invariant 时关闭）
+  use_flashinfer_pcie_ipc_allreduce = envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC（batch invariant 时关闭）
+  use_aiter_allreduce = custom allreduce 可用、非 batch invariant、ROCm AITER 可用
 ```
-
-位置：`vllm/distributed/device_communicators/cuda_communicator.py:48` 到 `vllm/distributed/device_communicators/cuda_communicator.py:56`
 
 含义：
 
 ```text
-custom allreduce / symmetric memory / flashinfer allreduce 主要服务 TP all-reduce；
-其他 group 默认不启用这些 TP 专用优化。
+custom allreduce / symmetric memory / flashinfer allreduce / PCIe IPC / AITER 主要服务 TP all-reduce；
+ETP 等其他 group 不会启用这些 TP 专用优化。
 ```
 
 ### 6.2 all-reduce dispatch 顺序
 
 `CudaCommunicator.all_reduce()` 的顺序是：
 
-位置：`vllm/distributed/device_communicators/cuda_communicator.py:273`
-
 ```text
-1. NCCL symmetric memory all-reduce
-2. QuickReduce（ROCm MI3x 补充路径）
-3. FlashInfer all-reduce
-4. CustomAllreduce
-5. Symmetric memory communicator
-6. PyNccl
-7. torch.distributed.all_reduce fallback
+1. NCCL symmetric memory all-reduce（且本次不走 FlashInfer all-reduce）
+2. QuickAllReduce（ROCm，作为 custom allreduce 的补充）
+3. FlashInfer PCIe IPC all-reduce
+4. FlashInfer all-reduce
+5. AITER custom all-reduce（ROCm）
+6. CustomAllreduce
+7. batch-invariant all-reduce（ROCm 浮点）
+8. Symmetric memory communicator
+9. PyNccl
+10. torch.distributed.all_reduce fallback
 ```
+
+每一层都有 size / dtype / 可用性 gate，当前后端拒绝该输入时就继续往下走。
 
 这说明：
 
@@ -399,22 +432,27 @@ custom allreduce / symmetric memory / flashinfer allreduce 主要服务 TP all-r
 
 ### 6.3 reduce_scatter / reduce_scatterv
 
-CUDA 的 reduce-scatter 走 PyNccl：
+CUDA 的 reduce-scatter 主要走 PyNccl：
 
 ```text
-reduce_scatter：vllm/distributed/device_communicators/cuda_communicator.py:369
-reduce_scatterv：vllm/distributed/device_communicators/cuda_communicator.py:396
+reduce_scatter：
+  优先 PyNccl；
+  PyNccl 不可用时回退基类 torch.distributed；
+  ROCm batch invariant 与 symmetric memory 各有专门分支。
+
+reduce_scatterv / reduce_scatterv_into_output：
+  要求 PyNccl 可用；
+  支持每个 rank 不同大小的输出。
 ```
 
-`reduce_scatterv` 支持每个 rank 不同大小的输出，MoE combine / DP-MoE 场景会用到这种不等长形式。
+`reduce_scatterv` 支持不等长输出，MoE combine / DP-MoE 场景会用到这种形式。
 
 ### 6.4 send / recv
 
 CUDA communicator 的 raw tensor send / recv：
 
 ```text
-send：vllm/distributed/device_communicators/cuda_communicator.py:510
-recv：vllm/distributed/device_communicators/cuda_communicator.py:522
+send / recv
 ```
 
 优先使用 PyNccl communicator，如果不可用则回退 torch.distributed send/recv。
@@ -432,19 +470,17 @@ tensor_model_parallel_reduce_scatter()
 tensor_model_parallel_gather()
 ```
 
-位置：`vllm/distributed/communication_op.py:12` 到 `vllm/distributed/communication_op.py:35`。
-
 典型语义：
 
 ```text
 ColumnParallelLinear：
-  常见是输出分片继续往下传，不一定立即 all-reduce。
+  常见是输出分片继续往下传；只有 gather_output=True 时才 all-gather。
 
 RowParallelLinear：
-  每个 TP rank 计算 partial output，之后需要 all-reduce 聚合。
+  每个 TP rank 计算 partial output，之后通过 tensor_model_parallel_all_reduce 聚合。
 
 Vocab / logits：
-  某些场景需要 gather 或 all-gather。
+  LogitsProcessor 用 tensor_model_parallel_all_gather 或 tensor_model_parallel_gather 汇总 vocab shard。
 ```
 
 所以 TP 通信最常见的是：
@@ -461,36 +497,69 @@ partial tensor
 
 Pipeline parallel 的通信不是 all-reduce，而是 stage 间点对点传中间激活。
 
+当前代码把这条通道抽象成 `PPTransport`，定义在 `vllm/distributed/pp_transport/__init__.py`：
+
+```text
+PPTransport
+  send(tensors, pp_group)
+  recv(pp_group)
+  wait_sends()
+
+NcclTransport：
+  基于 PP group 的 isend_tensor_dict / irecv_tensor_dict。
+
+CopyEngineTransport：
+  用 copy engine 传输，可在 VLLM_PP_TRANSPORT=copy_engine 时选择。
+```
+
+`vllm/v1/worker/gpu_worker.py` 的 `Worker` 在 `load_model()` 之后创建 transport：
+
+```text
+create_pp_transport(
+  vllm_config,
+  model_runner.intermediate_tensors,
+  model_runner.pp_handler,
+)
+```
+
+PP=1 时返回 None。
+
 ### 8.1 非 first PP rank 接收上游 tensor
 
-位置：`vllm/v1/worker/gpu_worker.py:1049`
+`Worker.execute_model()` 中：
 
 ```text
 if forward_pass and not get_pp_group().is_first_rank:
-  tensor_dict, comm_handles, comm_postprocess = get_pp_group().irecv_tensor_dict(
-    all_gather_group=get_tp_group(),
-    all_gather_tensors=all_gather_tensors,
-  )
-  intermediate_tensors = AsyncIntermediateTensors(...)
+  intermediate_tensors = self._pp_transport.recv(get_pp_group())
 ```
 
-这里有几个关键点：
+`NcclTransport.recv()` 调用：
 
 ```text
-1. PP group 负责 stage 间收发。
-2. TP group 可作为 all_gather_group，用来重建 TP 分片 tensor。
-3. 返回的是 AsyncIntermediateTensors，说明接收可以和后续执行做一定重叠。
+pp_group.irecv_tensor_dict(
+  all_gather_group=get_tp_group(),
+  all_gather_tensors=self.recv_all_gather,
+)
 ```
+
+并返回 `AsyncIntermediateTensors`，说明接收可以和后续执行做一定重叠；访问 `.tensors` 或调用 `wait_for_comm()` 时才真正等待。
 
 ### 8.2 非 last PP rank 发送下游 tensor
 
-位置：`vllm/v1/worker/gpu_worker.py:1084`
+同一方法中：
 
 ```text
-self._pp_send_work = get_pp_group().isend_tensor_dict(
-  output.tensors,
+if not get_pp_group().is_last_rank:
+  self._pp_transport.send(output.tensors, get_pp_group())
+```
+
+`NcclTransport.send()` 调用：
+
+```text
+pp_group.isend_tensor_dict(
+  tensors,
   all_gather_group=get_tp_group(),
-  all_gather_tensors=all_gather_tensors,
+  all_gather_tensors=self.send_all_gather,
 )
 ```
 
@@ -500,24 +569,22 @@ self._pp_send_work = get_pp_group().isend_tensor_dict(
 PP 通信传的是 IntermediateTensors.tensors；
 不是控制面 RPC；
 也不是 TP all-reduce；
-而是 PP group 上的 tensor_dict isend / irecv。
+而是 PP group 上的 tensor_dict isend / irecv（或 copy engine 等价通道）。
 ```
 
-### 8.3 sequence parallel 相关 all_gather_tensors
+### 8.3 sequence parallel 与 all_gather_tensors
 
-当：
+哪些 intermediate tensor 是 sequence parallel 的，由模型声明决定：`PPHandler.allocate_intermediate_tensors()` 比较每个 tensor 的行数和 `max_num_tokens`，行数不等于 `max_num_tokens` 的 tensor 被标记为 sequence parallel，并断言它们都等于 `cdiv(max_num_tokens, tp_size)`。
 
-```text
-pipeline_parallel_size > 1
-pass_config.enable_sp
-forward_pass
-```
-
-GPU worker 会提前判断哪些 tensor 需要 all-gather，例如 residual 是否已经 scattered。
-
-位置：`vllm/v1/worker/gpu_worker.py:1014` 到 `vllm/v1/worker/gpu_worker.py:1041`。
+`NcclTransport` 据此构造 `send_all_gather` / `recv_all_gather`，决定每个 tensor 是否走 all-gather 优化。
 
 这说明 PP send/recv 会和 TP / SP tensor 布局联动。
+
+### 8.4 PP sampled token 广播
+
+last PP stage 采样后，`PPHandler.broadcast()` 通过 PP 广播通道把 sampled token ids 发给非 last ranks；非 last ranks 在 `sample_tokens()` 阶段调用 `PPHandler.receive()`，并在 `pp_size` 步之后通过 `get_prev_sampled_outputs()` 消费。
+
+广播通道由 `PPHandler` 管理：若 PP transport（copy engine）提供 broadcast，则用 transport 的 `broadcasts`；否则使用 PP `device_group` 的 sibling group（`make_sibling_device_group("pp_broadcast")`）上的 `NcclBroadcast`，避免和 stage 间 hidden-state p2p 在同一通信队列上串行。
 
 ---
 
@@ -528,8 +595,6 @@ MoE 通信不能只说“all-to-all”，因为它有明确 token 路由语义�
 ### 9.1 MoE modular kernel 的通信阶段
 
 `modular_kernel.py` 中把 fused MoE 拆成：
-
-位置：`vllm/model_executor/layers/fused_moe/modular_kernel.py:45`
 
 ```text
 [Router]
@@ -550,7 +615,7 @@ Combine：
 
 ### 9.2 All2AllManagerBase
 
-MoE all-to-all 抽象在：`vllm/distributed/device_communicators/base_device_communicator.py:30`
+MoE all-to-all 抽象在 `vllm/distributed/device_communicators/base_device_communicator.py` 的 `All2AllManagerBase`。
 
 关键接口：
 
@@ -558,33 +623,36 @@ MoE all-to-all 抽象在：`vllm/distributed/device_communicators/base_device_co
 dispatch_router_logits(hidden_states, router_logits, ...)
 dispatch(hidden_states, topk_weights, topk_ids, ...)
 combine(hidden_states, ...)
+allocate_combine_input(...)
+combine_into_output(...)
 ```
 
 GroupCoordinator 也暴露了对应方法：
 
 ```text
-dispatch_router_logits：vllm/distributed/parallel_state.py:1220
-dispatch：vllm/distributed/parallel_state.py:1240
-combine：vllm/distributed/parallel_state.py:1262
+dispatch_router_logits
+dispatch
+combine
+allocate_combine_input
+combine_into_output
 ```
 
-这些最终转给 `device_communicator.all2all_manager`。
+这些最终转给 `device_communicator`，由它再委托给 `all2all_manager`。
 
 ### 9.3 all2all backend 选择
 
-CUDA communicator 初始化 all2all manager 的位置：`vllm/distributed/device_communicators/cuda_communicator.py:141`
+CUDA communicator 初始化 all2all manager 的位置是 `CudaCommunicator.__init__`。
 
 支持的 backend 包括：
 
 ```text
-allgather_reducescatter / naive
-DeepEP high throughput
-DeepEP low latency
-DeepEP v2
-MoRI high throughput / low latency
+allgather_reducescatter（naive 会映射到这里）
+DeepEP high throughput / low latency / v2
+MoRI
 NIXL EP
-FlashInfer NVLink two-sided
-FlashInfer NVLink one-sided
+MoonEP / Mooncake EP
+FlashInfer NVLink two-sided / one-sided
+passthrough
 ```
 
 对应配置字段是：
@@ -593,27 +661,31 @@ FlashInfer NVLink one-sided
 parallel_config.all2all_backend
 ```
 
+默认值是 `"auto"`，由 `_resolve_all2all_backend()` 解析成具体 backend。
+
 ### 9.4 AgRsAll2AllManager：用 all-gather + reduce-scatter 模拟 all-to-all
 
-`AgRsAll2AllManager` 位置：`vllm/distributed/device_communicators/all2all.py:42`
+`AgRsAll2AllManager` 位置：`vllm/distributed/device_communicators/all2all.py`。
 
 它的语义是：
 
 ```text
-dispatch：
-  all-gatherv hidden_states / router_logits / topk 信息。
+dispatch / dispatch_router_logits：
+  all_gatherv hidden_states / router_logits / topk 信息。
 
 combine：
-  reduce-scatterv hidden_states。
+  reduce_scatterv hidden_states。
 ```
 
-对应位置：
+通信 group 不是固定 EP group，而由 `_get_comm_group()` 选择：
 
 ```text
-dispatch_router_logits：vllm/distributed/device_communicators/all2all.py:51
-dispatch：vllm/distributed/device_communicators/all2all.py:85
-combine：vllm/distributed/device_communicators/all2all.py:125
+is_sequence_parallel → EP group
+否则 dp_world_size > 1 → DP group
+否则 → PCP group
 ```
+
+其中 DP + PCP + TP>1 的 EP 组合要求 sequence-parallel MoE 输入，函数内有断言。
 
 为什么需要 `v` 版本？
 
@@ -627,16 +699,12 @@ MoE token routing 后每个 rank 的 token chunk 大小可能不一致；
 
 `all2all_utils.py` 中：
 
-位置：`vllm/model_executor/layers/fused_moe/all2all_utils.py:59`
-
 ```text
-_get_ep_all2all_manager()
+get_ep_all2all_manager()
   → get_ep_group().device_communicator.all2all_manager
 ```
 
 `maybe_make_prepare_finalize()` 会根据 MoE parallel config 和 all2all backend 创建对应 prepare/finalize 对象。
-
-位置：`vllm/model_executor/layers/fused_moe/all2all_utils.py:117`
 
 这说明 MoE forward 不直接到处调用 dist.all_to_all，而是通过：
 
@@ -674,29 +742,27 @@ partial softmax LSE
 
 ### 10.1 CP 兼容性检查
 
-`cp_utils.py` 会检查：
-
-位置：`vllm/v1/worker/cp_utils.py:26`
+`vllm/v1/worker/cp_utils.py` 的 `check_attention_cp_compatibility()` 会在 `pcp_size * dcp_size > 1` 时检查：
 
 ```text
-如果 dcp_size > 1：
-  attention impl 必须能返回 decode softmax LSE。
-
 如果 pcp_size > 1：
-  attention impl 必须 supports_pcp。
-```
+  attention backend 必须 supports_pcp()。
 
-DCP 检查位置：`vllm/v1/worker/cp_utils.py:38` 到 `vllm/v1/worker/cp_utils.py:48`。
+如果 dcp_size > 1：
+  attention impl 必须 need_to_return_lse_for_decode。
+
+另外：
+  MTP + cp_kv_cache_interleave_size > 1 需要 impl 支持；
+  稀疏 MLA PCP + CUDA graph 有单独的约束。
+```
 
 ### 10.2 FlashAttention DCP 路径
 
-FlashAttention DCP 路径中的关键通信锚点：
+`vllm/v1/attention/backends/flash_attn.py` 的 `_forward_with_dcp()` 中，关键通信锚点是：
 
 ```text
 query_across_dcp = get_dcp_group().all_gather(query, dim=1)
 ```
-
-位置：`vllm/v1/attention/backends/flash_attn.py:1151`
 
 然后 FA 返回：
 
@@ -711,7 +777,12 @@ context_lse
 self.dcp_combine(context_attn_out, context_lse, get_dcp_group(), return_lse=True)
 ```
 
-位置：`vllm/v1/attention/backends/flash_attn.py:1240`。
+`dcp_combine` 在 backend 初始化时选择：
+
+```text
+dcp_a2a_lse_reduce（dcp_comm_backend == "a2a"）
+cp_lse_ag_out_rs（默认 ag_rs）
+```
 
 最后把 context attention 和 query attention 用：
 
@@ -719,40 +790,41 @@ self.dcp_combine(context_attn_out, context_lse, get_dcp_group(), return_lse=True
 merge_attn_states(...)
 ```
 
-合并，位置：`vllm/v1/attention/backends/flash_attn.py:1271`。
+合并。
 
 ### 10.3 ag_rs 路径：all-gather LSE + reduce-scatter output
 
-`cp_lse_ag_out_rs()` 位置：`vllm/v1/attention/ops/common.py:212`
+`cp_lse_ag_out_rs()` 位置：`vllm/v1/attention/ops/dcp.py`。
 
 逻辑：
 
 ```text
-1. cp_group.all_gather(cp_attn_lse, dim=0)
-2. correct_attn_out(...) 用 LSE 修正 partial output
-3. cp_group.reduce_scatter(out, dim=1)
-4. 如果 return_lse，再取本 rank 对应 head 的 LSE slice
+1. mask 掉空 shard 的 LSE；
+2. cp_group.all_gather(cp_attn_lse, dim=0)；
+3. correct_attn_out(...) 用 LSE 修正 partial output；
+4. cp_group.reduce_scatter(out, dim=1)；
+5. 如果 return_lse，再取本 rank 对应 head 的 LSE slice。
 ```
 
 这就是 DCP 默认 `ag_rs` 通信后端的语义。
 
+同一文件还提供 `cp_lse_ag_out_ar()`，用 all-reduce 代替 reduce-scatter。
+
 ### 10.4 a2a 路径：pack output + LSE 后 all-to-all
 
-`dcp_a2a_lse_reduce()` 位置：`vllm/v1/attention/ops/dcp_alltoall.py:392`
+`dcp_a2a_lse_reduce()` 位置：`vllm/v1/attention/ops/dcp.py`。
 
 逻辑：
 
 ```text
-1. 把 partial output 和 fp32 LSE pack 到 send_buffer。
-2. dist.all_to_all_single(recv_buffer, send_buffer, group=cp_group.device_group)。
+1. 把 partial output 和 LSE pack 到同一 dtype 的 send_buffer；
+2. dist.all_to_all_single(recv_buffer, send_buffer, group=cp_group.device_group)；
 3. Triton kernel unpack 并用 LSE 权重合并。
 ```
 
-核心 all-to-all 调用位置：`vllm/v1/attention/ops/dcp_alltoall.py:447`。
-
 ### 10.5 prefix/suffix attention merge
 
-`merge_attn_states()` 位置：`vllm/v1/attention/ops/merge_attn_states.py:9`
+`merge_attn_states()` 位置：`vllm/v1/attention/ops/merge_attn_states.py`。
 
 它用于把：
 
@@ -761,9 +833,14 @@ prefix attention output + prefix LSE
 suffix attention output + suffix LSE
 ```
 
-合成一个 output。
+合成一个 output。源码注释说明它使用 log-sum-exp (LSE) rescaling method。
 
-源码注释说明它使用 log-sum-exp rescaling method，位置：`vllm/v1/attention/ops/merge_attn_states.py:19`。
+参数还允许：
+
+```text
+output_lse：写出合并后的 LSE；
+prefill_tokens_with_context：只对真正有 prefix context 的 token 做加权合并，其余直接拷贝 suffix output。
+```
 
 所以：
 
@@ -777,43 +854,40 @@ attention partial state merge 是“带 softmax 语义的 merge”，不是普�
 
 DP 同步不一定是在传模型 hidden states，也可能是在同步执行决策。
 
-文件：`vllm/v1/worker/dp_utils.py`
+### 11.1 GPU runner：dispatch_cg_and_sync_dp
 
-### 11.1 同步什么
-
-`coordinate_batch_across_dp()` 会协调：
+`vllm/v1/worker/gpu/dp_utils.py` 的 `dispatch_cg_and_sync_dp()` 会调用 `sync_cudagraph_and_dp_padding()`，用一个小 tensor 协调：
 
 ```text
-是否所有 DP rank 都 microbatch；
-每个 DP rank 本轮 token 数；
-是否需要 DP padding；
-cudagraph mode 如何在 DP ranks 间对齐。
-```
+tensor shape = [7, dp_size]，int32 CPU tensor
 
-入口位置：`vllm/v1/worker/dp_utils.py:164`
-
-### 11.2 如何同步
-
-核心 `_run_ar()` 构造一个小 tensor：
-
-位置：`vllm/v1/worker/dp_utils.py:36`
-
-```text
-tensor shape = [4, dp_size]
-
-第 0 行：orig_num_tokens_per_ubatch
-第 1 行：padded_num_tokens_per_ubatch
-第 2 行：should_ubatch
-第 3 行：cudagraph_mode
+第 0 行：num_tokens
+第 1 行：希望的 cudagraph mode
+第 2 行：uniform_token_count（0 表示 None）
+第 3 行：max_query_len（-1 表示 None）
+第 4 行：是否允许 ubatching
+第 5 行：num_reqs
+第 6 行：是否允许 skip drafts
 ```
 
 然后：
 
 ```text
-dist.all_reduce(tensor, group=dp_group)
+get_dp_group().cpu_all_reduce_(tensor)
 ```
 
-位置：`vllm/v1/worker/dp_utils.py:53`。
+各 rank 按约定取一致结论：
+
+```text
+cudagraph mode 取 min；
+uniform token count 必须全部相同，否则视为 None；
+max query len 在全部设置时取 max；
+ubatching / skip drafts 要求所有 rank 同意；
+num_reqs 取 max；
+需要 padding 时所有 rank pad 到最大 token 数。
+```
+
+结论写进 `DPSyncState`，供后续调用复用，避免重复做 DP collective。
 
 这不是 TP 那种 hidden states all-reduce，而是：
 
@@ -821,30 +895,32 @@ dist.all_reduce(tensor, group=dp_group)
 DP ranks 之间同步 batch execution metadata。
 ```
 
-### 11.3 CPU / GPU group 选择
+### 11.2 CPU runner / forward context：coordinate_batch_across_dp
 
-`_get_device_and_group()` 会默认使用 DP group 的 device 和 device_group。
-
-但如果：
+`vllm/v1/worker/dp_utils.py` 的 `coordinate_batch_across_dp()` 是另一条路径，使用 `[4, dp_size]` tensor：
 
 ```text
-parallel_config.disable_nccl_for_dp_synchronization
+第 0 行：orig_num_tokens_per_ubatch
+第 1 行：padded_num_tokens_per_ubatch
+第 2 行：should_ubatch
+第 3 行：cudagraph_mode
 ```
 
-则改用：
+它被 CPU standalone runner 和 `forward_context.py` 使用。
+
+设备与 group 由 `_get_device_and_group()` 选择：默认用 DP group 的 device 和 device_group；如果 `parallel_config.disable_nccl_for_dp_synchronization`，则改用 CPU tensor + DP cpu_group，避免 GPU → CPU 同步点影响 async scheduling。
+
+### 11.3 ParallelConfig 上的 DP helper
+
+`ParallelConfig` 还提供：
 
 ```text
-CPU tensor + DP cpu_group
+has_unfinished_dp(...)：CPU int32 MAX all-reduce
+sync_dp_state(...)：CPU all-reduce，SUM 判断未完成 / pause 共识，并可附带 scheduler state
+sync_kv_cache_memory_size(...)：CPU int64 MIN all-reduce
 ```
 
-位置：`vllm/v1/worker/dp_utils.py:18` 到 `vllm/v1/worker/dp_utils.py:33`。
-
-原因注释说明：
-
-```text
-GPU → CPU 同步点可能影响 async scheduling；
-这个开关用于快速禁用 NCCL DP sync。
-```
+它们都只在 DP group 上交换标量 / 小张量，不涉及模型激活。
 
 ---
 
@@ -852,7 +928,7 @@ GPU → CPU 同步点可能影响 async scheduling；
 
 ### 12.1 抽象定义
 
-`Executor.collective_rpc()` 定义在：`vllm/v1/executor/abstract.py:153`
+`Executor.collective_rpc()` 定义在：`vllm/v1/executor/abstract.py`。
 
 它支持：
 
@@ -863,6 +939,9 @@ method 是字符串：
 method 是 callable：
   callable 会序列化后发给 Worker 执行。
 
+timeout：
+  等待上限。
+
 non_block=True：
   返回 Future。
 ```
@@ -871,7 +950,7 @@ non_block=True：
 
 ### 12.2 Multiproc 实现
 
-Multiproc 实现在：`vllm/v1/executor/multiproc_executor.py:343`
+Multiproc 实现在：`vllm/v1/executor/multiproc_executor.py` 的 `MultiprocExecutor.collective_rpc()`。
 
 核心逻辑：
 
@@ -879,13 +958,11 @@ Multiproc 实现在：`vllm/v1/executor/multiproc_executor.py:343`
 1. 把 method / args / kwargs / output_rank 放进 rpc_broadcast_mq。
 2. Worker 进程从 message queue 收到任务并执行。
 3. Executor 从 response_mqs 收集结果。
-4. 如果 unique_reply_rank 指定，只取一个 rank 的结果。
-5. 如果 kv_output_aggregator 指定，对 KV transfer 输出做聚合。
+4. unique_reply_rank 指定时，只取一个 rank 的结果。
+5. kv_output_aggregator / ec_output_aggregator 指定时，对 KV / EC transfer 输出做聚合。
 ```
 
-发送位置：`vllm/v1/executor/multiproc_executor.py:377`
-
-收结果位置：`vllm/v1/executor/multiproc_executor.py:379` 到 `vllm/v1/executor/multiproc_executor.py:385`。
+`execute_model()` / `sample_tokens()` 都通过 `collective_rpc` 下发，并传入 `unique_reply_rank=self.output_rank`。
 
 ### 12.3 和 torch collective 的区别
 
@@ -919,7 +996,7 @@ RowParallelLinear forward
 
 ## 13. barrier 和生命周期同步
 
-`GroupCoordinator.barrier()` 位置：`vllm/distributed/parallel_state.py:1179`
+`GroupCoordinator.barrier()` 位置：`vllm/distributed/parallel_state.py`。
 
 注意它使用的是：
 
@@ -940,6 +1017,8 @@ NCCL barrier 内部是 broadcast GPU tensor，容易弄乱当前 device。
 barrier 更偏生命周期 / 阶段同步，
 不是 forward 热路径中的核心算子。
 ```
+
+`GroupCoordinator.cpu_all_reduce_()` 也是小 CPU tensor 的 SUM all-reduce，用于 DP 状态同步这类 host 侧协调。
 
 ---
 
@@ -970,12 +1049,13 @@ barrier 更偏生命周期 / 阶段同步，
   PP group
 
 主要通信：
-  isend_tensor_dict
-  irecv_tensor_dict
-  send / recv
+  PPTransport 上的 intermediate tensor send / recv
+  （NCCL 承载时是 isend_tensor_dict / irecv_tensor_dict）
+  PP 广播通道上的 sampled token broadcast
 
 典型用途：
-  pipeline stage 之间传 intermediate_tensors。
+  pipeline stage 之间传 intermediate_tensors；
+  last stage 把 sampled token 回传前面 stages。
 ```
 
 ### 14.3 DP
@@ -985,7 +1065,7 @@ barrier 更偏生命周期 / 阶段同步，
   DP group
 
 主要通信：
-  DP sync 小 tensor all-reduce；
+  DP sync 小 tensor CPU all-reduce；
   MoE + EP 场景下可能参与 expert sharding / token dispatch。
 
 相关控制面：
@@ -1000,7 +1080,7 @@ barrier 更偏生命周期 / 阶段同步，
 
 ```text
 主要 group：
-  EP group
+  EP group（AgRs 在非 sequence-parallel 时也可能用 DP / PCP group）
 
 主要通信：
   dispatch_router_logits
@@ -1023,7 +1103,7 @@ barrier 更偏生命周期 / 阶段同步，
 主要通信：
   query all-gather；
   LSE all-gather；
-  output reduce-scatter；
+  output reduce-scatter / all-reduce；
   a2a pack/unpack combine；
   merge_attn_states。
 
@@ -1045,33 +1125,36 @@ barrier 更偏生命周期 / 阶段同步，
    看 TP 快捷通信 API。
 
 3. vllm/distributed/device_communicators/base_device_communicator.py
-   看设备通信器抽象，以及 all2all manager 抽象。
+   看设备通信器抽象，以及 All2AllManagerBase。
 
 4. vllm/distributed/device_communicators/cuda_communicator.py
-   看 CUDA all-reduce 后端选择、send/recv、all2all manager 初始化。
+   看 CUDA all-reduce 后端选择、reduce_scatter、send/recv、all2all manager 初始化。
 
-5. vllm/v1/worker/gpu_worker.py
-   看 PP intermediate_tensors 的 irecv / isend。
+5. vllm/distributed/pp_transport/
+   看 PPTransport / NcclTransport / CopyEngineTransport。
 
-6. vllm/distributed/device_communicators/all2all.py
-   看 MoE allgather + reducescatter 和 DeepEP / FlashInfer 等 all2all manager。
+6. vllm/v1/worker/gpu_worker.py 和 vllm/v1/worker/gpu/pp_utils.py
+   看 PP intermediate_tensors 的 recv / send 和 sampled token broadcast。
 
-7. vllm/model_executor/layers/fused_moe/modular_kernel.py
+7. vllm/distributed/device_communicators/all2all.py
+   看 MoE allgather + reducescatter 和 DeepEP / MoRI / NIXL / FlashInfer 等 all2all manager。
+
+8. vllm/model_executor/layers/fused_moe/modular_kernel.py
    看 MoE forward 为什么拆成 Router / Dispatch / Experts / Combine。
 
-8. vllm/model_executor/layers/fused_moe/all2all_utils.py
+9. vllm/model_executor/layers/fused_moe/all2all_utils.py
    看 MoE prepare/finalize 如何绑定 all2all manager。
 
-9. vllm/v1/attention/ops/common.py
-   看 CP 默认 ag_rs LSE merge。
+10. vllm/v1/attention/ops/dcp.py
+    看 CP 的 ag_rs / a2a LSE merge。
 
-10. vllm/v1/attention/ops/dcp_alltoall.py
-    看 DCP a2a LSE reduce。
+11. vllm/v1/attention/ops/merge_attn_states.py
+    看 attention partial state merge。
 
-11. vllm/v1/worker/dp_utils.py
+12. vllm/v1/worker/gpu/dp_utils.py 和 vllm/v1/worker/dp_utils.py
     看 DP 同步 batch execution metadata。
 
-12. vllm/v1/executor/abstract.py 和 multiproc_executor.py
+13. vllm/v1/executor/abstract.py 和 multiproc_executor.py
     看 collective_rpc 控制面。
 ```
 
@@ -1085,9 +1168,9 @@ barrier 更偏生命周期 / 阶段同步，
 
 2. communication_op.py 主要是 TP 快捷封装；真正的 group 管理和通信分发在 parallel_state.py 的 GroupCoordinator。
 
-3. CUDA all-reduce 会按 NCCL symmetric memory、QuickReduce、FlashInfer、CustomAllreduce、SymmMem、PyNccl、torch fallback 的顺序动态选择。
+3. CUDA all-reduce 会按 NCCL symmetric memory、QuickAllReduce、FlashInfer PCIe IPC、FlashInfer、AITER、CustomAllreduce、batch-invariant、SymmMem、PyNccl、torch fallback 的顺序动态选择。
 
-4. PP 通信是 stage 间 tensor_dict send/recv，传的是 intermediate_tensors，并且会和 TP all-gather 优化联动。
+4. PP 通信由 PPTransport 承载，NCCL 路径内部是 stage 间 tensor_dict send/recv，传的是 intermediate_tensors，并会和 TP all-gather 优化联动；还有 copy engine 可选。
 
 5. MoE EP 通信不是普通 tensor all-reduce，而是 router → dispatch → expert compute → combine 的 token-level all-to-all 语义。
 

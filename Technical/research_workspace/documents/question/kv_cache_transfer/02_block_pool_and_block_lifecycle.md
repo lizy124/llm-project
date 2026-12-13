@@ -2,12 +2,12 @@
 
 源码位置：
 
-- `vllm/vllm/vllm/v1/core/block_pool.py`
-- `vllm/vllm/vllm/v1/core/kv_cache_manager.py`
-- `vllm/vllm/vllm/v1/core/kv_cache_coordinator.py`
-- `vllm/vllm/vllm/v1/core/single_type_kv_cache_manager.py`
-- `vllm/vllm/vllm/v1/core/kv_cache_utils.py`
-- `vllm/vllm/vllm/v1/core/sched/scheduler.py`
+- `vllm/v1/core/block_pool.py`
+- `vllm/v1/core/kv_cache_manager.py`
+- `vllm/v1/core/kv_cache_coordinator.py`
+- `vllm/v1/core/single_type_kv_cache_manager.py`
+- `vllm/v1/core/kv_cache_utils.py`
+- `vllm/v1/core/sched/scheduler.py`
 
 本问题关注：`BlockPool` 到底管理什么；KV block 如何从空闲池进入请求；prefix cache 命中时 block 如何复用；full block 什么时候写入 prefix cache；请求结束、抢占、KV transfer、deferred free 会如何影响 block 释放；以及 Scheduler、KVCacheManager、coordinator、BlockPool、Worker 之间的职责边界。
 
@@ -23,9 +23,10 @@
 KVCacheBlock 元数据：
   block_id
   ref_cnt
-  _block_hash / block_hash
+  block_hash / block_hash_num_tokens
   prev_free_block / next_free_block
   is_null
+  pool（所属 BlockPool 的弱引用）
 ```
 
 它不直接管理的是：
@@ -53,9 +54,9 @@ KV block 生命周期可以压缩成：
 Engine 初始化
   → 创建 KVCacheManager
   → 创建 KVCacheCoordinator
-  → 创建 BlockPool(num_gpu_blocks)
+  → 创建 BlockPool(num_gpu_blocks, hash_block_size, ...)
   → 初始化 KVCacheBlock[0..N-1]
-  → 取出 block 0 作为 null_block
+  → 取出 free queue 头部的 block 作为 null_block
 
 请求进入 Scheduler
   → get_computed_blocks() 查 prefix cache
@@ -88,23 +89,25 @@ Engine 初始化
 
 ### 3.1 KVCacheBlock
 
-定义在：`vllm/vllm/v1/core/kv_cache_utils.py:118`
+定义在：`vllm/v1/core/kv_cache_utils.py` 中的 `KVCacheBlock`
 
 一个 `KVCacheBlock` 是 Scheduler 侧的 block 元数据：
 
 ```text
-block_id        物理 KV cache block 编号
-ref_cnt         当前被多少请求引用
-_block_hash / block_hash  full block 被 prefix cache 记录后的 hash key
+block_id              物理 KV cache block 编号
+ref_cnt               当前被多少请求引用
+block_hash            full block 被 prefix cache 记录后的 hash key（BlockHashWithGroupId）
+block_hash_num_tokens block_hash 覆盖的 prefix token 数（partial entry 可停在 block 内部）
 prev_free_block / next_free_block  free_block_queue 双向链表指针
-is_null         是否是 null block
+is_null               是否是 null block
+pool                  所属 BlockPool 的弱引用，deferred free 时用于跨 pool 归还
 ```
 
 它不是一块 GPU tensor，也不保存 K/V 数据本身。
 
 ### 3.2 BlockPool
 
-定义在：`vllm/vllm/v1/core/block_pool.py:143`
+定义在：`vllm/v1/core/block_pool.py` 中的 `BlockPool`
 
 `BlockPool` 保存：
 
@@ -112,7 +115,10 @@ is_null         是否是 null block
 blocks                         所有 KVCacheBlock 元数据
 free_block_queue               可分配 / 可驱逐 block 队列
 cached_block_hash_to_block      prefix cache hash → block 映射
+cached_block_hashes_by_block    block_id → 该 block 命中的全部 hash（partial entry 等）
 null_block                     占位 block
+hash_block_size                block hash 的 token 粒度
+num_hash_lookahead_tokens      每个 block hash 额外覆盖的前瞻 token 数
 enable_kv_cache_events          是否产出 KV cache events
 metrics_collector               block residency / eviction 统计
 ```
@@ -122,16 +128,18 @@ metrics_collector               block residency / eviction 统计
 ```text
 get_cached_block()
 cache_full_blocks()
+cache_partial_block()
 get_new_blocks()
 touch()
 free_blocks()
+unpin_blocks()
 evict_blocks()
 reset_prefix_cache()
 ```
 
 ### 3.3 KVCacheManager
 
-定义在：`vllm/vllm/v1/core/kv_cache_manager.py:114`
+定义在：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager`
 
 `KVCacheManager` 是 Scheduler 调用的门面。Scheduler 通常不直接操作 `BlockPool`，而是通过它调用：
 
@@ -154,7 +162,7 @@ take_new_block_ids()
 
 ### 3.4 KVCacheCoordinator
 
-定义在：`vllm/vllm/v1/core/kv_cache_coordinator.py:60`
+定义在：`vllm/v1/core/kv_cache_coordinator.py` 中的 `KVCacheCoordinator`
 
 coordinator 负责多 KV cache group 的编排：
 
@@ -168,7 +176,7 @@ coordinator 负责多 KV cache group 的编排：
 
 ### 3.5 SingleTypeKVCacheManager
 
-定义在：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:36`
+定义在：`vllm/v1/core/single_type_kv_cache_manager.py` 中的 `SingleTypeKVCacheManager`
 
 它负责每个 group 内的请求到 blocks 映射：
 
@@ -176,12 +184,15 @@ coordinator 负责多 KV cache group 的编排：
 req_to_blocks[request_id]      请求当前持有的 KVCacheBlock 列表
 num_cached_block[request_id]   该请求已有多少 full block 进入 prefix cache
 new_block_ids                  本轮新分配、需要 Worker zero 的 block ids
+_partial_hit_reqs              partial hit 场景下暂存的 (block_idx, source block)，用于 CoW
+_pending_cow_copies            本轮待下发给 Worker 的 CoW block copy
 ```
 
 它也处理不同 attention 类型的差异：
 
 ```text
 FullAttentionManager
+RSWAManager
 SlidingWindowManager
 ChunkedLocalAttentionManager
 MambaManager
@@ -192,7 +203,7 @@ CrossAttentionManager
 
 ## 4. BlockPool 初始化发生了什么
 
-入口在 `BlockPool.__init__()`：`vllm/vllm/v1/core/block_pool.py:162`
+入口在 `BlockPool.__init__()`：`vllm/v1/core/block_pool.py` 中的 `BlockPool`
 
 初始化过程是：
 
@@ -208,13 +219,13 @@ CrossAttentionManager
 核心代码对应：
 
 ```text
-self.blocks = [KVCacheBlock(idx) for idx in range(num_gpu_blocks)]
+self.blocks = [KVCacheBlock(idx, pool=self._weak_self) for idx in range(num_gpu_blocks)]
 self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
 self.null_block = self.free_block_queue.popleft()
 self.null_block.is_null = True
 ```
 
-位置：`vllm/vllm/v1/core/block_pool.py:175` 到 `vllm/vllm/v1/core/block_pool.py:191`
+位置：`vllm/v1/core/block_pool.py` 中的 `BlockPool.__init__()`
 
 这意味着：
 
@@ -225,7 +236,7 @@ block_id=0 通常会成为 null_block；
 usage 统计要减掉这个 null block。
 ```
 
-`BlockPool.get_usage()` 里也明确减掉 1：`vllm/vllm/v1/core/block_pool.py:805` 到 `vllm/vllm/v1/core/block_pool.py:815`
+`BlockPool.get_usage()` 里也明确减掉 1：`vllm/v1/core/block_pool.py` 中的 `BlockPool.get_usage()`
 
 ---
 
@@ -263,7 +274,7 @@ usage 统计要减掉这个 null block。
 
 ## 6. free_block_queue 是什么
 
-`FreeKVCacheBlockQueue` 定义在：`vllm/vllm/v1/core/kv_cache_utils.py:184`
+`FreeKVCacheBlockQueue` 定义在：`vllm/v1/core/kv_cache_utils.py` 中的 `FreeKVCacheBlockQueue`
 
 它是一个双向链表，不是 Python `deque`。原因是：
 
@@ -280,6 +291,7 @@ popleft() / popleft_n()    从头部拿可分配 block
 remove(block)              O(1) 移除某个命中的 cached block
 append() / append_n()      放到尾部
 prepend_n()                放到头部
+insert_before_cached()     插到首个 append 进来的 block 之前（deprioritize_blocks 用）
 ```
 
 队列语义是：
@@ -292,11 +304,11 @@ prepend_n()                放到头部
 释放 block 时，`BlockPool.free_blocks()` 会区分：
 
 ```text
-无 hash block：prepend 到队头，优先被重新分配；
+无 hash block（或 evict_first=True）：prepend 到队头，优先被重新分配；
 有 hash block：append 到队尾，尽量保留 prefix cache。
 ```
 
-位置：`vllm/vllm/v1/core/block_pool.py:719` 到 `vllm/vllm/v1/core/block_pool.py:740`
+位置：`vllm/v1/core/block_pool.py` 中的 `BlockPool.free_blocks()`
 
 这就是为什么 prefix cache 可以在请求结束后继续保留：
 
@@ -309,15 +321,16 @@ ref_cnt=0 + block_hash 不为空 + 位于 free queue 尾部
 
 ## 7. prefix cache hash map 如何工作
 
-`BlockHashToBlockMap` 定义在：`vllm/vllm/v1/core/block_pool.py:33`
+`BlockHashToBlockMap` 定义在：`vllm/v1/core/block_pool.py` 中的 `BlockHashToBlockMap`
 
 它维护：
 
 ```text
-BlockHashWithGroupId → KVCacheBlock 或 {block_id → KVCacheBlock}
+BlockHashWithGroupId → block_id
+（内部用 _cache 存主 block id，用 _dup_ids 存同 key 的其余 block id，取用时再经 BlockPool.blocks 解析成 KVCacheBlock）
 ```
 
-为什么 value 可能是 dict？
+为什么一个 key 可能对应多个 block？
 
 ```text
 因为 vLLM 当前不会对相同内容的 cached block 做去重。
@@ -331,16 +344,16 @@ BlockHashWithGroupId → KVCacheBlock 或 {block_id → KVCacheBlock}
 不会因为发现重复内容就把请求的 block id 替换掉。
 ```
 
-位置：`vllm/vllm/v1/core/block_pool.py:44` 到 `vllm/vllm/v1/core/block_pool.py:51`
+位置：`vllm/v1/core/block_pool.py` 中的 `BlockHashToBlockMap`
 
 ### 7.1 hash key 为什么包含 group id
 
-`make_block_hash_with_group_id()` 定义在：`vllm/vllm/v1/core/kv_cache_utils.py:57`
+`make_block_hash_with_group_id()` 定义在：`vllm/v1/core/kv_cache_utils.py` 中的 `make_block_hash_with_group_id()`
 
 它把：
 
 ```text
-block_hash + kv_cache_group_id
+block_hash + kv_cache_group_id（4 字节 big-endian 拼在 hash 尾部）
 ```
 
 打包成 `BlockHashWithGroupId`。
@@ -349,7 +362,7 @@ block_hash + kv_cache_group_id
 
 ### 7.2 get_cached_block()
 
-`BlockPool.get_cached_block()`：`vllm/vllm/v1/core/block_pool.py:198`
+`BlockPool.get_cached_block()`：`vllm/v1/core/block_pool.py` 中的 `BlockPool.get_cached_block()`
 
 它输入：
 
@@ -381,13 +394,13 @@ kv_cache_group_ids
 KVCacheManager.allocate_slots(...)
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:269`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()`
 
 Scheduler 在两类路径调用它。
 
 ### 8.1 RUNNING 请求继续执行
 
-在 `Scheduler.schedule()` 的 RUNNING 阶段：`vllm/vllm/v1/core/sched/scheduler.py:428` 起
+在 `Scheduler.schedule()` 的 RUNNING 阶段：`vllm/v1/core/sched/scheduler.py` 起
 
 关键流程：
 
@@ -400,7 +413,7 @@ Scheduler 在两类路径调用它。
 6. 重试 allocate_slots()。
 ```
 
-对应位置：`vllm/vllm/v1/core/sched/scheduler.py:572` 到 `vllm/vllm/v1/core/sched/scheduler.py:626`
+对应位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.schedule()`
 
 这说明 RUNNING 请求不是一次性拿满所有 blocks，而是随着 `num_computed_tokens` 推进逐步补 block。
 
@@ -427,7 +440,7 @@ allocate_slots(
 )
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:730` 到 `vllm/vllm/v1/core/sched/scheduler.py:954`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.schedule()`
 
 这条路径会同时处理：
 
@@ -444,7 +457,7 @@ allocate_slots(
 
 ## 9. allocate_slots() 分成哪几步
 
-`KVCacheManager.allocate_slots()` 的源码注释已经给出了三阶段模型：`vllm/vllm/v1/core/kv_cache_manager.py:353` 到 `vllm/vllm/v1/core/kv_cache_manager.py:360`
+`KVCacheManager.allocate_slots()` 的源码注释已经给出了三阶段模型：`vllm/v1/core/kv_cache_manager.py`
 
 可以理解为：
 
@@ -462,7 +475,8 @@ allocate_slots(
 它先计算：
 
 ```text
-num_tokens_need_slot = total_computed_tokens + num_new_tokens + num_lookahead_tokens
+num_tokens_main_model = total_computed_tokens + num_new_tokens
+num_tokens_need_slot  = min(num_tokens_main_model + num_lookahead_tokens, max_model_len)
 num_blocks_to_allocate = coordinator.get_num_blocks_to_allocate(...)
 available_blocks = block_pool.get_num_free_blocks() - reserved_blocks
 required_blocks = num_blocks_to_allocate + watermark_blocks
@@ -474,9 +488,9 @@ required_blocks = num_blocks_to_allocate + watermark_blocks
 required_blocks > available_blocks
 ```
 
-就返回 `None`，Scheduler 会决定是否抢占其他请求。
+就返回 `None`，Scheduler 会决定是否抢占其他请求。若 `full_sequence_must_fit=True`，前面还有一次按完整序列的 admission 检查，并可能通过 `KVCacheManager.reclaim_blocks` 钩子先尝试回收。
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:435` 到 `vllm/vllm/v1/core/kv_cache_manager.py:452`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()`
 
 ### 9.2 先 remove_skipped_blocks()
 
@@ -490,7 +504,7 @@ self.coordinator.remove_skipped_blocks(
 )
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:420` 到 `vllm/vllm/v1/core/kv_cache_manager.py:433`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()` 与 `vllm/v1/core/kv_cache_coordinator.py` 中的 `KVCacheCoordinator.remove_skipped_blocks()`
 
 原因是：
 
@@ -510,7 +524,7 @@ Full attention 默认不会 skip token，因此通常不会在这里释放。
 coordinator.allocate_new_computed_blocks(...)
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:454` 到 `vllm/vllm/v1/core/kv_cache_manager.py:465`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()` 与 `vllm/v1/core/kv_cache_coordinator.py` 中的 `KVCacheCoordinator.allocate_new_computed_blocks()`
 
 本地 prefix cache hit 的 block 会走：
 
@@ -521,7 +535,7 @@ SingleTypeKVCacheManager.add_local_computed_blocks()
   → num_cached_block[request_id] = len(req_blocks)
 ```
 
-位置：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:223` 到 `vllm/vllm/v1/core/single_type_kv_cache_manager.py:281`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py` 中的 `SingleTypeKVCacheManager.add_local_computed_blocks()`
 
 `touch()` 很关键：
 
@@ -531,7 +545,7 @@ touch() 会把它从 free queue 移除；
 然后 ref_cnt++，表示新请求引用了它。
 ```
 
-位置：`vllm/vllm/v1/core/block_pool.py:702` 到 `vllm/vllm/v1/core/block_pool.py:717`
+位置：`vllm/v1/core/block_pool.py` 中的 `BlockPool.touch()`
 
 ### 9.4 处理外部 KV computed tokens
 
@@ -546,11 +560,11 @@ SingleTypeKVCacheManager.allocate_external_computed_blocks()
   → new_block_ids 记录需要 zero 的 attention blocks
 ```
 
-位置：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:282` 到 `vllm/vllm/v1/core/single_type_kv_cache_manager.py:320`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py` 中的 `SingleTypeKVCacheManager.allocate_external_computed_blocks()`
 
 如果是 async KV load，`delay_cache_blocks=True`，`allocate_slots()` 会先返回，不立刻把这些 blocks 放入 prefix cache。
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:474` 到 `vllm/vllm/v1/core/kv_cache_manager.py:477`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()`
 
 ### 9.5 分配本轮新 token blocks
 
@@ -560,7 +574,7 @@ SingleTypeKVCacheManager.allocate_external_computed_blocks()
 coordinator.allocate_new_blocks(...)
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:467` 到 `vllm/vllm/v1/core/kv_cache_manager.py:472`
+位置：`vllm/v1/core/kv_cache_coordinator.py` 中的 `KVCacheCoordinator.allocate_new_blocks()`
 
 对于普通 manager，最后会到：
 
@@ -571,13 +585,13 @@ SingleTypeKVCacheManager.allocate_new_blocks()
   → req_to_blocks[request_id].extend(new_blocks)
 ```
 
-位置：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:321` 到 `vllm/vllm/v1/core/single_type_kv_cache_manager.py:361`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py` 中的 `SingleTypeKVCacheManager.allocate_new_blocks()`
 
 ---
 
 ## 10. get_new_blocks() 做了什么
 
-`BlockPool.get_new_blocks()`：`vllm/vllm/v1/core/block_pool.py:647`
+`BlockPool.get_new_blocks()`：`vllm/v1/core/block_pool.py`
 
 它的语义是：
 
@@ -590,15 +604,16 @@ SingleTypeKVCacheManager.allocate_new_blocks()
 核心步骤：
 
 ```text
-1. 检查 free block 数量是否足够；
+1. 检查 free block 数量是否足够（不足直接 raise）；
 2. free_block_queue.popleft_n(num_blocks)；
-3. 如果开启 prefix caching，对弹出的每个 block 调用 _maybe_evict_cached_block()；
-4. assert block.ref_cnt == 0；
-5. block.ref_cnt += 1；
-6. 记录 metrics。
+3. 如果这些 block 注册过复用回调（unpin_blocks），先触发 _notify_reuse()；
+4. 开启 prefix caching 时，对带 block_hash 的 block 调用 _maybe_evict_cached_block()；
+5. assert block.ref_cnt == 0；
+6. block.ref_cnt = 1；
+7. 记录 metrics（on_block_allocated）。
 ```
 
-位置：`vllm/vllm/v1/core/block_pool.py:657` 到 `vllm/vllm/v1/core/block_pool.py:677`
+位置：`vllm/v1/core/block_pool.py` 中的 `BlockPool.get_new_blocks()`
 
 ### 10.1 为什么分配时才 evict hash
 
@@ -614,7 +629,7 @@ block.reset_hash()；
 
 这就是 `_maybe_evict_cached_block()` 的职责。
 
-位置：`vllm/vllm/v1/core/block_pool.py:679` 到 `vllm/vllm/v1/core/block_pool.py:700`
+位置：`vllm/v1/core/block_pool.py` 中的 `BlockPool._maybe_evict_cached_block()`
 
 ### 10.2 block_id 为什么稳定
 
@@ -632,7 +647,7 @@ prefix cache 查询入口：
 KVCacheManager.get_computed_blocks(request)
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:207`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.get_computed_blocks()`
 
 它会：
 
@@ -649,7 +664,7 @@ KVCacheManager.get_computed_blocks(request)
 即使 prompt 全部命中，也要重算最后一个 token 来获得 logits。
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:226` 到 `vllm/vllm/v1/core/kv_cache_manager.py:232`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.get_computed_blocks()`
 
 ### 11.1 Full attention 的命中
 
@@ -664,7 +679,9 @@ block_hash[2]
 
 只要某个 block miss，后续必然不能作为连续 prefix 命中，因此停止。
 
-位置：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:645` 到 `vllm/vllm/v1/core/single_type_kv_cache_manager.py:738`
+此外还有一个 fine-grained 阶段：当 `alignment_tokens < block_size`（group block_size 大于 hash_block_size）时，会在第一个非 full block 内部从高到低探测 partial entry 的 hash 边界，命中则把 hit_length 推进到该对齐位置。
+
+位置：`vllm/v1/core/single_type_kv_cache_manager.py` 中的 `FullAttentionManager.find_longest_cache_hit()`
 
 ### 11.2 Sliding window 的命中
 
@@ -672,7 +689,7 @@ block_hash[2]
 
 原因是 sliding window 只需要窗口内连续 block 命中，窗口左侧的历史 token 已经不参与 attention。
 
-位置：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:858` 到 `vllm/vllm/v1/core/single_type_kv_cache_manager.py:1062`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py` 中的 `SlidingWindowManager.find_longest_cache_hit()`
 
 ### 11.3 Hybrid KV cache 的命中
 
@@ -685,7 +702,7 @@ Sliding window / Mamba 可能只能接受更短长度；
 直到所有 group 对同一个 hit length 达成一致。
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_coordinator.py:674` 到 `vllm/vllm/v1/core/kv_cache_coordinator.py:802`
+位置：`vllm/v1/core/kv_cache_coordinator.py` 中的 `HybridKVCacheCoordinator.find_longest_cache_hit()`
 
 所以 hybrid 场景下，prefix cache hit 不是简单看一个 hash 链，而是多个 KV group 的共同结果。
 
@@ -705,19 +722,20 @@ KVCacheManager.cache_blocks(request, num_computed_tokens)
 self.coordinator.cache_blocks(request, num_tokens_to_cache)
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:479` 到 `vllm/vllm/v1/core/kv_cache_manager.py:488`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.cache_blocks()` 与 `vllm/v1/core/kv_cache_coordinator.py` 中的 `KVCacheCoordinator.cache_blocks()`
 
 ### 12.1 只 cache full blocks
 
 `SingleTypeKVCacheManager.cache_blocks()` 计算：
 
 ```text
-num_full_blocks = num_tokens // block_size
+num_hashed_tokens = len(request.block_hashes) * hash_block_size
+num_full_blocks   = min(num_tokens, num_hashed_tokens) // block_size
 ```
 
-只有完整 block 会进入 prefix cache。
+只有“已 full 且已有 hash 的 token”构成的完整 block 会进入 prefix cache。group block_size 大于 `hash_block_size` 时，`FullAttentionManager.cache_blocks()` 还会通过 `BlockPool.cache_partial_block()` 把 prompt 末尾落在 block 内部的 hash 边界登记成 partial entry，使细粒度前缀也能命中。
 
-位置：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:398` 到 `vllm/vllm/v1/core/single_type_kv_cache_manager.py:481`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py` 中的 `SingleTypeKVCacheManager.cache_blocks()` 与 `FullAttentionManager.cache_blocks()`
 
 ### 12.2 只 cache 已 finalized 的 token
 
@@ -727,28 +745,28 @@ num_full_blocks = num_tokens // block_size
 num_tokens_to_cache = min(total_computed_tokens + num_new_tokens, request.num_tokens)
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:479` 到 `vllm/vllm/v1/core/kv_cache_manager.py:487`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()`
 
 这是为了排除还可能被拒绝的 draft tokens。spec decode 的 lookahead / unverified draft token 不应该提前进入 prefix cache。
 
 ### 12.3 cache_full_blocks() 具体做什么
 
-`BlockPool.cache_full_blocks()`：`vllm/vllm/v1/core/block_pool.py:225`
+`BlockPool.cache_full_blocks()`：`vllm/v1/core/block_pool.py` 中的 `BlockPool.cache_full_blocks()`
 
 它会：
 
 ```text
-1. 找出新变成 full 且尚未 cached 的 blocks；
-2. 根据 request.block_hashes 取对应 block hash；
-3. 加上 kv_cache_group_id 构成 BlockHashWithGroupId；
-4. 写入 blk.block_hash；
-5. 插入 cached_block_hash_to_block；
-6. 可选地产生 BlockStored event，并为每个 block 生成 extra_keys；
+1. 找出新变成 full 且尚未 cached 的 blocks（num_cached_blocks:num_full_blocks）；
+2. 用 resolve_block_hashes() 把 request.block_hashes 解析成该 group block_size 的视角；
+3. 用 make_block_hash_with_group_id(BlockHash(b""), group_id) 预生成 group 后缀，拼成 BlockHashWithGroupId；
+4. 通过 _insert_block_hash() 写入 blk.block_hash / block_hash_num_tokens，并插入 cached_block_hash_to_block；
+5. 可选地把 block 记入 _unmaterialized_block_ids（本轮 forward 前尚未在设备上落盘）；
+6. 可选地产生 BlockStored event，并为每个 block 生成 extra_keys / lookahead_token_ids；
 7. 对 sliding window / Mamba 等 block_mask=False 或 null block 跳过写入 hash map；
-8. 如果是 partial→full promotion，会先移除旧 hash 再插入新 hash。
+8. 如果是 partial→full promotion，会先 _remove_cached_block_hashes() 再插入新 hash，并补发 BlockRemoved。
 ```
 
-位置：`vllm/vllm/v1/core/block_pool.py:276` 到 `vllm/vllm/v1/core/block_pool.py:645`
+位置：`vllm/v1/core/block_pool.py` 中的 `BlockPool.cache_full_blocks()`
 
 注意：
 
@@ -772,7 +790,7 @@ _handle_stopped_request()
 _free_request()
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:1761` 到 `vllm/vllm/v1/core/sched/scheduler.py:1764`（调用点），`_handle_stopped_request()` 定义在 `vllm/vllm/v1/core/sched/scheduler.py:1936`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.update_from_output()` 与 `Scheduler._handle_stopped_request()`
 
 `_free_request()` 做：
 
@@ -783,7 +801,7 @@ _free_request()
 4. 如果不需要 delay_free_blocks，则 _free_blocks(request)。
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:2156` 到 `vllm/vllm/v1/core/sched/scheduler.py:2183`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler._free_request()`
 
 最终：
 
@@ -791,20 +809,20 @@ _free_request()
 _free_blocks()
   → _free_request_blocks()
   → kv_cache_manager.free(request)
-  → coordinator.free(request_id)
+  → coordinator.free(request)
   → SingleTypeKVCacheManager.free(request_id)
   → block_pool.free_blocks(reversed(req_blocks))
 ```
 
-对应位置：
+对应符号：
 
 ```text
-vllm/vllm/v1/core/sched/scheduler.py:2185
-vllm/vllm/v1/core/sched/scheduler.py:2197
-vllm/vllm/v1/core/kv_cache_manager.py:492
-vllm/vllm/v1/core/kv_cache_coordinator.py:290
-vllm/vllm/v1/core/single_type_kv_cache_manager.py:482
-vllm/vllm/v1/core/block_pool.py:719
+Scheduler._free_blocks()
+Scheduler._free_request_blocks()
+KVCacheManager.free()
+KVCacheCoordinator.free()
+SingleTypeKVCacheManager.free()
+BlockPool.free_blocks()
 ```
 
 ### 13.2 请求被抢占
@@ -815,7 +833,7 @@ vllm/vllm/v1/core/block_pool.py:719
 self._preempt_request(preempted_req, scheduled_timestamp)
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:582` 到 `vllm/vllm/v1/core/sched/scheduler.py:615`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler._preempt_request()`
 
 `_preempt_request()` 会：
 
@@ -830,7 +848,7 @@ self._preempt_request(preempted_req, scheduled_timestamp)
 8. 放回 waiting 队列头部。
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:1191` 到 `vllm/vllm/v1/core/sched/scheduler.py:1224`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler._preempt_request()`
 
 重点是：
 
@@ -852,7 +870,7 @@ self._preempt_request(preempted_req, scheduled_timestamp)
 req_to_blocks 中的位置替换成 null_block。
 ```
 
-位置：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:806` 到 `vllm/vllm/v1/core/single_type_kv_cache_manager.py:837`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py` 中的 `SingleTypeKVCacheManager.remove_skipped_blocks()`
 
 这样一个长请求不一定一直持有从 token 0 开始的所有 physical blocks。
 
@@ -860,18 +878,20 @@ req_to_blocks 中的位置替换成 null_block。
 
 ## 14. free_blocks() 的精确语义
 
-`BlockPool.free_blocks()`：`vllm/vllm/v1/core/block_pool.py:719`
+`BlockPool.free_blocks()`：`vllm/v1/core/block_pool.py` 中的 `BlockPool.free_blocks()`
 
 它不是“无条件清空 block”，而是：
 
 ```text
-1. 对每个 block ref_cnt--；
-2. 如果 ref_cnt 仍 > 0，说明还有其他请求复用它，不进 free queue；
-3. 如果 ref_cnt == 0 且不是 null block：
-   - block_hash is None：加入 blocks_without_hash；
-   - block_hash 不为空：加入 blocks_with_hash；
-4. 无 hash blocks prepend 到 free queue 头；
-5. 有 hash blocks append 到 free queue 尾。
+1. 跳过 null block（其 ref_cnt 不由 pool 维护）；
+2. block.pool 指向别的 pool（例如 HiSparse host pool）时，转交给那个 pool 释放；
+3. 对每个 block ref_cnt--；
+4. 如果 ref_cnt 仍 > 0，说明还有其他请求复用它，不进 free queue；
+5. 如果 ref_cnt == 0：
+   - block_hash is None / 未开启 caching / evict_first=True：加入“先复用”列表；
+   - block_hash 不为空：加入“后复用”列表；
+6. 先复用列表 prepend 到 free queue 头；
+7. 后复用列表 append 到 free queue 尾。
 ```
 
 这产生三个重要结论：
@@ -893,7 +913,7 @@ get_new_blocks()
   → block.ref_cnt 从 0 变成 1
 ```
 
-位置：`vllm/vllm/v1/core/block_pool.py:647` 到 `vllm/vllm/v1/core/block_pool.py:677`
+位置：`vllm/v1/core/block_pool.py` 中的 `BlockPool.get_new_blocks()`
 
 ### 15.2 prefix cache 命中
 
@@ -904,7 +924,7 @@ add_local_computed_blocks()
   → ref_cnt++
 ```
 
-位置：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:223` 到 `vllm/vllm/v1/core/single_type_kv_cache_manager.py:281`，`vllm/vllm/v1/core/block_pool.py:702` 到 `vllm/vllm/v1/core/block_pool.py:717`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py` 中的 `SingleTypeKVCacheManager.add_local_computed_blocks()`，`vllm/v1/core/block_pool.py` 中的 `BlockPool.touch()`
 
 ### 15.3 请求释放
 
@@ -914,13 +934,13 @@ free_blocks()
   → ref_cnt == 0 时回到 free queue
 ```
 
-位置：`vllm/vllm/v1/core/block_pool.py:719` 到 `vllm/vllm/v1/core/block_pool.py:740`
+位置：`vllm/v1/core/block_pool.py` 中的 `BlockPool.free_blocks()`
 
 ### 15.4 reset hash 不影响 ref_cnt
 
 `_maybe_evict_cached_block()` 只负责从 prefix cache hash map 中移除映射并 `reset_hash()`，它不改变引用计数。
 
-位置：`vllm/vllm/v1/core/block_pool.py:679` 到 `vllm/vllm/v1/core/block_pool.py:700`
+位置：`vllm/v1/core/block_pool.py` 中的 `BlockPool._maybe_evict_cached_block()`
 
 ---
 
@@ -976,10 +996,15 @@ scheduled_cached_reqs
 新请求：
 
 ```python
-NewRequestData.from_request(req, req_to_new_blocks[req.request_id].get_block_ids())
+NewRequestData.from_request(
+    req,
+    req_to_new_blocks[req.request_id].get_block_ids(),
+    req.prefill_token_ids,
+    uses_mrope=self.model_uses_mrope,
+)
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:1089` 到 `vllm/vllm/v1/core/sched/scheduler.py:1098`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `NewRequestData.from_request()`
 
 已在 batch 中的请求：
 
@@ -987,7 +1012,7 @@ NewRequestData.from_request(req, req_to_new_blocks[req.request_id].get_block_ids
 CachedRequestData(..., new_block_ids=...)
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:1315` 到 `vllm/vllm/v1/core/sched/scheduler.py:1357`
+位置：`vllm/v1/core/sched/output.py` 中的 `CachedRequestData`
 
 也就是说，Worker 不接收 `KVCacheBlock` 对象，而是接收：
 
@@ -1004,7 +1029,7 @@ tuple[list[int], ...]
 
 这也是 `KVCacheBlocks.get_block_ids()` 的作用。
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:62` 到 `vllm/vllm/v1/core/kv_cache_manager.py:88`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheBlocks.get_block_ids()`
 
 ---
 
@@ -1019,23 +1044,21 @@ SchedulerOutput.new_block_ids_to_zero
 Scheduler 构造它的位置：
 
 ```python
-new_block_ids_to_zero = (
-    (self.kv_cache_manager.take_new_block_ids() or None)
-    if self.needs_kv_cache_zeroing
-    else None
-)
+new_block_ids_to_zero = self._get_new_block_ids_to_zero()
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:1120` 到 `vllm/vllm/v1/core/sched/scheduler.py:1129`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler._get_new_block_ids_to_zero()`
 
-`KVCacheManager.take_new_block_ids()` 会收集各 single-type manager 的 `new_block_ids`。
+`KVCacheManager.take_new_block_ids()` 会收集各 single-type manager 的 `new_block_ids`；`_get_new_block_ids_to_zero()` 每步都会 drain 掉这份列表（避免 manager 侧无界增长），只有 `self.needs_kv_cache_zeroing` 为真时才真正写进 `SchedulerOutput`。
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:663` 到 `vllm/vllm/v1/core/kv_cache_manager.py:668`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.take_new_block_ids()`
 
-普通 attention manager 在新分配 FullAttention / TQFullAttention / MLA blocks 时记录这些 ids：
+普通 attention manager 在新分配 FullAttention / MLA 等 blocks 时记录这些 ids：
 
 ```text
-vllm/vllm/v1/core/single_type_kv_cache_manager.py:354 到 vllm/vllm/v1/core/single_type_kv_cache_manager.py:360
+SingleTypeKVCacheManager.allocate_new_blocks()
+SingleTypeKVCacheManager.allocate_external_computed_blocks()
+  → self.new_block_ids.extend(...)
 ```
 
 也就是说，`new_block_ids_to_zero` 是面向需要 zero 的 attention KV blocks 的列表，不是所有 KV cache spec 分配都会进入这个列表。
@@ -1072,7 +1095,7 @@ request.status = WAITING_FOR_REMOTE_KVS
 request.num_computed_tokens = num_computed_tokens
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:985` 到 `vllm/vllm/v1/core/sched/scheduler.py:1006`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.schedule()`
 
 此时 block 已经分配，但请求还不进入 RUNNING。
 
@@ -1088,7 +1111,9 @@ async load 时 `allocate_slots(..., delay_cache_blocks=True)`。
 因为 Worker 还没把远端 KV 真正加载完成。
 ```
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:474` 到 `vllm/vllm/v1/core/kv_cache_manager.py:477`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.allocate_slots()`
+
+同时 Scheduler 会传入 `skip_zeroing_group_ids=connector.get_loaded_kv_cache_group_ids(request)`，让这些 group 的 blocks 不被 Worker 同时清零。
 
 等 Worker 报告 `finished_recving` 后，Scheduler 调用：
 
@@ -1097,7 +1122,7 @@ _update_waiting_for_remote_kv()
   → kv_cache_manager.cache_blocks(request, request.num_computed_tokens)
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:2492` 到 `vllm/vllm/v1/core/sched/scheduler.py:2522`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler._update_waiting_for_remote_kv()`
 
 ### 19.3 finished_sending 后再释放
 
@@ -1110,7 +1135,7 @@ connector_delay_free_blocks
 kv_xfer_params
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:2434` 到 `vllm/vllm/v1/core/sched/scheduler.py:2476`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler._connector_finished()`
 
 如果需要延迟释放，`_free_request()` 不会立即 `_free_blocks()`。
 
@@ -1127,7 +1152,7 @@ _update_from_kv_xfer_finished()
   → _free_blocks(request)
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:2559` 到 `vllm/vllm/v1/core/sched/scheduler.py:2589`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler._update_from_kv_xfer_finished()`
 
 ---
 
@@ -1139,13 +1164,13 @@ _update_from_kv_xfer_finished()
 KV consumer + max_concurrent_batches > 1 的 overlapping batches 场景。
 ```
 
-`async scheduling`、pipeline parallel 等能力可能造成多批次重叠，但当前源码里的启用条件是 `multiple_inflight_batches = max_concurrent_batches > 1` 且 `kv_transfer_config.is_kv_consumer`。
+`async scheduling`、pipeline parallel 等能力可能造成多批次重叠，但当前源码里的启用条件是 `multiple_inflight_batches = max_concurrent_batches > 1`，且满足 `kv_transfer_config.is_kv_consumer or connector.has_unordered_loads` 之一。
 
 Scheduler 初始化时，如果：
 
 ```text
 max_concurrent_batches > 1
-且 kv_transfer_config.is_kv_consumer
+且（kv_transfer_config.is_kv_consumer 或 connector.has_unordered_loads）
 ```
 
 则：
@@ -1154,7 +1179,7 @@ max_concurrent_batches > 1
 self.defer_block_free = True
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:147` 到 `vllm/vllm/v1/core/sched/scheduler.py:151`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.__init__()`
 
 ### 20.1 为什么需要 deferred free
 
@@ -1179,7 +1204,7 @@ processed_step_seq
 deferred_frees: deque[(fence_seq, blocks)]
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:312` 到 `vllm/vllm/v1/core/sched/scheduler.py:316`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.__init__()`
 
 调度非空 step 时：
 
@@ -1187,7 +1212,7 @@ deferred_frees: deque[(fence_seq, blocks)]
 sched_step_seq += 1
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:1180` 到 `vllm/vllm/v1/core/sched/scheduler.py:1184`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.schedule()`
 
 `_update_after_schedule()` 会把当前 step 序号记录到 request：
 
@@ -1195,7 +1220,7 @@ sched_step_seq += 1
 request.last_sched_seq = self.sched_step_seq
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:1232` 到 `vllm/vllm/v1/core/sched/scheduler.py:1234`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler._update_after_schedule()`
 
 释放请求时，如果 last scheduled step 还没 processed：
 
@@ -1206,7 +1231,7 @@ pop_blocks_for_free(request)
   → blocks 放入 deferred_frees
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:2197` 到 `vllm/vllm/v1/core/sched/scheduler.py:2210`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler._free_request_blocks()`
 
 等 `update_from_output()` 处理完对应 step：
 
@@ -1215,7 +1240,7 @@ processed_step_seq += 1
 _drain_deferred_frees()
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:1568` 到 `vllm/vllm/v1/core/sched/scheduler.py:1569`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.update_from_output()` 与 `Scheduler._drain_deferred_frees()`
 
 真正归还 block：
 
@@ -1223,7 +1248,7 @@ _drain_deferred_frees()
 kv_cache_manager.block_pool.free_blocks(reversed(blocks))
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:2218` 到 `vllm/vllm/v1/core/sched/scheduler.py:2236`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler._drain_deferred_frees()`
 
 同一机制也用于 CoW copy 的 retained blocks：Scheduler 构造输出时把 `take_kv_cache_block_copies()` 返回的 source / destination blocks 按 fence 放入 `_free_cow_retained_blocks()`，等对应 step processed 后再归还。
 
@@ -1267,7 +1292,7 @@ kv_cache_manager.block_pool.free_blocks(reversed(blocks))
 Scheduler.reset_prefix_cache(...)
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:2275`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.reset_prefix_cache()`
 
 最终调用：
 
@@ -1275,7 +1300,7 @@ Scheduler.reset_prefix_cache(...)
 BlockPool.reset_prefix_cache()
 ```
 
-位置：`vllm/vllm/v1/core/block_pool.py:761`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.reset_prefix_cache()` → `KVCacheCoordinator.reset_prefix_cache()` → `BlockPool.reset_prefix_cache()`
 
 它只在除了 null block 之外没有 block 被使用时才能成功：
 
@@ -1285,22 +1310,24 @@ if num_used_blocks != 1:
     return False
 ```
 
-位置：`vllm/vllm/v1/core/block_pool.py:770` 到 `vllm/vllm/v1/core/block_pool.py:777`
+位置：`vllm/v1/core/block_pool.py` 中的 `BlockPool.reset_prefix_cache()`
 
 成功后会：
 
 ```text
-1. 清空 cached_block_hash_to_block；
-2. 对所有 blocks reset_hash()；
-3. reset metrics；
-4. 可选地产生 AllBlocksCleared event。
+1. 清空 cached_block_hash_to_block 与 cached_block_hashes_by_block；
+2. 清空 _unmaterialized_block_ids；
+3. 对所有 blocks reset_hash()，并 free_block_queue.reset_cached_head()；
+4. 触发已注册的 reuse watcher（unpin_blocks）；
+5. reset metrics；
+6. 可选地产生 AllBlocksCleared event。
 ```
 
-位置：`vllm/vllm/v1/core/block_pool.py:780` 到 `vllm/vllm/v1/core/block_pool.py:797`
+位置：`vllm/v1/core/block_pool.py` 中的 `BlockPool.reset_prefix_cache()`
 
 如果调用方传入 `reset_running_requests=True`，Scheduler 会先把所有 running 请求抢占回 waiting，再 reset prefix cache。
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:2285` 到 `vllm/vllm/v1/core/sched/scheduler.py:2320`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.reset_prefix_cache()`
 
 ---
 
@@ -1317,14 +1344,14 @@ AllBlocksCleared prefix cache reset
 相关位置：
 
 ```text
-BlockStored：vllm/vllm/v1/core/block_pool.py:331 到 vllm/vllm/v1/core/block_pool.py:342
-BlockRemoved：vllm/vllm/v1/core/block_pool.py:693 到 vllm/vllm/v1/core/block_pool.py:700
-AllBlocksCleared：vllm/vllm/v1/core/block_pool.py:794 到 vllm/vllm/v1/core/block_pool.py:795
+BlockStored：BlockPool.cache_full_blocks() / BlockPool.cache_partial_block() / BlockPool.emit_cached_block_events()
+BlockRemoved：BlockPool._emit_block_removed_events()
+AllBlocksCleared：BlockPool.reset_prefix_cache()
 ```
 
 `KVCacheManager.take_events()` 会给 `BlockStored` 补充 KV cache spec kind / sliding window 等语义信息。
 
-位置：`vllm/vllm/v1/core/kv_cache_manager.py:592` 到 `vllm/vllm/v1/core/kv_cache_manager.py:616`
+位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager.take_events()`
 
 Scheduler 在 `update_from_output()` 中收集并发布事件：
 
@@ -1334,7 +1361,7 @@ connector.take_events()
 kv_event_publisher.publish(KVEventBatch(...))
 ```
 
-位置：`vllm/vllm/v1/core/sched/scheduler.py:1859` 到 `vllm/vllm/v1/core/sched/scheduler.py:1874`
+位置：`vllm/v1/core/sched/scheduler.py` 中的 `Scheduler.update_from_output()`
 
 metrics 方面，BlockPool 在这些动作上通知 collector：
 
@@ -1472,7 +1499,7 @@ ref_cnt=0 的 cached block 可以在 free_block_queue 中，
 
 `free_blocks()` 要求传入的 blocks 按 eviction priority 排序；请求释放时反向释放，使序列尾部 block 优先被驱逐。
 
-位置：`vllm/vllm/v1/core/single_type_kv_cache_manager.py:489` 到 `vllm/vllm/v1/core/single_type_kv_cache_manager.py:490`
+位置：`vllm/v1/core/single_type_kv_cache_manager.py` 中的 `SingleTypeKVCacheManager.free()`
 
 ### 26.6 为什么 cached block 不立即从 hash map 删除？
 

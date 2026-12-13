@@ -2,19 +2,20 @@
 
 源码位置：
 
-- `vllm/vllm/config/parallel.py`
-- `vllm/vllm/distributed/parallel_state.py`
-- `vllm/vllm/model_executor/layers/fused_moe/prepare_finalize/naive_dp_ep.py`
-- `vllm/vllm/v1/worker/utils.py`
-- `vllm/vllm/v1/worker/gpu_worker.py`
-- `vllm/vllm/v1/worker/gpu_model_runner.py`
+- `vllm/config/parallel.py`
+- `vllm/distributed/parallel_state.py`
+- `vllm/distributed/pp_transport/__init__.py`
+- `vllm/models/common/ops/sequence_parallel.py`
+- `vllm/v1/worker/gpu/pp_utils.py`
+- `vllm/v1/attention/ops/shardq.py`
 
-当前源码里和 SP 直接相关的入口，主要分成两类：
+当前源码里和 SP 直接相关的入口，主要分成三类：
 
-1. `ParallelConfig.use_sequence_parallel_moe`：MoE / EP 路径里的 sequence-parallel token 布局优化。
-2. `compilation_config.pass_config.enable_sp`：V1 worker 编译路径下的 SP 开关，用于让 residual / intermediate tensors 在 TP rank 间按 sequence 维分片传递。
+1. `ParallelConfig.use_sequence_parallel_moe`：MoE / EP 路径里的 sequence-parallel token 布局开关。
+2. `enable_hc_sp`：少数模型（HyperConnection 计算）的 sequence parallel 开关，例如 Qwen4Exp。
+3. 模型与 PP 传输层的显式 SP 约定：`sp_shard` / `sp_reduce_scatter` / `sp_all_gather`，以及 `IntermediateTensorSpec.sequence_parallel`。
 
-本问题关注：Sequence Parallel 和 Context Parallel 的区别，vLLM 中为什么没有独立的 `sequence_parallel_size` 并行维度，`use_sequence_parallel_moe` 解决什么问题，SP 如何影响 MoE dispatch / combine、PP IntermediateTensors、residual all-gather，以及它和 TP / DP / EP / PP / CP 的关系。
+本问题关注：Sequence Parallel 和 Context Parallel 的区别，vLLM 中为什么没有独立的 `sequence_parallel_size` 并行维度，`use_sequence_parallel_moe` 解决什么问题，SP 如何影响 MoE dispatch / combine、PP IntermediateTensors、residual 布局，以及它和 TP / DP / EP / PP / CP 的关系。
 
 ---
 
@@ -67,11 +68,11 @@ SP 和 Megatron 训练里的 sequence parallel 是不是一回事？
 | 全称 | Sequence Parallel | Context Parallel |
 | 切分对象 | hidden states / tokens / activation | attention context / KV cache |
 | 主要维度 | sequence / token 维 | context / KV position 维 |
-| 是否改变 KV cache layout | 通常不改变 | 会改变 |
+| 是否改变 KV cache layout | 不改变 | DCP 会改变 |
 | 是否解决长上下文 attention | 不直接解决 | 是 |
 | 是否需要 LSE merge | 不需要 | 需要 |
-| 典型通信 | all-gather、all-to-all、dispatch/combine | all-gather query、partial attention、LSE reduce / merge |
-| vLLM 主要场景 | MoE dispatch、PP intermediate、TP/DP/EP 组合优化 | DCP decode、PCP prefill、attention backend |
+| 典型通信 | all-gather、reduce-scatter、all-to-all、dispatch/combine | all-gather query、partial attention、LSE reduce / merge |
+| vLLM 主要场景 | MoE dispatch、PP intermediate、TP 内 token 分片 | DCP decode、PCP prefill、attention backend |
 
 一句话区分：
 
@@ -103,18 +104,20 @@ SP 通常不触碰这些 attention 语义。
 DP / PP / TP / EP / PCP / DCP
 ```
 
-而 SP 在当前代码里不是一个单独的并行拓扑维度，更像两类已有 group 上的张量布局规则：
+而 SP 在当前代码里不是一个单独的并行拓扑维度，而是已有 group 上的张量布局规则：
 
 ```text
-1. MoE 路径：通过 use_sequence_parallel_moe 告诉 EP dispatch/combine，输入 token 已经是 sequence-sharded；
-2. 编译路径：通过 enable_sp 让 residual / intermediate tensors 在 TP ranks 之间按 sequence 维 scattered，并在需要 attention/QKV 前 all-gather 回完整 residual。
+1. MoE 路径：use_sequence_parallel_moe 让 expert 的输入 token 沿 TP 维分片；
+2. 模型路径：sp_shard / sp_all_gather / sp_reduce_scatter 在 TP group 内切/还原 hidden states；
+3. PP 路径：IntermediateTensorSpec.sequence_parallel 标记哪些中间张量按 TP 行分片传输；
+4. HyperConnection：enable_hc_sp 让 HC 计算沿 sequence 维并行。
 ```
 
 DCP 比较特殊：
 
 ```text
 DCP 不增加 global world size；
-它复用 TP 相关 rank，
+它复用 TP / PCP 相关 rank，
 按 decode_context_parallel_size 在现有 rank mesh 上组织 DCP groups。
 ```
 
@@ -142,7 +145,7 @@ SP 不额外引入一组 rank；
 
 ```text
 PCP 是 prefill context parallel 的显式配置维度；
-DCP 是 TP group 内部 reshape 出来的 context parallel group；
+DCP 是现有 rank mesh 内部 reshape 出来的 context parallel group；
 SP 是某些执行路径上的 sequence/token layout。
 ```
 
@@ -156,21 +159,25 @@ vLLM 中最明确的 SP 入口之一是：
 ParallelConfig.use_sequence_parallel_moe
 ```
 
-它主要服务 MoE。
-
-但这不是当前代码里唯一可见的 SP 入口。V1 worker 还会通过：
+它的判定条件（源码中的 property）是：
 
 ```text
-compilation_config.pass_config.enable_sp
-is_residual_scattered_for_sp(...)
+all2all_backend ∈ {
+  allgather_reducescatter, deepep_high_throughput, deepep_low_latency,
+  deepep_v2, flashinfer_nvlink_one_sided, passthrough,
+  mori_high_throughput, mori_low_latency, mori, nixl_ep, mooncake_ep
+}
+且 enable_expert_parallel
+且 tensor_parallel_size > 1
+且 data_parallel_size > 1
 ```
 
-决定 residual 是否在 TP ranks 间按 sequence 维 scattered，以及 PP stage 间发送 `IntermediateTensors` 时哪些 tensor 需要先 all-gather。
-
-在 TP + DP + EP + 某些 all-to-all backend 同时启用时，会遇到一个问题：
+源码注释解释了它的动机：
 
 ```text
-TP attention o_proj 后的 all-reduce 会让 hidden states 在 TP group 内变成 replicated。
+attention 末尾 o_proj 的 all_reduce 使输入在各 TP rank 上复制；
+在 EP 下，复制的 token 会导致重复计算和重复通信。
+此时让 expert 的输入 sequence parallel，可以避免多余工作。
 ```
 
 也就是说，同一批 tokens 可能出现在多个 TP rank 上。
@@ -199,6 +206,24 @@ Sequence Parallel MoE 的目的就是避免这个问题：
 ```text
 MoE 路径上 token batch 在 TP/DP/EP 组合下是否被重复处理。
 ```
+
+### 5.1 enable_hc_sp
+
+另一个显式开关是：
+
+```text
+ParallelConfig.enable_hc_sp
+```
+
+它的注释说明：
+
+```text
+为 HyperConnection 计算开启 sequence parallelism；
+当前由 Qwen4Exp 在 CUDA/ROCm、TP>1、PP=1 下支持（TP=1 时忽略）；
+不改变 MoE 并行方式；MoE SP 也可能独立开启 HC SP。
+```
+
+也就是说，`enable_hc_sp` 与 `use_sequence_parallel_moe` 是两条独立的 SP 触发路径，模型侧通过 `supports_hc_sp` 的能力声明参与校验。
 
 ---
 
@@ -236,11 +261,14 @@ SP 切的是 tokens：
 5. combine 把 expert 输出还原到对应 token shard / 原顺序。
 ```
 
-在代码接口上，dispatch / combine 会显式感知这个状态：
+在代码接口上，dispatch / combine 会显式感知这个状态（`GroupCoordinator` 上的 EP 方法）：
 
 ```text
-get_ep_group().dispatch(..., is_sequence_parallel=True/False)
-get_ep_group().combine(..., is_sequence_parallel=True/False)
+dispatch(hidden_states, topk_weights, topk_ids, is_sequence_parallel=...)
+dispatch_router_logits(hidden_states, router_logits, is_sequence_parallel=...)
+combine(hidden_states, is_sequence_parallel=...)
+allocate_combine_input(shape, dtype, device, is_sequence_parallel=...)
+combine_into_output(hidden_states, output, is_sequence_parallel=...)
 ```
 
 `is_sequence_parallel=True` 的含义不是“新建一个 SP group”，而是告诉通信和 MoE 路径：
@@ -248,6 +276,16 @@ get_ep_group().combine(..., is_sequence_parallel=True/False)
 ```text
 当前输入 tokens 已经按 sequence/token 维处于分片状态，
 不要把它当成每个 rank 都有完整 token batch 的普通布局。
+```
+
+模型侧的典型用法（以 DeepSeek-V3.2 的 decoder layer 为例）：
+
+```text
+use_sequence_parallel = self.use_sequence_parallel or hidden_states.shape[0] < full_num_tokens
+
+attention 前：sp_reduce_scatter(hidden_states) 后接 post_attention_layernorm
+MLP 前：如果不是 MoE 路径，sp_all_gather(hidden_states)[:full_num_tokens] 再 sp_reduce_scatter
+MoE 路径：self.mlp(hidden_states, already_sequence_parallel=True)
 ```
 
 ---
@@ -259,6 +297,18 @@ TP 和 SP 切的是不同维度。
 ```text
 TP：切 hidden / head / intermediate / weight 维度；
 SP：切 token / sequence 维度。
+```
+
+SP 使用的 TP group 通信原语在 `vllm/models/common/ops/sequence_parallel.py`：
+
+```text
+sp_shard(x)：把完整 token batch 按 TP rank 切成行分片（不足时补 padding）
+sp_all_gather(x)：把 token shard all-gather 回完整序列
+sp_reduce_scatter(x)：把完整序列在 TP group 内 reduce-scatter 成 token shard
+sp_all_gather_matmul(x, weight)：用 symm_mem 的 fused_all_gather_matmul 把 gather 与 GEMM 重叠
+sp_padding_mask(is_padding, hidden_states)：把 padding mask 同步切成行分片
+is_sequence_parallel_active(is_enabled, num_tokens, min_tokens)：
+  每个 rank 至少分到一个 token 才值得分片，否则保持复制
 ```
 
 典型 dense Transformer 层里，TP 常见模式是：
@@ -323,19 +373,48 @@ SP 切 token；
 二者一起减少 MoE 路径中的重复 token 处理。
 ```
 
+此外 `use_all2all` 会在以下任一条件成立时打开：
+
+```text
+data_parallel_size > 1
+或 use_sequence_parallel_moe
+或 enable_expert_parallel 且 prefill_context_parallel_size > 1
+```
+
 ---
 
 ## 9. SP 和 PP IntermediateTensors 的关系
 
-SP 也会影响 Pipeline Parallel 的中间张量传递。
-
-当前源码里，这部分不是抽象口径，而是直接体现在 `gpu_worker.py` / `gpu_model_runner.py`：
+SP 也会影响 Pipeline Parallel 的中间张量传递，当前实现集中在两处：
 
 ```text
-- `is_residual_scattered_for_sp(...)` 判断 residual 当前是否仍是 sequence-sharded；
-- `get_pp_group().irecv_tensor_dict(..., all_gather_tensors=...)` / `isend_tensor_dict(...)`
-  决定 PP rank 间收发 `IntermediateTensors` 时，哪些张量需要借助 TP group 先做 all-gather；
-- `gpu_model_runner._sync_intermediate_tensors(...)` 会在 QKV + Attention 需要完整 residual 前，对 scattered residual 做 `get_tp_group().all_gather(..., dim=0)`。
+vllm/v1/worker/gpu/pp_utils.py 的 PPHandler
+vllm/distributed/pp_transport/__init__.py 的 IntermediateTensorSpec / PPTransport
+```
+
+判断哪些张量是 SP 分片的方式是：
+
+```text
+PPHandler.allocate_intermediate_tensors() 用 model.make_empty_intermediate_tensors()
+分配本 stage 的中间张量；
+凡第一维不等于 max_num_tokens 的张量，就认为它按 TP rank 分配了行，
+即 self.sequence_parallel = frozenset(k for k, n in rows.items() if n != max_num_tokens)；
+并要求这些张量的行数等于 ceil(max_num_tokens / tp_world_size)。
+```
+
+发送/接收时：
+
+```text
+IntermediateTensorSpec(dtype, row_shape, sequence_parallel) 记录每个张量是否按 TP 行分片；
+NcclTransport 对 sequence_parallel 为真的张量：每个 TP rank 原样发送自己的行；
+对其他张量：发送一份切片，由下一 stage 在 TP group 内 all-gather（all_gather_tensors 标记）。
+```
+
+对应调用是：
+
+```text
+pp_group.isend_tensor_dict(tensors, all_gather_group=get_tp_group(), all_gather_tensors=...)
+pp_group.irecv_tensor_dict(..., all_gather_group=get_tp_group(), all_gather_tensors=...)
 ```
 
 PP stage 之间传递的是 hidden states / residual / intermediate tensors：
@@ -351,15 +430,7 @@ stage i output → send → stage i+1 input
 ```text
 1. 哪些 tensor 可以直接发送本地 shard；
 2. 哪些 tensor 在下游需要完整值，必须先 all-gather；
-3. residual 是否处于 scattered 状态。
-```
-
-例如 residual：
-
-```text
-residual 可能因为 SP 处于 sequence-sharded 状态；
-如果下游 stage 需要完整 residual，
-ModelRunner 需要通过 TP group all_gather 把它还原。
+3. 该张量在接收 stage 的 per-token shape 是否一致。
 ```
 
 所以 SP 不只是 MoE 内部问题，也会影响 PP 的 `IntermediateTensors` 布局协议。
@@ -380,14 +451,20 @@ SP 常见通信不是 attention LSE merge，而是普通 tensor 布局转换和 
 常见原语包括：
 
 ```text
-all_gather:
+all_gather / sp_all_gather:
   把 sequence-sharded activation 还原成完整 hidden states。
+
+reduce_scatter / sp_reduce_scatter:
+  把完整序列在 TP group 内切成 token shard。
 
 all_to_all:
   MoE / EP 场景中按 expert 归属交换 tokens。
 
-combine / scatter:
+combine:
   expert 输出后回到原 token 顺序或原 token shard 布局。
+
+broadcast（PCP 场景）:
+  sync_drafts() 用 get_pcp_group().broadcast 同步 draft tokens / logits。
 ```
 
 和 CP 对比：
@@ -409,11 +486,21 @@ SP 不要求 attention backend 返回 softmax LSE；
 DCP / PCP 才要求 backend 能返回或处理 LSE。
 ```
 
+另一个相关但不同的机制是 ShardQ（`vllm/v1/attention/ops/shardq.py`）：
+
+```text
+ShardQ 在 TP rank 间按 zigzag 方式切分 query token，
+每个 rank 用全部 head 算自己负责的 token；
+它切的是 attention 内部的 query token，而不是 KV context。
+```
+
+这仍属于 token 维并行，不是 DCP 那种 KV context 分片。
+
 ---
 
 ## 11. SP 会不会改变 KV cache layout
 
-通常不会。
+不会。
 
 SP 关注的是：
 
@@ -421,7 +508,7 @@ SP 关注的是：
 forward 中 hidden_states / tokens / residual 如何在 rank 间分布。
 ```
 
-而 CP / DCP / PCP 会影响：
+而 DCP / PCP 会影响：
 
 ```text
 KV cache block size；
@@ -438,7 +525,7 @@ partial attention merge。
 把 KV cache 按 sequence 维分给不同 rank。
 ```
 
-这更接近 CP / DCP / PCP。
+这更接近 DCP。
 
 SP 更准确是：
 
@@ -513,8 +600,9 @@ vLLM 是 inference 框架，它里面的 SP 更集中体现为：
 
 ```text
 1. MoE token dispatch / combine 的 sequence-parallel 输入；
-2. PP IntermediateTensors / residual 的 scattered 布局处理；
-3. 特定 all-to-all backend 下避免重复 token 计算和通信。
+2. PP IntermediateTensors 的 sequence_parallel 标记与 TP all-gather；
+3. 模型层内 sp_shard / sp_all_gather / sp_reduce_scatter 的显式 token 分片；
+4. HyperConnection（enable_hc_sp）等模型专属的 SP 计算。
 ```
 
 所以概念上有相似点：
@@ -537,7 +625,7 @@ vLLM 的 SP 更像推理执行路径里的 token layout 优化；
 | 并行方式 | 切分对象 | 典型目的 | 和 SP 的关系 |
 |---|---|---|---|
 | TP | weight / hidden / heads | 单层矩阵和 attention head 并行 | TP 后 hidden 可能 replicated，SP 可再切 token |
-| PP | layers | 模型层流水 | PP 需要知道 SP 下 intermediate 是否 scattered |
+| PP | layers | 模型层流水 | PP 需要知道 intermediate 是否 SP 分片 |
 | DP | requests / batch replica | 吞吐扩展 | SP MoE 常和 DP + EP + TP 组合出现 |
 | EP | experts | MoE expert 并行 | EP 切 expert，SP 切进入 expert 的 tokens |
 | CP / DCP / PCP | attention context / KV cache | 长上下文 attention 并行 | CP 切 KV context，SP 不负责 LSE attention merge |
@@ -554,7 +642,7 @@ TP / DP / EP / PP 组合产生某种 hidden_states 布局
   → sequence parallel 把 tokens 沿 sequence 维拆成 shard
   → MoE router / dispatch / expert compute 只处理本地 token shard
   → combine 回对应 token 顺序或 shard 布局
-  → 必要时 all_gather 还原给后续 PP stage / dense path
+  → 必要时 sp_all_gather 还原给后续 PP stage / dense path
 ```
 
 它的重点不是：
@@ -578,7 +666,7 @@ attention KV cache 怎么分片。
 不是。
 
 ```text
-PCP = Prefill Context Parallel，服务 prefill attention context；
+PCP = Prefill Context Parallel，把 prefill 的 query chunk 分给多个 PCP rank；
 SP = Sequence Parallel，服务 token/activation layout。
 ```
 
@@ -595,14 +683,16 @@ SP 没有单独的 sequence_parallel_size rank 维度；
 
 ### 16.3 SP 是不是只在 MoE 里有意义？
 
-在当前 vLLM 源码里，SP 最明显的两个使用点是：
+在当前 vLLM 源码里，SP 最明显的使用点是：
 
 ```text
-1. sequence parallel MoE；
-2. V1 编译路径下的 residual / IntermediateTensors sequence-sharded 布局。
+1. sequence parallel MoE（use_sequence_parallel_moe）；
+2. 模型层的 sp_shard / sp_all_gather / sp_reduce_scatter；
+3. PP IntermediateTensors 的 sequence_parallel 标记；
+4. HyperConnection 的 enable_hc_sp。
 ```
 
-所以它不只是“MoE 里的一个布尔开关”，只是 MoE 这条线最容易看见；另一条是 PP + TP + full-graph compile 下 residual 的 scattered / all-gather 协议。
+所以它不只是“MoE 里的一个布尔开关”。
 
 ### 16.4 SP 是否需要 LSE？
 

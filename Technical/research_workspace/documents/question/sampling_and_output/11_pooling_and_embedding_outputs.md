@@ -2,29 +2,33 @@
 
 源码位置：
 
-- `code/vllm/vllm/tasks.py`
-- `code/vllm/vllm/pooling_params.py`
-- `code/vllm/vllm/outputs.py`
-- `code/vllm/vllm/v1/engine/input_processor.py`
-- `code/vllm/vllm/v1/engine/core.py`
-- `code/vllm/vllm/v1/engine/output_processor.py`
-- `code/vllm/vllm/v1/request.py`
-- `code/vllm/vllm/v1/core/sched/output.py`
-- `code/vllm/vllm/v1/core/sched/scheduler.py`
-- `code/vllm/vllm/v1/core/sched/utils.py`
-- `code/vllm/vllm/v1/core/kv_cache_manager.py`
-- `code/vllm/vllm/v1/worker/gpu_input_batch.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/v1/pool/metadata.py`
-- `code/vllm/vllm/v1/outputs.py`
-- `code/vllm/vllm/entrypoints/pooling/offline.py`
-- `code/vllm/vllm/entrypoints/pooling/base/serving.py`
-- `code/vllm/vllm/entrypoints/pooling/embed/protocol.py`
-- `code/vllm/vllm/entrypoints/pooling/classify/protocol.py`
-- `code/vllm/vllm/entrypoints/pooling/scoring/protocol.py`
-- `code/vllm/vllm/entrypoints/pooling/scoring/io_processor.py`
-- `code/vllm/vllm/entrypoints/pooling/classify/serving.py`
-- `code/vllm/vllm/entrypoints/pooling/scoring/serving.py`
+- `vllm/tasks.py`
+- `vllm/pooling_params.py`
+- `vllm/outputs.py`
+- `vllm/v1/engine/input_processor.py`
+- `vllm/v1/engine/core.py`
+- `vllm/v1/engine/output_processor.py`
+- `vllm/v1/request.py`
+- `vllm/v1/core/sched/output.py`
+- `vllm/v1/core/sched/scheduler.py`
+- `vllm/v1/core/sched/utils.py`
+- `vllm/v1/core/kv_cache_manager.py`
+- `vllm/v1/worker/gpu_worker.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/pool/pooling_runner.py`
+- `vllm/v1/worker/gpu/input_batch.py`
+- `vllm/v1/worker/gpu/async_utils.py`
+- `vllm/v1/pool/metadata.py`
+- `vllm/v1/outputs.py`
+- `vllm/entrypoints/pooling/offline.py`
+- `vllm/entrypoints/pooling/base/serving.py`
+- `vllm/entrypoints/pooling/embed/protocol.py`
+- `vllm/entrypoints/pooling/classify/protocol.py`
+- `vllm/entrypoints/pooling/scoring/protocol.py`
+- `vllm/entrypoints/pooling/scoring/io_processor.py`
+- `vllm/entrypoints/pooling/classify/serving.py`
+- `vllm/entrypoints/pooling/scoring/serving.py`
+- `vllm/entrypoints/pooling/token_embed/serving.py`
 
 本问题关注：embedding、pooling、classification、score、rerank、token-level embedding / classification 等非生成任务如何绕开普通 token sampling 路径，并最终返回用户可见输出。
 
@@ -51,6 +55,7 @@ pooling / embedding / rerank 请求在模型 forward 后走：
 
 ```text
 hidden states
+  → PoolingRunner.pool(...)
   → model.pooler(...)
   → pooler output tensor
   → ModelRunnerOutput.pooler_output
@@ -71,14 +76,7 @@ pooling / embedding 共享模型执行前半段，但在 hidden states 之后从
 
 ### 2.1 Pooling task 类型
 
-vLLM 的 pooling task 定义在 `tasks.py`。
-
-源码位置：
-
-- `code/vllm/vllm/tasks.py:8`
-- `code/vllm/vllm/tasks.py:16`
-
-常见任务包括：
+vLLM 的 pooling task 定义在 `vllm/tasks.py` 的 `PoolingTask`：
 
 ```text
 embed：
@@ -100,30 +98,23 @@ embed&token_classify：
   同时需要 embedding 和 token classification 的复合任务。
 ```
 
-score / rerank 语义上通常也走 pooling / classify，只是上层 API 进一步解释输出。
+注意：旧的 `score` 与 `encode` task 已被移除，`check_removed_pooling_task()` 会直接报错并提示改用 `classify`、`token_embed` 或 `token_classify`。
 
-源码中还定义了 score task 到架构语义的映射：
+score / rerank 语义上走 pooling / classify，只是上层 API 进一步解释输出。
+
+`SCORE_TYPE_MAP` 定义了 pooling task 到打分语义的映射：
 
 ```text
-embed          → bi-encoder
-token_embed    → late-interaction
-classify       → cross-encoder
+embed        → bi-encoder
+classify     → cross-encoder
+token_embed  → late-interaction
 ```
-
-源码位置：
-
-- `code/vllm/vllm/tasks.py:18`
-- `code/vllm/vllm/tasks.py:23`
 
 ### 2.2 PoolingParams 是非生成式请求的参数对象
 
 生成式请求使用 `SamplingParams`。
 
-非生成式请求使用 `PoolingParams`。
-
-`PoolingParams` 定义在：
-
-- `code/vllm/vllm/pooling_params.py:37`
+非生成式请求使用 `PoolingParams`（`vllm/pooling_params.py`）。
 
 核心字段包括：
 
@@ -134,14 +125,11 @@ use_activation：
 dimensions：
   embedding 输出维度，常用于 Matryoshka embedding。
 
-step_tag_id：
-  某些 step/tag 相关模型使用。
-
-returned_token_ids：
-  token-level 输出时指定返回哪些 token 位置。
+step_tag_id / returned_token_ids：
+  step pooling 模型使用。
 
 task：
-  embed / classify / token_embed / token_classify 等任务名。
+  embed / classify / token_embed / token_classify / plugin 等任务名。
 
 requires_token_ids：
   pooler 是否需要 token ids。
@@ -150,30 +138,21 @@ skip_reading_prefix_cache：
   是否跳过读取 prefix cache。
 
 late_interaction_params：
-  late interaction / rerank 相关参数。
+  late interaction / rerank 相关参数（cache_query / score_doc）。
+
+late_chunking_params：
+  token_embed 的定长分块 mean pooling。
 
 extra_kwargs：
-  扩展参数，例如 cross-encoder 的 token_type_ids。
+  扩展参数，例如 cross-encoder 的 compressed_token_type_ids。
 
 output_kind：
   输出模式。pooling 强制 FINAL_ONLY。
 ```
 
-源码位置：
-
-- `code/vllm/vllm/pooling_params.py:37`
-- `code/vllm/vllm/pooling_params.py:70`
-
 ### 2.3 PoolingParams 的任务参数白名单
 
-不同 task 允许的参数不同。
-
-源码位置：
-
-- `code/vllm/vllm/pooling_params.py:76`
-- `code/vllm/vllm/pooling_params.py:83`
-
-大致是：
+不同 task 允许的参数不同，由 `valid_parameters` 给出：
 
 ```text
 embed：
@@ -183,27 +162,30 @@ classify：
   use_activation
 
 token_embed：
-  dimensions, use_activation
+  dimensions, use_activation, late_chunking_params
 
 token_classify：
   use_activation
 ```
 
-`PoolingParams.verify()` 会合并模型 pooler 默认配置、设置默认参数，并校验 task 和参数是否合法。
+`PoolingParams.verify(model_config)` 会合并模型 pooler 默认配置、设置默认参数，并校验 task 和参数是否合法。`plugin` task 不走通用校验，直接返回（并默认 `skip_reading_prefix_cache=True`），由插件自行配置和校验。
 
-源码位置：
+`__post_init__()` 会先做两件事：
 
-- `code/vllm/vllm/pooling_params.py:89`
-- `code/vllm/vllm/pooling_params.py:107`
+```text
+check_removed_pooling_task(task)   # 拦掉 score / encode
+output_kind 必须是 FINAL_ONLY，否则报错
+```
 
 ### 2.4 token-level task 为什么会跳过 prefix cache
 
-`token_embed` / `token_classify` 默认会设置 `skip_reading_prefix_cache=True`。
+`_merge_default_parameters()` 中，`token_embed` / `token_classify` 默认会设置：
 
-源码位置：
+```text
+skip_reading_prefix_cache = True
+```
 
-- `code/vllm/vllm/pooling_params.py:124`
-- `code/vllm/vllm/pooling_params.py:131`
+启用 late chunking 时也会强制把它设为 True。
 
 原因是：
 
@@ -217,12 +199,7 @@ token-level 输出要求返回 prompt 内多个 token 位置的 hidden states / 
 
 ### 2.5 pooling 强制 FINAL_ONLY
 
-pooling 输出强制使用 `RequestOutputKind.FINAL_ONLY`。
-
-源码位置：
-
-- `code/vllm/vllm/pooling_params.py:230`
-- `code/vllm/vllm/pooling_params.py:235`
+pooling 输出强制使用 `RequestOutputKind.FINAL_ONLY`，由 `PoolingParams.__post_init__()` 校验。
 
 这和生成式 streaming 不同：
 
@@ -246,13 +223,6 @@ Embedding 请求会转换成：
 PoolingParams(task="embed", dimensions=..., use_activation=...)
 ```
 
-源码位置：
-
-- `code/vllm/vllm/entrypoints/pooling/embed/protocol.py:39`
-- `code/vllm/vllm/entrypoints/pooling/embed/protocol.py:44`
-- `code/vllm/vllm/entrypoints/pooling/embed/protocol.py:75`
-- `code/vllm/vllm/entrypoints/pooling/embed/protocol.py:80`
-
 ### 3.2 Classification API
 
 Classification 请求会转换成：
@@ -261,27 +231,24 @@ Classification 请求会转换成：
 PoolingParams(task="classify", use_activation=...)
 ```
 
-源码位置：
-
-- `code/vllm/vllm/entrypoints/pooling/classify/protocol.py:31`
-- `code/vllm/vllm/entrypoints/pooling/classify/protocol.py:35`
-- `code/vllm/vllm/entrypoints/pooling/classify/protocol.py:44`
-- `code/vllm/vllm/entrypoints/pooling/classify/protocol.py:48`
-
 ### 3.3 Score / rerank API
 
-score / rerank 默认走 cross-encoder 分类任务，即：
+score / rerank 的 task 不是硬编码的 `classify`，而是先取模型选中的 pooling task，再查 `SCORE_TYPE_MAP`：
 
 ```text
-PoolingParams(task="classify")
+ServingScores.__init__:
+  pooling_task = model_config.get_pooling_task(supported_tasks)
+  score_type = SCORE_TYPE_MAP[pooling_task]
+  io_processor_name = score_type（late-interaction 且开启 flash 时换成 flash-late-interaction）
 ```
 
-源码位置：
+也就是：
 
-- `code/vllm/vllm/entrypoints/pooling/scoring/protocol.py:77`
-- `code/vllm/vllm/entrypoints/pooling/scoring/protocol.py:81`
-- `code/vllm/vllm/entrypoints/pooling/scoring/io_processor.py:445`
-- `code/vllm/vllm/entrypoints/pooling/scoring/io_processor.py:447`
+```text
+embed 模型      → bi-encoder
+classify 模型   → cross-encoder
+token_embed 模型 → late-interaction
+```
 
 rerank 的输入会被组装成 query-document pair：
 
@@ -291,47 +258,33 @@ RerankRequest.documents  → 右侧输入列表
 每个 query-doc pair      → 一个 engine prompt / pooling request
 ```
 
-源码位置：
-
-- `code/vllm/vllm/entrypoints/pooling/scoring/io_processor.py:357`
-- `code/vllm/vllm/entrypoints/pooling/scoring/io_processor.py:367`
-- `code/vllm/vllm/entrypoints/pooling/scoring/io_processor.py:426`
-- `code/vllm/vllm/entrypoints/pooling/scoring/io_processor.py:474`
-
 cross-encoder 的 `token_type_ids` 会压缩到：
 
 ```text
 PoolingParams.extra_kwargs["compressed_token_type_ids"]
 ```
 
-源码位置：
-
-- `code/vllm/vllm/entrypoints/pooling/scoring/io_processor.py:463`
-- `code/vllm/vllm/entrypoints/pooling/scoring/io_processor.py:467`
-
 worker 侧后续会把它展开成模型 forward 需要的 `token_type_ids`。
-
-源码位置：
-
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:1061`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:1071`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:1094`
 
 ### 3.4 serving 层统一调用 encode
 
-pooling serving 层会统一准备 pooling params，然后调用 engine 的 encode 路径。
+pooling serving 层（`vllm/entrypoints/pooling/base/serving.py`）会统一准备 pooling params，校验后调用 engine 的 encode 入口：
 
-源码位置：
-
-- `code/vllm/vllm/entrypoints/pooling/base/serving.py:111`
-- `code/vllm/vllm/entrypoints/pooling/base/serving.py:118`
-- `code/vllm/vllm/entrypoints/pooling/base/serving.py:139`
-- `code/vllm/vllm/entrypoints/pooling/base/serving.py:175`
+```text
+pooling_params.verify(self.model_config)
+for engine_input in ctx.engine_inputs:
+  generator = self.engine_client.encode(
+      request_id=...,
+      prompt=engine_input["prompts"],
+      pooling_params=engine_input["params"],
+      ...
+  )
+```
 
 可以理解为：
 
 ```text
-embedding / classify / score / rerank API 的差异，
+embedding / classify / score / rerank / token_embed API 的差异，
 大部分在 entrypoint 层转成不同 task 的 PoolingParams；
 进入 EngineCore 后，它们都走 pooling 请求主链路。
 ```
@@ -345,40 +298,25 @@ embedding / classify / score / rerank API 的差异，
 V1 `InputProcessor._validate_params()` 对 pooling 请求会做：
 
 ```text
-- 确认模型支持 pooling；
-- 自动补默认 task；
+- 确认模型有支持的 pooling task；
+- task 为空时按优先级补默认值：token_embed → token_classify → plugin；
 - 校验 task 是否在模型支持列表内；
-- 调用 params.verify()。
+- 调用 params.verify(model_config)。
 ```
-
-源码位置：
-
-- `code/vllm/vllm/v1/engine/input_processor.py:118`
-- `code/vllm/vllm/v1/engine/input_processor.py:139`
 
 ### 4.2 process_inputs clone PoolingParams
 
 `InputProcessor.process_inputs()` 对非 `SamplingParams` 的参数会 clone：
 
 ```text
-pooling_params = params.clone()
+pooling_params = params.clone()   # deepcopy
 ```
-
-源码位置：
-
-- `code/vllm/vllm/v1/engine/input_processor.py:311`
-- `code/vllm/vllm/v1/engine/input_processor.py:330`
 
 随后构造 `EngineCoreRequest`，其中携带：
 
 ```text
 pooling_params=pooling_params
 ```
-
-源码位置：
-
-- `code/vllm/vllm/v1/engine/input_processor.py:370`
-- `code/vllm/vllm/v1/engine/input_processor.py:385`
 
 `EngineCoreRequest` 同时有：
 
@@ -389,31 +327,15 @@ pooling_params
 
 并通过 `params` 属性在无 sampling 时返回 pooling params。
 
-源码位置：
-
-- `code/vllm/vllm/v1/engine/__init__.py:94`
-- `code/vllm/vllm/v1/engine/__init__.py:145`
-
 ### 4.3 Request 保存 pooling_params
 
 `Request.from_engine_core_request()` 会把 `EngineCoreRequest.pooling_params` 传入运行时 `Request`。
-
-源码位置：
-
-- `code/vllm/vllm/v1/request.py:213`
-- `code/vllm/vllm/v1/request.py:225`
-- `code/vllm/vllm/v1/request.py:226`
 
 `Request.__init__()` 保存：
 
 ```text
 self.pooling_params
 ```
-
-源码位置：
-
-- `code/vllm/vllm/v1/request.py:84`
-- `code/vllm/vllm/v1/request.py:85`
 
 对 pooling 请求来说：
 
@@ -423,19 +345,15 @@ self.max_tokens = 1
 
 它不是说 pooling 真的要生成一个 token，而是让 request 生命周期和调度框架可以用统一字段表达“这个请求最多只需要一个最终输出”。
 
-源码位置：
+prefix cache 读取限制不再用 `Request.skip_reading_prefix_cache`，而是：
 
-- `code/vllm/vllm/v1/request.py:106`
-- `code/vllm/vllm/v1/request.py:107`
-- `code/vllm/vllm/v1/request.py:108`
+```text
+Request.get_prefix_cache_hit_limit()
+  → 若 params.skip_reading_prefix_cache 为真，返回 0
+  → 否则 None（不受限）
+```
 
-`Request.skip_reading_prefix_cache` 也会读取 `PoolingParams.skip_reading_prefix_cache`。
-
-源码位置：
-
-- `code/vllm/vllm/v1/request.py:281`
-- `code/vllm/vllm/v1/request.py:288`
-- `code/vllm/vllm/v1/request.py:291`
+`Request.skip_reading_external_kv` 表示：一旦 prefix cache 被限流，就不再用外部 KV connector 命中。
 
 ---
 
@@ -462,26 +380,11 @@ V1 Scheduler 的基本目标是让：
 request.num_computed_tokens 追上 request.num_tokens_with_spec
 ```
 
-源码位置：
-
-- `code/vllm/vllm/v1/core/sched/scheduler.py:388`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:399`
-
 ### 5.2 pooling 请求仍会查询 prefix cache
 
 WAITING 请求，包括 pooling 请求，仍然会查 prefix cache。
 
-源码位置：
-
-- `code/vllm/vllm/v1/core/sched/scheduler.py:672`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:712`
-
-但如果 `PoolingParams.skip_reading_prefix_cache=True`，则 KVCacheManager 会跳过读取 prefix cache。
-
-源码位置：
-
-- `code/vllm/vllm/v1/core/kv_cache_manager.py:214`
-- `code/vllm/vllm/v1/core/kv_cache_manager.py:219`
+但查找范围受 `Request.get_max_cache_hit_length()` 限制；`prefix_cache_hit_limit` 为 0 时等价于跳过读取。
 
 这对 token-level pooling 很重要，因为 token-level 输出通常要求完整 hidden states。
 
@@ -493,18 +396,7 @@ Scheduler 计算本轮要调度的新 token 数：
 num_new_tokens = request.num_tokens - num_computed_tokens
 ```
 
-源码位置：
-
-- `code/vllm/vllm/v1/core/sched/scheduler.py:843`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:847`
-
 源码注释说明：pooling 请求如果要 chunked prefill，必须显式启用 `enable_chunked_prefill`，否则 token budget 不够时会停止调度。
-
-源码位置：
-
-- `code/vllm/vllm/v1/core/sched/scheduler.py:871`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:874`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:879`
 
 原因是：
 
@@ -518,18 +410,7 @@ pooling 输出通常要等整个 prompt 的 hidden states / pooling 结果完整
 
 pooling 请求仍然会分配 KV cache slots。
 
-源码位置：
-
-- `code/vllm/vllm/v1/core/sched/scheduler.py:942`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:954`
-
 调度成功后，同样进入 `RUNNING`，并更新 `num_computed_tokens`。
-
-源码位置：
-
-- `code/vllm/vllm/v1/core/sched/scheduler.py:1008`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:1027`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:1028`
 
 这说明：
 
@@ -550,16 +431,9 @@ block_ids
 prompt_token_ids
 ```
 
-源码位置：
-
-- `code/vllm/vllm/v1/core/sched/output.py:32`
-- `code/vllm/vllm/v1/core/sched/output.py:38`
-- `code/vllm/vllm/v1/core/sched/output.py:55`
-- `code/vllm/vllm/v1/core/sched/output.py:60`
-
 ---
 
-## 6. Worker / InputBatch 如何保存 pooling 状态
+## 6. Worker / PoolingRunner 如何保存 pooling 状态
 
 ### 6.1 GPUModelRunner 判断是否 pooling model
 
@@ -569,42 +443,45 @@ prompt_token_ids
 model_config.runner_type == "pooling"
 ```
 
-设置 `self.is_pooling_model`，并据此判断当前模型是否是 pooling runner。
-
-源码位置：
-
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:480`
+设置 `self.is_pooling_model`，并据此判断当前模型是否是 pooling runner；`self.pooling_runner` 只在最后一个 PP rank 上初始化。
 
 ### 6.2 新请求进入 worker 时应用 pooling params
 
-新请求进入 worker 时，如果是 pooling model：
+`GPUModelRunner.add_requests()` 收到新请求时，如果是 pooling model：
 
 ```text
-1. 要求 pooling_params 不为空；
-2. 要求 pooling_params.task 已设置；
-3. 通过 model.pooler.get_pooling_updates(task).apply(pooling_params)
-   把 task 相关默认值 / pooler 更新应用到 params。
+assert new_req_data.pooling_params is not None
+self.pooling_runner.add_request(
+    req_id, req_index, new_req_data.pooling_params, new_req_data.prompt_token_ids,
+)
 ```
 
-源码位置：
+`PoolingRunner.add_request()` 会：
 
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:1256`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:1261`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:1263`
+```text
+1. 校验 pooling_params.task 在 supported_tasks 内；
+2. 通过 model.pooler.get_pooling_updates(task).apply(pooling_params)
+   把 task 相关默认值 / pooler 更新应用到 params；
+3. late-interaction runner 注册该请求；
+4. 保存 pooling_params / PoolingStates；
+5. requires_token_ids 时把 prompt_token_ids 转成 tensor 缓存。
+```
 
 这一步对应生成式请求里的 sampling params 缓存，但 pooling 还要让模型 pooler 根据 task 做参数更新。
 
-### 6.3 InputBatch 保存 pooling params 和 pooling states
+### 6.3 PoolingRunner 保存 pooling params 和 pooling states
 
-`InputBatch` 会保存每个请求的 pooling params 和 pooling states。
+pooling 状态保存在 `PoolingRunner` 内部字典中，而不是 `InputBatch`：
 
-源码位置：
+```text
+pooling_params: dict[req_index, PoolingParams]
+pooling_states: dict[req_index, PoolingStates]
+prompt_token_ids: dict[req_index, Tensor]
+```
 
-- `code/vllm/vllm/v1/worker/gpu_input_batch.py:939`
-- `code/vllm/vllm/v1/worker/gpu_input_batch.py:943`
-- `code/vllm/vllm/v1/worker/gpu_input_batch.py:947`
+`PoolingStates` 里可以缓存 hidden states（用于 chunked prefill + ALL pooling 的聚合）。
 
-这些状态用于后续构造 `PoolingMetadata`。
+请求被移除或结束时，分别调用 `remove_request()` / `on_requests_finished()` 清理。
 
 ---
 
@@ -612,7 +489,7 @@ model_config.runner_type == "pooling"
 
 ### 7.1 构造 PoolingMetadata
 
-`InputBatch` 构造 `PoolingMetadata` 时会收集：
+`PoolingRunner._get_pooling_metadata()` 会收集：
 
 ```text
 - 当前 batch 的 pooling params；
@@ -621,18 +498,7 @@ model_config.runner_type == "pooling"
 - 如果任一 params 需要 token ids，则额外构造 CPU prompt token ids tensor。
 ```
 
-源码位置：
-
-- `code/vllm/vllm/v1/worker/gpu_input_batch.py:947`
-- `code/vllm/vllm/v1/worker/gpu_input_batch.py:954`
-- `code/vllm/vllm/v1/worker/gpu_input_batch.py:959`
-
-`PoolingMetadata` 要求每个 pooling param 都有 task。
-
-源码位置：
-
-- `code/vllm/vllm/v1/pool/metadata.py:57`
-- `code/vllm/vllm/v1/pool/metadata.py:72`
+`PoolingMetadata.__post_init__()` 要求每个 pooling param 都有 task。
 
 ### 7.2 PoolingMetadata 解决什么问题
 
@@ -646,7 +512,7 @@ pooler 需要知道：
 - token-level 输出是否需要 prompt token ids。
 ```
 
-这不是 `SamplingMetadata` 能表达的内容，所以 pooling 有独立的 `PoolingMetadata`。
+这不是生成式采样参数能表达的内容，所以 pooling 有独立的 `PoolingMetadata`。
 
 ### 7.3 Pooling cursor
 
@@ -658,23 +524,24 @@ seq_lens
 query_start_loc
 ```
 
-构造每个请求在当前 hidden states 中的 first / last token 索引。
+构造每个请求在当前 hidden states 中的 first / last token 索引，并算出：
 
-源码位置：
-
-- `code/vllm/vllm/v1/pool/metadata.py:116`
-- `code/vllm/vllm/v1/pool/metadata.py:158`
+```text
+partial_prefill：prompt_lens != num_scheduled_tokens
+finished_mask：prompt_lens == seq_lens
+```
 
 它的作用可以理解为：
 
 ```text
 告诉 pooler：
-  这个 batch 中每个请求的 pooling 位置在哪里。
+  这个 batch 中每个请求的 pooling 位置在哪里；
+  以及哪些请求的 prompt 已经算完，可以产出最终结果。
 ```
 
 ---
 
-## 8. hidden states 后如何分叉：_pool vs compute_logits/sample
+## 8. hidden states 后如何分叉：pool() vs sample_tokens()
 
 ### 8.1 forward 前半段仍然一样
 
@@ -688,85 +555,68 @@ pooling 请求在 forward 前仍然会准备：
 - multimodal / encoder / token_type_ids 等 model kwargs。
 ```
 
-GPUModelRunner 仍会构造 slot mapping 和 attention metadata。
-
-源码位置：
-
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4297`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4308`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4324`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4363`
+`GPUModelRunner.execute_model()` 仍会调用 `prepare_attn()` 构造 block tables / slot mappings，用 `build_slot_mappings_by_layer()` 得到分层 slot mapping，并由 `model_state.prepare_attn()` 构造 attention metadata。
 
 随后仍在 `set_forward_context(attn_metadata, ...)` 下执行模型 forward。
 
-源码位置：
-
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4363`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4379`
-
 ### 8.2 forward 后拿到 hidden states
 
-模型 forward 后得到 `hidden_states`。
-
-源码位置：
-
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4380`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4388`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4394`
+模型 forward 后得到 `hidden_states`，连同 `input_batch` / `attn_metadata` 等一起存进 `ExecuteModelState`。
 
 这里是 generation 和 pooling 的真正分叉点。
 
-### 8.3 pooling model 直接走 _pool
+### 8.3 pooling model 走 pool()，generation model 走 sample_tokens()
 
-如果是 pooling model：
-
-```text
-return self._pool(...)
-```
-
-源码位置：
-
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4405`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4407`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4412`
-
-生成式模型才会继续：
+`GPUWorker.execute_model()` 在得到中间结果后判断：
 
 ```text
-sample_hidden_states = hidden_states[logits_indices]
-logits = self.model.compute_logits(sample_hidden_states)
+if self.model_runner.is_pooling_model and output is None:
+    output = self.model_runner.pool()
+...
+if self.model_runner.is_pooling_model:
+    return self.model_runner.pool()
 ```
 
-源码位置：
+`GPUModelRunner.pool()` 取出 `execute_model_state.hidden_states`，交给 `PoolingRunner.pool()`：
 
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4414`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4415`
+```text
+pooler_output, finished_mask = self.pooling_runner.pool(
+    hidden_states, input_batch, self.req_states
+)
+```
+
+生成式模型则继续走 `sample_tokens()`：
+
+```text
+hidden_states[logits_indices]
+  → self.model.compute_logits(sample_hidden_states)
+  → self.sampler(logits, input_batch) / rejection_sampler
+```
 
 因此最关键的分叉是：
 
 ```text
-_model_forward()
+execute_model()
   → hidden_states
-      → pooling model：_pool(hidden_states)
-      → generation model：compute_logits(hidden_states[logits_indices]) → sampler
+      → pooling model：pool()
+          → PoolingRunner.pool()
+          → model.pooler(...)
+      → generation model：sample_tokens()
+          → compute_logits(hidden_states[logits_indices])
+          → sampler
 ```
 
 ---
 
-## 9. _pool 如何生成 ModelRunnerOutput.pooler_output
+## 9. pool() 如何生成 ModelRunnerOutput.pooler_output
 
 ### 9.1 PoolerOutput 类型
 
-worker 内部的 `PoolerOutput` 类型定义为：
+worker 内部的 `PoolerOutput` 类型别名定义为：
 
 ```text
 torch.Tensor | list[torch.Tensor] | list[torch.Tensor | None]
 ```
-
-源码位置：
-
-- `code/vllm/vllm/v1/outputs.py:180`
-- `code/vllm/vllm/v1/outputs.py:182`
 
 `ModelRunnerOutput.pooler_output` 是按请求展开后的：
 
@@ -774,81 +624,59 @@ torch.Tensor | list[torch.Tensor] | list[torch.Tensor | None]
 list[torch.Tensor | None] | None
 ```
 
-源码位置：
+### 9.2 PoolingRunner.pool 主流程
 
-- `code/vllm/vllm/v1/outputs.py:233`
-- `code/vllm/vllm/v1/outputs.py:259`
-- `code/vllm/vllm/v1/outputs.py:260`
-
-### 9.2 _pool 主流程
-
-`_pool()` 中会：
+`PoolingRunner.pool()` 中会：
 
 ```text
-1. 截取本 step 的 hidden states；
+1. 把 hidden states 截到 input_batch.num_tokens；
 2. 构造 PoolingMetadata；
-3. 构造 pooling cursor；
+3. 构造 pooling cursor（first / last token 索引 + finished_mask）；
 4. 调用 model.pooler(hidden_states, pooling_metadata)；
-5. 判断哪些请求已经完成；
-6. 对 late-interaction 等场景做 postprocess；
-7. 只返回已完成请求的 pooler output，未完成请求返回 None；
-8. 将输出拷到 CPU，CUDA-like 平台可走异步 D2H。
+5. late-interaction 等场景下由 LateInteractionRunner 做 postprocess；
+6. 返回 pooler output 与 finished_mask。
 ```
 
-源码位置：
+`GPUModelRunner.pool()` 随后：
 
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3392`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3404`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3407`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3408`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3415`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3416`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3420`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3424`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3431`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3437`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3443`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3450`
+```text
+1. 后处理 KV connector；
+2. 非最后一个 PP rank 只返回 KV / EC connector 输出；
+3. 构造 ModelRunnerOutput（req_ids / kv_connector_output / ec_connector_output）；
+4. 交给 AsyncPoolingOutput 做异步 D2H；
+5. 更新 num_computed_tokens。
+```
 
 ### 9.3 为什么 pooler_output 里会有 None
 
-`_pool()` 会用：
+是否完成由 `PoolingCursor.get_finished_mask()` 判定，即：
 
 ```text
-seq_len == prompt_len
+prompt_lens == seq_lens
 ```
 
-判断请求是否已经完成 pooling。
-
-源码位置：
-
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3420`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3423`
-
-如果当前 step 只是 chunked prefill 的中间段，请求还没有完整 prompt hidden states，则这个请求的 pooler output 是 `None`。
+如果当前 step 只是 chunked prefill 的中间段，请求还没有完整 prompt hidden states，`finished_mask` 为 False。
 
 所以：
 
 ```text
-pooler_output is None：
+finished_mask=False：
   当前请求还没完成，不应该返回最终 pooling 输出。
 
-pooler_output is not None：
+finished_mask=True：
   当前请求已经完整计算，可以被 Scheduler 标记 finished。
 ```
 
 ### 9.4 异步拷贝到 CPU
 
-CUDA-like 平台会返回 `AsyncGPUPoolingModelRunnerOutput`，异步把 pooler output 从 GPU 拷到 CPU。
+`AsyncPoolingOutput`（`vllm/v1/worker/gpu/async_utils.py`）负责把 pooler output 从 GPU 异步拷到 CPU：
 
-只会拷贝 `finished_mask=True` 的输出，未完成项保持 `None`。
+```text
+- pooler_output 是单个 tensor 且所有请求都 finished 时，整块 non_blocking 拷贝；
+- 否则按请求 unbind，只拷贝 finished_mask=True 的项，未完成项保持 None。
+```
 
-源码位置：
-
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:345`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:390`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:412`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:3450`
+`get_output()` 里等 `copy_event` 完成后再把结果写回 `ModelRunnerOutput.pooler_output`。
 
 ---
 
@@ -862,17 +690,7 @@ CUDA-like 平台会返回 `AsyncGPUPoolingModelRunnerOutput`，异步把 pooler 
 pooler_outputs = model_runner_output.pooler_output
 ```
 
-源码位置：
-
-- `code/vllm/vllm/v1/core/sched/scheduler.py:1551`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:1560`
-
-每个 request 通过 `req_id_to_index` 找到自己在 batch 中的位置。
-
-源码位置：
-
-- `code/vllm/vllm/v1/core/sched/scheduler.py:1632`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:1677`
+每个 request 通过 batch 内顺序 / `req_index` 找到自己的位置。
 
 ### 10.2 生成式和 pooling 的回收分支
 
@@ -892,34 +710,19 @@ pooler_outputs[req_index]
 
 取 tensor。
 
-源码位置：
-
-- `code/vllm/vllm/v1/core/sched/scheduler.py:1632`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:1677`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:1684`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:1688`
-
 如果有 `new_token_ids`，走生成式更新：
 
 ```text
 _update_request_with_output()
 ```
 
-源码位置：
-
-- `code/vllm/vllm/v1/core/sched/scheduler.py:1684`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:1685`
-
 如果没有新 token，但请求是 pooling 且 `pooler_output is not None`，则直接完成请求：
 
 ```text
-FINISHED_STOPPED
+request.status = FINISHED_STOPPED
 ```
 
-源码位置：
-
-- `code/vllm/vllm/v1/core/sched/scheduler.py:1688`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:1690`
+源码注释是“Pooling stops as soon as there is output.”
 
 这说明 pooling 的完成条件不是 EOS / stop token，而是：
 
@@ -935,12 +738,6 @@ Scheduler 构造 `EngineCoreOutput` 时会把 pooling tensor 放入：
 pooling_output
 ```
 
-源码位置：
-
-- `code/vllm/vllm/v1/core/sched/scheduler.py:1793`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:1795`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:1801`
-
 `EngineCoreOutput` 同时有生成式字段和 pooling 字段：
 
 ```text
@@ -948,19 +745,13 @@ new_token_ids
 pooling_output
 ```
 
-源码位置：
-
-- `code/vllm/vllm/v1/engine/__init__.py:175`
-- `code/vllm/vllm/v1/engine/__init__.py:188`
-
 ### 10.4 stop check 不处理 pooling
 
-生成式 stop 检查函数 `check_stop()` 明确断言不是 pooling 请求。
+生成式 stop 检查函数 `check_stop()` 开头就断言：
 
-源码位置：
-
-- `code/vllm/vllm/v1/core/sched/utils.py:94`
-- `code/vllm/vllm/v1/core/sched/utils.py:97`
+```text
+assert not request.pooling_params
+```
 
 这也说明：
 
@@ -977,12 +768,6 @@ pooling 请求不靠 stop token / EOS / max_tokens 结束，
 
 对 sampling 请求，`RequestState.from_new_request()` 会创建 detokenizer 和 logprobs processor。
 
-源码位置：
-
-- `code/vllm/vllm/v1/engine/output_processor.py:222`
-- `code/vllm/vllm/v1/engine/output_processor.py:226`
-- `code/vllm/vllm/v1/engine/output_processor.py:230`
-
 对 pooling 请求：
 
 ```text
@@ -990,12 +775,6 @@ logprobs_processor = None
 detokenizer = None
 output_kind = request.pooling_params.output_kind
 ```
-
-源码位置：
-
-- `code/vllm/vllm/v1/engine/output_processor.py:239`
-- `code/vllm/vllm/v1/engine/output_processor.py:240`
-- `code/vllm/vllm/v1/engine/output_processor.py:246`
 
 原因很直接：
 
@@ -1012,39 +791,20 @@ pooling 输出是 tensor，不是 token id 序列；
 pooling_output
 ```
 
-源码位置：
-
-- `code/vllm/vllm/v1/engine/output_processor.py:584`
-- `code/vllm/vllm/v1/engine/output_processor.py:626`
-- `code/vllm/vllm/v1/engine/output_processor.py:627`
-
 只有当 `pooling_output is None` 时，才走生成式的 detokenize 和 logprobs 更新。
 
-源码位置：
-
-- `code/vllm/vllm/v1/engine/output_processor.py:644`
-- `code/vllm/vllm/v1/engine/output_processor.py:647`
-- `code/vllm/vllm/v1/engine/output_processor.py:657`
+如果 multimodal cache miss 且 `detokenizer is None` 并带 ERROR，会构造 retryable `RequestError`，并用 `EMPTY_CPU_TENSOR` 占位 `pooling_output`。
 
 如果 `pooling_output is not None`，后面会构造 pooling request output。
 
 ### 11.3 make_request_output 构造 PoolingRequestOutput
 
-`make_request_output()` 中，如果 `pooling_output is not None`，会创建：
+`make_request_output()` 中，如果 `pooling_output is not None`（在 FINAL_ONLY 判定之后、stream_interval 判定之前），会创建：
 
 ```text
 PoolingOutput(data=pooling_output)
 PoolingRequestOutput(...)
 ```
-
-源码位置：
-
-- `code/vllm/vllm/v1/engine/output_processor.py:313`
-- `code/vllm/vllm/v1/engine/output_processor.py:316`
-- `code/vllm/vllm/v1/engine/output_processor.py:330`
-- `code/vllm/vllm/v1/engine/output_processor.py:338`
-- `code/vllm/vllm/v1/engine/output_processor.py:353`
-- `code/vllm/vllm/v1/engine/output_processor.py:355`
 
 对外的 `PoolingOutput` 只是包装一个 tensor：
 
@@ -1052,19 +812,7 @@ PoolingRequestOutput(...)
 data: torch.Tensor
 ```
 
-源码位置：
-
-- `code/vllm/vllm/outputs.py:66`
-- `code/vllm/vllm/outputs.py:82`
-
-`PoolingRequestOutput` 定义在：
-
-- `code/vllm/vllm/outputs.py:205`
-- `code/vllm/vllm/outputs.py:208`
-- `code/vllm/vllm/outputs.py:220`
-- `code/vllm/vllm/outputs.py:232`
-
-它包含：
+`PoolingRequestOutput` 包含：
 
 ```text
 request_id
@@ -1072,6 +820,8 @@ outputs
 num_cached_tokens
 prompt_token_ids
 finished
+error
+late_chunking
 ```
 
 ---
@@ -1086,40 +836,31 @@ finished
 list[PoolingRequestOutput]
 ```
 
-源码位置：
-
-- `code/vllm/vllm/entrypoints/pooling/offline.py:120`
-- `code/vllm/vllm/entrypoints/pooling/offline.py:136`
-
-它是所有 pooling 任务的底座。
+它是所有 pooling 任务的底座，内部按 `pooling_task` 分发到不同的 io_processor。
 
 ### 12.2 EmbeddingRequestOutput
 
 `LLM.embed()` 会调用：
 
 ```text
-encode(..., pooling_task="embed")
+encode(..., pooling_task="embed"（或 "token_embed"）)
 ```
 
-再把 `PoolingRequestOutput` 转成 `EmbeddingRequestOutput`。
+再按模型 pooling task 决定返回什么：
 
-源码位置：
+```text
+embed 模型：
+  每个 PoolingRequestOutput → EmbeddingRequestOutput
 
-- `code/vllm/vllm/entrypoints/pooling/offline.py:199`
-- `code/vllm/vllm/entrypoints/pooling/offline.py:242`
+token_embed 模型：
+  直接返回 PoolingRequestOutput（outputs.data 是 token 维矩阵）
+```
 
 `EmbeddingOutput.from_base()` 要求 pooling tensor 是 1-D，并转成：
 
 ```text
 list[float]
 ```
-
-源码位置：
-
-- `code/vllm/vllm/outputs.py:244`
-- `code/vllm/vllm/outputs.py:255`
-- `code/vllm/vllm/outputs.py:256`
-- `code/vllm/vllm/outputs.py:261`
 
 ### 12.3 ClassificationRequestOutput
 
@@ -1131,66 +872,32 @@ encode(..., pooling_task="classify")
 
 再转换成 `ClassificationRequestOutput`。
 
-源码位置：
-
-- `code/vllm/vllm/entrypoints/pooling/offline.py:244`
-- `code/vllm/vllm/entrypoints/pooling/offline.py:287`
-
 `ClassificationOutput.from_base()` 要求 pooling tensor 是 1-D probability / logit vector，并转成：
 
 ```text
 list[float]
 ```
 
-源码位置：
-
-- `code/vllm/vllm/outputs.py:283`
-- `code/vllm/vllm/outputs.py:294`
-- `code/vllm/vllm/outputs.py:295`
-- `code/vllm/vllm/outputs.py:301`
-
 HTTP classification serving 会：
 
 ```text
 1. 从 final_res.outputs 转 ClassificationOutput；
 2. 取 np.argmax(probs) 作为 predicted index；
-3. 返回 label / probs / num_classes。
+3. 用 hf_config.id2label 映射 label；
+4. 返回 label / probs / num_classes。
 ```
-
-源码位置：
-
-- `code/vllm/vllm/entrypoints/pooling/classify/serving.py:36`
-- `code/vllm/vllm/entrypoints/pooling/classify/serving.py:72`
 
 ### 12.4 ScoringRequestOutput
 
 `ScoringOutput.from_base()` 会对 pooling tensor 做 `squeeze()`，要求最终是标量，然后返回 Python `float`。
 
-源码位置：
-
-- `code/vllm/vllm/outputs.py:323`
-- `code/vllm/vllm/outputs.py:333`
-- `code/vllm/vllm/outputs.py:334`
-- `code/vllm/vllm/outputs.py:342`
-
-`ScoringRequestOutput.from_base()` 包装 score 输出。
-
-源码位置：
-
-- `code/vllm/vllm/outputs.py:348`
-- `code/vllm/vllm/outputs.py:350`
-- `code/vllm/vllm/outputs.py:353`
+如果请求带 error，`ScoringRequestOutput.from_base()` 用 `ScoringOutput(0.0)` 占位；同理 `EmbeddingRequestOutput` / `ClassificationRequestOutput` 在 error 时返回空列表输出。
 
 HTTP score response 会将每个 `PoolingRequestOutput` 转成 `ScoringRequestOutput`，并写入：
 
 ```text
 ScoreResponseData.score
 ```
-
-源码位置：
-
-- `code/vllm/vllm/entrypoints/pooling/scoring/serving.py:101`
-- `code/vllm/vllm/entrypoints/pooling/scoring/serving.py:136`
 
 ### 12.5 RerankResponse
 
@@ -1200,12 +907,7 @@ rerank response 复用 scoring 的 pooling 结果：
 每个 document 对应一个 relevance_score。
 ```
 
-最终会按 `relevance_score` 降序排序，并按 `top_n` 截断。
-
-源码位置：
-
-- `code/vllm/vllm/entrypoints/pooling/scoring/serving.py:138`
-- `code/vllm/vllm/entrypoints/pooling/scoring/serving.py:184`
+最终会按 `relevance_score` 降序排序，并按 `top_n` 截断（`top_n <= 0` 时取全部）。
 
 所以 rerank 不是一个完全独立的底层执行链路，而是：
 
@@ -1221,12 +923,9 @@ query-doc pairs
 
 `token_embed` / `token_classify` 在参数层受支持。
 
-源码位置：
-
-- `code/vllm/vllm/pooling_params.py:79`
-- `code/vllm/vllm/pooling_params.py:83`
-
 这类输出通常保留为基础 `PoolingRequestOutput.outputs.data` 的 token 维 tensor，不像 embedding / classification / scoring 那样总是转换成单个向量或标量。
+
+`token_embed` 的 HTTP serving（`ServingTokenEmbedding`）直接输出矩阵，并在启用 late chunking 时附带 `late_chunking` 元数据。
 
 ---
 
@@ -1248,13 +947,6 @@ pooling：
 ModelRunnerOutput.pooler_output
 ```
 
-源码位置：
-
-- `code/vllm/vllm/v1/outputs.py:244`
-- `code/vllm/vllm/v1/outputs.py:249`
-- `code/vllm/vllm/v1/outputs.py:255`
-- `code/vllm/vllm/v1/outputs.py:260`
-
 ### 13.2 GPUModelRunner 分叉不同
 
 生成式：
@@ -1263,20 +955,17 @@ ModelRunnerOutput.pooler_output
 hidden_states[logits_indices]
   → compute_logits()
   → sample_tokens()
+  → sampler
 ```
 
 pooling：
 
 ```text
 hidden_states
-  → _pool()
+  → pool()
+  → PoolingRunner.pool()
+  → model.pooler(...)
 ```
-
-源码位置：
-
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4405`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4407`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4415`
 
 ### 13.3 Scheduler 停止条件不同
 
@@ -1294,12 +983,6 @@ pooling：
 pooler_output is not None
   → FINISHED_STOPPED
 ```
-
-源码位置：
-
-- `code/vllm/vllm/v1/core/sched/scheduler.py:1684`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:1688`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:1690`
 
 ### 13.4 OutputProcessor 不同
 
@@ -1320,24 +1003,11 @@ pooling_output tensor
   → PoolingRequestOutput
 ```
 
-源码位置：
-
-- `code/vllm/vllm/v1/engine/output_processor.py:644`
-- `code/vllm/vllm/v1/engine/output_processor.py:647`
-- `code/vllm/vllm/v1/engine/output_processor.py:657`
-- `code/vllm/vllm/v1/engine/output_processor.py:313`
-- `code/vllm/vllm/v1/engine/output_processor.py:316`
-
 ### 13.5 输出模式不同
 
 生成式可以 streaming / delta 输出。
 
 pooling 强制 `FINAL_ONLY`。
-
-源码位置：
-
-- `code/vllm/vllm/pooling_params.py:230`
-- `code/vllm/vllm/pooling_params.py:235`
 
 ---
 
@@ -1349,39 +1019,19 @@ pooling 强制 `FINAL_ONLY`。
 
 ### 14.1 Scheduler 仍查 prefix cache
 
-Scheduler 仍会查询 prefix cache。
+Scheduler 仍会查询 prefix cache，但范围受 `Request.get_max_cache_hit_length()` 限制。
 
-源码位置：
-
-- `code/vllm/vllm/v1/core/sched/scheduler.py:672`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:712`
-
-KVCacheManager 在关闭 prefix caching 或 request 标记 `skip_reading_prefix_cache` 时才不查。
-
-源码位置：
-
-- `code/vllm/vllm/v1/core/kv_cache_manager.py:214`
-- `code/vllm/vllm/v1/core/kv_cache_manager.py:219`
+`KVCacheManager.prefix_cache_lookup_enabled()` 在 `enable_caching` 为假或 `prefix_cache_hit_limit == 0` 时返回 False，即不查。
 
 ### 14.2 即使 prefix cache 命中，也可能重算最后 token
 
-KVCacheManager 注释说明，即使全部命中 prefix cache，也会重算最后 token。
-
-源码位置：
-
-- `code/vllm/vllm/v1/core/kv_cache_manager.py:221`
-- `code/vllm/vllm/v1/core/kv_cache_manager.py:230`
+`get_max_cache_hit_length()` 中固定把上限压到 `num_tokens - 1`，即最后一个 token 总会重算。
 
 原注释主要从 generation logits 的角度解释，但 pooling 场景同样沿用这套机制。
 
 ### 14.3 pooling 请求仍分配 KV slots
 
 pooling 请求仍分配 KV cache slots。
-
-源码位置：
-
-- `code/vllm/vllm/v1/core/sched/scheduler.py:942`
-- `code/vllm/vllm/v1/core/sched/scheduler.py:954`
 
 KV slots 分配逻辑会综合：
 
@@ -1393,21 +1043,9 @@ KV slots 分配逻辑会综合：
 - lookahead token。
 ```
 
-源码位置：
-
-- `code/vllm/vllm/v1/core/kv_cache_manager.py:244`
-- `code/vllm/vllm/v1/core/kv_cache_manager.py:339`
-
 ### 14.4 ModelRunner 仍构造 attention metadata
 
-GPUModelRunner 仍然构造 attention slot mappings 和 attention metadata。
-
-源码位置：
-
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4297`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4308`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4324`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py:4363`
+`GPUModelRunner.execute_model()` 仍然构造 slot mappings 和 attention metadata（`prepare_attn()` / `build_slot_mappings_by_layer()` / `model_state.prepare_attn()`）。
 
 也就是说：
 
@@ -1423,38 +1061,41 @@ pooling 请求的前半段仍是正常模型 forward；
 ### 15.1 embedding / pooling 主链路
 
 ```text
-用户调用 embed / classify / score / rerank
+用户调用 embed / classify / score / rerank / token_embed
   → entrypoint 构造 PoolingParams(task=...)
   → InputProcessor._validate_params()
       → 校验模型支持 pooling
-      → params.verify()
+      → params.verify(model_config)
   → EngineCoreRequest.pooling_params
   → Request.pooling_params
   → Scheduler.schedule()
-      → prefix cache lookup
+      → prefix cache lookup（受 prefix_cache_hit_limit 限制）
       → KV slot allocation
       → SchedulerOutput.scheduled_new_reqs
-  → GPUModelRunner._update_states()
+  → GPUModelRunner.add_requests()
+      → PoolingRunner.add_request()
       → 应用 model.pooler task updates
-      → InputBatch 保存 pooling params / states
-  → GPUModelRunner._prepare_inputs()
-  → _get_slot_mappings()
-  → _build_attention_metadata()
-  → set_forward_context(...)
-  → _model_forward()
+      → 保存 pooling params / states
+  → GPUModelRunner.execute_model()
+      → prepare_attn() / build_slot_mappings_by_layer()
+      → set_forward_context(...)
+      → 模型 forward
       → hidden_states
-  → _pool(hidden_states)
-      → PoolingMetadata
-      → model.pooler(...)
-      → pooler_output 或 None
-  → ModelRunnerOutput.pooler_output
+      → ExecuteModelState
+  → GPUWorker.execute_model()
+      → model_runner.pool()
+      → PoolingRunner.pool()
+          → PoolingMetadata + PoolingCursor
+          → model.pooler(...)
+          → pooler_output + finished_mask
+  → AsyncPoolingOutput → ModelRunnerOutput.pooler_output
   → Scheduler.update_from_output()
       → pooler_output is not None 时 finish request
       → EngineCoreOutput.pooling_output
   → OutputProcessor
       → PoolingOutput
       → PoolingRequestOutput
-  → entrypoint 转成 Embedding / Classification / Scoring / Rerank response
+  → entrypoint 转成 Embedding / Classification / Scoring / Rerank / TokenEmbedding response
 ```
 
 ### 15.2 和 generation 对比
@@ -1496,12 +1137,12 @@ pooling：
 | Scheduler 目标 | prefill + decode，持续生成 token | 计算完整 prompt，得到 pooler output |
 | KV cache | 使用 | 通常仍使用 |
 | attention metadata | 使用 | 通常仍使用 |
-| forward 后 | `compute_logits()` | `_pool()` |
+| forward 后 | `compute_logits()` → `sample_tokens()` | `pool()` → `PoolingRunner.pool()` |
 | worker 输出 | `sampled_token_ids` / `logprobs` | `pooler_output` |
 | Scheduler 完成条件 | stop / eos / max_tokens / abort 等 | `pooler_output is not None` |
 | OutputProcessor | detokenize + RequestOutput | PoolingOutput + PoolingRequestOutput |
 | streaming | 支持 | 强制 FINAL_ONLY |
-| 上层转换 | Completion / Chat chunk | Embedding / Classification / Score / Rerank |
+| 上层转换 | Completion / Chat chunk | Embedding / Classification / Score / Rerank / TokenEmbedding |
 
 ---
 
@@ -1573,6 +1214,12 @@ score / rerank 多数是在 entrypoint 层把 query-doc pair 转成 pooling/clas
 因为 token-level 输出需要 token 维 hidden states。
 
 如果前缀被 prefix cache 命中而不重新 forward，就可能无法返回完整 token-level 输出，所以默认会跳过读取 prefix cache。
+
+### 17.8 旧的 score / encode task 还能用吗？
+
+不能。
+
+`PoolingTask` 已移除 `score` / `encode`，`check_removed_pooling_task()` 会在构造 `PoolingParams` 时直接报错，提示改用 `classify`、`token_embed` 或 `token_classify`。
 
 ---
 

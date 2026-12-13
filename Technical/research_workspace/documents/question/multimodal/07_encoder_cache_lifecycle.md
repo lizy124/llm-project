@@ -2,14 +2,22 @@
 
 源码位置：
 
-- `code/vllm/vllm/v1/core/encoder_cache_manager.py`
-- `code/vllm/vllm/v1/core/sched/scheduler.py`
-- `code/vllm/vllm/v1/core/sched/output.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/v1/worker/ec_connector_model_runner_mixin.py`
-- `code/vllm/vllm/v1/outputs.py`
-- `code/vllm/vllm/multimodal/encoder_budget.py`
-- `code/vllm/vllm/v1/engine/core.py`
+- `vllm/v1/core/encoder_cache_manager.py`
+- `vllm/v1/core/sched/scheduler.py`
+- `vllm/v1/core/sched/output.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/mm/encoder_cache.py`
+- `vllm/v1/worker/gpu/mm/encoder_runner.py`
+- `vllm/v1/worker/gpu/model_states/default.py`
+- `vllm/v1/worker/gpu/model_states/encoder_decoder.py`
+- `vllm/v1/worker/gpu/ec_connector.py`
+- `vllm/v1/worker/mm_encoder_model_runner.py`
+- `vllm/v1/outputs.py`
+- `vllm/multimodal/encoder_budget.py`
+- `vllm/v1/engine/core.py`
+- `vllm/config/ec_manager_config.py`
+- `vllm/config/ec_events.py`
+- `vllm/distributed/ec_transfer/ec_events.py`
 
 本问题关注：vLLM V1 多模态 / encoder-decoder 场景下，encoder output 如何被调度、缓存、复用、释放和失效。这里的 encoder cache 不是 decoder KV cache；它缓存的是图像、音频、视频、`prompt_embeds` 等 encoder 侧产物，并由 Scheduler 的逻辑账本和 Worker 的物理 tensor cache 共同完成生命周期闭环。
 
@@ -17,18 +25,18 @@
 
 ## 1. 一句话回答
 
-`EncoderCacheManager` 是 Scheduler 侧的逻辑账本，负责判断某个 multimodal input 是否已经有 encoder output、是否还有容量、哪些 hash 可以淘汰；`GPUModelRunner.encoder_cache` 是 Worker 侧的物理缓存，真正保存 `mm_hash -> encoder_output tensor`。
+`EncoderCacheManager` 是 Scheduler 侧的逻辑账本，负责判断某个 multimodal input 是否已经有 encoder output、是否还有容量、哪些 hash 可以淘汰；`EncoderCache` 是 Worker 侧的物理缓存，真正保存 `identifier -> encoder_output tensor`。
 
 主链路是：
 
 ```text
 请求带着 mm_features 进入 Scheduler
-  → Scheduler._try_schedule_encoder_inputs() 找出本轮需要 encoder 的 input_id
+  → Scheduler._plan_encoder_inputs() 找出本轮需要 encoder 的 input_id
   → EncoderCacheManager 检查命中 / 容量 / 引用计数 / 可淘汰项
   → SchedulerOutput.scheduled_encoder_inputs 发送给 Worker
-  → GPUModelRunner._execute_mm_encoder() 执行 multimodal encoder
-  → encoder output 写入 GPUModelRunner.encoder_cache[mm_hash]
-  → _gather_mm_embeddings() 从 cache 取 output 并拼回模型输入
+  → EncoderRunner.execute_mm_encoder() 执行 multimodal encoder
+  → encoder output 写入 EncoderCache.encoder_outputs[identifier]
+  → EncoderRunner.gather_mm_embeddings() 从 cache 取 output 并拼回模型输入
   → Scheduler.update_from_output() 在请求推进后释放 request 引用
   → 后续分配空间不足时 EncoderCacheManager 淘汰 freeable hash
   → SchedulerOutput.free_encoder_mm_hashes 通知 Worker 删除物理 tensor
@@ -37,7 +45,7 @@
 所以：
 
 ```text
-Scheduler 管“该不该算、能不能放、何时可淘汰”；
+Scheduler 管“该不该算、能不能放、何时可淘汰、发什么事件”；
 Worker 管“真正算出 tensor、保存 tensor、消费 tensor、删除 tensor”。
 ```
 
@@ -47,7 +55,7 @@ Worker 管“真正算出 tensor、保存 tensor、消费 tensor、删除 tensor
 
 ### 2.1 Scheduler 侧：`EncoderCacheManager`
 
-入口：`code/vllm/vllm/v1/core/encoder_cache_manager.py:17`
+入口：`vllm/v1/core/encoder_cache_manager.py` 的 `EncoderCacheManager`。
 
 它管理的是 cache 状态，不保存 tensor。
 
@@ -64,56 +72,77 @@ num_freeable_slots:
   当前可以通过淘汰无引用条目回收的容量。
 
 cached:
-  mm_hash -> set(request_id)
+  identifier -> set(request_id)
   表示某个 encoder output 当前被哪些请求引用。
+
+num_embeds_by_hash:
+  identifier -> 该 cache entry 存了多少个 encoder embeddings。
 
 request_cached_ids:
   request_id -> set(input_id)
   表示某个请求已经引用了哪些 encoder input cache。
 
+request_hash_refs:
+  request_id -> identifier -> 该 hash 上未释放的 input_id 个数。
+
 freeable:
-  OrderedDict[mm_hash, num_encoder_embeds]
+  OrderedDict[identifier, num_encoder_embeds]
   表示没有请求引用、但物理 tensor 还留在 worker cache 里的条目。
 
 freed:
-  list[mm_hash]
+  list[identifier]
   表示本轮逻辑淘汰掉、需要通知 worker 删除物理 tensor 的 hash。
-```
 
-对应源码：`encoder_cache_manager.py:67` 到 `encoder_cache_manager.py:79`
+events:
+  list[ECCacheEvent]
+  打开了 EC cache events 后累积的事件，取走后清空。
+```
 
 这几个字段说明一个关键点：
 
 ```text
 “释放 request 引用”不等于“删除 GPU tensor”；
-只有当未来容量不足并触发淘汰时，才会把 mm_hash 放进 freed，随后通过 SchedulerOutput.free_encoder_mm_hashes 通知 Worker 删除 tensor。
+只有当未来容量不足并触发淘汰时，才会把 identifier 放进 freed，
+随后通过 SchedulerOutput.free_encoder_mm_hashes 通知 Worker 删除 tensor。
 ```
 
-### 2.2 Worker 侧：`GPUModelRunner.encoder_cache`
+### 2.2 Worker 侧：`EncoderCache`
 
-入口：`code/vllm/vllm/v1/worker/gpu_model_runner.py:563`
+入口：`vllm/v1/worker/gpu/mm/encoder_cache.py` 的 `EncoderCache`。
 
 Worker 侧真正保存 encoder output：
 
 ```python
-self.encoder_cache: dict[str, torch.Tensor] = {}
+class EncoderCache:
+    def __init__(self):
+        # req_id -> MM features
+        self.mm_features: dict[str, list[MultiModalFeatureSpec]] = {}
+        # MM hash -> encoder outputs
+        self.encoder_outputs: dict[str, torch.Tensor] = {}
 ```
 
-它的 key 是 multimodal item 的 `identifier`，也就是文档里常说的 `mm_hash`。
+它的 key 是 multimodal item 的 `identifier`，也就是文档和代码里常说的 `mm_hash`。
 
-Worker 侧会在三个地方操作它：
+`GPUModelRunner` 只在 `supports_mm_inputs and is_first_pp_rank` 时创建它：
+
+```python
+self.encoder_cache = None
+if self.supports_mm_inputs and self.is_first_pp_rank:
+    self.encoder_cache = EncoderCache()
+self.ec_connector = get_ec_connector(vllm_config, self.encoder_cache)
+```
+
+Worker 侧会在这些地方操作它：
 
 ```text
-1. _execute_mm_encoder()：写入 encoder_cache[mm_hash] = output；
-2. _gather_mm_embeddings()：读取 encoder_cache[mm_hash] 并拼回输入 embeddings；
-3. _update_states()：根据 free_encoder_mm_hashes 删除 encoder_cache[mm_hash]。
+1. EncoderRunner.prepare_mm_inputs()：跳过已在 encoder_outputs 的 hash，处理 prompt_embeds passthrough；
+2. ModelState.execute_mm_encoder()：把 encoder_outputs 写入 encoder_cache.encoder_outputs；
+3. EncoderRunner.gather_mm_embeddings()：读取 encoder_outputs 并拼回输入 embeddings；
+4. free_states()：根据 free_encoder_mm_hashes 调 free_encoder_cache() 删除；
+5. add_requests()：add_request() 缓存新请求的 mm_features；
+6. _remove_request() / finish_requests()：remove_request() 丢掉请求特征；
+7. encoder_input_updates：update_encoder_inputs() 替换单个 feature 的 CPU payload。
 ```
-
-对应源码：
-
-- 写入：`gpu_model_runner.py:3157` 到 `gpu_model_runner.py:3161`
-- 读取：`gpu_model_runner.py:3217` 到 `gpu_model_runner.py:3228`
-- 删除：`gpu_model_runner.py:1199` 到 `gpu_model_runner.py:1201`
 
 ---
 
@@ -140,9 +169,7 @@ EncoderCacheManager 的容量单位是 encoder embeddings 数量，
 不是原始图片大小，也不是 placeholder token 中所有文本/分隔 token 的数量。
 ```
 
-源码注释明确说明：它按 multimodal embeddings 粒度管理，不把 multimodal embeddings 之间的 break/text tokens 算入 cache size。
-
-位置：`encoder_cache_manager.py:41` 到 `encoder_cache_manager.py:45`
+源码 NOTE 明确说明：它按 multimodal embeddings 粒度管理，不把 multimodal embeddings 之间的 break/text tokens 算入 cache size。
 
 ---
 
@@ -150,26 +177,24 @@ EncoderCacheManager 的容量单位是 encoder embeddings 数量，
 
 Scheduler 初始化时会先判断模型是否支持 multimodal inputs。
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:204` 到 `scheduler.py:230`
-
 核心流程：
 
 ```text
-supports_multimodal_inputs(model_config)
+model_config.supports_multimodal_inputs
   → MultiModalBudget(vllm_config, mm_registry)
   → mm_budget.encoder_compute_budget
   → mm_budget.encoder_cache_size
-  → EncoderCacheManager(cache_size=encoder_cache_size)
+  → manager_cls_obj.create_manager(cache_size=..., vllm_config=...)
 ```
 
 ### 4.1 `MultiModalBudget`
 
-入口：`code/vllm/vllm/multimodal/encoder_budget.py:44`
+入口：`vllm/multimodal/encoder_budget.py` 的 `MultiModalBudget`。
 
 它会：
 
 ```text
-1. 创建 multimodal processor；
+1. 创建 multimodal processor（可选带 processor-only cache）；
 2. 读取模型支持的 modality limits；
 3. 区分 tower modalities 和 embedding-only modalities；
 4. 估算每种 modality 单个 item 最多需要多少 placeholder / embeds；
@@ -184,17 +209,15 @@ embedding-only modality 不经过 encoder tower，
 但仍然需要 encoder cache 空间，因为后续会走统一的 gather / splice 路径。
 ```
 
-对应源码：`encoder_budget.py:60` 到 `encoder_budget.py:123`
-
 ### 4.2 `compute_mm_encoder_budget()`
 
-入口：`code/vllm/vllm/v1/core/encoder_cache_manager.py:269`
+入口：`vllm/v1/core/encoder_cache_manager.py` 的 `compute_mm_encoder_budget()`。
 
 它返回两个值：
 
 ```text
 encoder_compute_budget:
-  一轮最多允许计算多少 encoder input tokens / embeddings。
+  一轮最多允许计算多少 encoder input embeddings。
 
 encoder_cache_size:
   encoder cache 总容量。
@@ -205,16 +228,46 @@ encoder_cache_size:
 ```text
 max_tokens_per_mm_item = max(mm_max_toks_per_item.values())
 encoder_compute_budget = max(max_num_encoder_input_tokens, max_tokens_per_mm_item)
-encoder_cache_size = max(encoder_cache_size, max_tokens_per_mm_item)
+requested_cache_size = encoder_cache_size or max_num_batched_tokens
+encoder_cache_size = max(requested_cache_size, max_tokens_per_mm_item)
 ```
 
-位置：`encoder_cache_manager.py:296` 到 `encoder_cache_manager.py:316`
+这保证至少一个最大的 multimodal item 能被调度和缓存；如果 cache size 因此被抬高，会打一条 warning。
 
-这保证至少一个最大的 multimodal item 能被调度和缓存。
+如果 `mm_max_toks_per_item` 为空，直接返回 `(0, 0)`，encoder cache 不会初始化。
 
 如果 `disable_chunked_mm_input=True`，并且单个 multimodal item 比 `max_num_batched_tokens` 还大，会直接报错，避免后续永远无法调度完整 item。
 
-位置：`encoder_cache_manager.py:298` 到 `encoder_cache_manager.py:307`
+### 4.3 `ec_manager_config` 和 `ec_events_config`
+
+`vllm/config/ec_manager_config.py` 的 `EncoderCacheManagerConfig` 允许指定自定义 manager：
+
+```text
+encoder_cache_manager_cls：自定义 manager 的全限定类名；
+manager_config：由自定义 manager 自己解释的配置字典。
+```
+
+Scheduler 通过 `get_encoder_cache_manager_obj()` 解析出类，再调 `create_manager(cache_size=..., vllm_config=...)`。`EncoderCacheManager.create_manager()` 在构造后按 `ec_events_config.enable_ec_cache_events` 设置 `enable_events`，因为自定义 manager 可能只接受 `cache_size`。
+
+`vllm/config/ec_events.py` 的 `ECEventsConfig.enable_ec_cache_events` 打开后，manager 会记录三类事件（定义在 `vllm/distributed/ec_transfer/ec_events.py`）：
+
+```text
+ECStored：某个 medium 上存入了若干 mm_hash；
+ECRemoved：某个 medium 上移除了若干 mm_hash；
+AllECCleared：整个 encoder cache 被清空。
+```
+
+Scheduler 会在 `update_from_output()` 里发布这些事件，发布时还会并入 EC connector 自己产生的事件：
+
+```python
+def _publish_ec_events(self, ec_events):
+    if self.ec_connector is not None:
+        ec_events = [*ec_events, *self.ec_connector.take_events()]
+    if ec_events:
+        self.ec_event_publisher.publish(ECEventBatch(ts=time.time(), events=ec_events))
+```
+
+发布前会检查 `scheduler_output.encoder_cache_epoch == self._encoder_cache_epoch`，丢弃 reset 之前产生的过期事件。
 
 ---
 
@@ -224,17 +277,18 @@ encoder_cache_size = max(encoder_cache_size, max_tokens_per_mm_item)
 
 ```text
 Scheduler.schedule()
-  → _try_schedule_encoder_inputs(...)
+  → _plan_encoder_inputs(...)
+      → plan_evictions() + _try_schedule_encoder_inputs(...)
 ```
 
 `Scheduler.schedule()` 每轮会初始化：
 
 ```python
 scheduled_encoder_inputs: dict[str, list[int]] = {}
+running_encoder_evictions: dict[str, list[tuple[str, int]]] = {}
+num_scheduled_encoder_inputs = 0
 encoder_compute_budget = self.max_num_encoder_input_tokens
 ```
-
-位置：`scheduler.py:458` 到 `scheduler.py:460`
 
 `scheduled_encoder_inputs` 的含义是：
 
@@ -244,13 +298,9 @@ req_id -> 本轮需要 worker 处理的 encoder input_id 列表
 
 它最终会进入 `SchedulerOutput.scheduled_encoder_inputs`。
 
-字段定义：`code/vllm/vllm/v1/core/sched/output.py:203` 到 `output.py:206`
-
 ---
 
 ## 6. `_try_schedule_encoder_inputs()` 的核心逻辑
-
-入口附近：`code/vllm/vllm/v1/core/sched/scheduler.py:1367`
 
 它做的不是直接执行 encoder，而是回答四个问题：
 
@@ -261,7 +311,7 @@ req_id -> 本轮需要 worker 处理的 encoder input_id 列表
 4. 如果启用了 EC connector，是否可以从外部 encoder cache 加载，而不是本地计算？
 ```
 
-返回值是：
+`_plan_encoder_inputs()` 返回 6 项：
 
 ```text
 encoder_inputs_to_schedule:
@@ -275,9 +325,13 @@ encoder_compute_budget:
 
 external_load_encoder_input:
   本轮不本地计算、但需要为外部加载的 encoder cache 分配逻辑引用的 input_id。
-```
 
-位置：`scheduler.py:1520` 到 `scheduler.py:1525`
+duplicate_encoder_inputs:
+  本轮因同 identifier 已被调度、只需补一次引用计数的 input_id。
+
+evictions:
+  规划期摘出来的候选淘汰项，等请求确认调度后才 commit。
+```
 
 ### 6.1 先找当前 token window 覆盖的 multimodal items
 
@@ -285,19 +339,13 @@ external_load_encoder_input:
 lo, hi = get_mm_features_in_window(...)
 ```
 
-位置：`scheduler.py:1409` 到 `scheduler.py:1413`
-
 也就是说，只有当前调度 token 范围会用到的 multimodal placeholder，才需要考虑 encoder output。
 
 对 encoder-decoder 模型，encoder input 统一放在起点，所以 `lo = 0`。
 
-位置：`scheduler.py:1414` 到 `scheduler.py:1416`
-
 ### 6.2 encoder-decoder 的跳过规则
 
 如果是 encoder-decoder，并且 `num_computed_tokens > 0`，说明 encoder input 已经在最开始处理过，后续 decoder token 不再重复调度 encoder。
-
-位置：`scheduler.py:1425` 到 `scheduler.py:1439`
 
 这和普通 VLM 不同：
 
@@ -306,18 +354,20 @@ lo, hi = get_mm_features_in_window(...)
 encoder-decoder 模型：encoder output 作为 encoder_outputs 传给 decoder。
 ```
 
-### 6.3 同一步内去重
+### 6.3 同一步内去重与一致性校验
 
 普通 multimodal 模型会先检查：
 
 ```python
 if item_identifier in mm_hashes_to_schedule:
+    ...
+    duplicate_encoder_inputs.append(i)
     continue
 ```
 
-位置：`scheduler.py:1441` 到 `scheduler.py:1449`
+`mm_hashes_to_schedule` 是 `dict[str, int]`（identifier → 已调度 embedding 数），所以这里还能顺便校验同一个 identifier 的 embedding 数是否一致。不一致时 `_reject_on_encoder_cache_embed_mismatch()` 会把请求加入 `encoder_cache_mismatch_reqs` 并让本函数立刻返回空结果。
 
-这避免同一个 `mm_hash` 在同一 scheduler step 中被重复加入 `scheduled_encoder_inputs`。
+这避免同一个 identifier 在同一 scheduler step 中被重复加入 `scheduled_encoder_inputs`，也避免客户端复用 multimodal UUID 造成错配。
 
 ### 6.4 cache 命中：只更新引用，不再调度 encoder
 
@@ -326,33 +376,27 @@ if self.encoder_cache_manager.check_and_update_cache(request, i):
     continue
 ```
 
-位置：`scheduler.py:1449` 到 `scheduler.py:1452`
-
 `check_and_update_cache()` 的行为是：
 
 ```text
-- 如果 mm_hash 不在 cached：返回 False；
-- 如果 mm_hash 在 cached 但没有 request 引用：从 freeable 移除，减少 num_freeable_slots；
-- 把当前 request_id 加入 cached[mm_hash]；
-- 把 input_id 加入 request_cached_ids[request_id]；
+- 如果 identifier 不在 cached：返回 False；
+- 如果 identifier 在 cached 但没有 request 引用：从 freeable 移除，减少 num_freeable_slots；
+- 把当前 request_id 加入 cached[identifier]；
+- 把 input_id 加入 request_cached_ids[request_id]，并同步 request_hash_refs；
 - 返回 True。
 ```
-
-对应源码：`encoder_cache_manager.py:94` 到 `encoder_cache_manager.py:121`
 
 所以 cache 命中后：
 
 ```text
 SchedulerOutput.scheduled_encoder_inputs 不会包含这个 input_id，
 Worker 不会重新执行 encoder，
-但 _gather_mm_embeddings() 后续仍会从 worker 的 encoder_cache 中读取这个 mm_hash。
+但 gather_mm_embeddings() 后续仍会从 worker 的 encoder_outputs 中读取这个 identifier。
 ```
 
 ### 6.5 禁止 chunked multimodal input 时，不能只调度半个 item
 
-如果 `disable_chunked_mm_input=True`，并且当前 token budget 只够覆盖 multimodal item 的一部分，Scheduler 会把 `num_new_tokens` 回退到 item 开始前。
-
-位置：`scheduler.py:1454` 到 `scheduler.py:1469`
+如果 `disable_chunked_mm_input=True`，并且当前 token budget 覆盖不到 multimodal item 的结尾，Scheduler 会把 `num_new_tokens` 回退到 item 开始前；如果 prefix cache 让当前 chunk 已经落在 item 内部，则直接置 0。
 
 这避免出现：
 
@@ -367,11 +411,13 @@ decoder token 已经进入 multimodal placeholder，
 
 ```python
 self.encoder_cache_manager.can_allocate(
-    request, i, encoder_compute_budget, num_embeds_to_schedule
+    request,
+    i,
+    num_encoder_embeds if load_from_connector else encoder_compute_budget,
+    num_embeds_to_schedule,
+    pending_evictions=pending_evictions,
 )
 ```
-
-位置：`scheduler.py:1470` 到 `scheduler.py:1472`
 
 `can_allocate()` 会检查两件事：
 
@@ -380,77 +426,84 @@ self.encoder_cache_manager.can_allocate(
 2. cache 的 free slots 或 freeable slots 必须足够。
 ```
 
-位置：`encoder_cache_manager.py:123` 到 `encoder_cache_manager.py:182`
-
-如果 free slots 不够，但 freeable slots 够，它会淘汰最旧的 freeable 条目：
+如果 free slots 不够，但 freeable slots 够，它会按 FIFO 顺序淘汰最旧的 freeable 条目：
 
 ```text
-freeable.popitem(last=False)
-  → del cached[mm_hash]
-  → freed.append(mm_hash)
+next(iter(freeable))
+  → _evict(mm_hash, report=pending_evictions is None)
   → num_free_slots += num_free_embeds
 ```
 
-位置：`encoder_cache_manager.py:174` 到 `encoder_cache_manager.py:182`
-
-注意这里的淘汰仍是 Scheduler 侧逻辑淘汰：
+注意 `pending_evictions` 非空时 `report=False`：
 
 ```text
-真正的 GPU tensor 删除，要等这个 mm_hash 被放进 SchedulerOutput.free_encoder_mm_hashes 后，由 Worker 执行 pop。
+只把条目从 freeable / cached / num_embeds_by_hash 摘出来并归还 num_free_slots，
+不写进 freed，也不上报 EC 事件。
 ```
 
-### 6.7 EC connector 外部命中
+真正的上报发生在 `commit_evictions()`。如果本次请求最终没被调度，`plan_evictions()` 的 `finally` 会把候选淘汰项按 FIFO 顺序放回 freeable 头部。
+
+### 6.7 EC connector 外部命中与重新准入
 
 如果启用了 EC connector，并且外部 encoder cache 已有该 item：
 
 ```python
-if self.ec_connector is not None and self.ec_connector.has_cache_item(item_identifier):
-    external_load_encoder_input.append(i)
-    ...
-    continue
+load_from_connector = (
+    not needs_readmission
+    and self.ec_connector is not None
+    and self.ec_connector.has_cache_item(item_identifier)
+)
 ```
 
-位置：`scheduler.py:1507` 到 `scheduler.py:1513`
+其中 `needs_readmission` 表示「本地账本认为有、但 runner 侧已经被更早的分配挤掉」，这种情况下本轮不做外部加载，让请求下一轮重新尝试准入。
 
-这表示：
+外部命中时：
 
 ```text
-本地 worker 不需要重新执行 encoder，
-但 Scheduler 仍然要为这个 input_id 分配 encoder cache 逻辑引用，
-因为 worker 后续会通过 EC connector 把远端 encoder output 加载进 encoder_cache。
+本地 worker 不需要重新执行 encoder；
+Scheduler 仍然要为这个 input_id 分配 encoder cache 逻辑引用，
+因为 worker 后续会通过 EC connector 把远端 encoder output 加载进 encoder_outputs。
 ```
+
+另外，mm-encoder-only 场景会走 `get_cache_publication_rows()` 的 publication 路径：命中时把 input_id 放进 `publication_inputs`，稍后由 `commit_cache_publication()` 提交。
 
 ---
 
 ## 7. Scheduler 何时真正 allocate encoder cache
 
-`_try_schedule_encoder_inputs()` 只做可行性判断和返回 input_id；真正调用 `allocate()` 是在 KV slots 成功分配、请求确定被调度之后。
+`_plan_encoder_inputs()` 只做可行性判断并返回 input_id；真正调用 `allocate()` 是在 KV slots 成功分配、请求确定被调度之后，由 `_allocate_encoder_inputs()` 完成：
 
-running 请求路径：`scheduler.py:648` 到 `scheduler.py:661`
+```python
+def _allocate_encoder_inputs(
+    self, request, local_input_ids, external_load_ids, duplicate_input_ids, pending_evictions
+):
+    self.encoder_cache_manager.commit_evictions(pending_evictions)
+    for input_ids, external_load in (
+        (external_load_ids, True),
+        (local_input_ids, False),
+    ):
+        for input_id in input_ids:
+            self.encoder_cache_manager.allocate(request, input_id)
+            if self.ec_connector is not None:
+                self.ec_connector.on_encoder_cache_allocated(
+                    request, input_id, external_load=external_load
+                )
 
-waiting 请求路径：`scheduler.py:1036` 到 `scheduler.py:1050`
-
-典型逻辑：
-
-```text
-if encoder_inputs_to_schedule:
-    scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
-    for i in encoder_inputs_to_schedule:
-        encoder_cache_manager.allocate(request, i)
-        ec_connector.update_state_after_alloc(request, i)
+    for input_id in duplicate_input_ids:
+        self.encoder_cache_manager.check_and_update_cache(request, input_id)
 ```
 
 `allocate()` 会：
 
 ```text
-- 创建 cached[mm_hash] 的 request set；
+- 创建 cached[identifier] 的 request set；
+- 记录 num_embeds_by_hash[identifier]（若已有则断言一致）；
 - 把 request_id 加进去；
-- 记录 request_cached_ids[request_id].add(input_id)；
+- 记录 request_cached_ids[request_id].add(input_id)，并同步 request_hash_refs；
 - 扣减 num_free_slots；
-- 扣减 num_freeable_slots。
+- 扣减 num_freeable_slots；
+- 记录一个 ECStored 事件。
 ```
-
-对应源码：`encoder_cache_manager.py:184` 到 `encoder_cache_manager.py:210`
 
 为什么不在 `_try_schedule_encoder_inputs()` 里立即 allocate？
 
@@ -459,34 +512,37 @@ if encoder_inputs_to_schedule:
 只有 KV slots 也成功分配后，Scheduler 才能确认本轮真的会执行这个 encoder input。
 ```
 
-如果 waiting 请求在 KV slot 分配失败后已经“touch”过 encoder cache，Scheduler 会调用：
+如果 waiting 请求因为 encoder budget / cache 或 KV slot 分配失败被跳过，Scheduler 会调用：
 
 ```python
 self.encoder_cache_manager.free(request)
 ```
 
-位置：`scheduler.py:959` 到 `scheduler.py:963`
+退回本轮已经 touch 到的 cache 命中引用。
 
-preempt running 请求时也会释放 encoder cache 引用：
+preempt 时也会释放引用；如果被抢占请求本轮已经被调度过，还会先走：
 
-```python
-self.encoder_cache_manager.free(request)
+```text
+try_rollback_allocations()：撤销尚未执行的分配（有别的请求依赖则放弃）；
+rollback_pending_loads()：取消本步 connector 加载中已无存活引用的部分。
 ```
 
-位置：`scheduler.py:1200` 到 `scheduler.py:1202`
+一轮结束时 `restore_unused_evictions()` 会把「因回滚不再需要的淘汰项」放回 freeable，并从 freed / ECRemoved 事件里剔除。
 
 ---
 
 ## 8. `SchedulerOutput` 如何表达 encoder cache 状态
 
-`SchedulerOutput` 有两个和 encoder cache 生命周期直接相关的字段：
+`SchedulerOutput` 中和 encoder cache 生命周期直接相关的字段：
 
 ```python
 scheduled_encoder_inputs: dict[str, list[int]]
 free_encoder_mm_hashes: list[str]
+encoder_input_updates: dict[str, dict[int, MultiModalKwargsItem | None]]
+encoder_cache_events: list[ECCacheEvent] | None
+encoder_cache_epoch: int
+ec_connector_metadata: ECConnectorMetadata | None
 ```
-
-字段定义：`code/vllm/vllm/v1/core/sched/output.py:203` 到 `output.py:217`
 
 含义分别是：
 
@@ -495,22 +551,36 @@ scheduled_encoder_inputs:
   告诉 Worker：这些 request 的这些 encoder input_id 本轮需要处理。
 
 free_encoder_mm_hashes:
-  告诉 Worker：这些 mm_hash 对应的 encoder output tensor 可以从 worker cache 删除。
+  告诉 Worker：这些 identifier 对应的 encoder output tensor 可以从 worker cache 删除。
+
+encoder_input_updates:
+  告诉 Worker：这些 item 的 CPU payload 要释放（None）还是放回（payload）。
+
+encoder_cache_events:
+  本步 worker 输出处理完后要发布的 EC 事件，即使该步没有调度任何 token 也要发。
+
+encoder_cache_epoch:
+  encoder cache reset 的代数，用于丢弃 reset 之前产生的过期事件。
+
+ec_connector_metadata:
+  EC connector 的调度元数据。
 ```
 
 Scheduler 构造 output 时：
 
 ```python
-free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes()
+free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
+encoder_cache_events=self.encoder_cache_manager.take_events() or None,
+encoder_cache_epoch=self._encoder_cache_epoch,
 ```
 
-位置：`scheduler.py:1142` 到 `scheduler.py:1156`
+`get_freed_mm_hashes()` 会返回并清空 `freed`，但先过滤掉同一轮里被重新分配回去的 hash：
 
-`get_freed_mm_hashes()` 会返回并清空 `freed`：
+```python
+freed = [mm_hash for mm_hash in self.freed if mm_hash not in self.cached]
+```
 
-位置：`encoder_cache_manager.py:255` 到 `encoder_cache_manager.py:266`
-
-所以 `freed` 是一次性的通知队列。
+所以 `freed` 是一次性的通知队列，而 `events` 由 `take_events()` 单独取走。
 
 ---
 
@@ -520,36 +590,42 @@ free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes()
 
 在进入 forward 前，会先更新 worker 侧请求状态：
 
-```python
-deferred_state_corrections_fn = self._update_states(scheduler_output)
+```text
+draft_tokens_handler.begin_step()
+update_pp_decode_requests()
+finish_requests()   → _remove_request()
+free_states()       → free_encoder_cache()
+add_requests()      → encoder_cache.add_request()
+update_requests()
+encoder_input_updates → update_encoder_inputs()
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4133` 到 `gpu_model_runner.py:4139`
 
 ### 9.1 先删除 scheduler 通知释放的物理 cache
 
-`_update_states()` 里会消费：
+`free_states()` 里会消费：
 
 ```python
 for mm_hash in scheduler_output.free_encoder_mm_hashes:
-    self.encoder_cache.pop(mm_hash, None)
+    self.encoder_cache.free_encoder_cache(mm_hash)
 ```
 
-位置：`gpu_model_runner.py:1199` 到 `gpu_model_runner.py:1201`
+`EncoderCache.free_encoder_cache()` 就是 `self.encoder_outputs.pop(mm_hash, None)`。
 
 这就是 encoder cache 的物理释放点。
 
+`encoder_input_updates` 则在 `add_requests()` 之后应用，用 `dataclasses.replace()` 替换单个 feature 的 `data`，保持 EngineCore 侧原始 payload 不被改动。
+
 ### 9.2 从 `scheduled_encoder_inputs` 组装 multimodal batch
 
-入口：`gpu_model_runner.py:2913`
+入口：`EncoderRunner.prepare_mm_inputs()`。
 
-`_batch_mm_inputs_from_scheduler()` 会遍历：
+它会遍历：
 
 ```text
 scheduler_output.scheduled_encoder_inputs
   → req_id
   → encoder_input_ids
-  → self.requests[req_id].mm_features[mm_input_id]
+  → encoder_cache.mm_features[req_id][mm_input_id]
 ```
 
 然后产出：
@@ -560,43 +636,42 @@ mm_hashes:
 
 mm_kwargs:
   传给 model.embed_multimodal() 的 modality + data。
-
-mm_lora_refs:
-  用于 multimodal LoRA 映射的 request 和 placeholder range。
 ```
 
-位置：`gpu_model_runner.py:2933` 到 `gpu_model_runner.py:2954`
+以下情况会被跳过：
 
-### 9.3 `_execute_mm_encoder()` 执行 encoder
+```text
+data is None（processor cache 命中）；
+identifier 已在 encoder_outputs（已有输出）；
+modality == "prompt_embeds"（passthrough，直接写入 encoder_outputs）。
+```
 
-入口：`gpu_model_runner.py:2956`
+### 9.3 `EncoderRunner.execute_mm_encoder()` 执行 encoder
 
 核心流程：
 
 ```text
-1. 从 SchedulerOutput 取本轮要处理的 mm inputs；
-2. 如果 modality 是 prompt_embeds，直接把 tensor 放入 encoder_cache；
-3. 按 modality 分组和 batch；
-4. 如有 multimodal LoRA，设置 tower / connector adapter mapping；
-5. 调用 model.embed_multimodal(**mm_kwargs_batch)；
-6. sanity_check_mm_encoder_outputs()；
-7. 写入 self.encoder_cache[mm_hash] = output；
-8. 如启用 EC connector，调用 maybe_save_ec_to_connector()。
+1. 按 modality 稳定排序，尽量把同 modality 的 item 放在一起；
+2. group_and_batch_mm_kwargs() 分批；
+3. 如果启用 encoder CUDA graph 且形状被支持，走 cudagraph_manager.execute()；
+4. 否则调用 model.embed_multimodal(**mm_kwargs_batch)；
+5. sanity_check_mm_encoder_outputs()；
+6. 按输入顺序还原输出。
 ```
 
-prompt embeds 分支：`gpu_model_runner.py:2966` 到 `gpu_model_runner.py:2991`
+写入 cache 由 `ModelState.execute_mm_encoder()` 完成：
 
-真正 encoder 调用：`gpu_model_runner.py:3135` 到 `gpu_model_runner.py:3150`
-
-写入 cache：`gpu_model_runner.py:3157` 到 `gpu_model_runner.py:3161`
+```python
+self.encoder_cache.encoder_outputs.update(zip(mm_hashes, encoder_outputs))
+```
 
 ### 9.4 cache 命中时为什么 Worker 不会重新 encode
 
-如果 Scheduler 发现 `mm_hash` 已经缓存，`scheduled_encoder_inputs` 不会包含这个 input_id。
+如果 Scheduler 发现 identifier 已经缓存，`scheduled_encoder_inputs` 不会包含这个 input_id。
 
-因此 `_batch_mm_inputs_from_scheduler()` 不会把它放进 `mm_kwargs`，`_execute_mm_encoder()` 不会重新计算。
+因此 `prepare_mm_inputs()` 不会把它放进 `mm_kwargs`，`execute_mm_encoder()` 不会重新计算。
 
-但后续 `_gather_mm_embeddings()` 仍然会在当前 token window 中看到这个 `mm_feature`，并从 `self.encoder_cache[mm_hash]` 读取已有 output。
+但后续 `EncoderRunner.gather_mm_embeddings()` 仍然会在当前 token window 中看到这个 `mm_feature`，并从 `encoder_cache.encoder_outputs[identifier]` 读取已有 output。
 
 这就是 cache 复用的实际路径。
 
@@ -608,27 +683,24 @@ prompt embeds 分支：`gpu_model_runner.py:2966` 到 `gpu_model_runner.py:2991`
 
 ### 10.1 普通 multimodal 模型：拼回 `inputs_embeds`
 
-在 `_preprocess()` 中：
+在 `DefaultModelState.prepare_inputs_embeds()` 中：
 
 ```python
-self._execute_mm_encoder(scheduler_output)
-mm_embeds, is_mm_embed = self._gather_mm_embeddings(scheduler_output)
-inputs_embeds_scheduled = self.model.embed_input_ids(
-    input_ids,
-    multimodal_embeddings=mm_embeds,
-    is_multimodal=is_mm_embed,
+self.execute_mm_encoder(scheduled_encoder_inputs)
+...
+mm_embeds, is_mm_embed = self.gather_mm_embeddings(input_batch)
+inputs_embeds = self.encoder_runner.get_inputs_embeds(
+    input_ids_unpadded, mm_embeds, is_mm_embed
 )
 ```
 
-位置：`gpu_model_runner.py:3501` 到 `gpu_model_runner.py:3549`
-
-`_gather_mm_embeddings()` 会：
+`EncoderRunner.gather_mm_embeddings()` 会：
 
 ```text
 1. 遍历当前 input_batch 中每个 req；
 2. 找当前 scheduled token window 覆盖的 mm_features；
 3. 根据 mm_position 计算当前 window 对应的 embeds 范围；
-4. 用 mm_feature.identifier 从 encoder_cache 取 tensor；
+4. 用 mm_feature.identifier 从 encoder_outputs 取 tensor；
 5. 构造 mm_embeds 和 is_mm_embed mask；
 6. 交给 model.embed_input_ids() 把 text token embedding 和 multimodal embedding 合并。
 ```
@@ -636,70 +708,77 @@ inputs_embeds_scheduled = self.model.embed_input_ids(
 关键读取：
 
 ```python
-encoder_output = self.encoder_cache.get(mm_hash, None)
+encoder_output = self.encoder_cache.encoder_outputs.get(mm_hash, None)
 if encoder_output is None:
-    if start_pos >= req_state.num_computed_tokens + num_scheduled_tokens:
+    if start_pos + draft_lookahead >= cur_query_end:
         continue
     raise RuntimeError(f"Encoder cache miss for {mm_hash}.")
 ```
 
-位置：`gpu_model_runner.py:3217` 到 `gpu_model_runner.py:3228`
-
 这个检查体现了 Scheduler 和 Worker 的契约：
 
 ```text
-只要当前 token window 真实需要某个 mm_hash，
+只要当前 token window 真实需要某个 identifier，
 Scheduler 要么本轮安排它执行 encoder，
-要么之前已经保证它在 worker encoder_cache 中。
+要么之前已经保证它在 worker encoder_outputs 中。
 ```
 
-EAGLE drafter 的 +1 look-ahead 可能提前扫到尚未 encode 的边界 feature；这类 `start_pos` 已经落在本轮真实 scheduled range 之后的情况会跳过，其他 cache miss 才抛 `RuntimeError`。
+drafter 的 look-ahead 可能提前扫到尚未 encode 的边界 feature；这类 `start_pos` 已经落在本轮真实 scheduled range 之后的情况会跳过，其他 cache miss 才抛 `RuntimeError`。
+
+此外 `gather_mm_embeddings()` 还会调 `set_mm_embedding_modality()`，把 modality 和 placement 挂在返回的 embedding 片段上，供 Omni 这类交错输入在 merge 时使用。
 
 ### 10.2 encoder-decoder 模型：传入 `encoder_outputs`
 
-encoder-decoder 分支不做 prompt replacement。
+encoder-decoder 分支不做 prompt replacement，走 `EncoderDecoderModelState`。
 
-在 `_preprocess()` 末尾：
+在 `EncoderDecoderModelState.prepare_inputs_embeds()` 里：
 
 ```python
-if is_encoder_decoder and scheduler_output.scheduled_encoder_inputs:
-    encoder_outputs = self._execute_mm_encoder(scheduler_output)
-    model_kwargs.update({"encoder_outputs": encoder_outputs})
+_, mm_kwargs = self.encoder_runner.prepare_mm_inputs(encoder_inputs)
+if mm_kwargs:
+    self.encoder_outputs = self.encoder_runner.execute_mm_encoder(mm_kwargs)
+else:
+    self.encoder_outputs = []
 ```
 
-位置：`gpu_model_runner.py:3605` 到 `gpu_model_runner.py:3612`
+然后在 `prepare_inputs()` 里：
+
+```python
+model_inputs = {"encoder_outputs": self.encoder_outputs}
+self.encoder_outputs = []
+return model_inputs
+```
 
 也就是说：
 
 ```text
 普通 VLM：encoder output 变成 inputs_embeds 的一部分；
-encoder-decoder：encoder output 作为 encoder_outputs 传给 decoder。
+encoder-decoder：encoder output 作为 encoder_outputs 传给 decoder，
+              cross-attention K/V 在第一步就写进 KV cache，decode 步直接用 cache。
 ```
 
 ---
 
 ## 11. Scheduler 何时释放 encoder cache 引用
 
-执行完成后，`Scheduler.update_from_output()` 会推进请求状态，并在合适时机释放 request 对 encoder input 的引用。
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1670` 到 `scheduler.py:1672`
+执行完成后，`Scheduler.update_from_output()` 会推进请求状态，并在合适时机释放 request 对 encoder input 的引用：
 
 ```python
 if request.has_encoder_inputs:
     self._free_encoder_inputs(request)
 ```
 
+同样的调用也出现在 `_update_after_schedule()` 里，用于释放被 pending output placeholders 挡住的输入。
+
 ### 11.1 `_free_encoder_inputs()` 的释放条件
 
-入口：`scheduler.py:1972`
+入口：`Scheduler._free_encoder_inputs()`。
 
 它先取当前 request 已经引用的 encoder input ids：
 
 ```python
 cached_encoder_input_ids = self.encoder_cache_manager.get_cached_input_ids(request)
 ```
-
-位置：`scheduler.py:1972` 到 `scheduler.py:1978`
 
 然后逐个判断是否可以释放引用。
 
@@ -710,42 +789,47 @@ encoder-decoder：
 Whisper 这类模型的 cross-attention KV 已经算好，可以释放 encoder input 引用。
 ```
 
-位置：`scheduler.py:1991` 到 `scheduler.py:1995`
-
 普通 multimodal：
 
 ```text
-当 start_pos + num_tokens + spec_lookahead <= request.num_computed_tokens - request.num_output_placeholders，
+当 start_pos + num_tokens <= request.num_computed_tokens - request.num_output_placeholders，
 说明 decoder 已经越过该 multimodal placeholder 区间，
-并且 speculative / async placeholder 回退、EAGLE drafter 的 +1 look-ahead 也不会再退回这个区间，
+并且 pending rejection 也不会再退回这个区间，
 就可以释放该 request 对 encoder output 的引用。
+drafter 只读取 num_computed_tokens 之后的位置，因此它也不会再引用这段输入。
 ```
-
-位置：`scheduler.py:1996` 到 `scheduler.py:2003`
 
 ### 11.2 `free_encoder_input()` 做什么
 
-入口：`encoder_cache_manager.py:216`
+入口：`EncoderCacheManager.free_encoder_input()`。
 
 它会：
 
 ```text
 1. 从 request_cached_ids[req_id] 移除 input_id；
-2. 如果 request_cached_ids[req_id] 为空，删除这个 req_id；
-3. 从 cached[mm_hash] 的 request set 中移除 req_id；
-4. 如果 cached[mm_hash] 变成空 set：
-   - freeable[mm_hash] = num_encoder_embeds
+2. 减少 request_hash_refs[req_id][identifier]，必要时删掉对应 key；
+3. 如果 request_cached_ids[req_id] 为空，删除该 req_id 的两份记录；
+4. 如果该 request 在这个 identifier 上还有别的未释放 input_id，先返回；
+5. 从 cached[identifier] 的 request set 中移除 req_id；
+6. 如果 cached[identifier] 变成空 set：
+   - freeable[identifier] = num_embeds_by_hash[identifier]
    - num_freeable_slots += num_encoder_embeds
 ```
 
-位置：`encoder_cache_manager.py:226` 到 `encoder_cache_manager.py:241`
+注意第 4 步：`cached` 记的是引用它的 request 集合，一个 request 重复携带同一个 item（例如多轮对话里反复出现的图）只算一个引用，必须等最后一次出现也释放后才允许淘汰。否则会在请求还需要它的时候变成可淘汰，导致 encoder 重算。
 
-注意：
+同时：
 
 ```text
-这里没有把 mm_hash 加入 freed，
+这里没有把 identifier 加入 freed，
 也没有要求 Worker 删除 tensor。
 它只是把该条目变成 freeable，也就是“无人引用、可被未来淘汰”。
+```
+
+`Scheduler._free_encoder_input()` 还会顺带通知 connector：
+
+```python
+self.ec_connector.update_state_after_free(request, input_id)
 ```
 
 ---
@@ -756,8 +840,6 @@ Whisper 这类模型的 cross-attention KV 已经算好，可以释放 encoder i
 
 当请求被标记 finished 后，Scheduler 会调用 `_free_request()`。
 
-入口：`scheduler.py:2156`
-
 里面会：
 
 ```python
@@ -765,17 +847,17 @@ self.encoder_cache_manager.free(request)
 self.finished_req_ids.add(request_id)
 ```
 
-位置：`scheduler.py:2156` 到 `scheduler.py:2175`
+如果当前有 EC connector，还会先问它是否要延后释放：
 
-`free(request)` 会释放这个 request 持有的所有 encoder input 引用：
+```python
+ec_delay_free, ec_xfer_params = self.ec_connector.request_finished(request)
+```
 
-位置：`encoder_cache_manager.py:243` 到 `encoder_cache_manager.py:253`
+`free(request)` 会释放这个 request 持有的所有 encoder input 引用。
 
 ### 12.2 请求被外部 finish / abort
 
 `finish_requests()` 会把 request 状态设置为传入的 finished status，并调用 `_free_request()`。
-
-位置：`scheduler.py:2093` 到 `scheduler.py:2154`
 
 所以外部取消也会释放 encoder cache 引用。
 
@@ -791,8 +873,6 @@ self.finished_req_ids.add(request_id)
 5. 放回 waiting 队列。
 ```
 
-位置：`scheduler.py:1191` 到 `scheduler.py:1213`
-
 这意味着被抢占的请求不会继续持有 encoder cache 引用。之后如果恢复调度，需要重新通过 cache 命中或重新 encoder 来建立引用。
 
 ---
@@ -803,22 +883,25 @@ self.finished_req_ids.add(request_id)
 
 ```text
 阶段一：释放 request 引用
-  Scheduler.update_from_output()
+  Scheduler.update_from_output() / _update_after_schedule()
     → _free_encoder_inputs() / _free_request() / _preempt_request()
     → EncoderCacheManager.free_encoder_input()
-    → cached[mm_hash] 变空
-    → freeable[mm_hash] = num_encoder_embeds
+    → cached[identifier] 变空
+    → freeable[identifier] = num_encoder_embeds
 
 阶段二：容量不足时淘汰 freeable 条目
   EncoderCacheManager.can_allocate()
-    → pop oldest freeable mm_hash
-    → del cached[mm_hash]
-    → freed.append(mm_hash)
+    → 取出 freeable 里最旧的 identifier
+    → _evict(..., report=False) 进 pending_evictions
+  Scheduler._allocate_encoder_inputs()
+    → commit_evictions(pending_evictions)
+    → _evict(..., report=True)
+    → freed.append(identifier) + ECRemoved 事件
 
 阶段三：通知 worker 删除物理 tensor
   SchedulerOutput.free_encoder_mm_hashes = get_freed_mm_hashes()
-    → GPUModelRunner._update_states()
-    → self.encoder_cache.pop(mm_hash, None)
+    → GPUModelRunner.free_states()
+    → EncoderCache.free_encoder_cache(identifier)
 ```
 
 为什么要这样设计？
@@ -826,12 +909,11 @@ self.finished_req_ids.add(request_id)
 ```text
 1. 已经无人引用的 encoder output 仍然可能被后续请求复用；
 2. 只有容量真的不足时才删除，能提高相同多模态输入的复用率；
-3. Scheduler 不持有 GPU tensor，只能通过 SchedulerOutput 通知 Worker 删除。
+3. Scheduler 不持有 GPU tensor，只能通过 SchedulerOutput 通知 Worker 删除；
+4. 淘汰分「规划 / 提交」两步，请求调度失败时可以无损回滚。
 ```
 
-淘汰顺序是 oldest freeable first，因为 `freeable` 是 `OrderedDict`，`popitem(last=False)` 会取最早进入 freeable 的条目。
-
-位置：`encoder_cache_manager.py:78` 和 `encoder_cache_manager.py:177` 到 `encoder_cache_manager.py:181`
+淘汰顺序是 oldest freeable first，因为 `freeable` 是 `OrderedDict`，`next(iter(...))` / `popitem(last=False)` 都会取最早进入 freeable 的条目；`plan_evictions()` 回滚时用 `move_to_end(..., last=False)` 把它们放回头部，保持 FIFO 顺序。
 
 ---
 
@@ -842,10 +924,18 @@ EC connector 是 encoder cache 的外部传输 / 共享通道。
 Scheduler 初始化时，如果配置了 `ec_transfer_config`，会创建 scheduler 侧 connector：
 
 ```python
-self.ec_connector = ECConnectorFactory.create_connector(...)
+self.ec_connector = ECConnectorFactory.create_connector(
+    config=self.vllm_config, role=ECConnectorRole.SCHEDULER
+)
 ```
 
-位置：`scheduler.py:157` 到 `scheduler.py:161`
+非 encoder-decoder 时还会把本地账本查询函数交给 connector：
+
+```python
+self.ec_connector.bind_encoder_cache_query(
+    self.encoder_cache_manager.get_cached_num_encoder_embeds
+)
+```
 
 ### 14.1 Scheduler 侧：判断是否可外部加载
 
@@ -855,22 +945,26 @@ waiting 请求路径中，Scheduler 会先检查外部 encoder cache 是否已�
 self.ec_connector.ensure_cache_available(request, num_computed_tokens)
 ```
 
-位置：`scheduler.py:802` 到 `scheduler.py:812`
-
 如果外部 encoder cache 还没 ready，请求会被暂时跳过，重新放回 waiting/skipped 队列。
 
 ### 14.2 Scheduler 侧：分配后更新 connector 状态
 
-当 encoder input 被本地调度或外部加载时，Scheduler 都会调用：
+当 encoder input 被本地调度或外部加载时，`_allocate_encoder_inputs()` 都会调用：
 
 ```python
-self.ec_connector.update_state_after_alloc(request, i)
+self.ec_connector.on_encoder_cache_allocated(
+    request, input_id, external_load=external_load
+)
 ```
 
-位置：
+请求被调度成功、batch 最终确定后，本地 encode 还要登记给 connector：
 
-- running 路径：`scheduler.py:652` 到 `scheduler.py:661`
-- waiting 路径：`scheduler.py:1040` 到 `scheduler.py:1050`
+```python
+for req_id, input_ids in scheduled_encoder_inputs.items():
+    request = self.requests[req_id]
+    for input_id in input_ids:
+        self.ec_connector.commit_local_encode(request, input_id)
+```
 
 构造 `SchedulerOutput` 后，Scheduler 会生成 connector metadata：
 
@@ -879,101 +973,79 @@ ec_meta = self.ec_connector.build_connector_meta(scheduler_output)
 scheduler_output.ec_connector_metadata = ec_meta
 ```
 
-位置：`scheduler.py:1170` 到 `scheduler.py:1175`
+新请求进入 Scheduler 时也会通知 connector（`on_new_request()`），释放输入时通知 `update_state_after_free()`，请求结束时可返回 `ec_delay_free`。
 
 ### 14.3 Worker 侧：加载 / 保存 encoder cache
 
-`ECConnectorModelRunnerMixin` 定义了 worker 侧生命周期。
+`vllm/v1/worker/gpu/ec_connector.py` 定义了 worker 侧生命周期。
 
-入口：`code/vllm/vllm/v1/worker/ec_connector_model_runner_mixin.py:24`
-
-在 `_preprocess()` 中，普通 multimodal 分支会包住 encoder 执行和 gather：
+`ActiveECConnector` 直接持有 `EncoderCache.encoder_outputs` 这个 dict（`get_ec_connector()` 传的是 `encoder_cache.encoder_outputs`），在 `maybe_get_output()` 里用 context manager 包住 preprocess：
 
 ```python
-with self.maybe_get_ec_connector_output(
-    scheduler_output,
-    encoder_cache=self.encoder_cache,
+with self.ec_connector.maybe_get_output(
+    scheduler_output
 ) as ec_connector_output:
-    self._execute_mm_encoder(scheduler_output)
-    mm_embeds, is_mm_embed = self._gather_mm_embeddings(scheduler_output)
+    inputs_embeds = self.model_state.prepare_inputs_embeds(
+        scheduled_encoder_inputs, input_batch, self.req_states
+    )
 ```
-
-位置：`gpu_model_runner.py:3501` 到 `gpu_model_runner.py:3508`
 
 context manager 内部会：
 
 ```text
 1. bind_connector_metadata(scheduler_output.ec_connector_metadata)；
-2. 如果当前 worker 是 consumer，start_load_caches(encoder_cache, ...)；
-3. 执行 encoder / gather；
-4. finally 中读取 finished_sending / finished_recving；
-5. clear_connector_metadata()。
+2. producer 侧 start_save_caches(encoder_cache)；
+3. consumer 侧 start_load_caches(encoder_cache)；
+4. yield，让 encoder / gather 执行；
+5. 记录进入时的 hash 集合，yield 之后把新出现的 hash 逐个 save_caches()；
+6. finally 中收集 finished_sending / finished_recving / stats / worker meta，并 clear_connector_metadata()。
 ```
 
-位置：`ec_connector_model_runner_mixin.py:60` 到 `ec_connector_model_runner_mixin.py:78`
+只有 producer（`is_producer`）会做第 5 步的保存，`ec_both` 节点也会把本地新算出的 embedding 推出去。
 
-当本地执行 encoder 后，`_execute_mm_encoder()` 会调用：
+### 14.4 encoder-only 实例
 
-```python
-self.maybe_save_ec_to_connector(self.encoder_cache, mm_hash)
+`vllm/v1/worker/mm_encoder_model_runner.py` 的 `MMEncoderModelRunner` 是「只跑多模态 encoder」的实例：`--mm-encoder-only`，或 encoder-cache 分离里的 producer 侧。
+
+它的 `execute_model()` 走：
+
+```text
+更新请求状态 → 无 token 则 _no_forward() → 准备 batch descriptor
+→ prepare_inputs()
+→ set_active_mm_loras()（可选）
+→ ec_connector.maybe_get_output() 上下文里调 model_state.execute_mm_encoder()
+→ ModelRunnerOutput.with_ec_conn_output(make_empty_encoder_model_runner_output(...))
 ```
 
-位置：`gpu_model_runner.py:3157` 到 `gpu_model_runner.py:3161`
+也就是说这个角色只负责执行 / 保存 encoder cache，不跑语言模型：没有 KV cache、sampler 和 decoder graph。
 
-`maybe_save_ec_to_connector()` 最终调用：
-
-```python
-connector.save_caches(encoder_cache=encoder_cache, mm_hash=mm_hash)
-```
-
-位置：`ec_connector_model_runner_mixin.py:27` 到 `ec_connector_model_runner_mixin.py:35`
-
-### 14.4 非 consumer 的特殊路径
-
-在 `execute_model()` 中，如果启用了 EC transfer，且当前不是 consumer：
-
-```python
-with self.maybe_get_ec_connector_output(...):
-    self._execute_mm_encoder(scheduler_output)
-    return make_empty_encoder_model_runner_output(scheduler_output)
-```
-
-位置：`gpu_model_runner.py:4141` 到 `gpu_model_runner.py:4147`
-
-这表示该角色只负责执行 / 保存 encoder cache，不继续完整 decoder forward。
-
-`make_empty_encoder_model_runner_output()` 会构造一个只有 request bookkeeping、没有真正采样输出的 `ModelRunnerOutput`。
-
-位置：`code/vllm/vllm/v1/outputs.py:318` 到 `outputs.py:345`
+`make_empty_encoder_model_runner_output()`（在 `vllm/v1/outputs.py`）会构造一个只有 request bookkeeping、没有真正采样输出的 `ModelRunnerOutput`；Scheduler 会在 prompt 全部编码完后自行结束这些请求。
 
 ---
 
 ## 15. encoder-decoder 模型的特殊 CacheManager
 
-encoder-decoder 模型使用 `EncoderDecoderCacheManager`。
+encoder-decoder 模型使用 `EncoderDecoderCacheManager`（继承自 `EncoderCacheManager`）。
 
-入口：`code/vllm/vllm/v1/core/encoder_cache_manager.py:323`
+入口：`vllm/v1/core/encoder_cache_manager.py` 的 `EncoderDecoderCacheManager`。
 
 它和普通 `EncoderCacheManager` 的差异很大：
 
 ```text
 - check_and_update_cache() 永远返回 False；
 - 当前并不复用 encoder-decoder 的 encoder output；
-- allocate() 只扣减 num_free_slots，并记录 allocated mm_hash；
+- allocate() 只扣减 num_free_slots，并把 identifier 记进 allocated；
 - get_cached_input_ids() 返回所有 mm_features 的 input_id；
+- free() 对每个 input_id 调 free_encoder_input()，后者只把 num_free_slots 加回来；
 - get_freed_mm_hashes() 用 allocated / to_free 模拟“执行后释放”的状态迁移。
 ```
 
-对应源码：`encoder_cache_manager.py:323` 到 `encoder_cache_manager.py:381`
-
 源码注释说明：这是临时实现，encoder-decoder 当前主要用它做 scheduling purpose，后续可能和普通 encoder cache 收敛。
-
-位置：`encoder_cache_manager.py:319` 到 `encoder_cache_manager.py:322`
 
 所以文档里提到 encoder cache 时要区分：
 
 ```text
-普通 multimodal：真的按 mm_hash 复用 encoder output；
+普通 multimodal：真的按 identifier 复用 encoder output；
 encoder-decoder：目前主要通过类似接口约束调度和释放，不做同样的缓存复用。
 ```
 
@@ -985,19 +1057,17 @@ encoder-decoder：目前主要通过类似接口约束调度和释放，不做�
 
 ```text
 Scheduler 侧 EncoderCacheManager 逻辑状态；
-Worker 侧 GPUModelRunner.encoder_cache 物理 tensor。
+Worker 侧 EncoderCache 物理 tensor。
 ```
 
-入口：`code/vllm/vllm/v1/engine/core.py:696`
+入口：`EngineCore.reset_encoder_cache()`。
 
-`EngineCore.reset_encoder_cache()` 会：
+它会：
 
 ```python
 self.scheduler.reset_encoder_cache()
 self.model_executor.reset_encoder_cache()
 ```
-
-位置：`engine/core.py:711` 到 `engine/core.py:714`
 
 如果还有请求在跑，会打 warning：
 
@@ -1005,24 +1075,25 @@ self.model_executor.reset_encoder_cache()
 Resetting the encoder cache when requests are in progress may lead to desynced internal caches.
 ```
 
-位置：`engine/core.py:705` 到 `engine/core.py:709`
-
-Scheduler 侧 reset：
+Scheduler 侧 reset 除了清账本，还会推进代数并清 connector：
 
 ```python
 self.encoder_cache_manager.reset()
+self._encoder_cache_epoch += 1
+if self.ec_connector is not None:
+    self.ec_connector.reset()
+self._publish_ec_events(self.encoder_cache_manager.take_events())
 ```
 
-位置：`scheduler.py:2347` 到 `scheduler.py:2353`
+`EncoderCacheManager.reset()` 会清空 `cached` / `num_embeds_by_hash` / `request_cached_ids` / `request_hash_refs` / `freeable` / `freed` / `events`，把两个 free slot 计数恢复成 `cache_size`，并记录一个 `AllECCleared` 事件。空闲引擎不调 `update_from_output`，所以这里会直接发布这批事件。
 
 Worker 侧 reset：
 
 ```python
-self.encoder_cache.clear()
-self.late_interaction_runner.clear()
+self.encoder_cache.reset_encoder_cache()   # encoder_outputs.clear()
+self.pooling_runner.clear()
+self.ec_connector.reset()
 ```
-
-位置：`gpu_model_runner.py:960` 到 `gpu_model_runner.py:967`
 
 Executor 只是广播控制命令：
 
@@ -1030,13 +1101,11 @@ Executor 只是广播控制命令：
 self.collective_rpc("reset_encoder_cache")
 ```
 
-位置：`code/vllm/vllm/v1/executor/abstract.py:314` 到 `abstract.py:316`
-
 ---
 
 ## 17. 一个完整例子：两个请求复用同一张图片
 
-假设两个请求都带同一张图片，图片 hash 是 `H`。
+假设两个请求都带同一张图片，图片 identifier 是 `H`。
 
 ### 17.1 第一个请求 R1
 
@@ -1045,14 +1114,14 @@ Scheduler._try_schedule_encoder_inputs(R1)
   → check_and_update_cache(H) 返回 False
   → can_allocate(R1, input_id) 返回 True
   → scheduled_encoder_inputs[R1] = [input_id]
-  → EncoderCacheManager.allocate(R1, input_id)
+  → _allocate_encoder_inputs() → EncoderCacheManager.allocate(R1, input_id)
 
-Worker._execute_mm_encoder()
+Worker.EncoderRunner.execute_mm_encoder()
   → model.embed_multimodal(image)
-  → encoder_cache[H] = output
+  → encoder_cache.encoder_outputs[H] = output
 
-Worker._gather_mm_embeddings()
-  → 从 encoder_cache[H] 取 output
+Worker.EncoderRunner.gather_mm_embeddings()
+  → 从 encoder_outputs[H] 取 output
   → 拼回 inputs_embeds
 ```
 
@@ -1070,7 +1139,7 @@ Scheduler.update_from_output(R1)
 
 ```text
 Scheduler 认为 H 无人引用、可淘汰；
-Worker 仍然保留 encoder_cache[H] tensor。
+Worker 仍然保留 encoder_outputs[H] tensor。
 ```
 
 ### 17.3 第二个请求 R2 使用同一张图片
@@ -1082,11 +1151,11 @@ Scheduler._try_schedule_encoder_inputs(R2)
   → cached[H].add(R2)
   → scheduled_encoder_inputs 不包含 H
 
-Worker._execute_mm_encoder()
+Worker.EncoderRunner.execute_mm_encoder()
   → 不重新计算 H
 
-Worker._gather_mm_embeddings()
-  → 直接读取 encoder_cache[H]
+Worker.EncoderRunner.gather_mm_embeddings()
+  → 直接读取 encoder_outputs[H]
 ```
 
 这就是 encoder cache 的复用收益。
@@ -1099,13 +1168,14 @@ Worker._gather_mm_embeddings()
 EncoderCacheManager.can_allocate(new_item)
   → free slots 不够
   → freeable slots 够
-  → pop oldest freeable H
-  → freed.append(H)
+  → 把最旧的 freeable H 摘进 pending_evictions
+_allocate_encoder_inputs()
+  → commit_evictions() → freed.append(H) + ECRemoved
 
 SchedulerOutput.free_encoder_mm_hashes = [H]
 
-GPUModelRunner._update_states()
-  → encoder_cache.pop(H, None)
+GPUModelRunner.free_states()
+  → encoder_cache.free_encoder_cache(H)
 ```
 
 这时 H 的物理 tensor 才真正从 Worker cache 中删除。
@@ -1124,8 +1194,6 @@ request.mm_features[input_id].identifier
 
 在文档和代码注释里通常叫 `mm_hash`。
 
-读取位置：`encoder_cache_manager.py:109`、`gpu_model_runner.py:2950`、`gpu_model_runner.py:3217`
-
 ### 18.2 一个 request 可以有多个 encoder input 吗？
 
 可以。
@@ -1142,8 +1210,6 @@ req_id -> list[input_id]
 {"req-1": [0, 1]}
 ```
 
-字段注释位置：`output.py:203` 到 `output.py:206`
-
 ### 18.3 cache 命中后 SchedulerOutput 如何表达？
 
 命中的 input 不会出现在 `scheduled_encoder_inputs` 中。
@@ -1152,28 +1218,26 @@ req_id -> list[input_id]
 
 ```text
 Scheduler 已经通过 check_and_update_cache() 建立 request 引用；
-Worker 后续 gather 时会从已有 encoder_cache[mm_hash] 读取。
+Worker 后续 gather 时会从已有 encoder_outputs[identifier] 读取。
 ```
 
-如果 Worker 实际没有这个 hash，`_gather_mm_embeddings()` 会先允许 EAGLE drafter look-ahead 扫到尚未 encode 的边界 feature；其他情况会触发：
+如果 Worker 实际没有这个 hash，`gather_mm_embeddings()` 会先允许 drafter look-ahead 扫到尚未 encode 的边界 feature；其他情况会触发：
 
 ```python
 raise RuntimeError(f"Encoder cache miss for {mm_hash}.")
 ```
-
-位置：`gpu_model_runner.py:3217` 到 `gpu_model_runner.py:3228`
 
 ### 18.4 `free_encoder_mm_hashes` 表示什么？
 
 它表示：
 
 ```text
-Scheduler 已经逻辑淘汰、Worker 可以物理删除的 mm_hash 列表。
+Scheduler 已经逻辑淘汰、Worker 可以物理删除的 identifier 列表。
 ```
 
 它不是“请求刚刚结束”的列表，也不是“刚刚释放引用”的列表。
 
-只有当 freeable 条目被 `can_allocate()` 淘汰后，才会进入 `freed`，并在下一个 `SchedulerOutput` 中通过 `free_encoder_mm_hashes` 发给 Worker。
+只有当 freeable 条目被 `commit_evictions()` 淘汰后，才会进入 `freed`，并在下一个 `SchedulerOutput` 中通过 `free_encoder_mm_hashes` 发给 Worker。而且 `get_freed_mm_hashes()` 会滤掉同一轮里又被重新分配回去的 hash。
 
 ### 18.5 为什么 `num_freeable_slots` 初始等于 `cache_size`？
 
@@ -1184,23 +1248,21 @@ self.num_free_slots = cache_size
 self.num_freeable_slots = cache_size
 ```
 
-位置：`encoder_cache_manager.py:67` 到 `encoder_cache_manager.py:70`
-
 这里的 `num_freeable_slots` 表示“当前可用于满足分配的容量上限”，包括真实 free slots 和可回收 slots 的综合账本。分配时它会随 `num_free_slots` 一起扣减；释放 request 引用时，只增加 `num_freeable_slots`，不增加 `num_free_slots`，因为物理空间还没删。
 
 ### 18.6 `prompt_embeds` 为什么也进入 encoder cache？
 
 `prompt_embeds` 已经是模型 embedding 空间中的 tensor，不需要 encoder tower。
 
-但为了复用统一的 gather / splice 路径，Worker 会直接把它写入：
+但为了复用统一的 gather / splice 路径，`EncoderRunner.prepare_mm_inputs()` 会直接把它写入：
 
 ```python
-self.encoder_cache[mm_hash] = pe_tensor.to(self.device)
+self.encoder_cache.encoder_outputs[mm_feature.identifier] = async_tensor_h2d(
+    embeds, device=self.device
+)
 ```
 
-位置：`gpu_model_runner.py:2966` 到 `gpu_model_runner.py:2982`
-
-所以它也走 `mm_hash -> encoder output` 的缓存通道。
+所以它也走 `identifier -> encoder output` 的缓存通道。
 
 ### 18.7 为什么释放时要考虑 `num_output_placeholders`？
 
@@ -1210,9 +1272,7 @@ self.encoder_cache[mm_hash] = pe_tensor.to(self.device)
 request.num_computed_tokens - request.num_output_placeholders
 ```
 
-位置：`scheduler.py:1996` 到 `scheduler.py:2003`
-
-原因是 speculative decoding / async scheduling 可能有占位输出 token，后续 rejection 会回退 computed token 语义；EAGLE drafter 还会带来 +1 look-ahead。只有扣掉 placeholders 且越过 look-ahead 后仍然越过 multimodal placeholder 区间，才确认不会再需要该 encoder output。
+原因是 speculative decoding / async scheduling 可能有占位输出 token，后续 rejection 会回退 computed token 语义；只有扣掉 placeholders 后仍然越过 multimodal placeholder 区间，才确认不会再需要该 encoder output。
 
 ---
 
@@ -1223,43 +1283,46 @@ request.num_computed_tokens - request.num_output_placeholders
 ```text
 初始化
   → MultiModalBudget 计算 encoder_compute_budget / encoder_cache_size
-  → Scheduler 创建 EncoderCacheManager
-  → Worker 创建 encoder_cache dict
+  → Scheduler 通过 create_manager() 创建 EncoderCacheManager
+  → Worker 创建 EncoderCache（mm_features + encoder_outputs）
+  → 如配置 EC，Scheduler / Worker 分别创建 EC connector
 
 调度
   → schedule() 初始化 scheduled_encoder_inputs / encoder_compute_budget
-  → _try_schedule_encoder_inputs() 扫当前 token window
+  → _plan_encoder_inputs() 扫当前 token window（规划期淘汰在 plan_evictions() 里回滚）
   → check_and_update_cache() 命中则复用
   → can_allocate() 未命中则检查预算和容量
-  → allocate() 建立 request 引用并扣容量
-  → SchedulerOutput 携带 scheduled_encoder_inputs / free_encoder_mm_hashes
+  → _allocate_encoder_inputs()：commit_evictions() → allocate() → connector 回调
+  → SchedulerOutput 携带 scheduled_encoder_inputs / free_encoder_mm_hashes /
+    encoder_input_updates / encoder_cache_events
 
 执行
-  → GPUModelRunner._update_states() 删除 free_encoder_mm_hashes
-  → _batch_mm_inputs_from_scheduler() 组装 mm inputs
-  → _execute_mm_encoder() 执行或 passthrough prompt_embeds
-  → encoder_cache[mm_hash] = output
-  → _gather_mm_embeddings() 从 cache 读取
+  → GPUModelRunner.free_states() 删除 free_encoder_mm_hashes
+  → add_requests() / update_encoder_inputs() 维护 mm_features
+  → EncoderRunner.prepare_mm_inputs() 组装 mm inputs
+  → EncoderRunner.execute_mm_encoder() 执行或 passthrough prompt_embeds
+  → encoder_cache.encoder_outputs[identifier] = output
+  → EncoderRunner.gather_mm_embeddings() 从 cache 读取
   → 普通 VLM 拼进 inputs_embeds
   → encoder-decoder 放进 model_kwargs["encoder_outputs"]
 
 回收
-  → Scheduler.update_from_output()
+  → Scheduler.update_from_output() / _update_after_schedule()
   → _free_encoder_inputs() 释放已经消费完的 input 引用
   → 请求 finish / abort / preempt 时 free(request)
-  → 无引用条目进入 freeable
-  → 后续 can_allocate() 容量不足时淘汰 freeable
-  → freed mm_hash 进入下一次 SchedulerOutput.free_encoder_mm_hashes
-  → Worker pop 物理 tensor
+  → 无引用条目进入 freeable（同一 request 重复 item 要等最后一次释放）
+  → 后续 can_allocate() 容量不足时规划淘汰
+  → commit_evictions() 之后 freed 进入下一次 SchedulerOutput.free_encoder_mm_hashes
+  → Worker free_states() 物理 pop
 
 失效
   → EngineCore.reset_encoder_cache()
-  → Scheduler.reset_encoder_cache()
-  → Executor / Worker / ModelRunner reset_encoder_cache()
+  → Scheduler.reset_encoder_cache()（清账本、推进 epoch、重置 connector、发布 AllECCleared）
+  → Executor / Worker / EncoderCache.reset_encoder_cache()
 ```
 
 ---
 
 ## 20. 一句话总结
 
-Encoder cache 的生命周期不是“算完立即释放”，而是一个三段式协议：Scheduler 用 `EncoderCacheManager` 维护 `mm_hash` 的引用和容量账本，Worker 用 `encoder_cache` 保存真正的 tensor；请求消费完 encoder output 后只释放引用，等未来空间不足时才淘汰 freeable 条目，并通过 `SchedulerOutput.free_encoder_mm_hashes` 让 Worker 删除物理缓存。
+Encoder cache 的生命周期不是“算完立即释放”，而是一个三段式协议：Scheduler 用 `EncoderCacheManager` 维护 identifier 的引用和容量账本（淘汰分规划 / 提交两步），Worker 用 `EncoderCache` 保存真正的 tensor；请求消费完 encoder output 后只释放引用，等未来空间不足时才淘汰 freeable 条目，并通过 `SchedulerOutput.free_encoder_mm_hashes` 让 Worker 删除物理缓存，同时用 `encoder_cache_events` / `ECCacheEvent` 把增删信息发布出去。

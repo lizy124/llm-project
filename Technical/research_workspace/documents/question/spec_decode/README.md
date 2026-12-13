@@ -8,8 +8,7 @@ Spec decode 不是 sampling 阶段的一个小分支，而是横跨：
 Scheduler
   → draft token 生成 / 管理
   → SchedulerOutput
-  → ModelRunner input preparation
-  → SpecDecodeMetadata
+  → ModelRunner input preparation（InputBatch + RequestState.draft_tokens）
   → target model forward
   → RejectionSampler
   → KV cache / num_computed_tokens 修正

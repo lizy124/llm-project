@@ -2,18 +2,20 @@
 
 源码位置：
 
-- `D:\lzy\project\kv_pool\code\vllm\vllm\multimodal\parse.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\multimodal\inputs.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\multimodal\processing\processor.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\multimodal\processing\inputs.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\multimodal\registry.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\multimodal\hasher.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\multimodal\cache.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\multimodal\utils.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\engine\input_processor.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\worker\worker_base.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\models\interfaces.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\model_executor\models\qwen2_5_vl.py`
+- `vllm/multimodal/parse.py`
+- `vllm/multimodal/inputs.py`
+- `vllm/multimodal/processing/processor.py`
+- `vllm/multimodal/processing/inputs.py`
+- `vllm/multimodal/processing/context.py`
+- `vllm/multimodal/registry.py`
+- `vllm/multimodal/hasher.py`
+- `vllm/multimodal/cache/`（`base.py`、`lru.py`、`shm.py`、`factories.py`）
+- `vllm/multimodal/utils.py`
+- `vllm/multimodal/media/`（`base.py`、`connector.py`、`image.py`、`audio.py`、`video.py`）
+- `vllm/v1/engine/input_processor.py`
+- `vllm/v1/worker/worker_base.py`
+- `vllm/model_executor/models/interfaces.py`
+- `vllm/model_executor/models/qwen2_5_vl.py`
 
 本问题关注：原始 image / audio / video 等多模态数据如何被解析、校验、送入模型专用 processor，如何生成模型 forward 需要的 kwargs / feature spec / placeholder ranges / hash，以及这些结果如何进入 EngineCore、Scheduler、Worker 和 ModelRunner。
 
@@ -41,11 +43,12 @@
 阅读顺序建议：
 
 ```text
-01_multimodal_overview.md
-  → 02_input_and_placeholder.md
+01_multimodal_role.md
+  → 02_multimodal_request_entry.md
   → 03_parser_processor_mapper.md
-  → 04_multimodal_scheduler_encoder_cache.md
-  → 05_worker_model_runner_multimodal.md
+  → 04_placeholders_and_prompt_alignment.md
+  → 06_encoder_budget_and_scheduler.md
+  → 08_model_runner_mm_encoder_flow.md
 ```
 
 如果只想记一条主线，可以先看第 1、2、7、12、18 节。
@@ -81,7 +84,7 @@ MultiModalDataParser：把用户传入的数据规范化成按 modality 分组�
 BaseMultiModalProcessor：调用 HF processor，生成 prompt_token_ids、mm kwargs、hash、placeholder ranges。
 MultiModalKwargsItems：按多模态 item 拆开的模型 kwargs。
 MultiModalFeatureSpec：请求侧每个多模态 item 的执行规格。
-ModelRunner / model.embed_multimodal：最终用 kwargs 运行多模态 encoder，得到 embeddings。
+ModelRunner / EncoderRunner / model.embed_multimodal：最终用 kwargs 运行多模态 encoder，得到 embeddings。
 ```
 
 一句话压缩：
@@ -116,16 +119,16 @@ MultiModalFeatureSpec 是 V1 engine input_processor 在拿到 MultiModalInput �
 ```python
 mm_features.append(
     MultiModalFeatureSpec(
-        data=decoder_mm_inputs[modality][idx],
+        data=mm_item,
         modality=modality,
         identifier=self._get_mm_identifier(base_mm_hash, lora_request),
         mm_position=decoder_mm_positions[modality][idx],
         mm_hash=base_mm_hash,
+        skip_mm_cache=item_skip_mm_cache or is_metadata_only,
+        is_metadata_only=is_metadata_only,
     )
 )
 ```
-
-位置：`code/vllm/vllm/v1/engine/input_processor.py:354` 到 `code/vllm/vllm/v1/engine/input_processor.py:368`
 
 因此更准确的主链路是：
 
@@ -151,7 +154,7 @@ ModalityDataItems
   单个 modality 的 item 集合，提供 get_processor_data() 和 get_passthrough_data()。
 
 ProcessorInputs
-  BaseMultiModalProcessor.apply() 的输入封装，包含 prompt、mm_data_items、mm_uuid_items、processor kwargs。
+  BaseMultiModalProcessor.apply() 的输入封装，包含 prompt、mm_data_items、mm_uuid_items、processor kwargs、cache。
 
 MultiModalKwargsItems
   HF processor 或 passthrough 输入被拆成“每个多模态 item 一份 kwargs”。
@@ -182,27 +185,25 @@ MultiModalDataItems
 
 ## 4. MultiModalDataParser 负责什么
 
-`MultiModalDataParser` 定义在 `parse.py`：
+`MultiModalDataParser` 定义在 `vllm/multimodal/parse.py`：
 
 ```python
 class MultiModalDataParser:
-    """
-    Parses MultiModalDataDict into MultiModalDataItems.
-    """
+    """Parses `MultiModalDataDict` into `MultiModalDataItems`."""
 ```
-
-位置：`code/vllm/vllm/multimodal/parse.py:490` 到 `code/vllm/vllm/multimodal/parse.py:504`
 
 它初始化时保存几类解析参数：
 
 ```python
-self.audio_resampler = AudioResampler(target_sr=target_sr, method=audio_resample_method)
+self.audio_resampler = AudioResampler(
+    target_sr=target_sr,
+    method=audio_resample_method,
+)
 self.target_channels = target_channels
 self.video_needs_metadata = video_needs_metadata
 self.expected_hidden_size = expected_hidden_size
+self.allow_missing_mm_embeddings = allow_missing_mm_embeddings
 ```
-
-位置：`code/vllm/vllm/multimodal/parse.py:506` 到 `code/vllm/vllm/multimodal/parse.py:524`
 
 这些参数影响：
 
@@ -210,6 +211,7 @@ self.expected_hidden_size = expected_hidden_size
 audio：是否重采样，是否归一化 channel 数；
 video：是否要求 metadata；
 embeddings：是否校验 hidden_size；
+embeddings：是否允许请求省略 tensor（EC 消费端）；
 所有 modality：是否把单个输入规整成 list-of-items。
 ```
 
@@ -224,13 +226,12 @@ def parse_mm_data(self, mm_data: MultiModalDataDict) -> MultiModalDataItems:
         if k not in subparsers:
             raise ValueError(f"Unsupported modality: {k}")
 
+        # ignore empty embedding data
         if (parsed_data := subparsers[k](v)) is not None:
             mm_items[k] = parsed_data
 
     return mm_items
 ```
-
-位置：`code/vllm/vllm/multimodal/parse.py:700` 到 `code/vllm/vllm/multimodal/parse.py:712`
 
 支持的 modality 来自：
 
@@ -242,8 +243,6 @@ return {
     "vision_chunk": self._parse_vision_chunk_data,
 }
 ```
-
-位置：`code/vllm/vllm/multimodal/parse.py:692` 到 `code/vllm/vllm/multimodal/parse.py:698`
 
 因此 parser 的职责不是模型预处理，而是：
 
@@ -258,7 +257,7 @@ return {
 
 ---
 
-## 5. ModalityDataItems 的两个出口
+## 5. ModalityDataItems 的出口
 
 所有 modality items 都继承 `ModalityDataItems`，它定义了两个关键抽象方法：
 
@@ -272,8 +271,6 @@ def get_passthrough_data(self) -> Mapping[str, object]:
     """Get the data to pass directly to the model."""
 ```
 
-位置：`code/vllm/vllm/multimodal/parse.py:93` 到 `code/vllm/vllm/multimodal/parse.py:101`
-
 这两个出口决定了后续是否走 HF processor。
 
 普通 image/audio/video 输入走 `ProcessorBatchItems`：
@@ -286,8 +283,6 @@ def get_passthrough_data(self) -> Mapping[str, object]:
     return {}
 ```
 
-位置：`code/vllm/vllm/multimodal/parse.py:121` 到 `code/vllm/vllm/multimodal/parse.py:126`
-
 embedding 输入走 `EmbeddingItems`：
 
 ```python
@@ -298,9 +293,16 @@ def get_passthrough_data(self) -> Mapping[str, object]:
     return {f"{self.modality}_embeds": self.data}
 ```
 
-位置：`code/vllm/vllm/multimodal/parse.py:230` 到 `code/vllm/vllm/multimodal/parse.py:234`
-
 这就是预计算 embedding 可以绕过 HF processor 的原因。
+
+还有第三类 `DictEmbeddingItems`：数据本身是“字段名 → tensor”的字典，键对应 HF processor 的输出字段。它同样全部 passthrough：
+
+```python
+def get_passthrough_data(self) -> Mapping[str, object]:
+    return self.data
+```
+
+音频的 dict embedding 输入走 `_parse_audio_embedding_data()`，需要 `audio_num_tokens` 字段来给 placeholder 定长。
 
 可以这样理解：
 
@@ -323,16 +325,14 @@ processor_data + passthrough_data：最后会合并成 processed_data。
 image 解析入口：
 
 ```python
-def _parse_image_data(self, data: ModalityData[ImageItem]):
+def _parse_image_data(self, data: ModalityData[ImageItem]) -> ...
 ```
-
-位置：`code/vllm/vllm/multimodal/parse.py:606`
 
 逻辑是：
 
 ```text
 None：忽略；
-3D embedding / list[2D tensor]：ImageEmbeddingItems；
+3D embedding / list[2D tensor]（且不是 uint8 像素 tensor）：ImageEmbeddingItems；
 PIL image / MediaWithBytes / 3D ndarray / 3D tensor：单张 image；
 更高维 ndarray / tensor：按第一维拆成多张 image；
 其他序列：按用户提供的 list 处理。
@@ -341,7 +341,7 @@ PIL image / MediaWithBytes / 3D ndarray / 3D tensor：单张 image；
 关键代码：
 
 ```python
-if self.is_embeddings(data):
+if self.is_embeddings(data) and not _is_image_tensor(data):
     return ImageEmbeddingItems(data, self.expected_hidden_size)
 
 if isinstance(data, (PILImage.Image, MediaWithBytes)) or (
@@ -353,20 +353,30 @@ elif isinstance(data, (np.ndarray, torch.Tensor)):
 else:
     data_items = data
 
+data_items = [_normalize_image_item(item) for item in data_items]
+
 return ImageProcessorItems(data_items)
 ```
 
-位置：`code/vllm/vllm/multimodal/parse.py:613` 到 `code/vllm/vllm/multimodal/parse.py:632`
+`_is_image_tensor()` 用来把 CPU 上的 3D uint8 HWC tensor 判成“像素”而不是 embedding：
+
+```python
+return (
+    isinstance(data, torch.Tensor)
+    and data.device.type == "cpu"
+    and data.dtype == torch.uint8
+    and data.ndim == 3
+    and data.shape[2] in (1, 2, 3, 4)
+)
+```
 
 ### 6.2 audio parser
 
 audio 解析入口：
 
 ```python
-def _parse_audio_data(self, data: ModalityData[AudioItem]):
+def _parse_audio_data(self, data) -> ...
 ```
-
-位置：`code/vllm/vllm/multimodal/parse.py:567`
 
 额外处理包括：
 
@@ -380,32 +390,31 @@ target_channels 非空：normalize_audio 到目标 channel 数。
 关键代码：
 
 ```python
+audio, orig_sr = self._get_audio_with_sr(data_item)
 if orig_sr is None:
     new_audio = audio
 else:
     new_audio = self.audio_resampler.resample(audio, orig_sr=orig_sr)
 
+# Apply channel normalization if target_channels is set
 if self.target_channels is not None:
     spec = AudioSpec(target_channels=self.target_channels)
     new_audio = normalize_audio(new_audio, spec)
 ```
-
-位置：`code/vllm/vllm/multimodal/parse.py:591` 到 `code/vllm/vllm/multimodal/parse.py:600`
 
 ### 6.3 video parser
 
 video 解析入口：
 
 ```python
-def _parse_video_data(self, data: ModalityData[VideoItem]):
+def _parse_video_data(self, data: ModalityData[VideoItem]) -> ...
 ```
-
-位置：`code/vllm/vllm/multimodal/parse.py:634`
 
 额外处理包括：
 
 ```text
 4D ndarray / tensor：视为单个 video；
+PIL 帧列表 / 3D tensor 列表：视为单个 video；
 更高维 ndarray / tensor：按第一维拆成多个 video；
 (video, metadata) tuple：保留 metadata；
 video_needs_metadata=True 时没有 metadata 会报错。
@@ -414,6 +423,8 @@ video_needs_metadata=True 时没有 metadata 会报错。
 关键代码：
 
 ```python
+video, metadata = self._get_video_with_metadata(data_item)
+...
 if self.video_needs_metadata:
     if metadata is None:
         raise ValueError(
@@ -421,12 +432,9 @@ if self.video_needs_metadata:
             "Please check your video input in `multi_modal_data`"
         )
     new_videos.append((video, metadata))
-    metadata_lst.append(metadata)
 else:
     new_videos.append(video)
 ```
-
-位置：`code/vllm/vllm/multimodal/parse.py:660` 到 `code/vllm/vllm/multimodal/parse.py:669`
 
 所以答案是：
 
@@ -437,6 +445,15 @@ audio 额外处理 sampling rate 和 channel；
 video 额外处理 frame batch 和 metadata。
 ```
 
+### 6.4 vision_chunk
+
+`_parse_vision_chunk_data()` 接受统一的视觉块输入，但明确不支持 embedding：
+
+```python
+if self.is_embeddings(data):
+    raise ValueError("Do not support embedding data for vision_chunk right now")
+```
+
 ---
 
 ## 7. BaseMultiModalProcessor.apply() 主流程
@@ -445,14 +462,11 @@ processor 的抽象基类是：
 
 ```python
 class BaseMultiModalProcessor(ABC, Generic[_I]):
-    """
-    Abstract base class to process multi-modal inputs to be used in vLLM.
+    """Abstract base class to process multi-modal inputs to be used in vLLM.
 
-    Not to be confused with transformers.ProcessorMixin.
+    Not to be confused with `transformers.ProcessorMixin`.
     """
 ```
-
-位置：`code/vllm/vllm/multimodal/processing/processor.py:972` 到 `code/vllm/vllm/multimodal/processing/processor.py:977`
 
 注意这句话：
 
@@ -466,46 +480,38 @@ BaseMultiModalProcessor 不是 Hugging Face ProcessorMixin，
 ```python
 self.info = info
 self.dummy_inputs = dummy_inputs
-self.cache = cache
+
 self.data_parser = self.info.get_data_parser()
 ```
 
-位置：`code/vllm/vllm/multimodal/processing/processor.py:979` 到 `code/vllm/vllm/multimodal/processing/processor.py:992`
+processor cache 不再通过构造函数注入，而是跟着每次请求的 `ProcessorInputs.cache` 传入。
 
-主入口 `apply()` 的注释已经给出三步：
+主入口 `apply()` 的注释给出步骤：
 
 ```python
 """
 The main steps are:
 
-1. Apply HF Processor on prompt text and multi-modal data together,
-   outputting token IDs and processed tensors.
-2. Find and update sequences in the token IDs with placeholder tokens.
+1. Perform MM-specific post-processing to the token inputs.
+2. Apply HF Processor on multi-modal data together with optional
+   dummy text, outputting processed multi-modal data tensors.
+3. Find and update sequences in the token IDs with placeholder tokens.
    The number of placeholder tokens equals the feature size of the
    multi-modal data outputted by the multi-modal encoder.
-3. Extract information about the placeholder tokens from the
+4. Extract information about the placeholder tokens from the
    processed token IDs.
 """
 ```
 
-位置：`code/vllm/vllm/multimodal/processing/processor.py:1663` 到 `code/vllm/vllm/multimodal/processing/processor.py:1680`
-
 实际代码是：
 
 ```python
-(
-    prompt_ids,
-    mm_info,
-    is_update_applied,
-) = self._cached_apply_hf_processor(inputs, timing_ctx)
+mm_res = self._cached_apply_hf_processor(inputs, timing_ctx)
 
 with timing_ctx.record("apply_prompt_updates"):
     prompt_ids, mm_placeholders = self._maybe_apply_prompt_updates(
         mm_items=inputs.mm_data_items,
-        prompt_ids=prompt_ids,
-        mm_kwargs=mm_info.kwargs,
-        mm_prompt_updates=mm_info.prompt_updates,
-        is_update_applied=is_update_applied,
+        mm_res=mm_res,
     )
 
 mm_placeholder_ranges = {
@@ -515,13 +521,21 @@ mm_placeholder_ranges = {
 
 return mm_input(
     prompt_token_ids=prompt_ids,
-    mm_kwargs=mm_info.kwargs,
-    mm_hashes=mm_info.hashes,
+    mm_kwargs=mm_res.kwargs,
+    mm_hashes=mm_res.hashes,
     mm_placeholders=mm_placeholder_ranges,
 )
 ```
 
-位置：`code/vllm/vllm/multimodal/processing/processor.py:1681` 到 `code/vllm/vllm/multimodal/processing/processor.py:1707`
+其中 `_cached_apply_hf_processor()` 和 `_apply_hf_processor()` 都返回 `MultiModalProcessingResult`：
+
+```python
+class MultiModalProcessingResult(NamedTuple):
+    prompt_ids: list[int]
+    kwargs: MultiModalKwargsOptionalItems
+    hashes: MultiModalHashes
+    prompt_updates: MultiModalPromptUpdates
+```
 
 所以 processor 的输出不是裸 tensor，而是一个完整的 `MultiModalInput`：
 
@@ -536,50 +550,53 @@ mm_placeholders：每个 item 在 prompt 中的 PlaceholderRange。
 
 ## 8. HF processor 是怎么被调用的
 
-processor 先从 `MultiModalDataItems` 中拆出两类数据：
+processor 先从 `MultiModalDataItems` 中拆出两类数据，`_get_hf_mm_inputs()`：
 
 ```python
-def _get_hf_mm_data(self, mm_items: MultiModalDataItems):
-    processor_data = dict[str, object]()
-    passthrough_data = dict[str, object]()
+hf_data = dict[str, object]()
+passthrough_data = dict[str, object]()
 
-    for items in mm_items.values():
-        processor_data.update(items.get_processor_data())
-        passthrough_data.update(items.get_passthrough_data())
+for items in mm_items.values():
+    if not items:
+        continue
 
-    return processor_data, passthrough_data
+    hf_data.update(items.get_processor_data())
+    passthrough_data.update(items.get_passthrough_data())
 ```
 
-位置：`code/vllm/vllm/multimodal/processing/processor.py:1083` 到 `code/vllm/vllm/multimodal/processing/processor.py:1095`
-
-调用 HF processor 的基础函数是：
+调用 HF processor 的基础函数是 `_call_hf_processor()`：
 
 ```python
 return self.info.ctx.call_hf_processor(
-    self.info.get_hf_processor(**mm_kwargs),
-    dict(text=prompt, **mm_data),
-    dict(**mm_kwargs, **tok_kwargs),
+    self.info.get_hf_processor(**hf_kwargs),
+    hf_data,
+    hf_kwargs,
 )
 ```
 
-位置：`code/vllm/vllm/multimodal/processing/processor.py:1097` 到 `code/vllm/vllm/multimodal/processing/processor.py:1114`
-
-文本和多模态一起处理时：
+组合逻辑在 `_apply_hf_processor_main()`：
 
 ```python
-processed_data = self._call_hf_processor(
-    prompt=prompt_text,
-    mm_data=processor_data,
-    mm_kwargs=hf_processor_mm_kwargs,
-    tok_kwargs=tokenization_kwargs,
+hf_data, hf_kwargs, passthrough_data = self._get_hf_mm_inputs(
+    mm_items, hf_kwargs
 )
-processed_data.update(passthrough_data)
 
-input_ids = processed_data.pop("input_ids")
-(prompt_ids,) = input_ids
+if hf_data:
+    processed_data = self._call_hf_processor(hf_data, hf_kwargs)
+else:
+    processed_data = None
+
+return self._finalize_hf_mm_data(
+    hf_data, hf_kwargs, passthrough_data, processed_data
+)
 ```
 
-位置：`code/vllm/vllm/multimodal/processing/processor.py:1153` 到 `code/vllm/vllm/multimodal/processing/processor.py:1165`
+`_finalize_hf_mm_data()` 把 passthrough 字段合并进输出：
+
+```python
+processed_data.update(passthrough_data)
+return self._postprocess_hf_mm_data(hf_data, hf_kwargs, processed_data)
+```
 
 这里有两个关键点：
 
@@ -604,13 +621,11 @@ vLLM 需要把它拆成每个多模态 item 一份 `MultiModalKwargsItem`。
 抽象配置是 `MultiModalFieldConfig`：
 
 ```python
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MultiModalFieldConfig:
     field: BaseMultiModalField
     modality: str
 ```
-
-位置：`code/vllm/vllm/multimodal/inputs.py:646` 到 `code/vllm/vllm/multimodal/inputs.py:891`
 
 常见 field 类型有三种：
 
@@ -632,8 +647,6 @@ for key, config in config_by_key.items():
             keys_by_modality[config.modality].add(key)
 ```
 
-位置：`code/vllm/vllm/multimodal/inputs.py:931` 到 `code/vllm/vllm/multimodal/inputs.py:945`
-
 然后按 modality 和 item index 组装：
 
 ```python
@@ -642,8 +655,6 @@ items_by_modality[modality] = [
     for i in range(batch_size)
 ]
 ```
-
-位置：`code/vllm/vllm/multimodal/inputs.py:947` 到 `code/vllm/vllm/multimodal/inputs.py:964`
 
 因此：
 
@@ -707,13 +718,11 @@ vLLM 用 `PromptUpdate` 描述如何插入或替换这些占位符。
 抽象类是：
 
 ```python
-@dataclass
+@dataclass(slots=True)
 class PromptUpdate(ABC):
     modality: str
     target: PromptUpdateTarget
 ```
-
-位置：`code/vllm/vllm/multimodal/processing/processor.py:297` 到 `code/vllm/vllm/multimodal/processing/processor.py:319`
 
 两种模式：
 
@@ -725,44 +734,49 @@ PromptReplacement：把 target 替换成 placeholder tokens。
 位置：
 
 ```text
-code/vllm/vllm/multimodal/processing/processor.py:353 到 code/vllm/vllm/multimodal/processing/processor.py:420
-code/vllm/vllm/multimodal/processing/processor.py:422 到 code/vllm/vllm/multimodal/processing/processor.py:497
+PromptInsertion：vllm/multimodal/processing/processor.py
+PromptReplacement：vllm/multimodal/processing/processor.py
 ```
 
 processor 会根据模型专用 `_get_prompt_updates()` 得到规则：
 
 ```python
-mm_prompt_updates = self._get_mm_prompt_updates(
-    inputs.mm_data_items,
-    inputs.hf_processor_mm_kwargs,
-    mm_kwargs,
-)
+def _get_mm_prompt_updates(
+    self,
+    mm_items: MultiModalDataItems,
+    hf_processor_mm_kwargs: Mapping[str, object],
+    out_mm_kwargs: MultiModalKwargsItems,
+) -> MultiModalPromptUpdates:
+    unbound_prompt_updates = self._get_prompt_updates(
+        mm_items=mm_items,
+        hf_processor_mm_kwargs=hf_processor_mm_kwargs,
+        out_mm_kwargs=out_mm_kwargs,
+    )
+
+    mm_prompt_updates = self._bind_and_group_updates(
+        unbound_prompt_updates,
+        mm_items.get_all_counts(),
+    )
+
+    return mm_prompt_updates
 ```
 
-位置：`code/vllm/vllm/multimodal/processing/processor.py:1427` 到 `code/vllm/vllm/multimodal/processing/processor.py:1431`
-
-然后 `_maybe_apply_prompt_updates()` 处理两种情况：
-
-```text
-如果 HF processor 已经完成 prompt update：只查找 placeholder；
-如果 HF processor 没有完成：vLLM 自己应用 PromptUpdate，再查找 placeholder。
-```
-
-代码：
+然后 `_maybe_apply_prompt_updates()` 先做数量校验，再统一执行：
 
 ```python
-if is_update_applied:
-    mm_placeholders = self._find_mm_placeholders(prompt_ids, mm_prompt_updates)
-    self._validate_mm_placeholders(mm_placeholders, mm_item_counts)
-else:
-    prompt_ids, mm_placeholders = self._apply_prompt_updates(
-        prompt_ids,
-        mm_prompt_updates,
-    )
-    self._validate_mm_placeholders(mm_placeholders, mm_item_counts)
-```
+mm_item_counts = mm_items.get_all_counts()
+self._validate_mm_kwargs(mm_res.kwargs, mm_item_counts)
+self._validate_mm_updates(mm_res.prompt_updates, mm_item_counts)
 
-位置：`code/vllm/vllm/multimodal/processing/processor.py:1648` 到 `code/vllm/vllm/multimodal/processing/processor.py:1659`
+prompt_ids, mm_placeholders = self._apply_prompt_updates(
+    mm_res.prompt_ids,
+    mm_res.prompt_updates,
+)
+
+self._validate_mm_placeholders(mm_placeholders, mm_item_counts)
+
+return prompt_ids, mm_placeholders
+```
 
 最终每个 placeholder 被转换成 `PlaceholderRange`：
 
@@ -775,8 +789,6 @@ def to_range(self) -> PlaceholderRange:
     )
 ```
 
-位置：`code/vllm/vllm/multimodal/processing/processor.py:675` 到 `code/vllm/vllm/multimodal/processing/processor.py:694`
-
 `PlaceholderRange` 本身定义为：
 
 ```python
@@ -786,8 +798,6 @@ class PlaceholderRange:
     length: int
     is_embed: torch.Tensor | None = None
 ```
-
-位置：`code/vllm/vllm/multimodal/inputs.py:119` 到 `code/vllm/vllm/multimodal/inputs.py:146`
 
 它表示：
 
@@ -808,39 +818,46 @@ V1 engine input processor 在构造 `EngineCoreRequest` 时，把 `MultiModalInp
 关键代码：
 
 ```python
-if decoder_inputs["type"] == "multimodal":
-    decoder_mm_inputs = decoder_inputs["mm_kwargs"]
-    decoder_mm_positions = decoder_inputs["mm_placeholders"]
-    decoder_mm_hashes = decoder_inputs["mm_hashes"]
-
+if decoder_input["type"] == "multimodal":
+    decoder_mm_inputs = decoder_input["mm_kwargs"]
+    decoder_mm_positions = decoder_input["mm_placeholders"]
+    decoder_mm_hashes = decoder_input["mm_hashes"]
+    ...
     sorted_mm_idxs = argsort_mm_positions(decoder_mm_positions)
 
     mm_features = []
     for modality, idx in sorted_mm_idxs:
         base_mm_hash = decoder_mm_hashes[modality][idx]
+        mm_item = decoder_mm_inputs[modality][idx]
+        ...
         mm_features.append(
             MultiModalFeatureSpec(
-                data=decoder_mm_inputs[modality][idx],
+                data=mm_item,
                 modality=modality,
                 identifier=self._get_mm_identifier(base_mm_hash, lora_request),
                 mm_position=decoder_mm_positions[modality][idx],
                 mm_hash=base_mm_hash,
+                ...
             )
         )
 ```
 
-位置：`code/vllm/vllm/v1/engine/input_processor.py:333` 到 `code/vllm/vllm/v1/engine/input_processor.py:368`
-
 排序函数是：
 
 ```python
-def argsort_mm_positions(mm_positions: MultiModalPlaceholders) -> list[tuple[str, int]]:
-    ...
+def argsort_mm_positions(
+    mm_positions: MultiModalPlaceholders,
+) -> list[tuple[str, int]]:
+    flat_items = (
+        (modality, idx, item)
+        for modality, items in mm_positions.items()
+        for idx, item in enumerate(items)
+    )
+
     sorted_flat_items = sorted(flat_items, key=lambda x: x[2].offset)
+
     return [(modality, idx) for modality, idx, _ in sorted_flat_items]
 ```
-
-位置：`code/vllm/vllm/multimodal/utils.py:137` 到 `code/vllm/vllm/multimodal/utils.py:157`
 
 这说明：
 
@@ -854,29 +871,31 @@ Scheduler / ModelRunner 后续都可以假设 mm_features 已按 mm_position.off
 
 ## 13. MultiModalFeatureSpec 包含什么
 
-定义在 `inputs.py`：
+定义在 `vllm/multimodal/inputs.py`：
 
 ```python
-@dataclass
+@dataclass(slots=True)
 class MultiModalFeatureSpec:
-    data: MultiModalKwargsItem | None
+    data: "MultiModalKwargsItem | None"
     modality: str
     identifier: str
     mm_position: PlaceholderRange
     mm_hash: str | None = None
+    skip_mm_cache: bool = False
+    is_metadata_only: bool = False
 ```
-
-位置：`code/vllm/vllm/multimodal/inputs.py:302` 到 `code/vllm/vllm/multimodal/inputs.py:333`
 
 字段含义：
 
 | 字段 | 含义 |
 |---|---|
 | `data` | 该 item 的模型 kwargs；如果已缓存，可能是 `None` |
-| `modality` | `image` / `audio` / `video` 等 |
-| `identifier` | encoder output cache 使用的 id，可能带 LoRA 前缀 |
+| `modality` | `image` / `audio` / `video` / `prompt_embeds` 等 |
+| `identifier` | encoder output cache 使用的 id，可能带 tower connector LoRA 前缀 |
 | `mm_position` | 该 item 在 prompt token 中的 placeholder 范围 |
 | `mm_hash` | processor output cache 使用的基础 hash，不带 LoRA 前缀 |
+| `skip_mm_cache` | 该 item/feature 跳过 processor cache 的插入与淘汰 |
+| `is_metadata_only` | `data` 只提供布局 metadata，不含 encoder 输入 |
 
 注意两个 hash 的语义不同：
 
@@ -888,56 +907,65 @@ identifier：encoder cache key，可能因为 LoRA 不同而不同。
 `data` 可以为 `None` 的原因也很重要：
 
 ```python
-Can be None if the item is cached, to skip IPC between API server
+Can be `None` if the item is cached, to skip IPC between API server
 and engine core processes.
 ```
-
-位置：`code/vllm/vllm/multimodal/inputs.py:312` 到 `code/vllm/vllm/multimodal/inputs.py:318`
 
 ---
 
 ## 14. feature hash 如何计算
 
-hash 入口在 `ProcessorInputs.get_mm_hashes()`：
+hash 入口在 `ProcessorInputs.get_mm_hashes()`（`vllm/multimodal/processing/inputs.py`）：
 
 ```python
-def get_mm_hashes(self, model_id: str) -> MultiModalHashes:
+def get_mm_hashes(
+    self,
+    model_id: str,
+    hash_algorithm: MMHasherAlgorithm,
+) -> MultiModalHashes:
 ```
 
-位置：`code/vllm/vllm/multimodal/processing/inputs.py:25`
+hash 结果带来源前缀，避免内容摘要和用户 uuid 共用 key 空间：
+
+```python
+_MM_HASH_TAG_CONTENT = "content:"
+_MM_HASH_TAG_UUID = "uuid:"
+```
 
 如果用户提供了 `mm_uuid_items`：
 
 ```python
-if uuid_item is None or hf_processor_mm_kwargs:
+if uuid_item is None or has_hash_factors:
+    # NOTE: use provided hash string to hash with kwargs
+    # if available for better performance.
     item = uuid_item if uuid_item is not None else item
     hashes.append(
-        hasher.hash_kwargs(
+        _MM_HASH_TAG_CONTENT
+        + hasher.hash_kwargs(
+            hash_algorithm,
             model_id=model_id,
             **{modality: item},
-            **hf_processor_mm_kwargs,
+            **hash_factors,
         )
     )
 else:
-    hashes.append(uuid_item)
+    # If there are no extra kwargs, use the client-provided UUID.
+    hashes.append(_MM_HASH_TAG_UUID + uuid_item)
 ```
 
-位置：`code/vllm/vllm/multimodal/processing/inputs.py:42` 到 `code/vllm/vllm/multimodal/processing/inputs.py:58`
-
-如果没有 uuid：
+如果没有 uuid，则直接对 item 内容 hash：
 
 ```python
-mm_hashes[modality] = [
-    hasher.hash_kwargs(
+hashes.append(
+    _MM_HASH_TAG_CONTENT
+    + hasher.hash_kwargs(
+        hash_algorithm,
         model_id=model_id,
         **{modality: item},
-        **hf_processor_mm_kwargs,
+        **hash_factors,
     )
-    for item in data_items
-]
+)
 ```
-
-位置：`code/vllm/vllm/multimodal/processing/inputs.py:61` 到 `code/vllm/vllm/multimodal/processing/inputs.py:69`
 
 所以 hash 输入包括：
 
@@ -945,36 +973,43 @@ mm_hashes[modality] = [
 model_id；
 modality 名称；
 该 modality 的原始 item 或 uuid；
-hf_processor_mm_kwargs。
+media_io_kwargs 与 hf_processor_mm_kwargs 等 hash factors。
 ```
 
 为什么提供 uuid 后仍可能重新 hash？
 
 ```text
-因为 hf_processor_mm_kwargs 会改变 processor output。
+因为 hash factors 会改变 processor output。
 同一张图在不同 resize / crop / fps / processor 参数下，不能复用同一个 processed result。
 ```
 
 底层 hasher 是 `MultiModalHasher.hash_kwargs()`：
 
 ```python
-hasher_factory = _get_hasher_factory(envs.VLLM_MM_HASHER_ALGORITHM)
-hasher = hasher_factory()
+@classmethod
+def hash_kwargs(
+    cls,
+    algorithm: MMHasherAlgorithm,
+    /,
+    **kwargs: object,
+) -> str:
+    hasher_factory = _get_hasher_factory(algorithm)
+    hasher = hasher_factory()
 
-for k, v in sorted(kwargs.items(), key=lambda kv: kv[0]):
-    for bytes_ in cls.iter_item_to_bytes(k, v):
-        hasher.update(bytes_)
+    for k, v in sorted(kwargs.items(), key=lambda kv: kv[0]):
+        for bytes_ in cls.iter_item_to_bytes(k, v):
+            hasher.update(bytes_)
 
-return hasher.hexdigest()
+    return hasher.hexdigest()
 ```
 
-位置：`code/vllm/vllm/multimodal/hasher.py:154` 到 `code/vllm/vllm/multimodal/hasher.py:163`
+算法由 `mm_hasher_algorithm` 决定，支持 `blake3`、`sha256`、`sha512`。
 
 支持的序列化对象包括：
 
 ```text
 bytes / memoryview / str / int / float；
-PIL.Image；
+PIL.Image（优先用 EXIF ImageID）；
 MediaWithBytes[Image]；
 torch.Tensor；
 numpy.ndarray；
@@ -982,21 +1017,29 @@ list / tuple / dict；
 其他对象 fallback 到 pickle。
 ```
 
-相关位置：`code/vllm/vllm/multimodal/hasher.py:50` 到 `code/vllm/vllm/multimodal/hasher.py:151`
+每个块都带长度前缀和容器 tag，避免不同结构序列化成相同字节：
+
+```text
+_LENGTH_BYTES
+_TAG_NONE
+_TAG_SEQUENCE
+_TAG_MAPPING
+_TAG_LEAF
+```
 
 ---
 
 ## 15. processor cache 在哪里接入
 
-processor cache 的创建在 `MultiModalRegistry`。
+processor cache 的创建在 `vllm/multimodal/cache/factories.py`。
 
 判断 cache 类型：
 
 ```python
-def _get_cache_type(self, vllm_config: VllmConfig) -> Literal[None, "processor_only", "lru", "shm"]:
+def _get_cache_type(
+    vllm_config: VllmConfig,
+) -> Literal[None, "processor_only", "lru", "shm"]:
 ```
-
-位置：`code/vllm/vllm/multimodal/registry.py:268` 到 `code/vllm/vllm/multimodal/registry.py:292`
 
 条件包括：
 
@@ -1015,24 +1058,23 @@ if cache_type is None:
 elif cache_type == "processor_only":
     return MultiModalProcessorOnlyCache(vllm_config.model_config)
 elif cache_type == "lru":
-    return MultiModalProcessorSenderCache(vllm_config.model_config)
+    return LruKeyReplicatedSenderCache(vllm_config.model_config)
 elif cache_type == "shm":
     return ShmObjectStoreSenderCache(vllm_config)
 ```
 
-位置：`code/vllm/vllm/multimodal/registry.py:294` 到 `code/vllm/vllm/multimodal/registry.py:309`
-
 processor 侧实际使用 cache 的入口是 `_cached_apply_hf_processor()`：
 
 ```python
-cache = self.cache
+cache = inputs.cache
+has_passthrough_data = any(
+    len(items.get_passthrough_data()) > 0
+    for items in inputs.mm_data_items.values()
+)
 
-_, passthrough_data = self._get_hf_mm_data(inputs.mm_data_items)
-if cache is None or passthrough_data:
+if cache is None or has_passthrough_data:
     return self._apply_hf_processor(inputs, timing_ctx)
 ```
-
-位置：`code/vllm/vllm/multimodal/processing/processor.py:1441` 到 `code/vllm/vllm/multimodal/processing/processor.py:1454`
 
 注意：
 
@@ -1051,8 +1093,6 @@ mm_is_cached, mm_missing_data_items = self._get_cache_missing_items(
 )
 ```
 
-位置：`code/vllm/vllm/multimodal/processing/processor.py:1459` 到 `code/vllm/vllm/multimodal/processing/processor.py:1464`
-
 然后合并 cached 和 missing 的 kwargs / prompt updates：
 
 ```python
@@ -1064,8 +1104,6 @@ mm_kwargs, mm_prompt_updates = self._merge_mm_kwargs(
     mm_missing_prompt_updates=mm_missing_prompt_updates,
 )
 ```
-
-位置：`code/vllm/vllm/multimodal/processing/processor.py:1495` 到 `code/vllm/vllm/multimodal/processing/processor.py:1502`
 
 所以 processor cache 缓存的是：
 
@@ -1091,9 +1129,7 @@ if self.mm_receiver_cache is not None and request.mm_features:
     )
 ```
 
-位置：`code/vllm/vllm/v1/engine/core.py:873` 到 `code/vllm/vllm/v1/engine/core.py:876`
-
-Worker 执行前也会对 scheduled new requests 应用 cache：
+Worker 执行前也会对 scheduled new requests 应用 cache（`vllm/v1/worker/worker_base.py`）：
 
 ```python
 def _apply_mm_cache(self, scheduler_output: SchedulerOutput) -> None:
@@ -1107,22 +1143,22 @@ def _apply_mm_cache(self, scheduler_output: SchedulerOutput) -> None:
         )
 ```
 
-位置：`code/vllm/vllm/v1/worker/worker_base.py:336` 到 `code/vllm/vllm/v1/worker/worker_base.py:344`
-
 receiver cache 更新 feature 的逻辑是：
 
 ```python
 for feature in mm_features:
+    if feature.skip_mm_cache:
+        continue
     cache_key = feature.mm_hash or feature.identifier
     self.touch_receiver_cache_item(cache_key, feature.data)
 
 for feature in mm_features:
+    if feature.skip_mm_cache:
+        continue
     cache_key = feature.mm_hash or feature.identifier
     feature.data = self.get_and_update_item(feature.data, cache_key)
 return mm_features
 ```
-
-位置：`code/vllm/vllm/multimodal/cache.py:589` 到 `code/vllm/vllm/multimodal/cache.py:608`
 
 这里使用 `mm_hash` 优先，而不是 `identifier` 优先：
 
@@ -1130,6 +1166,8 @@ return mm_features
 mm_hash：跨 LoRA 共享 processor output；
 identifier：兼容旧逻辑或用于 encoder output cache。
 ```
+
+`skip_mm_cache=True` 的 feature 既不 touch 也不替换，避免预渲染或未记录的 feature 污染 receiver cache。
 
 ---
 
@@ -1141,12 +1179,8 @@ identifier：兼容旧逻辑或用于 encoder output cache。
 
 ```python
 class MultiModalRegistry:
-    """
-    A registry that dispatches data processing according to the model.
-    """
+    """A registry that dispatches data processing according to the model."""
 ```
-
-位置：`code/vllm/vllm/multimodal/registry.py:98` 到 `code/vllm/vllm/multimodal/registry.py:101`
 
 模型通过装饰器注册 processor：
 
@@ -1159,8 +1193,6 @@ class MultiModalRegistry:
 class Qwen2_5_VLForConditionalGeneration(...):
 ```
 
-位置：`code/vllm/vllm/model_executor/models/qwen2_5_vl.py:1221` 到 `code/vllm/vllm/model_executor/models/qwen2_5_vl.py:1226`
-
 注册时会把 factory 挂到模型类上：
 
 ```python
@@ -1171,18 +1203,14 @@ model_cls._processor_factory = _ProcessorFactories(
 )
 ```
 
-位置：`code/vllm/vllm/multimodal/registry.py:166` 到 `code/vllm/vllm/multimodal/registry.py:170`
-
 创建 processor 时：
 
 ```python
 model_cls = self._get_model_cls(model_config)
 factories = model_cls._processor_factory
 ctx = self._create_processing_ctx(model_config, tokenizer)
-return factories.build_processor(ctx, cache=cache)
+return factories.build_processor(ctx)
 ```
-
-位置：`code/vllm/vllm/multimodal/registry.py:211` 到 `code/vllm/vllm/multimodal/registry.py:230`
 
 因此：
 
@@ -1198,32 +1226,39 @@ Registry 负责找到当前模型注册的 ProcessingInfo、DummyInputsBuilder�
 
 以 Qwen2.5-VL 为例。
 
-它的 processing info 返回 HF processor：
+它的 processing info 返回 HF processor 和专用 parser：
 
 ```python
 class Qwen2_5_VLProcessingInfo(Qwen2VLProcessingInfo):
     def get_hf_processor(self, **kwargs: object) -> Qwen2_5_VLProcessor:
         return self.ctx.get_hf_processor(
             Qwen2_5_VLProcessor,
-            use_fast=kwargs.pop("use_fast", True),
             **kwargs,
         )
-```
 
-位置：`code/vllm/vllm/model_executor/models/qwen2_5_vl.py:1135` 到 `code/vllm/vllm/model_executor/models/qwen2_5_vl.py:1141`
+    def get_data_parser(self):
+        return Qwen2VLMultiModalDataParser(
+            self.get_hf_config().vision_config.spatial_merge_size,
+            video_needs_metadata=True,
+            expected_hidden_size=self._get_expected_hidden_size(),
+            allow_missing_mm_embeddings=self.allow_missing_mm_embeddings,
+        )
+```
 
 它的 processor 增加一个 video 字段配置：
 
 ```python
 class Qwen2_5_VLMultiModalProcessor(Qwen2VLMultiModalProcessor):
-    def _get_mm_fields_config(...):
+    def _get_mm_fields_config(
+        self,
+        hf_inputs: BatchFeature,
+        hf_processor_mm_kwargs: Mapping[str, object],
+    ) -> Mapping[str, MultiModalFieldConfig]:
         return dict(
             **super()._get_mm_fields_config(hf_inputs, hf_processor_mm_kwargs),
             second_per_grid_ts=MultiModalFieldConfig.batched("video", keep_on_cpu=True),
         )
 ```
-
-位置：`code/vllm/vllm/model_executor/models/qwen2_5_vl.py:1144` 到 `code/vllm/vllm/model_executor/models/qwen2_5_vl.py:1153`
 
 这说明：
 
@@ -1247,10 +1282,9 @@ def get_replacement_qwen2vl(item_idx: int, modality: str):
     out_item = out_mm_kwargs[modality][item_idx]
     grid_thw = out_item[f"{modality}_grid_thw"].data
     num_tokens = int(grid_thw.prod()) // merge_length
+    ...
     return [placeholder[modality]] * num_tokens
 ```
-
-位置：`code/vllm/vllm/model_executor/models/qwen2_5_vl.py:1177` 到 `code/vllm/vllm/model_executor/models/qwen2_5_vl.py:1218`
 
 返回的是两个 replacement 规则：
 
@@ -1265,8 +1299,6 @@ return [
 ]
 ```
 
-位置：`code/vllm/vllm/model_executor/models/qwen2_5_vl.py:1211` 到 `code/vllm/vllm/model_executor/models/qwen2_5_vl.py:1218`
-
 这个例子说明模型专用 processor 负责两类关键信息：
 
 ```text
@@ -1274,7 +1306,25 @@ return [
 占位符映射：一个 <image>/<video> 要扩展成多少个 feature placeholder token。
 ```
 
-当前 Qwen2.5-VL 的 video replacement 还会读取 `video_pruning_rate`，在启用 EVS video pruning 时按保留 token 数修正 video placeholder 数量。
+当前 Qwen2.5-VL 的 video replacement 还会读取 `video_pruning_rate`，在启用 EVS video pruning 时按保留 token 数修正 video placeholder 数量：
+
+```python
+video_pruning_rate = self.info.ctx.get_mm_config().video_pruning_rate
+if (
+    modality == "video"
+    and video_pruning_rate is not None
+    and video_pruning_rate > 0.0
+):
+    T, H, W = map(int, grid_thw)
+    tokens_per_frame = (H // image_processor.merge_size) * (
+        W // image_processor.merge_size
+    )
+    num_tokens = compute_retained_tokens_count(
+        tokens_per_frame,
+        T,
+        video_pruning_rate,
+    )
+```
 
 ---
 
@@ -1327,11 +1377,9 @@ video frame 不是每帧一个 MultiModalFeatureSpec；
 class MultiModalKwargsItem(UserDict[str, MultiModalFieldElem]):
     """
     A dictionary of processed keyword arguments to pass to the model,
-    corresponding to a single item in MultiModalDataItems.
+    corresponding to a single item in `MultiModalDataItems`.
     """
 ```
-
-位置：`code/vllm/vllm/multimodal/inputs.py:866` 到 `code/vllm/vllm/multimodal/inputs.py:871`
 
 合批函数是：
 
@@ -1343,8 +1391,6 @@ def group_and_batch_mm_kwargs(
     pin_memory: bool = False,
 ) -> Generator[tuple[str, int, BatchedTensorInputs], None, None]:
 ```
-
-位置：`code/vllm/vllm/multimodal/utils.py:236` 到 `code/vllm/vllm/multimodal/utils.py:272`
 
 它的约束是：
 
@@ -1362,8 +1408,6 @@ To simplify the implementation of embed_multimodal,
 we add another restriction that the items in a batch must belong to the same modality.
 ```
 
-位置：`code/vllm/vllm/multimodal/utils.py:242` 到 `code/vllm/vllm/multimodal/utils.py:252`
-
 合批后的结果是 `BatchedTensorInputs`：
 
 ```text
@@ -1372,17 +1416,14 @@ we add another restriction that the items in a batch must belong to the same mod
 
 然后模型的 `embed_multimodal(**kwargs)` 消费这些 kwargs。
 
-接口定义：
+接口定义（`vllm/model_executor/models/interfaces.py`）：
 
 ```python
 def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
-    """
-    Returns multimodal embeddings generated from multimodal kwargs
+    """Returns multimodal embeddings generated from multimodal kwargs
     to be merged with text embeddings.
     """
 ```
-
-位置：`code/vllm/vllm/model_executor/models/interfaces.py:154` 到 `code/vllm/vllm/model_executor/models/interfaces.py:164`
 
 接口还要求：
 
@@ -1404,38 +1445,28 @@ return EngineCoreRequest(
 )
 ```
 
-位置：`code/vllm/vllm/v1/engine/input_processor.py:370` 到 `code/vllm/vllm/v1/engine/input_processor.py:385`
-
 V1 request 会保存它：
 
 ```python
 self.mm_features = mm_features or []
 ```
 
-位置：`code/vllm/vllm/v1/request.py:171` 到 `code/vllm/vllm/v1/request.py:172`
-
 Scheduler 输出新请求时，`NewRequestData` 也带着它：
 
 ```python
-mm_features=request.mm_features,
+mm_features=strip_covered_mm_data(
+    request.mm_features,
+    request.num_computed_tokens,
+    uses_mrope=uses_mrope,
+),
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/output.py:49` 到 `code/vllm/vllm/v1/core/sched/output.py:59`
-
-ModelRunner `_update_states()` 创建 worker 侧请求状态时保存：
+Worker 创建请求状态时把它交给 EncoderCache：
 
 ```python
-req_state = CachedRequestState(
-    req_id=req_id,
-    prompt_token_ids=new_req_data.prompt_token_ids,
-    prompt_embeds=new_req_data.prompt_embeds,
-    prompt_is_token_ids=new_req_data.prompt_is_token_ids,
-    mm_features=new_req_data.mm_features,
-    ...
-)
+if self.encoder_cache is not None:
+    self.encoder_cache.add_request(req_id, new_req_data.mm_features)
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:1265` 到 `code/vllm/vllm/v1/worker/gpu_model_runner.py:1278`
 
 后续 `mm_features` 会用于：
 
@@ -1443,7 +1474,7 @@ req_state = CachedRequestState(
 判断某个 token window 内有哪些多模态 feature；
 调度 encoder cache 输入；
 构造 multimodal embeddings；
-M-RoPE / XD-RoPE 位置计算；
+M-RoPE 位置计算；
 把 encoder output scatter 到 text embeddings 对应位置。
 ```
 
@@ -1453,11 +1484,9 @@ M-RoPE / XD-RoPE 位置计算；
 def get_mrope_input_positions(
     self,
     input_tokens: list[int],
-    mm_features: list[MultiModalFeatureSpec],
+    mm_features: list["MultiModalFeatureSpec"],
 ) -> tuple[torch.Tensor, int]:
 ```
-
-位置：`code/vllm/vllm/model_executor/models/interfaces.py:1480` 到 `code/vllm/vllm/model_executor/models/interfaces.py:1484`
 
 ---
 
@@ -1564,10 +1593,10 @@ processor cache 避免重复 HF processor 计算；receiver cache 减少进程�
 输入通常包括：
 
 ```text
-model_id + modality item + hf_processor_mm_kwargs
+model_id + modality item + hash factors（media_io_kwargs / hf_processor_mm_kwargs）
 ```
 
-有 uuid 且没有 processor kwargs 时可以直接用 uuid；有 processor kwargs 时仍会重新 hash。
+有 uuid 且没有 hash factors 时可以直接用 `uuid:` 前缀的 uuid；有 hash factors 时仍会重新 hash，并加 `content:` 前缀。
 
 ### 23.4 mapper output 是 tensor 还是 model kwargs？
 
@@ -1592,14 +1621,14 @@ image/video/audio 可以按 prompt offset 混排。
 
 ```text
 MultiModalFeatureSpec.data 是 processor output kwargs；
-多模态 encoder output 是后续 ModelRunner / model.embed_multimodal 运行后产生的 embeddings。
+多模态 encoder output 是后续 EncoderRunner / model.embed_multimodal 运行后产生的 embeddings。
 ```
 
 ### 23.7 embedding 输入会不会走 HF processor？
 
 不会。
 
-embedding 输入通过 `EmbeddingItems.get_passthrough_data()` 进入 `processed_data`，绕过 HF processor 的媒体处理。
+embedding 输入通过 `EmbeddingItems.get_passthrough_data()` 或 `DictEmbeddingItems.get_passthrough_data()` 进入 `processed_data`，绕过 HF processor 的媒体处理。
 
 但它仍然要参与：
 
@@ -1660,7 +1689,8 @@ MultiModalDataParser.parse_mm_data()
   ├─ _parse_audio_data()
   │    ├─ resample / normalize_audio
   │    ├─ AudioProcessorItems
-  │    └─ AudioEmbeddingItems
+  │    ├─ AudioEmbeddingItems
+  │    └─ DictEmbeddingItems（audio_num_tokens）
   ├─ _parse_video_data()
   │    ├─ metadata check
   │    ├─ VideoProcessorItems
@@ -1683,8 +1713,9 @@ BaseMultiModalProcessor.apply()
   │    ├─ processor cache lookup
   │    ├─ _apply_hf_processor_main()
   │    │    ├─ _call_hf_processor()
-  │    │    ├─ processed_data.update(passthrough_data)
-  │    │    └─ prompt_ids
+  │    │    ├─ _finalize_hf_mm_data()
+  │    │    │    └─ processed_data.update(passthrough_data)
+  │    │    └─ MultiModalProcessingResult
   │    ├─ MultiModalKwargsItems.from_hf_inputs()
   │    │    └─ _get_mm_fields_config()
   │    ├─ _get_mm_prompt_updates()
@@ -1693,7 +1724,7 @@ BaseMultiModalProcessor.apply()
   │
   ├─ _maybe_apply_prompt_updates()
   │    ├─ find or apply PromptInsertion / PromptReplacement
-  │    ├─ _find_mm_placeholders()
+  │    ├─ find_mm_placeholders()
   │    └─ PlaceholderRange(offset, length, is_embed)
   │
   └─ mm_input(
@@ -1722,16 +1753,16 @@ EngineCoreRequest.mm_features
   → Request.mm_features
   → SchedulerOutput.scheduled_new_reqs[*].mm_features
   → WorkerBase._apply_mm_cache()
-  → GPUModelRunner._update_states()
-  → CachedRequestState.mm_features
+  → GPUModelRunner.add_requests()
+  → EncoderCache.mm_features
 
       ↓
 
-ModelRunner / multimodal encoder
+ModelState / EncoderRunner
   ├─ get_mm_features_in_window()
   ├─ group_and_batch_mm_kwargs()
   ├─ model.embed_multimodal(**batched_kwargs)
-  ├─ M-RoPE / XD-RoPE position logic uses mm_features
+  ├─ M-RoPE position logic uses mm_features
   └─ scatter multimodal embeddings into placeholder positions
 ```
 
@@ -1791,6 +1822,6 @@ MultiModalFieldConfig / MultiModalKwargsItems
 MultiModalFeatureSpec
   = per-item kwargs + modality + hash + prompt position
 
-ModelRunner
+ModelRunner / EncoderRunner
   = feature spec → batched kwargs → embed_multimodal → multimodal embeddings
 ```

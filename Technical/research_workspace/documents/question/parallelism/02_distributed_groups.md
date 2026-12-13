@@ -2,16 +2,16 @@
 
 源码位置：
 
-- `vllm/vllm/distributed/parallel_state.py`
-- `vllm/vllm/distributed/communication_op.py`
-- `vllm/vllm/distributed/device_communicators/`
-- `vllm/vllm/distributed/stateless_coordinator.py`
-- `vllm/vllm/config/parallel.py`
-- `vllm/vllm/v1/worker/gpu_worker.py`
-- `vllm/vllm/v1/worker/dp_utils.py`
-- `vllm/vllm/model_executor/layers/linear.py`
-- `vllm/vllm/model_executor/layers/fused_moe/`
-- `vllm/vllm/v1/attention/backend.py`
+- `vllm/distributed/parallel_state.py`
+- `vllm/distributed/communication_op.py`
+- `vllm/distributed/device_communicators/`
+- `vllm/distributed/stateless_coordinator.py`
+- `vllm/config/parallel.py`
+- `vllm/v1/worker/gpu_worker.py`
+- `vllm/v1/worker/dp_utils.py`
+- `vllm/model_executor/layers/linear.py`
+- `vllm/model_executor/layers/fused_moe/`
+- `vllm/v1/attention/backend.py`
 
 本问题关注：vLLM 如何把 global world 拆成 tensor parallel group、pipeline parallel group、data parallel group、expert parallel group、context parallel group 等；这些 group 如何被保存、查询和销毁；forward 中不同模块如何拿到对应 group 执行通信。
 
@@ -69,6 +69,12 @@ _INNER_DP_WORLD：
 _TP：
   tensor parallel group，同一层内切分矩阵 / hidden / heads 后协作计算。
 
+_ETP：
+  Engram tensor parallel group，用于切分单张 embedding 表；无 Engram 时与 _TP 相同。
+
+_ENGRAM_DP：
+  Engram 的节点内 DP group，用于共享或分片 Engram 表；不适用时为 None。
+
 _DCP：
   decode context parallel group，decode attention 的上下文并行 group。
 
@@ -77,6 +83,9 @@ _PCP：
 
 _PP：
   pipeline parallel group，串联不同 pipeline stage。
+
+_PP_SINGLE_STAGE：
+  PP>1 时创建，每个 rank 单独构成一个 group，供 single_pp_stage() 使用。
 
 _DP：
   data parallel group，多个 replica 之间同步执行状态或 MoE 相关并行。
@@ -94,6 +103,8 @@ _EPLB：
 get_world_group()
 get_inner_dp_world_group()
 get_tp_group()
+get_etp_group()
+get_engram_dp_group()
 get_dcp_group()
 get_pcp_group()
 get_pp_group()
@@ -102,7 +113,6 @@ get_ep_group()
 get_eplb_group()
 ```
 
-位置：`get_world_group()` 在 `vllm/vllm/distributed/parallel_state.py:1276`，`get_inner_dp_world_group()` 在 `vllm/vllm/distributed/parallel_state.py:1281`，`get_tp_group()` / `get_dcp_group()` / `get_pp_group()` 等 getter 从 `vllm/vllm/distributed/parallel_state.py:1368` 开始。
 
 ---
 
@@ -112,12 +122,14 @@ get_eplb_group()
 
 V1 GPU worker 初始化分布式环境的入口在：
 
-`vllm/vllm/v1/worker/gpu_worker.py:1326`
+`vllm/v1/worker/gpu_worker.py`
 
 核心调用顺序是：
 
 ```text
 init_worker_distributed_environment(...)
+  → init_batch_invariance()
+  → override_envs_for_eplb(...)
   → set_custom_all_reduce(...)
   → init_distributed_environment(...)
   → ensure_model_parallel_initialized(...)
@@ -147,7 +159,8 @@ linear / tensor-parallel layer：
   get_tp_group().all_reduce / all_gather / reduce_scatter
 
 pipeline stage：
-  get_pp_group().isend_tensor_dict / irecv_tensor_dict
+  通过 PPTransport（如 NcclTransport / CopyEngineTransport）收发的
+  intermediate tensors，底层仍是 PP group 上的 send / recv
 
 MoE expert parallel：
   get_ep_group().dispatch / combine
@@ -171,7 +184,6 @@ DP 状态同步：
 
 `GroupCoordinator` 是 vLLM 对 PyTorch `ProcessGroup` 的包装。
 
-位置：`vllm/vllm/distributed/parallel_state.py:358`
 
 它不是单纯保存一个 `ProcessGroup`，而是同时管理：
 
@@ -199,7 +211,6 @@ Process | Node | Global Rank | Local Rank | Rank in Group
    3    |  1   |      3      |     1      |       3
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:374`
 
 区别是：
 
@@ -221,7 +232,6 @@ cpu_group：
   用于 object / metadata / barrier / tensor_dict metadata，通常走 gloo。
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:414`
 
 这点很重要，因为：
 
@@ -230,13 +240,11 @@ NCCL barrier 可能隐式创建 GPU tensor，容易干扰当前 device；
 vLLM 的 GroupCoordinator.barrier() 明确使用 CPU group。
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1179`
 
 ### 5.3 device communicator 是什么
 
 `device_communicator` 是平台相关通信实现。
 
-位置：`vllm/vllm/distributed/parallel_state.py:484`
 
 创建时会根据当前平台选择：
 
@@ -253,10 +261,11 @@ reduce_scatter
 gather
 send / recv
 MoE dispatch / combine
-prepare_communication_buffer_for_model
+checkpoint_prepare / checkpoint_restore
+suspend / resume
 ```
 
-基础接口见：`vllm/vllm/distributed/device_communicators/base_device_communicator.py:127`
+基础接口见：`vllm/distributed/device_communicators/base_device_communicator.py`
 
 可以把三者关系理解为：
 
@@ -272,7 +281,6 @@ DeviceCommunicator：平台 / backend 特化的高性能实现。
 
 `init_distributed_environment()` 是第一层入口。
 
-位置：`vllm/vllm/distributed/parallel_state.py:1536`
 
 它负责：
 
@@ -281,7 +289,10 @@ DeviceCommunicator：平台 / backend 特化的高性能实现。
 2. 调 torch.distributed.init_process_group()；
 3. 创建 _WORLD GroupCoordinator；
 4. 探测节点数 _NODE_COUNT；
-5. 在多节点 DP 内部场景下创建 _INNER_DP_WORLD。
+5. 在 nnodes_within_dp > 1 时创建 _INNER_DP_WORLD。
+
+启用 enable_elastic_ep 时，第 3 步改为 _init_elastic_ep_world()，
+用 StatelessGroupCoordinator 建立 world。
 ```
 
 ### 6.1 DP 会影响 global world size
@@ -293,11 +304,10 @@ rank = parallel_config.data_parallel_rank * world_size + rank
 world_size = parallel_config.world_size_across_dp
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1565`
 
 `world_size_across_dp` 定义在：
 
-`vllm/vllm/config/parallel.py:516`
+`vllm/config/parallel.py`
 
 它等于：
 
@@ -317,7 +327,6 @@ cpu:gloo,cuda:nccl
 
 并绑定 `device_id`，便于后续用 `torch.distributed.split_group()` 切 subgroup。
 
-位置：`vllm/vllm/distributed/parallel_state.py:1440`
 
 否则走传统的：
 
@@ -333,7 +342,6 @@ torch.distributed.new_group(ranks, backend=...)
 use_device_communicator=False
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1267`
 
 原因是 `_WORLD` 更像全局 rank / node / lifecycle 的基础状态，不是每个 forward 高频通信的 group。
 
@@ -343,17 +351,16 @@ use_device_communicator=False
 
 `initialize_model_parallel()` 是创建 TP / DCP / PCP / PP / DP / EP 的核心函数。
 
-位置：`vllm/vllm/distributed/parallel_state.py:1694`
 
 ### 7.1 总 rank layout
 
 源码注释写得很关键：
 
 ```text
-the layout order is: ExternalDP x DP x PP x TP
+the layout order is: ExternalDP x DP x PP x PCP x TP
 ```
 
-当前代码实际 reshape 时还插入了 PCP 维度：
+对应 reshape：
 
 ```python
 all_ranks = torch.arange(world_size).reshape(
@@ -365,7 +372,6 @@ all_ranks = torch.arange(world_size).reshape(
 )
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1769`
 
 可以理解为：
 
@@ -399,7 +405,6 @@ TP group 创建方式：
 group_ranks = all_ranks.view(-1, tensor_model_parallel_size).unbind(0)
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1777`
 
 含义：最后一维本来就是 TP，所以直接按连续 `tensor_model_parallel_size` 切 group。
 
@@ -427,31 +432,34 @@ DCP 是 decode context parallel。
 创建方式：
 
 ```python
-group_ranks = all_ranks.reshape(-1, decode_context_model_parallel_size).unbind(0)
+dcp_ranks = all_ranks
+if dcp_size > 1:
+    dcp_ranks = dcp_ranks.transpose(-1, -2)
+group_ranks = dcp_ranks.reshape(-1, dcp_size).unbind(0)
+group_ranks = [sorted(x.tolist()) for x in group_ranks]
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1794`
-
-DCP 的关键限制在 `ParallelConfig`：
+DCP 的关键限制在 `ParallelConfig._validate_parallel_config()`：
 
 ```text
-tensor_parallel_size % decode_context_parallel_size == 0
+PCP=1：tensor_parallel_size % decode_context_parallel_size == 0
+PCP>1：decode_context_parallel_size ∈ {1, pcp, tp * pcp}
 ```
-
-位置：`vllm/vllm/config/parallel.py:498`
 
 原因是：
 
 ```text
-DCP 不额外扩大 world size，而是复用 TP 相关 rank，
-按 decode_context_parallel_size 在现有 rank mesh 上组织 DCP group。
+DCP 不额外扩大 world size，而是复用已有 rank；
+没有 PCP 时按 dcp_size 在 TP 维切组；
+有 PCP 时先跨 PCP 轴，再跨 TP。
 ```
 
 DCP 主要给 decode attention 使用，例如 attention backend 中需要：
 
 ```text
-get_dcp_group().world_size
-get_dcp_group().rank_in_group
+get_dcp_world_size_and_rank()
+get_pcp_group().world_size
+get_pcp_group().rank_in_group
 ```
 
 来决定当前 rank 负责哪部分 context，以及如何 all-gather / reduce-scatter attention 输出。
@@ -470,22 +478,20 @@ group_ranks = (
 )
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1816`
 
 它把 PCP 维度换到最后，再按 `prefill_context_model_parallel_size` 切 group。
 
 PCP 主要服务 prefill 阶段的 context parallel / attention 切分。
 
-`ParallelConfig.cp_kv_cache_interleave_size` 同时用于 DCP / PCP 的 KV cache token 分布说明：
-
-位置：`vllm/vllm/config/parallel.py:359`
+`ParallelConfig.cp_kv_cache_interleave_size` 描述 DCP 下 KV cache 的交错粒度：
+连续 interleave_size 个 token 放在 dcp_rank i，再放到 dcp_rank i+1。
 
 可以理解为：
 
 ```text
-DCP 偏 decode 阶段；
-PCP 偏 prefill 阶段；
-它们共同组成 total context parallel world。
+DCP 负责把 decode KV cache 分片到多个 rank；
+PCP 负责把 prefill 序列计算分到多个 rank；
+两者都作用在 attention 上，但切分对象不同。
 ```
 
 ### 7.5 PP group
@@ -500,7 +506,6 @@ group_ranks = (
 )
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1835`
 
 例子：
 
@@ -518,7 +523,6 @@ TP groups: [g0,g1], [g2,g3], [g4,g5], [g6,g7]
 PP groups: [g0,g2,g4,g6], [g1,g3,g5,g7]
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1711`
 
 PP group 主要用于：
 
@@ -529,14 +533,21 @@ PP group 主要用于：
 - last stage 才执行 logits / sampling。
 ```
 
-典型使用在 `gpu_worker.py`：
+典型使用在 `gpu_worker.py` 的 `GPUWorker.execute_model()`：
 
 ```text
-非 first PP rank：get_pp_group().irecv_tensor_dict(...)
-非 last PP rank：get_pp_group().isend_tensor_dict(...)
+非 first PP rank：self._pp_transport.recv(get_pp_group())
+非 last PP rank：self._pp_transport.send(output.tensors, get_pp_group())
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_worker.py:881`
+`NcclTransport` 内部调用 `send_tensor_dict` / `irecv_tensor_dict` 时，会传：
+
+```text
+all_gather_group=get_tp_group()
+```
+
+原因是 PP tensor dict 中有些 tensor 在 TP group 内可做 all-gather 优化，接收方可以重构完整 tensor。
+
 
 ### 7.6 DP group
 
@@ -546,7 +557,6 @@ DP group 创建方式：
 group_ranks = all_ranks.transpose(1, 4).reshape(-1, data_parallel_size).unbind(0)
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1853`
 
 它把 DP 维度换到最后，再按 `data_parallel_size` 切 group。
 
@@ -566,7 +576,6 @@ has_unfinished_dp()
 sync_dp_state()
 ```
 
-位置：`vllm/vllm/config/parallel.py:688`
 
 ### 7.7 EP group
 
@@ -578,7 +587,6 @@ EP group 是 expert parallel group，只在 MoE 模型需要时创建。
 if config.model_config is None or config.model_config.is_moe:
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1870`
 
 rank 组合方式：
 
@@ -595,7 +603,6 @@ group_ranks = (
 )
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1874`
 
 EP group 的大小大致是：
 
@@ -612,12 +619,13 @@ get_ep_group().combine(...)
 ```
 
 这些方法最终会委托给 `device_communicator`，由具体 all2all backend 实现。
+创建 EP group 时，`use_all2all` 取自 `ParallelConfig.use_all2all`；只有 EP group
+的 communicator 才会启用 all2all manager（`DeviceCommunicatorBase.is_ep_communicator`）。
+启用 elastic EP 时，EP 用 `_init_stateless_group()` 创建 stateless group。
 
 ### 7.8 EPLB group
 
-如果启用 expert parallel load balancing，会创建 `_EPLB`。
-
-位置：`vllm/vllm/distributed/parallel_state.py:1898`
+如果 `enable_eplb=True` 且 `eplb_config.rebalance=True`，会创建 `_EPLB`。
 
 它使用和 EP 相同的 ranks，但单独创建 process group。
 
@@ -626,6 +634,8 @@ get_ep_group().combine(...)
 ```text
 EPLB 需要和 MoE forward 通信隔离，避免在同一个 communicator 上发生死锁或互相阻塞。
 ```
+
+静态放置（`rebalance=False`）不会迁移 expert 权重，因此不创建 EPLB group。
 
 ---
 
@@ -701,7 +711,6 @@ broadcast(input_, src)
 barrier()
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:622`
 
 这些方法通常是：
 
@@ -723,7 +732,6 @@ isend_tensor_dict()
 irecv_tensor_dict()
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:845`
 
 这类通信会先把 dict 拆成：
 
@@ -743,7 +751,6 @@ send(tensor, dst)
 recv(size, dtype, src)
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1169`
 
 其中 `dst` / `src` 是 group 内 rank，不是 global rank。
 
@@ -757,7 +764,6 @@ dispatch()
 combine()
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1201`
 
 如果 `device_communicator` 支持 MoE all2all，就走具体 backend；否则退化为原样返回。
 
@@ -767,7 +773,6 @@ combine()
 
 `communication_op.py` 是 TP 通信的薄封装。
 
-位置：`vllm/vllm/distributed/communication_op.py:1`
 
 它提供：
 
@@ -803,7 +808,6 @@ sequence parallel 也不单独创建新的 process group；在 PP residual 等�
 torch.ops.vllm.all_reduce(input_, group_name=self.unique_name)
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:622`
 
 原因是 Dynamo / torch custom op 不适合直接把 Python 对象 `self` 传进去。
 
@@ -813,7 +817,6 @@ torch.ops.vllm.all_reduce(input_, group_name=self.unique_name)
 _groups: unique_name → weakref(GroupCoordinator)
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:123`
 
 custom op 收到 `group_name` 后，再查回对应 GroupCoordinator。
 
@@ -843,7 +846,6 @@ if forward_pass and not get_pp_group().is_first_rank:
     )
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_worker.py:881`
 
 非最后一个 stage 在 forward 后发送给下一个 stage：
 
@@ -851,7 +853,6 @@ if forward_pass and not get_pp_group().is_first_rank:
 self._pp_send_work = get_pp_group().isend_tensor_dict(...)
 ```
 
-位置：`vllm/vllm/v1/worker/gpu_worker.py:914`
 
 这里还会传：
 
@@ -904,7 +905,6 @@ get_tensor_model_parallel_world_size()
 get_tensor_model_parallel_rank()
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:2012`
 
 它们只是对 `get_tp_group().world_size` 和 `get_tp_group().rank_in_group` 的包装。
 
@@ -921,21 +921,19 @@ PCP：prefill context parallel。
 
 ### 14.1 DCP
 
-DCP 不扩大 world size，而是复用 TP 内 rank。
+DCP 不扩大 world size；没有 PCP 时复用 TP 内 rank。
 
-配置校验：
+配置校验（`ParallelConfig._validate_parallel_config()`）：
 
 ```text
-TP size 必须能整除 DCP size。
+PCP=1：TP size 必须能整除 DCP size
+PCP>1：DCP 只能取 1、PCP 或 TP × PCP
 ```
-
-位置：`vllm/vllm/config/parallel.py:498`
 
 attention backend 会读取：
 
 ```text
-get_dcp_group().world_size
-get_dcp_group().rank_in_group
+get_dcp_world_size_and_rank()
 ```
 
 用来决定本 rank 的 context shard、KV cache 本地可见范围，以及最终输出合并。
@@ -944,14 +942,16 @@ get_dcp_group().rank_in_group
 
 PCP 用于 prefill context parallel。
 
-它和 DCP 一起影响 KV cache token 分布，`cp_kv_cache_interleave_size` 的注释说明了 total CP rank：
+`AttentionImplBase` 同时记录 DCP 和 PCP 两组 rank：
 
 ```text
-total_cp_rank = pcp_rank * dcp_world_size + dcp_rank
-total_cp_world_size = pcp_world_size * dcp_world_size
+self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(...)
+self.pcp_world_size = get_pcp_group().world_size
+self.pcp_rank = get_pcp_group().rank_in_group
 ```
 
-位置：`vllm/vllm/config/parallel.py:360`
+当前实现中 `total_cp_world_size` / `total_cp_rank` 直接取 DCP 的值，
+PCP 的 rank 信息单独保存。
 
 也就是说：
 
@@ -982,7 +982,6 @@ dispatch()
 combine()
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1201`
 
 这些方法会进入 device communicator 的 all2all manager。
 
@@ -992,17 +991,16 @@ combine()
 all2all lives in ep group, which is merged from dp and tp group
 ```
 
-位置：`vllm/vllm/distributed/device_communicators/base_device_communicator.py:45`
 
 ### 15.2 EP 和 DP / TP 的关系
 
 `ParallelConfig.data_parallel_size` 注释提到：
 
 ```text
-MoE layers will be sharded according to the product of tensor parallel size and data parallel size.
+MoE layers will be sharded according to the product of the tensor,
+prefill-context, and data parallel sizes.
 ```
 
-位置：`vllm/vllm/config/parallel.py:126`
 
 所以 EP 往往不是单独一维，而是和 DP / PCP / TP 等已有维度组合起来决定 expert 分布；具体以 `initialize_model_parallel()` 构造出的 EP group 为准。
 
@@ -1017,7 +1015,6 @@ EPLB 通信可能和 MoE forward 通信同时存在；
 单独 group 可以隔离 communicator，降低死锁风险。
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1898`
 
 ---
 
@@ -1040,8 +1037,6 @@ _init_elastic_ep_world()
 _init_stateless_group()
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1501`
-
 主要差异：
 
 ```text
@@ -1049,8 +1044,13 @@ _init_stateless_group()
   基于 torch.distributed 默认 world 和 new_group / split_group。
 
 StatelessGroupCoordinator：
-  通过 TCPStore 等方式协调，适合 elastic EP 中 DP / EP 动态或跨进程场景。
+  通过 TCPStore 协调，自己维护组内 rank 信息，适合 elastic EP 中
+  DP / EP 动态伸缩或跨进程场景。
 ```
+
+elastic EP 下，WORLD、DP、EP、EPLB 都会改用 stateless coordinator；
+`init_distributed_environment()` 还会检查 TP/PP group 是否跨节点，
+跨节点时会拒绝 elastic EP。
 
 对使用方来说，目标仍然是类似的：
 
@@ -1087,26 +1087,28 @@ ensure_model_parallel_initialized()
 ```text
 TP world size 是否匹配；
 PP world size 是否匹配；
-PCP world size 是否匹配。
+PCP world size 是否匹配；
+DCP world size 是否匹配。
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1938`
 
 ### 17.3 销毁 model parallel groups
 
 `destroy_model_parallel()` 会依次销毁并置空：
 
 ```text
+_ETP（与 _TP 不同实例时）
 _TP
 _DCP
 _PCP
 _PP
+_PP_SINGLE_STAGE
+_ENGRAM_DP（与 _DP 不同实例时）
 _DP
 _EP
 _EPLB
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:2028`
 
 ### 17.4 销毁 distributed environment
 
@@ -1117,7 +1119,6 @@ _WORLD.destroy()
 torch.distributed.destroy_process_group()
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:2067`
 
 ### 17.5 完整 cleanup
 
@@ -1132,24 +1133,25 @@ torch.distributed.destroy_process_group()
 6. accelerator empty_cache。
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:2077`
 
 ---
 
 ## 18. 和 CUDA graph capture 的关系
 
-`parallel_state.graph_capture()` 会同时进入 TP 和 PP group 的 graph capture 上下文：
+`parallel_state.graph_capture()` 会同时进入 TP、PP、DP group 的 graph capture 上下文：
 
 ```python
-with get_tp_group().graph_capture(context), get_pp_group().graph_capture(context):
+with (
+    tp.graph_capture(context),
+    pp.graph_capture(context),
+    dp.graph_capture(context),
+):
     yield context
 ```
 
-位置：`vllm/vllm/distributed/parallel_state.py:1410`
 
 GroupCoordinator 的 `graph_capture()` 会让 device communicator 做 capture 准备，例如 custom all-reduce / AITER all-reduce。
 
-位置：`vllm/vllm/distributed/parallel_state.py:578`
 
 也就是说：
 
@@ -1196,19 +1198,19 @@ DP：vLLM 内部耦合 DP，同一 DP group 内需要同时执行某些调用，
 
 不是。
 
-Dense 模型通常不创建 `_EP`，调用 `get_ep_group()` 会 assert。
-
-位置：`vllm/vllm/distributed/parallel_state.py:1378`
+Dense 模型不创建 `_EP`，`_EP` 保持 None，调用 `get_ep_group()` 会 assert。
 
 ### 19.5 DCP 会增加总 GPU 数吗？
 
 不会。
 
-DCP 复用 TP group 内 GPU，因此要求：
+没有 PCP 时 DCP 复用 TP group 内 GPU，因此要求：
 
 ```text
 TP size % DCP size == 0
 ```
+
+有 PCP 时 DCP 允许取 pcp 或 tp * pcp，仍然不追加 worker。
 
 ### 19.6 CPU group 是不是只给 CPU 推理用？
 
@@ -1225,7 +1227,9 @@ GPU 推理也会创建 CPU group，用于 metadata、object、barrier 等控制�
 | world | `get_world_group()` | 全部 global ranks | 全局 rank / local rank / node count / lifecycle |
 | inner dp world | `get_inner_dp_world_group()` | DP 内部 worker ranks | 多节点 DP 内部 world |
 | TP | `get_tp_group()` | TP 维度 | tensor parallel layer 通信、SP、TP all-reduce / all-gather |
-| DCP | `get_dcp_group()` | TP 内复用切分 | decode context parallel attention |
+| ETP | `get_etp_group()` | Engram 表切分维度 | Engram embedding 表并行 |
+| engram dp | `get_engram_dp_group()` | 节点内 DP 子集 | Engram 表共享 / 分片 |
+| DCP | `get_dcp_group()` | TP 内或 TP×PCP 内复用切分 | decode context parallel attention |
 | PCP | `get_pcp_group()` | PCP 维度 | prefill context parallel attention |
 | PP | `get_pp_group()` | PP 维度 | pipeline stage 间 send / recv intermediate tensors |
 | DP | `get_dp_group()` | DP 维度 | DP 状态同步、耦合 DP 执行、MoE 组合维度 |

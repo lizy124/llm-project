@@ -2,18 +2,20 @@
 
 源码位置：
 
-- `code/vllm/vllm/model_executor/layers/fused_moe/routed_experts.py`
-- `code/vllm/vllm/model_executor/layers/fused_moe/fused_moe_method_base.py`
-- `code/vllm/vllm/model_executor/layers/fused_moe/fused_moe_modular_method.py`
-- `code/vllm/vllm/model_executor/layers/fused_moe/config.py`
-- `code/vllm/vllm/model_executor/layers/fused_moe/runner/moe_runner.py`
-- `code/vllm/vllm/model_executor/layers/fused_moe/router/gate_linear.py`
-- `code/vllm/vllm/model_executor/layers/quantization/fp8.py`
-- `code/vllm/vllm/model_executor/layers/quantization/auto_awq.py`
-- `code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py`
-- `code/vllm/vllm/model_executor/layers/quantization/moe_wna16.py`
+- `vllm/model_executor/layers/fused_moe/layer.py`
+- `vllm/model_executor/layers/fused_moe/routed_experts.py`
+- `vllm/model_executor/layers/fused_moe/fused_moe_method_base.py`
+- `vllm/model_executor/layers/fused_moe/fused_moe_modular_method.py`
+- `vllm/model_executor/layers/fused_moe/config.py`
+- `vllm/model_executor/layers/fused_moe/runner/moe_runner.py`
+- `vllm/model_executor/layers/fused_moe/router/gate_linear.py`
+- `vllm/model_executor/layers/fused_moe/oracle/fp8.py`
+- `vllm/model_executor/layers/quantization/fp8.py`
+- `vllm/model_executor/layers/quantization/auto_awq.py`
+- `vllm/model_executor/layers/quantization/auto_gptq.py`
+- `vllm/model_executor/layers/quantization/moe_wna16.py`
 
-本问题关注：Mixture-of-Experts 模型中 routed experts 的 `w1 / w2 / w3` 权重如何被组织成 fused MoE 参数，量化方法如何创建 per-expert 的低 bit 权重、scale、zero point、g_idx，以及 fused MoE kernel 如何消费这些量化参数。
+本问题关注：Mixture-of-Experts 模型中 routed experts 的 `w1 / w2 / w3` 权重如何被组织成 fused MoE 参数，量化方法如何创建 per-expert 的低 bit 权重、scale、zero point，以及 fused MoE kernel 如何消费这些量化参数。
 
 ---
 
@@ -24,7 +26,8 @@ MoE 量化不是简单把每个 expert 当成普通 Linear 逐个量化，而是
 主链路是：
 
 ```text
-MoE layer 构造 router / routed experts
+模型层调用 FusedMoEFactory(...)
+  → 创建 Router / RoutedExperts / MoERunner 三件套
   → Router/GateLinear 计算 router_logits
   → RoutedExperts 根据 quant_config 选择 FusedMoEMethodBase
   → quant_method.create_weights() 创建 w13 / w2 或 qweight / scales / qzeros
@@ -69,6 +72,8 @@ w13_weight: [num_local_experts, 2 * intermediate_size_per_partition, hidden_size
 w2_weight:  [num_local_experts, hidden_size, intermediate_size_per_partition]
 ```
 
+非 gated（`is_act_and_mul == False`）时 w13 宽度只有 `intermediate_size_per_partition`。
+
 量化后可能变成：
 
 ```text
@@ -81,7 +86,6 @@ AWQ / GPTQ / WNA16：
   w13_qweight / w2_qweight
   w13_scales / w2_scales
   w13_qzeros / w2_qzeros
-  w13_g_idx / w2_g_idx  # GPTQ desc_act 场景
 ```
 
 但执行语义仍然是：
@@ -101,15 +105,17 @@ hidden states
 
 Router/gate 负责把 hidden states 投影成 expert logits。
 
-源码：`gate_linear.py`
+源码：`vllm/model_executor/layers/fused_moe/router/gate_linear.py`
 
-`GateLinear` 继承 `ReplicatedLinear`，但构造时显式传入：
+`GateLinear` 继承 `ReplicatedLinear`，构造时接受：
 
 ```python
-quant_config=None
+quant_config: QuantizationConfig | None = None
 ```
 
-位置：`gate_linear.py:58` 到 `gate_linear.py:65`
+并把它透传给 `ReplicatedLinear`。
+
+位置：`vllm/model_executor/layers/fused_moe/router/gate_linear.py` 的 `GateLinear.__init__()`
 
 这说明：
 
@@ -117,16 +123,21 @@ quant_config=None
 MoE expert 权重量化，不等于 router/gate 也量化。
 ```
 
+但也不强制 gate 非量化：如果传入的 `quant_config` 真的量化了 gate，`self.is_unquantized` 为 False，所有 specialized router GEMM 分支都会被关闭，退回普通 `ReplicatedLinear` 行为。
+
 `GateLinear` 更关注 router logits 的计算性能和 dtype，例如：
 
 ```text
-DSV3 specialized router GEMM；
+cuteDSL ll_bf16_gemm；
 fp32 specialized router GEMM；
+cuteDSL ll_fp32w_gemm；
+bf16x3 CuteDSL kernel；
+ROCm bf16x3 router GEMM；
 cuBLAS bf16×bf16→fp32；
 普通 ReplicatedLinear fallback。
 ```
 
-位置：`gate_linear.py:112` 到 `gate_linear.py:145`
+位置：`vllm/model_executor/layers/fused_moe/router/gate_linear.py` 的 `GateLinear` 类注释与 `forward()`
 
 所以本文说的 MoE 量化主要指：
 
@@ -138,9 +149,21 @@ RoutedExperts 内部的 expert weights。
 
 ---
 
-## 4. RoutedExperts 是 MoE 量化的承载层
+## 4. FusedMoEFactory 是 MoE 的装配入口
 
-入口在：`routed_experts.py:43`
+模型层通过工厂函数 `FusedMoEFactory(...)` 构建 MoE 执行管线。
+
+位置：`vllm/model_executor/layers/fused_moe/layer.py` 的 `FusedMoEFactory()`
+
+它返回一个 `MoERunner`，内部依次创建：
+
+```text
+create_fused_moe_router(...) → Router
+RoutedExperts(...)          → 持有 expert 权重
+MoERunner(...)              → 编排 router、routed experts、shared experts
+```
+
+位置：`vllm/model_executor/layers/fused_moe/layer.py` 的 `FusedMoEFactory()`
 
 `RoutedExperts` 的定位是：
 
@@ -150,16 +173,7 @@ RoutedExperts 内部的 expert weights。
 根据 quant_method 执行 routed experts。
 ```
 
-类注释也直接说明：
-
-```text
-This module owns the expert weight parameters (w13_weight, w2_weight, scales, etc.)
-and handles:
-- Loading checkpoint weights into parameters
-- Executing routed experts via quant_method.apply()
-```
-
-位置：`routed_experts.py:44` 到 `routed_experts.py:52`
+位置：`vllm/model_executor/layers/fused_moe/routed_experts.py` 的 `RoutedExperts`
 
 ---
 
@@ -175,20 +189,20 @@ self.quant_method = self._get_quant_method(
 )
 ```
 
-位置：`routed_experts.py:114` 到 `routed_experts.py:118`
+位置：`vllm/model_executor/layers/fused_moe/routed_experts.py` 的 `RoutedExperts.__init__()`
 
 选择逻辑：
 
 ```python
 quant_method = None
 if quant_config is not None:
-    quant_method = quant_config.get_quant_method(self, prefix)
+    quant_method = resolve_quant_method(quant_config, self, prefix)
 if quant_method is None:
     quant_method = UnquantizedFusedMoEMethod(moe_config)
 assert isinstance(quant_method, FusedMoEMethodBase)
 ```
 
-位置：`routed_experts.py:180` 到 `routed_experts.py:196`
+位置：`vllm/model_executor/layers/fused_moe/routed_experts.py` 的 `RoutedExperts._get_quant_method()`
 
 这说明：
 
@@ -202,7 +216,7 @@ assert isinstance(quant_method, FusedMoEMethodBase)
 
 ## 6. FusedMoEMethodBase 的职责
 
-抽象基类在：`fused_moe_method_base.py:31`
+抽象基类在：`vllm/model_executor/layers/fused_moe/fused_moe_method_base.py`
 
 关键字段：
 
@@ -212,7 +226,7 @@ self.moe_quant_config: FusedMoEQuantConfig | None
 self.moe_kernel: FusedMoEKernel | None
 ```
 
-位置：`fused_moe_method_base.py:31` 到 `fused_moe_method_base.py:37`
+位置：`vllm/model_executor/layers/fused_moe/fused_moe_method_base.py` 的 `FusedMoEMethodBase.__init__()`
 
 关键方法：
 
@@ -228,7 +242,7 @@ def create_weights(
 )
 ```
 
-位置：`fused_moe_method_base.py:52` 到 `fused_moe_method_base.py:62`
+位置：`vllm/model_executor/layers/fused_moe/fused_moe_method_base.py` 的 `FusedMoEMethodBase.create_weights()`
 
 执行接口分两类：
 
@@ -238,7 +252,7 @@ def apply(layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input
 def apply_monolithic(layer, x, router_logits, input_ids=None)
 ```
 
-位置：`fused_moe_method_base.py:172` 到 `fused_moe_method_base.py:214`
+位置：`vllm/model_executor/layers/fused_moe/fused_moe_method_base.py` 的 `FusedMoEMethodBase.apply()` / `apply_monolithic()`
 
 可以理解为：
 
@@ -250,11 +264,13 @@ apply：routing 已经算好 top-k 的 modular kernel 路径；
 apply_monolithic：kernel 内部自己处理 routing 的 monolithic 路径。
 ```
 
+`is_monolithic` 由 `moe_kernel` 决定：没有 `moe_kernel` 时返回 False。
+
 ---
 
 ## 7. FusedMoEConfig 和 parallel config
 
-`FusedMoEConfig` 在：`config.py:1258`
+`FusedMoEConfig` 在：`vllm/model_executor/layers/fused_moe/config.py`
 
 它记录 MoE 层的核心结构：
 
@@ -266,6 +282,7 @@ intermediate_size；
 num_local_experts；
 num_logical_experts；
 activation；
+device；
 routing_method；
 moe_parallel_config；
 in_dtype；
@@ -273,7 +290,7 @@ max_num_tokens；
 has_bias；
 ```
 
-位置：`config.py:1258` 到 `config.py:1297`
+位置：`vllm/model_executor/layers/fused_moe/config.py` 的 `FusedMoEConfig`
 
 `__post_init__()` 中会计算：
 
@@ -281,7 +298,7 @@ has_bias；
 self.intermediate_size_per_partition = self.intermediate_size // tp_size
 ```
 
-位置：`config.py:1300` 到 `config.py:1305`
+位置：`vllm/model_executor/layers/fused_moe/config.py` 的 `FusedMoEConfig.__post_init__()`
 
 因此 MoE quant method 创建参数时拿到的是：
 
@@ -299,25 +316,26 @@ weight_loader。
 
 MoE 的并行配置在 `FusedMoEParallelConfig`。
 
-位置：`config.py:1017`
+位置：`vllm/model_executor/layers/fused_moe/config.py` 的 `FusedMoEParallelConfig`
 
 ### 8.1 不启用 EP
 
-如果不启用 expert parallel，可能会把 TP 维度跨 DP / PCP flatten：
+无论是否启用 EP，都会先把 TP 维度跨 DP / PCP flatten：
 
 ```python
 tp_size, tp_rank = FusedMoEParallelConfig.flatten_tp_across_dp_and_pcp(...)
 ```
 
-位置：`config.py:1197` 到 `config.py:1199`
+位置：`vllm/model_executor/layers/fused_moe/config.py` 的 `FusedMoEParallelConfig.make()`
 
-然后：
+不启用 EP 时：
 
 ```text
 expert 不切分到不同设备；
-权重按 TP 切 intermediate 维度；
+权重按 flatten 后的 TP 切 intermediate 维度；
 w13 类似 MergedColumnParallel；
-w2 类似 RowParallel。
+w2 类似 RowParallel；
+ep_size = 1，ep_rank = 0。
 ```
 
 ### 8.2 启用 EP
@@ -330,7 +348,7 @@ ep_rank = tp_rank
 return FusedMoEParallelConfig(tp_size=1, ep_size=ep_size, ...)
 ```
 
-位置：`config.py:1216` 到 `config.py:1235`
+位置：`vllm/model_executor/layers/fused_moe/config.py` 的 `FusedMoEParallelConfig.make()`
 
 含义是：
 
@@ -367,7 +385,7 @@ moe_quant_params = {
 }
 ```
 
-位置：`routed_experts.py:150` 到 `routed_experts.py:160`
+位置：`vllm/model_executor/layers/fused_moe/routed_experts.py` 的 `RoutedExperts.__init__()`
 
 然后调用：
 
@@ -375,7 +393,7 @@ moe_quant_params = {
 self.quant_method.create_weights(layer=self, **moe_quant_params)
 ```
 
-位置：`routed_experts.py:168`
+位置：`vllm/model_executor/layers/fused_moe/routed_experts.py` 的 `RoutedExperts.__init__()`
 
 这和普通 Linear 的模式一致：
 
@@ -395,7 +413,7 @@ w1/w2/w3 shard 维度。
 
 ## 10. 未量化 MoE 的参数布局
 
-未量化实现：`unquantized_fused_moe_method.py`
+未量化实现：`vllm/model_executor/layers/fused_moe/unquantized_fused_moe_method.py`
 
 ### 10.1 create_weights
 
@@ -413,7 +431,7 @@ w13_weight = torch.nn.Parameter(
 )
 ```
 
-位置：`unquantized_fused_moe_method.py:97` 到 `unquantized_fused_moe_method.py:112`
+位置：`vllm/model_executor/layers/fused_moe/unquantized_fused_moe_method.py` 的 `UnquantizedFusedMoEMethod.create_weights()`
 
 `w2` 是：
 
@@ -429,7 +447,7 @@ w2_weight = torch.nn.Parameter(
 )
 ```
 
-位置：`unquantized_fused_moe_method.py:120` 到 `unquantized_fused_moe_method.py:131`
+位置：同上
 
 如果 `moe.has_bias`，还会创建：
 
@@ -438,7 +456,7 @@ w13_bias: [num_experts, w13_up_dim]
 w2_bias:  [num_experts, hidden_size]
 ```
 
-位置：`unquantized_fused_moe_method.py:113` 到 `unquantized_fused_moe_method.py:138`
+位置：同上
 
 ### 10.2 process_weights_after_loading
 
@@ -451,7 +469,7 @@ replace_parameter(layer, "w2_weight", w2_new)
 make_unquantized_moe_kernel(...)
 ```
 
-位置：`unquantized_fused_moe_method.py:155` 到 `unquantized_fused_moe_method.py:199`
+位置：`vllm/model_executor/layers/fused_moe/unquantized_fused_moe_method.py` 的 `UnquantizedFusedMoEMethod._setup_kernel()` / `process_weights_after_loading()`
 
 这说明即使未量化，MoE 也可能需要把 checkpoint 权重转换成 fused kernel 的运行时布局。
 
@@ -475,16 +493,17 @@ loaded_weight,
 weight_name,
 shard_id,
 expert_id,
+return_success=False,
 ```
 
-位置：`routed_experts.py:571` 到 `routed_experts.py:579`
+位置：`vllm/model_executor/layers/fused_moe/routed_experts.py` 的 `RoutedExperts.weight_loader()`
 
 其中：
 
 ```text
 shard_id：w1 / w2 / w3；
 expert_id：checkpoint 中的 expert id；
-weight_name：用于判断是 weight / scale / zero / g_idx / input_scale。
+weight_name：用于判断是 weight / scale / zero / offset / input_scale / bias。
 ```
 
 加载前会先映射 expert：
@@ -494,16 +513,14 @@ global_expert_id = expert_id
 expert_id = self._map_global_expert_id_to_local_expert_id(global_expert_id)
 ```
 
-位置：`routed_experts.py:592` 到 `routed_experts.py:595`
+位置：`vllm/model_executor/layers/fused_moe/routed_experts.py` 的 `RoutedExperts.weight_loader()`
 
-如果该 expert 不属于本 rank：
+如果该 expert 不属于本 rank 且不是 global scale：
 
 ```python
 if expert_id == -1 and not use_global_sf:
-    return False
+    return False if return_success else None
 ```
-
-位置：`routed_experts.py:596` 到 `routed_experts.py:604`
 
 所以 EP 下权重加载不是所有 rank 都 copy 全量 experts，而是：
 
@@ -529,7 +546,7 @@ else:
     expert_data = expert_data.narrow(shard_dim, shard_size, shard_size)
 ```
 
-位置：`routed_experts.py:436` 到 `routed_experts.py:485`
+位置：`vllm/model_executor/layers/fused_moe/routed_experts.py` 的 `RoutedExperts._load_w13()`
 
 含义是：
 
@@ -537,6 +554,8 @@ else:
 w1 放进 w13 前半段；
 w3 放进 w13 后半段。
 ```
+
+如果 `moe_config.is_act_and_mul` 为 False，`shard_size` 就是整个 `expert_data` 宽度。
 
 ### 12.2 w2 加载
 
@@ -546,7 +565,7 @@ w3 放进 w13 后半段。
 down_proj 按 RowParallel 语义在 intermediate/input 维度切片。
 ```
 
-位置：`routed_experts.py:487` 到 `routed_experts.py:520`
+位置：`vllm/model_executor/layers/fused_moe/routed_experts.py` 的 `RoutedExperts._load_w2()`
 
 ### 12.3 padding 处理
 
@@ -556,7 +575,7 @@ down_proj 按 RowParallel 语义在 intermediate/input 维度切片。
 expert_data = self._narrow_expert_data_for_padding(...)
 ```
 
-位置：`routed_experts.py:402` 到 `routed_experts.py:434`
+位置：`vllm/model_executor/layers/fused_moe/routed_experts.py` 的 `RoutedExperts._narrow_expert_data_for_padding()`
 
 这保证：
 
@@ -567,7 +586,7 @@ checkpoint 仍按原始形状加载到有效区域。
 
 ---
 
-## 13. scale / zero point / g_idx 的加载规则
+## 13. scale / zero point 的加载规则
 
 `weight_loader()` 根据 `weight_name` 分支处理量化辅助参数。
 
@@ -575,32 +594,21 @@ checkpoint 仍按原始形状加载到有效区域。
 
 ```python
 if "input_scale" in weight_name:
-    self._load_single_value(...)
+    ...
 ```
 
-位置：`routed_experts.py:680` 到 `routed_experts.py:714`
+位置：`vllm/model_executor/layers/fused_moe/routed_experts.py` 的 `RoutedExperts.weight_loader()`
 
-某些 compressed/modelopt 场景会校验 w1/w3 input scale 是否一致，或按 global scale 加载。
+某些 compressed/modelopt 场景会校验 w1/w3 input scale 是否一致，或按 global scale 加载；单值参数最终走 `_load_single_value()`。
 
-### 13.2 g_idx
-
-```python
-if "g_idx" in weight_name:
-    self._load_g_idx(...)
-```
-
-位置：`routed_experts.py:716` 到 `routed_experts.py:725`
-
-GPTQ desc_act / activation order 场景会用到。
-
-### 13.3 scale / zero / offset
+### 13.2 scale / zero / offset
 
 ```python
 if "scale" in weight_name or "zero" in weight_name or "offset" in weight_name:
     quant_method = getattr(param, "quant_method", None)
 ```
 
-位置：`routed_experts.py:790` 到 `routed_experts.py:830`
+位置：`vllm/model_executor/layers/fused_moe/routed_experts.py` 的 `RoutedExperts.weight_loader()`
 
 支持的 scale 类型由 `FusedMoeWeightScaleSupported` 表示：
 
@@ -611,13 +619,15 @@ GROUP：按 group_size 分组；
 BLOCK：按 block_n/block_k 分块。
 ```
 
-定义位置：`routed_experts.py:36` 到 `routed_experts.py:40`
+定义位置：`vllm/model_executor/layers/fused_moe/routed_experts.py` 的 `FusedMoeWeightScaleSupported`
+
+当前 MoE 加载路径不再单独处理 activation order 索引；GPTQ/WNA16 的 layout 差异由各自的 quant method 在加载后处理。
 
 ---
 
 ## 14. FusedMoEQuantConfig 是 kernel 的量化说明书
 
-`FusedMoEQuantConfig` 在：`config.py:214`
+`FusedMoEQuantConfig` 在：`vllm/model_executor/layers/fused_moe/config.py`
 
 它包含四个 `FusedMoEQuantDesc`：
 
@@ -628,7 +638,7 @@ _w1：w13 / gate_up 的权重量化描述；
 _w2：down_proj 的权重量化描述。
 ```
 
-位置：`config.py:248` 到 `config.py:253`
+位置：`vllm/model_executor/layers/fused_moe/config.py` 的 `FusedMoEQuantConfig`
 
 每个 `FusedMoEQuantDesc` 可以描述：
 
@@ -641,7 +651,7 @@ zp：zero point；
 bias：bias。
 ```
 
-位置：`config.py:174` 到 `config.py:209`
+位置：`vllm/model_executor/layers/fused_moe/config.py` 的 `FusedMoEQuantDesc`
 
 它的作用是：
 
@@ -661,22 +671,18 @@ fp8_w8a16_moe_quant_config：FP16/BF16 activation + FP8 weight；
 int8_w8a8_moe_quant_config：INT8 activation + INT8 weight；
 int8_w8a16_moe_quant_config：FP16/BF16 activation + INT8 weight；
 int4_w4a16_moe_quant_config：FP16/BF16 activation + INT4 weight；
+int4_w4afp8_moe_quant_config：FP8 activation + INT4 weight；
 gptq_marlin_moe_quant_config：GPTQ/Marlin W4/W8 A16；
 mxfp4_w4a16_moe_quant_config；
+mxfp4_w4a8_moe_quant_config；
+mxfp4_moe_quant_config；
 nvfp4_moe_quant_config；
-ocp_mx_moe_quant_config。
+nvfp4_w4a16_moe_quant_config；
+ocp_mx_moe_quant_config；
+biased_moe_quant_config。
 ```
 
-典型位置：
-
-```text
-FP8 W8A8：config.py:592
-gptq_marlin：config.py:660
-MXFP4 W4A16：config.py:696
-INT4 W4A16：config.py:878
-FP8 W8A16：config.py:901
-INT8 W8A16：config.py:941
-```
+位置：`vllm/model_executor/layers/fused_moe/config.py`
 
 所以 MoE quant method 最终要做的一件事是：
 
@@ -688,7 +694,7 @@ INT8 W8A16：config.py:941
 
 ## 16. MoERunner 的执行链路
 
-`MoERunner.forward()` 在：`moe_runner.py:628`
+`MoERunner.forward()` 在：`vllm/model_executor/layers/fused_moe/runner/moe_runner.py`
 
 主输入是：
 
@@ -696,9 +702,10 @@ INT8 W8A16：config.py:941
 hidden_states
 router_logits
 input_ids（可选）
+shared_experts_input（可选）
 ```
 
-位置：`moe_runner.py:628` 到 `moe_runner.py:633`
+位置：`vllm/model_executor/layers/fused_moe/runner/moe_runner.py` 的 `MoERunner.forward()`
 
 执行大致是：
 
@@ -714,7 +721,7 @@ hidden_states
   → output hidden_states
 ```
 
-位置：`moe_runner.py:654` 到 `moe_runner.py:681`
+位置：`vllm/model_executor/layers/fused_moe/runner/moe_runner.py` 的 `MoERunner`
 
 对于 modular kernel，内部会先算 top-k：
 
@@ -727,7 +734,7 @@ topk_weights, topk_ids = self.router.select_experts(
 )
 ```
 
-位置：`moe_runner.py:560` 到 `moe_runner.py:565`
+位置：`vllm/model_executor/layers/fused_moe/runner/moe_runner.py` 的 `MoERunner._forward_impl()`
 
 然后执行 routed experts：
 
@@ -741,7 +748,7 @@ fused_out = self.routed_experts.forward_modular(
 )
 ```
 
-位置：`moe_runner.py:567` 到 `moe_runner.py:573`
+位置：同上
 
 ---
 
@@ -754,7 +761,7 @@ def forward(...):
     raise AssertionError("Call forward_modular or forward_monolithic instead.")
 ```
 
-位置：`routed_experts.py:1122` 到 `routed_experts.py:1127`
+位置：`vllm/model_executor/layers/fused_moe/routed_experts.py` 的 `RoutedExperts.forward()`
 
 ### 17.1 modular 路径
 
@@ -769,7 +776,7 @@ return self.quant_method.apply(
 )
 ```
 
-位置：`routed_experts.py:1053` 到 `routed_experts.py:1088`
+位置：`vllm/model_executor/layers/fused_moe/routed_experts.py` 的 `RoutedExperts.forward_modular()`
 
 特点：
 
@@ -790,7 +797,7 @@ return self.quant_method.apply_monolithic(
 )
 ```
 
-位置：`routed_experts.py:1090` 到 `routed_experts.py:1120`
+位置：`vllm/model_executor/layers/fused_moe/routed_experts.py` 的 `RoutedExperts.forward_monolithic()`
 
 特点：
 
@@ -804,21 +811,17 @@ CPU 或部分后端仍可能使用；
 
 ## 18. FusedMoEModularMethod 做什么
 
-`FusedMoEModularMethod` 在：`fused_moe_modular_method.py:32`
+`FusedMoEModularMethod` 在：`vllm/model_executor/layers/fused_moe/fused_moe_modular_method.py`
 
 它是一个包装器，用已有 quant_method 和 `FusedMoEKernel` 组成 modular 方法：
 
 ```python
-return FusedMoEModularMethod(
-    old_quant_method,
-    FusedMoEKernel(
-        prepare_finalize,
-        old_quant_method.select_gemm_impl(prepare_finalize, routed_experts),
-    ),
-)
+FusedMoEModularMethod(old_quant_method, moe_kernel)
 ```
 
-位置：`fused_moe_modular_method.py:51` 到 `fused_moe_modular_method.py:62`
+位置：`vllm/model_executor/layers/fused_moe/fused_moe_modular_method.py` 的 `FusedMoEModularMethod.__init__()`
+
+它主要用在需要替换 kernel 的场景（例如 EEP reconfigure、LoRA）。
 
 forward 时统一调用：
 
@@ -838,7 +841,7 @@ return self.moe_kernel.apply(
 )
 ```
 
-位置：`fused_moe_modular_method.py:96` 到 `fused_moe_modular_method.py:118`
+位置：`vllm/model_executor/layers/fused_moe/fused_moe_modular_method.py` 的 `FusedMoEModularMethod.apply()`
 
 这说明 modular kernel 的核心输入就是：
 
@@ -855,7 +858,7 @@ shared experts。
 
 ## 19. FP8 MoE 量化
 
-FP8 实现在：`fp8.py`
+FP8 实现在：`vllm/model_executor/layers/quantization/fp8.py`
 
 ### 19.1 get_quant_method
 
@@ -867,20 +870,18 @@ elif isinstance(layer, RoutedExperts):
         return UnquantizedFusedMoEMethod(layer.moe_config)
     if self.store_dtype == "mxfp4":
         return Mxfp4MoEMethod(layer.moe_config)
-    if self.is_checkpoint_fp8_serialized:
-        moe_quant_method = Fp8MoEMethod(self, layer)
-    else:
-        moe_quant_method = Fp8OnlineMoEMethod(self, layer)
-    return moe_quant_method
+    ...
+    return Fp8MoEMethod(self, layer)
 ```
 
-位置：`fp8.py:201` 到 `fp8.py:218`
+位置：`vllm/model_executor/layers/quantization/fp8.py` 的 `Fp8Config.get_quant_method()`
 
 含义：
 
 ```text
-FP8 serialized checkpoint：加载 FP8 expert 权重；
-非 FP8 checkpoint：在线把 BF16/FP16 expert 权重量化成 FP8；
+Fp8MoEMethod 同时处理：
+  FP8 serialized checkpoint：加载 FP8 expert 权重；
+  非 FP8 checkpoint：加载 BF16/FP16 权重，在 process_weights_after_loading 中生成 scale。
 ignored layer：回退未量化 MoE；
 store_dtype=mxfp4：走 MXFP4 MoE 方法。
 ```
@@ -890,33 +891,31 @@ store_dtype=mxfp4：走 MXFP4 MoE 方法。
 `Fp8MoEMethod.create_weights()` 创建：
 
 ```text
-w13_weight: FP8, [E, 2I, H]
+w13_weight: FP8, [E, w13_num_shards * I, H]
 w2_weight:  FP8, [E, H, I]
 w13_weight_scale / w2_weight_scale
 或 w13_weight_scale_inv / w2_weight_scale_inv
 可选 w13_input_scale / w2_input_scale
-可选 bias
+可选 w13_bias / w2_bias
 ```
 
-位置：`fp8.py:534` 到 `fp8.py:672`
+位置：`vllm/model_executor/layers/quantization/fp8.py` 的 `Fp8MoEMethod.create_weights()`
+
+gated activation 时 `w13_num_shards = 2`。
 
 per-tensor scale：
 
 ```text
-w13_scale_data: [num_experts, 2]
+w13_scale_data: [num_experts, w13_num_shards]
 w2_scale_data:  [num_experts]
 ```
-
-位置：`fp8.py:620` 到 `fp8.py:624`
 
 block FP8 scale：
 
 ```text
-w13_scale_data: [E, 2 * ceil(I / block_n), ceil(H / block_k)]
+w13_scale_data: [E, w13_num_shards * ceil(I / block_n), ceil(H / block_k)]
 w2_scale_data:  [E, ceil(H / block_n), ceil(I / block_k)]
 ```
-
-位置：`fp8.py:625` 到 `fp8.py:638`
 
 ### 19.3 process_weights_after_loading
 
@@ -931,7 +930,7 @@ FP8 加载后会：
 6. make_fp8_moe_kernel() 创建 FusedMoEKernel。
 ```
 
-位置：`fp8.py:719` 到 `fp8.py:762`
+位置：`vllm/model_executor/layers/quantization/fp8.py` 的 `Fp8MoEMethod.process_weights_after_loading()` / `Fp8MoEMethod._setup_kernel()`
 
 核心 setup：
 
@@ -940,8 +939,6 @@ w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(...)
 ...
 self.moe_kernel = make_fp8_moe_kernel(...)
 ```
-
-位置：`fp8.py:674` 到 `fp8.py:717`
 
 ### 19.4 apply
 
@@ -958,7 +955,7 @@ return self.moe_kernel.apply(
 )
 ```
 
-位置：`fp8.py:831` 到 `fp8.py:854`
+位置：`vllm/model_executor/layers/quantization/fp8.py` 的 `Fp8MoEMethod.apply()`
 
 monolithic 路径：
 
@@ -966,19 +963,20 @@ monolithic 路径：
 return self.moe_kernel.apply_monolithic(...)
 ```
 
-位置：`fp8.py:807` 到 `fp8.py:829`
+位置：`vllm/model_executor/layers/quantization/fp8.py` 的 `Fp8MoEMethod.apply_monolithic()`
 
 ---
 
 ## 20. FP8 MoE backend 选择
 
-FP8 MoE backend 选择在：`fused_moe/oracle/fp8.py`
+FP8 MoE backend 选择在：`vllm/model_executor/layers/fused_moe/oracle/fp8.py`
 
-支持的 backend enum 包括：
+支持的 backend enum `Fp8MoeBackend` 包括：
 
 ```text
 FLASHINFER_TRTLLM
 FLASHINFER_CUTLASS
+FLASHINFER_MOE_EP_CUTEDSL
 DEEPGEMM
 BATCHED_DEEPGEMM
 MARLIN
@@ -989,11 +987,14 @@ VLLM_CUTLASS
 BATCHED_VLLM_CUTLASS
 XPU
 CPU
+CPU_W8A8
 EMULATION
-NATIVE_MXFP8
+TRITON_MXFP8
+AITER_MXFP8
+FLASHINFER_CUTEDSL_BATCHED
 ```
 
-位置：`oracle/fp8.py:41` 到 `oracle/fp8.py:61`
+位置：`vllm/model_executor/layers/fused_moe/oracle/fp8.py` 的 `Fp8MoeBackend`
 
 选择时会根据：
 
@@ -1006,9 +1007,7 @@ moe_backend 用户指定值；
 kernel 对 shape/quant config 的支持情况。
 ```
 
-初始优先级在：`oracle/fp8.py:64` 到 `oracle/fp8.py:126`
-
-backend 到 experts kernel 类的映射在：`oracle/fp8.py:129` 到 `oracle/fp8.py:220`
+backend 到 experts kernel 类的映射也在 `vllm/model_executor/layers/fused_moe/oracle/fp8.py` 中。
 
 这解释了为什么同样是 FP8 MoE，不同机器上可能走不同 kernel。
 
@@ -1016,7 +1015,7 @@ backend 到 experts kernel 类的映射在：`oracle/fp8.py:129` 到 `oracle/fp8
 
 ## 21. AWQ MoE 量化
 
-AWQ MoE 在：`auto_awq.py:544`
+AWQ MoE 在：`vllm/model_executor/layers/quantization/auto_awq.py`
 
 ### 21.1 选择条件
 
@@ -1027,13 +1026,13 @@ elif isinstance(layer, RoutedExperts):
     if is_layer_skipped(...):
         return UnquantizedFusedMoEMethod(layer.moe_config)
 
-    if not check_moe_marlin_supports_layer(layer, self.group_size):
+    if not check_moe_marlin_supports_layer(layer, self.group_size, allow_tile_padding=True):
         return MoeWNA16Config.from_config(self.full_config).get_quant_method(layer, prefix)
 
     return AutoAWQMoEMethod(self, layer.moe_config)
 ```
 
-位置：`auto_awq.py:334` 到 `auto_awq.py:355`
+位置：`vllm/model_executor/layers/quantization/auto_awq.py` 的 `AutoAWQConfig.get_quant_method()`
 
 含义：
 
@@ -1048,16 +1047,15 @@ AWQ MoE 优先走 AutoAWQMoEMethod；
 AWQ MoE 创建：
 
 ```text
-w13_qweight: [E, H, 2I / pack_factor]
+w13_qweight: [E, H, w13_num_shards * I / pack_factor]
 w2_qweight:  [E, I, H / pack_factor]
-w13_scales:  [E, num_groups_w13, 2I]
+w13_scales:  [E, num_groups_w13, w13_num_shards * I]
 w2_scales:   [E, num_groups_w2, H]
-w13_qzeros:  [E, num_groups_w13, 2I / pack_factor]
+w13_qzeros:  [E, num_groups_w13, w13_num_shards * I / pack_factor]
 w2_qzeros:   [E, num_groups_w2, H / pack_factor]
-workspace
 ```
 
-位置：`auto_awq.py:562` 到 `auto_awq.py:661`
+位置：`vllm/model_executor/layers/quantization/auto_awq.py` 的 `AutoAWQMoEMethod.create_weights()`
 
 注意它会设置：
 
@@ -1067,8 +1065,6 @@ extra_weight_attrs.update({
     "quant_method": FusedMoeWeightScaleSupported.GROUP.value,
 })
 ```
-
-位置：`auto_awq.py:571` 到 `auto_awq.py:577`
 
 这会影响 `RoutedExperts.weight_loader()` 如何理解 shard 维度和 scale 类型。
 
@@ -1084,7 +1080,7 @@ replace_parameter(layer, "w2_qweight", w2)
 self._setup_kernel(layer)
 ```
 
-位置：`auto_awq.py:663` 到 `auto_awq.py:725`
+位置：`vllm/model_executor/layers/quantization/auto_awq.py` 的 `AutoAWQMoEMethod.process_weights_after_loading()` / `_setup_kernel()`
 
 并且会把：
 
@@ -1093,8 +1089,6 @@ layer.w13_weight = layer.w13_qweight
 layer.w2_weight = layer.w2_qweight
 ```
 
-位置：`auto_awq.py:697` 到 `auto_awq.py:702`
-
 原因是 modular kernel 的统一接口期待 `w13_weight/w2_weight` 名称，但 AWQ 内部真实参数叫 `qweight`。
 
 ### 21.4 apply
@@ -1102,21 +1096,21 @@ layer.w2_weight = layer.w2_qweight
 ```python
 return self.moe_kernel.apply(
     hidden_states=x,
-    w1=layer.w13_qweight,
-    w2=layer.w2_qweight,
+    w1=layer.w13_weight,
+    w2=layer.w2_weight,
     topk_weights=topk_weights,
     topk_ids=topk_ids,
     ...
 )
 ```
 
-位置：`auto_awq.py:771` 到 `auto_awq.py:794`
+位置：`vllm/model_executor/layers/quantization/auto_awq.py` 的 `AutoAWQMoEMethod.apply()`
 
 ---
 
 ## 22. GPTQ MoE 量化
 
-GPTQ MoE 在：`auto_gptq.py:465`
+GPTQ MoE 在：`vllm/model_executor/layers/quantization/auto_gptq.py`
 
 ### 22.1 选择条件
 
@@ -1124,35 +1118,45 @@ GPTQ MoE 在：`auto_gptq.py:465`
 
 ```python
 if isinstance(layer, RoutedExperts):
-    if not check_moe_marlin_supports_layer(layer, self.group_size):
+    if excluded or not is_moe_layer_gptq_quantized(...):
+        return UnquantizedFusedMoEMethod(layer.moe_config)
+    if not check_moe_marlin_supports_layer(layer, self.group_size, allow_tile_padding=True):
         return MoeWNA16Config.from_config(self.full_config).get_quant_method(layer, prefix)
     moe_quant_method = get_moe_quant_method(self, layer, prefix, AutoGPTQMoEMethod)
-    moe_quant_method.input_dtype = get_marlin_input_dtype(prefix)
     return moe_quant_method
 ```
 
-位置：`auto_gptq.py:240` 到 `auto_gptq.py:260`
+位置：`vllm/model_executor/layers/quantization/auto_gptq.py` 的 `AutoGPTQConfig.get_quant_method()`
 
 GPTQ 支持 dynamic 配置，可能按 regex 跳过某些 MoE 层。
-
-位置：`auto_gptq.py:121` 到 `auto_gptq.py:145`
 
 ### 22.2 create_weights
 
 GPTQ MoE 创建：
 
 ```text
-w13_qweight: [E, H / pack_factor, 2I]
+w13_qweight: [E, H / pack_factor, w13_num_shards * I]
 w2_qweight:  [E, I / pack_factor, H]
-w13_scales:  [E, scales_size13, 2I]
+w13_scales:  [E, scales_size13, w13_num_shards * I]
 w2_scales:   [E, scales_size2, H]
 w13_qzeros / w2_qzeros
-w13_g_idx / w2_g_idx
-w13_g_idx_sort_indices / w2_g_idx_sort_indices
-workspace（modular experts 时）
+w13_bias / w2_bias
 ```
 
-位置：`auto_gptq.py:492` 到 `auto_gptq.py:650`
+位置：`vllm/model_executor/layers/quantization/auto_gptq.py` 的 `AutoGPTQMoEMethod.create_weights()`
+
+其中：
+
+```text
+group_size != -1：
+  scales_size13 = H // group_size；
+  scales_size2 = I // group_size；
+  strategy = GROUP。
+
+group_size == -1：
+  scales_size13 = scales_size2 = 1；
+  strategy = CHANNEL。
+```
 
 它也设置：
 
@@ -1160,26 +1164,20 @@ workspace（modular experts 时）
 extra_weight_attrs.update({"quant_method": strategy, "is_transposed": True})
 ```
 
-位置：`auto_gptq.py:532`
+### 22.3 K-first layout 的归一化
 
-### 22.3 desc_act 对 w2 scale 的影响
-
-GPTQ 如果启用 `desc_act`：
+GPTQ checkpoint 是 K-first（transposed）格式。`process_weights_after_loading()` 会先做：
 
 ```python
-w2_scales_size = intermediate_size_full if self.quant_config.desc_act else intermediate_size_per_partition
-...
-set_weight_attrs(w2_scales, {"load_full_w2": self.quant_config.desc_act})
-set_weight_attrs(w2_qzeros, {"load_full_w2": self.quant_config.desc_act})
+w13 = layer.w13_qweight.data.transpose(1, 2).contiguous()
+w2 = layer.w2_qweight.data.transpose(1, 2).contiguous()
+w13_scale = layer.w13_scales.data.transpose(1, 2).contiguous()
+w2_scale = layer.w2_scales.data.transpose(1, 2).contiguous()
 ```
 
-位置：`auto_gptq.py:515` 到 `auto_gptq.py:577`
+再调用 `convert_to_wna16_moe_kernel_format()`。
 
-含义：
-
-```text
-activation order 场景下，w2 的 scales/qzeros 可能需要加载完整 intermediate 维度，而不是只加载 TP shard。
-```
+位置：`vllm/model_executor/layers/quantization/auto_gptq.py` 的 `AutoGPTQMoEMethod.process_weights_after_loading()`
 
 ### 22.4 process 和 apply
 
@@ -1190,22 +1188,22 @@ convert_to_wna16_moe_kernel_format(...)
 make_wna16_moe_kernel(...)
 ```
 
-位置：`auto_gptq.py:651` 到 `auto_gptq.py:750`
+位置：`vllm/model_executor/layers/quantization/auto_gptq.py` 的 `AutoGPTQMoEMethod.process_weights_after_loading()` / `_setup_kernel()`
 
 forward 时：
 
 ```python
 return self.moe_kernel.apply(
     hidden_states=x,
-    w1=layer.w13_qweight,
-    w2=layer.w2_qweight,
+    w1=layer.w13_weight,
+    w2=layer.w2_weight,
     topk_weights=topk_weights,
     topk_ids=topk_ids,
     ...
 )
 ```
 
-位置：`auto_gptq.py:783` 到 `auto_gptq.py:806`
+位置：`vllm/model_executor/layers/quantization/auto_gptq.py` 的 `AutoGPTQMoEMethod.apply()`
 
 ---
 
@@ -1213,16 +1211,14 @@ return self.moe_kernel.apply(
 
 `moe_wna16.py` 提供 W8A16 / W4A16 MoE 量化兼容路径。
 
-位置：`moe_wna16.py:34`
+位置：`vllm/model_executor/layers/quantization/moe_wna16.py`
 
 它支持的来源是：
 
 ```text
-GPTQ：int4 / int8，通常要求 desc_act=False 才能兼容基础判断；
+GPTQ：int4 / int8；
 AWQ：int4。
 ```
-
-兼容性判断：`moe_wna16.py:133` 到 `moe_wna16.py:156`
 
 ### 23.1 get_quant_method
 
@@ -1238,7 +1234,7 @@ elif isinstance(layer, RoutedExperts):
     return MoeWNA16Method(self, layer.moe_config)
 ```
 
-位置：`moe_wna16.py:158` 到 `moe_wna16.py:184`
+位置：`vllm/model_executor/layers/quantization/moe_wna16.py` 的 `MoeWNA16Config.get_quant_method()`
 
 这说明 `moe_wna16` 不是只管 MoE，它也会把普通 Linear 继续委托给对应的 AWQ/GPTQ 实现。
 
@@ -1247,14 +1243,14 @@ elif isinstance(layer, RoutedExperts):
 `MoeWNA16Method.create_weights()` 创建 uint8 packed 参数：
 
 ```text
-w13_qweight: [E, 2I, H / bit8_pack_factor]
+w13_qweight: [E, w13_num_shards * I, H / bit8_pack_factor]
 w2_qweight:  [E, H, I / bit8_pack_factor]
-w13_scales:  [E, 2I, H / group_size]
+w13_scales:  [E, w13_num_shards * I, H / group_size]
 w2_scales:   [E, H, I / group_size]
 w13_qzeros / w2_qzeros（如果 has_zp）
 ```
 
-位置：`moe_wna16.py:202` 到 `moe_wna16.py:320`
+位置：`vllm/model_executor/layers/quantization/moe_wna16.py` 的 `MoeWNA16Method.create_weights()`
 
 它还会在 hidden/intermediate 不能整除 group_size 时逐步缩小 group size：
 
@@ -1265,13 +1261,11 @@ while intermediate_size_per_partition % group_size or hidden_size % group_size:
     assert group_size >= 32
 ```
 
-位置：`moe_wna16.py:216` 到 `moe_wna16.py:224`
-
 ### 23.3 自定义 weight_loader
 
 `MoeWNA16Method.get_weight_loader()` 会包装原始 loader。
 
-位置：`moe_wna16.py:366` 到 `moe_wna16.py:490`
+位置：`vllm/model_executor/layers/quantization/moe_wna16.py` 的 `MoeWNA16Method.get_weight_loader()`
 
 它会把 AWQ/GPTQ checkpoint 转成统一格式：
 
@@ -1285,35 +1279,35 @@ GPTQ：
   qzeros 转成 uint8，并加 1 对齐 AWQ 表示。
 ```
 
-位置：`moe_wna16.py:368` 到 `moe_wna16.py:455`
-
 如果 group size 被缩小，还会重复 scale/qzeros：
 
 ```python
 loaded_weight = loaded_weight.repeat_interleave(layer.group_size_div_factor, 1)
 ```
 
-位置：`moe_wna16.py:457` 到 `moe_wna16.py:465`
-
 ### 23.4 apply
 
-`MoeWNA16Method.apply()` 不创建 `FusedMoEKernel`，而是直接调用 `fused_experts`：
+`MoeWNA16Method.apply()` 通过 `self.moe_kernel.apply()` 执行：
 
 ```python
-return fused_experts(
+return self.moe_kernel.apply(
     x,
-    layer.w13_qweight,
-    layer.w2_qweight,
+    layer.w13_weight,
+    layer.w2_weight,
     topk_weights=topk_weights,
     topk_ids=topk_ids,
     activation=layer.activation,
     global_num_experts=layer.global_num_experts,
     expert_map=layer.expert_map,
-    quant_config=self.moe_quant_config,
+    apply_router_weight_on_input=layer.apply_router_weight_on_input,
+    shared_experts=shared_experts,
+    shared_experts_input=shared_experts_input,
 )
 ```
 
-位置：`moe_wna16.py:342` 到 `moe_wna16.py:364`
+位置：`vllm/model_executor/layers/quantization/moe_wna16.py` 的 `MoeWNA16Method.apply()`
+
+kernel 在 `_setup_kernel()` 中通过 `make_wna16_moe_kernel()` 创建。
 
 ---
 
@@ -1371,12 +1365,12 @@ self.moe_kernel.apply(
 从当前源码可以看到，显式支持 `RoutedExperts` 的典型方法包括：
 
 ```text
-FP8：Fp8MoEMethod / Fp8OnlineMoEMethod；
+FP8：Fp8MoEMethod；
 AWQ：AutoAWQMoEMethod，或 fallback 到 MoeWNA16；
 GPTQ：AutoGPTQMoEMethod，或 fallback 到 MoeWNA16；
 MoeWNA16：W4A16 / W8A16 MoE；
 CompressedTensors：多种 WNA16 / W8A8 / W4A8 / MXFP4 / NVFP4 MoE；
-ModelOpt / Quark / online int8/fp8/mxfp8 等也有 MoE 分支。
+ModelOpt / online int8/fp8/mxfp8 等也有 MoE 分支。
 ```
 
 判断某种 quantization 是否支持 MoE，不能只看普通 `LinearBase` 分支，要看：
@@ -1421,7 +1415,6 @@ shared experts；
 per expert scale；
 per tensor / per channel / group / block scales；
 zero points；
-g_idx / desc_act；
 kernel backend 对布局的要求；
 process_weights_after_loading 中的 repack / shuffle / alias。
 ```
@@ -1450,7 +1443,7 @@ MoE 必须有 `RoutedExperts` 分支，并且 kernel 支持当前 shape / group_
 
 通常不是本文的 MoE 量化重点。
 
-`GateLinear` 构造时 `quant_config=None`，更多关注 router logits 的精度和 specialized GEMM。
+`GateLinear` 默认 `quant_config=None`；如果传入真正量化的 config，所有 specialized router GEMM 会关闭并退回 `ReplicatedLinear`。
 
 ### 27.3 w13 是什么？
 
@@ -1519,7 +1512,8 @@ FusedMoEKernel 初始化。
 MoE / Fused MoE 量化主链路可以压缩成：
 
 ```text
-GateLinear 计算 router_logits
+FusedMoEFactory 装配 Router / RoutedExperts / MoERunner
+  → GateLinear 计算 router_logits
   → MoERunner / router 选择 top-k experts
   → RoutedExperts 持有本地 expert 权重
   → FusedMoEMethodBase.create_weights() 创建 w13/w2 或 qweight/scales/qzeros
@@ -1538,6 +1532,7 @@ MoE 量化的核心，是让 per-expert 的低 bit w13/w2 权重、scale/zero po
 再压缩成最小心智模型：
 
 ```text
+FusedMoEFactory 负责装配；
 Router 负责选 expert；
 RoutedExperts 负责装 expert 权重；
 FusedMoEMethodBase 负责量化参数和 kernel；

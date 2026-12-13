@@ -1,6 +1,6 @@
 # 01. EngineCore 在 vLLM 里负责什么？
 
-源码位置：`vllm/vllm/v1/engine/core.py`
+源码位置：`vllm/v1/engine/core.py`
 
 本问题关注：EngineCore 在 vLLM V1 架构中的定位，以及它和 Engine、Scheduler、ModelRunner / Worker 的关系。
 
@@ -16,8 +16,6 @@
 class EngineCore:
     """Inner loop of vLLM's Engine."""
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:96` 到 `vllm/vllm/v1/engine/core.py:97`
 
 可以理解为：
 
@@ -62,20 +60,30 @@ EngineCore 负责把调度、执行、回收结果串成一轮一轮的 step。
 
 ### 2.1 `LLMEngine` 创建并持有 EngineCoreClient
 
-同步 `LLMEngine` 初始化时，会创建 `InputProcessor`、`OutputProcessor`，然后创建 `EngineCoreClient`：
+同步 `LLMEngine.__init__` 初始化时，会创建 `InputProcessor`、`OutputProcessor`，然后创建 `EngineCoreClient`：
 
 ```python
 # Convert EngineInput --> EngineCoreRequest.
 self.input_processor = InputProcessor(self.vllm_config, renderer)
 
 # Converts EngineCoreOutputs --> RequestOutput.
-self.output_processor = OutputProcessor(...)
+self.output_processor = OutputProcessor(
+    renderer.tokenizer,
+    collect_stats=self.collect_stats,
+    stream_interval=self.vllm_config.scheduler_config.stream_interval,
+    tracing_enabled=tracing_endpoint is not None,
+)
 
 # EngineCore (gets EngineCoreRequests and gives EngineCoreOutputs)
-self.engine_core = EngineCoreClient.make_client(...)
+self.engine_core = EngineCoreClient.make_client(
+    multiprocess_mode=multiprocess_mode,
+    asyncio_mode=False,
+    vllm_config=vllm_config,
+    executor_class=executor_class,
+    collect_stats=self.collect_stats,
+    renderer=renderer,
+)
 ```
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:93` 到 `vllm/vllm/v1/engine/llm_engine.py:111`
 
 这里的注释已经说明了边界：
 
@@ -106,13 +114,25 @@ EngineCore 负责内部执行。
 关键代码：
 
 ```python
-request = self.input_processor.process_inputs(...)
+request = self.input_processor.process_inputs(
+    request_id,
+    prompt,
+    params,
+    supported_tasks=self.get_supported_tasks(),
+    arrival_time=arrival_time,
+    lora_request=lora_request,
+    tokenization_kwargs=tokenization_kwargs,
+    trace_headers=trace_headers,
+    priority=priority,
+    session_id=session_id,
+    kv_hints=kv_hints,
+)
+...
+self.input_processor.assign_request_id(request)
 ...
 self.output_processor.add_request(request, prompt_text, None, 0)
 self.engine_core.add_request(request)
 ```
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:250`、`vllm/vllm/v1/engine/llm_engine.py:274` 到 `vllm/vllm/v1/engine/llm_engine.py:276`
 
 这说明外层 `LLMEngine` 不直接把请求塞进 Scheduler，而是通过 `EngineCoreClient` 交给 EngineCore。
 
@@ -124,8 +144,6 @@ self.engine_core.add_request(request)
 outputs = self.engine_core.get_output()
 ```
 
-位置：`vllm/vllm/v1/engine/llm_engine.py:304`
-
 然后外层再把 `EngineCoreOutputs` 转成用户可见的 `RequestOutput`：
 
 ```python
@@ -135,8 +153,6 @@ processed_outputs = self.output_processor.process_outputs(
     iteration_stats=iteration_stats,
 )
 ```
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:309` 到 `vllm/vllm/v1/engine/llm_engine.py:312`
 
 所以同步路径可以理解为：
 
@@ -151,15 +167,26 @@ LLMEngine.step()
 
 ### 2.4 异步 AsyncLLM 也是同样边界
 
-异步 `AsyncLLM` 初始化时也有同样结构：
+异步 `AsyncLLM.__init__` 初始化时也有同样结构：
 
 ```python
 self.input_processor = InputProcessor(self.vllm_config, renderer)
-self.output_processor = OutputProcessor(...)
-self.engine_core = EngineCoreClient.make_async_mp_client(...)
+self.output_processor = OutputProcessor(
+    renderer.tokenizer,
+    collect_stats=self.collect_stats,
+    stream_interval=self.vllm_config.scheduler_config.stream_interval,
+    tracing_enabled=tracing_endpoint is not None,
+    admission_stats=self.admission_stats,
+)
+self.engine_core = EngineCoreClient.make_async_mp_client(
+    vllm_config=vllm_config,
+    executor_class=executor_class,
+    collect_stats=self.collect_stats,
+    client_addresses=client_addresses,
+    client_count=client_count,
+    ...
+)
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:134` 到 `vllm/vllm/v1/engine/async_llm.py:153`
 
 异步请求进入时：
 
@@ -167,25 +194,24 @@ self.engine_core = EngineCoreClient.make_async_mp_client(...)
 await self.engine_core.add_request_async(request)
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:412`
-
 异步输出处理后台任务中，会不断从 EngineCore 拉输出：
 
 ```python
 outputs = await engine_core.get_output_async()
 ```
 
-位置：`vllm/vllm/v1/engine/async_llm.py:660`
-
 然后再走 `OutputProcessor.process_outputs()`：
 
 ```python
 processed_outputs = output_processor.process_outputs(
-    outputs_slice, outputs.timestamp, iteration_stats
+    outputs_slice,
+    outputs.timestamp,
+    iteration_stats,
+    weight_version=outputs.weight_version,
+    packed_logprobs=outputs.packed_logprobs,
+    first_output_idx=start,
 )
 ```
-
-位置：`vllm/vllm/v1/engine/async_llm.py:675` 到 `vllm/vllm/v1/engine/async_llm.py:677`
 
 因此，不管同步还是异步，层级都是：
 
@@ -208,8 +234,7 @@ LLMEngine / AsyncLLM
 
 ```python
 class EngineCoreClient(ABC):
-    """
-    EngineCoreClient: subclasses handle different methods for pushing
+    """EngineCoreClient: subclasses handle different methods for pushing
         and pulling from the EngineCore for asyncio / multiprocessing.
 
     Subclasses:
@@ -218,8 +243,6 @@ class EngineCoreClient(ABC):
     * AsyncMPClient: ZMQ + background proc EngineCore w/ asyncio (for AsyncLLM)
     """
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:71` 到 `vllm/vllm/v1/engine/core_client.py:80`
 
 也就是说，EngineCore 可能有两种运行方式：
 
@@ -238,19 +261,22 @@ multi-process：
 in-process 模式下，`InprocClient` 直接创建 EngineCore：
 
 ```python
-self.engine_core = EngineCore(*args, **kwargs)
+self.engine_core = EngineCore(
+    vllm_config,
+    executor_class,
+    collect_stats,
+    executor_fail_callback=executor_fail_callback,
+)
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:286` 到 `vllm/vllm/v1/engine/core_client.py:287`
 
 拉输出时直接调用：
 
 ```python
 outputs, model_executed = self.engine_core.step_fn()
 self.engine_core.post_step(model_executed=model_executed)
+self.last_step_model_executed = model_executed
+return outputs and outputs.get(0) or EngineCoreOutputs()
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:289` 到 `vllm/vllm/v1/engine/core_client.py:291`
 
 这里的两个返回值来自 `EngineCore.step()` 或 `EngineCore.step_with_batch_queue()`。
 
@@ -259,8 +285,6 @@ self.engine_core.post_step(model_executed=model_executed)
 ```python
 def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:488`
 
 所以：
 
@@ -293,15 +317,7 @@ model_executed：
 return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:517`
-
-`InprocClient.get_output()` 会把 dict 里的 client 0 输出取出来：
-
-```python
-return outputs and outputs.get(0) or EngineCoreOutputs()
-```
-
-位置：`vllm/vllm/v1/engine/core_client.py:292`
+`InprocClient.get_output()` 还会把本轮是否执行模型记录到 `last_step_model_executed`，供 `LLMEngine.step()` 在 DP 下对齐各 rank 的 collective。
 
 所以 in-process 拉输出可以理解为：
 
@@ -328,7 +344,16 @@ def post_step(self, model_executed: bool) -> None:
             self.scheduler.update_draft_token_ids(draft_token_ids)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:519` 到 `vllm/vllm/v1/engine/core.py:526`
+其中 `check_for_draft_tokens` 在初始化时由：
+
+```python
+self.use_spec_decode = vllm_config.speculative_config is not None
+self.check_for_draft_tokens = (
+    self.use_spec_decode or vllm_config.model_config.is_diffusion
+)
+```
+
+决定。
 
 它做的事情是：
 
@@ -375,8 +400,6 @@ req, request_wave = self.engine_core.preprocess_add_request(request)
 self.engine_core.add_request(req, request_wave)
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:297` 到 `vllm/vllm/v1/engine/core_client.py:299`
-
 所以 in-process 模式中：
 
 ```text
@@ -397,23 +420,21 @@ MPClient: base client for multi-proc EngineCore.
     * pulls EngineCoreOutputs via output_socket
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:467` 到 `vllm/vllm/v1/engine/core_client.py:475`
-
 同步 MP 模式中，请求通过 `_send_input()` 发出去：
 
 ```python
-self._send_input(EngineCoreRequestType.ADD, request)
+self._send_input(EngineCoreRequestType.ADD, _with_packed_prompt(request))
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:886` 到 `vllm/vllm/v1/engine/core_client.py:889`
 
 异步 MP 模式中，请求通过：
 
 ```python
-await self._send_input(EngineCoreRequestType.ADD, request)
+request.client_index = self.client_index
+await self._send_input(EngineCoreRequestType.ADD, _with_packed_prompt(request))
+self._ensure_output_queue_task()
 ```
 
-位置：`vllm/vllm/v1/engine/core_client.py:1121` 到 `vllm/vllm/v1/engine/core_client.py:1124`
+`_with_packed_prompt()` 会把长 prompt token ids 转成 int32 ndarray 走带外帧发送，减少逐 token 的 Python 对象开销。
 
 因此：
 
@@ -428,23 +449,25 @@ EngineCoreClient 屏蔽了 EngineCore 是同进程还是后台进程的差异；
 
 `Scheduler` 是 EngineCore 内部的调度组件。
 
-EngineCore 初始化时会先创建 `model_executor`、初始化 KV cache，并在需要时调整 `scheduler_config` / `cache_config`，然后创建 Scheduler：
+EngineCore 初始化时会先创建 `model_executor`、初始化 KV cache，然后创建 Scheduler：
 
 ```python
 Scheduler = vllm_config.scheduler_config.get_scheduler_cls()
-...
+
+scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
+    kv_cache_config, vllm_config
+)
+
 self.scheduler: SchedulerInterface = Scheduler(
     vllm_config=vllm_config,
     kv_cache_config=kv_cache_config,
     structured_output_manager=self.structured_output_manager,
     include_finished_set=include_finished_set,
-    log_stats=self.log_stats,
+    collect_stats=self.collect_stats,
     block_size=scheduler_block_size,
     hash_block_size=hash_block_size,
 )
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:136` 到 `vllm/vllm/v1/engine/core.py:158`
 
 这说明 Scheduler 不是外部 Engine 直接创建的，而是在 EngineCore 初始化模型、KV cache 之后创建。
 
@@ -456,17 +479,30 @@ EngineCore 初始化时先创建 model executor：
 self.model_executor = executor_class(vllm_config)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:122` 到 `vllm/vllm/v1/engine/core.py:123`
-
 然后初始化 KV cache：
 
 ```python
 kv_cache_config = self._initialize_kv_caches(vllm_config)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:132` 到 `vllm/vllm/v1/engine/core.py:133`
+`_initialize_kv_caches()` 内部会向 executor 要 layer 配置、profiling 可用显存、生成 scheduler 侧 KV cache 配置，并让 Worker 侧完成 KV cache 初始化与 warmup：
 
-之后才创建 Scheduler。
+```python
+layer_configs = self.model_executor.get_kv_cache_layer_configs()
+...
+available_gpu_memory = self.model_executor.determine_available_memory()
+...
+kv_cache_configs = get_kv_cache_configs(
+    vllm_config, layer_configs, available_gpu_memory, global_kv_cache_groups
+)
+scheduler_kv_cache_config = generate_scheduler_kv_cache_config(kv_cache_configs)
+...
+self.model_executor.initialize_from_config(kv_cache_configs)
+...
+compilation_times = self.model_executor.compile_or_warm_up_model()
+```
+
+之后才创建 `StructuredOutputManager` 和 Scheduler。
 
 原因是 Scheduler 需要知道 KV cache 配置，例如 block size、KV cache groups、可用 block 数等。`Scheduler` 初始化参数里就包含：
 
@@ -496,22 +532,18 @@ EngineCore 收到内部 `Request` 后，会调用：
 self.scheduler.add_request(request)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:412`
-
 外部 abort 则调用：
 
 ```python
 self.scheduler.finish_requests(request_ids, RequestStatus.FINISHED_ABORTED)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:424`
-
 所以 Scheduler 管理请求队列和请求状态：
 
 ```text
 EngineCore.add_request()
   → Scheduler.add_request()
-  → waiting / skipped_waiting / requests
+  → waiting / deferred_waiting / kv_holding_waiting / async_kv_waiting
 
 EngineCore.abort_requests()
   → Scheduler.finish_requests()
@@ -526,8 +558,6 @@ EngineCore 的核心 `step()` 里，调度入口是：
 scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:499`
-
 Worker 执行完成后，结果回收入口是：
 
 ```python
@@ -535,8 +565,6 @@ engine_core_outputs = self.scheduler.update_from_output(
     scheduler_output, model_output
 )
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:512` 到 `vllm/vllm/v1/engine/core.py:515`
 
 所以 Scheduler 在 EngineCore 中承担两件核心工作：
 
@@ -547,6 +575,8 @@ engine_core_outputs = self.scheduler.update_from_output(
 2. update_from_output()：
    用 Worker 返回的 ModelRunnerOutput 更新请求状态，产生 EngineCoreOutputs。
 ```
+
+此外，`scheduler.should_schedule()`、`scheduler.has_requests()`、`scheduler.get_grammar_bitmask()` 也由 EngineCore 在 step 中调用。
 
 ### 4.4 EngineCore 不关心 token 级细节
 
@@ -583,15 +613,11 @@ EngineCore 初始化时创建 `model_executor`：
 self.model_executor = executor_class(vllm_config)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:122` 到 `vllm/vllm/v1/engine/core.py:123`
-
 这里的 `executor_class` 来自外层 Engine：
 
 ```python
-executor_class=Executor.get_class(vllm_config)
+executor_class = Executor.get_class(vllm_config)
 ```
-
-位置：`vllm/vllm/v1/engine/llm_engine.py:152` 到 `vllm/vllm/v1/engine/llm_engine.py:154`
 
 可以理解为：
 
@@ -603,13 +629,11 @@ Worker / ModelRunner 负责真正执行模型 forward、sampling、KV transfer �
 
 ### 5.1 EngineCore 通过 model_executor 初始化 KV cache 和模型执行环境
 
-EngineCore 初始化 KV cache 时会问 model executor：
+EngineCore 初始化 KV cache 时会问 model executor 要 layer 配置：
 
 ```python
-kv_cache_specs = self.model_executor.get_kv_cache_specs()
+layer_configs = self.model_executor.get_kv_cache_layer_configs()
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:246` 到 `vllm/vllm/v1/engine/core.py:247`
 
 如果模型有 KV cache，会通过 profiling 确定可用显存：
 
@@ -617,15 +641,13 @@ kv_cache_specs = self.model_executor.get_kv_cache_specs()
 available_gpu_memory = self.model_executor.determine_available_memory()
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:282` 到 `vllm/vllm/v1/engine/core.py:284`
-
-最后初始化 Worker 侧 KV cache / warmup 模型：
+最后初始化 Worker 侧 KV cache 并 warmup 模型：
 
 ```python
 self.model_executor.initialize_from_config(kv_cache_configs)
+...
+compilation_times = self.model_executor.compile_or_warm_up_model()
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:320` 到 `vllm/vllm/v1/engine/core.py:321`
 
 这说明：
 
@@ -642,15 +664,20 @@ EngineCore 负责协调初始化；
 future = self.model_executor.execute_model(scheduler_output, non_block=True)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:500`
-
 然后等待结果：
 
 ```python
-model_output = future.result()
+model_output = self._wait_for_output(future)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:506`
+`_wait_for_output()` 在等待期间还会尝试处理新到达的输入：
+
+```python
+def _wait_for_output(self, future: Future[Any]) -> Any:
+    """Wait for a step's model output, meanwhile handling inputs if possible."""
+    self._handle_inputs_while_waiting(future)
+    return future.result()
+```
 
 如果 `execute_model()` 返回的 `model_output` 是 `None`，说明需要单独 sampling：
 
@@ -658,8 +685,6 @@ model_output = future.result()
 if model_output is None:
     model_output = self.model_executor.sample_tokens(grammar_output)
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:507` 到 `vllm/vllm/v1/engine/core.py:508`
 
 这里体现了一个重要边界：
 
@@ -673,7 +698,7 @@ EngineCore 负责调用 execute_model / sample_tokens；
 例如：
 
 ```python
-self.model_executor.profile(is_start, profile_prefix)
+self.model_executor.profile(is_start, profile_prefix, ...)
 self.model_executor.reset_mm_cache()
 self.model_executor.reset_encoder_cache()
 self.model_executor.sleep(level)
@@ -682,15 +707,6 @@ self.model_executor.add_lora(lora_request)
 self.model_executor.remove_lora(lora_id)
 self.model_executor.collective_rpc(...)
 ```
-
-位置示例：
-
-- profile：`vllm/vllm/v1/engine/core.py:671` 到 `vllm/vllm/v1/engine/core.py:672`
-- reset mm cache：`vllm/vllm/v1/engine/core.py:674` 到 `vllm/vllm/v1/engine/core.py:687`
-- reset encoder cache：`vllm/vllm/v1/engine/core.py:696` 到 `vllm/vllm/v1/engine/core.py:714`
-- sleep / wake_up：`vllm/vllm/v1/engine/core.py:770` 到 `vllm/vllm/v1/engine/core.py:824`
-- LoRA：`vllm/vllm/v1/engine/core.py:833` 到 `vllm/vllm/v1/engine/core.py:843`
-- collective_rpc：`vllm/vllm/v1/engine/core.py:855` 到 `vllm/vllm/v1/engine/core.py:862`
 
 这些能力进一步说明：
 
@@ -714,8 +730,6 @@ EngineCore 不直接执行模型 forward。
 ```python
 self.model_executor.execute_model(scheduler_output, non_block=True)
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:500`
 
 真正的模型 forward 在 executor / Worker / ModelRunner 内部完成。
 
@@ -756,8 +770,6 @@ def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
     """
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:488` 到 `vllm/vllm/v1/engine/core.py:493`
-
 这句 `Schedule, execute, and make output` 就是 EngineCore 的核心职责。
 
 普通 step 主流程是：
@@ -765,12 +777,16 @@ def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
 ```text
 1. 检查 Scheduler 里是否还有请求；
 2. 调用 Scheduler.schedule() 生成 SchedulerOutput；
-3. 调用 model_executor.execute_model()；
-4. 获取 grammar bitmask；
-5. 等待 ModelRunnerOutput；
-6. 处理执行期间进入 abort 队列的请求；
-7. 调用 Scheduler.update_from_output()；
-8. 返回 EngineCoreOutputs 和 model_executed 标记。
+3. 统计本轮是否调度了 token（num_executed_steps）；
+4. 调用 model_executor.execute_model()；
+5. 获取 grammar bitmask；
+6. 等待 ModelRunnerOutput（等待期间可处理输入）；
+7. 如 execute_model 返回 None，再调用 sample_tokens；
+8. 记录 iteration details；
+9. 处理执行期间进入 abort 队列的请求；
+10. 调用 Scheduler.update_from_output()；
+11. 附加 iteration details 和 weight version；
+12. 返回 EngineCoreOutputs 和 model_executed 标记。
 ```
 
 对应代码主线：
@@ -779,21 +795,25 @@ def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
 if not self.scheduler.has_requests():
     return {}, False
 scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+if scheduler_output.total_num_scheduled_tokens > 0:
+    self.num_executed_steps += 1
 future = self.model_executor.execute_model(scheduler_output, non_block=True)
 grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
-...
-model_output = future.result()
-if model_output is None:
-    model_output = self.model_executor.sample_tokens(grammar_output)
-...
+with self.log_error_detail(scheduler_output):
+    model_output = self._wait_for_output(future)
+    if model_output is None:
+        model_output = self.model_executor.sample_tokens(grammar_output)
+iteration_details = self._untimed_iteration_details(scheduler_output)
+
 self._process_aborts_queue()
 engine_core_outputs = self.scheduler.update_from_output(
     scheduler_output, model_output
 )
+self._attach_iteration_details(engine_core_outputs, iteration_details)
+self._attach_weight_version(engine_core_outputs)
+
 return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:495` 到 `vllm/vllm/v1/engine/core.py:517`
 
 这条链路就是：
 
@@ -818,8 +838,6 @@ class EngineCoreProc(EngineCore):
     """ZMQ-wrapper for running EngineCore in background process."""
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:905` 到 `vllm/vllm/v1/engine/core.py:906`
-
 它仍然继承 `EngineCore`，但增加了 ZMQ 输入输出线程和 busy loop。
 
 ### 8.1 busy loop 主线
@@ -832,16 +850,20 @@ def run_busy_loop(self):
     while self._handle_shutdown():
         # 1) Poll the input queue until there is work to do.
         self._process_input_queue()
+        # Publish request counts before and after GPU step to ensure freshness.
+        self._maybe_publish_request_counts()
         # 2) Step the engine core and return the outputs.
         self._process_engine_step()
-```
+        self._maybe_publish_request_counts()
 
-位置：`vllm/vllm/v1/engine/core.py:1268` 到 `vllm/vllm/v1/engine/core.py:1276`
+    raise SystemExit
+```
 
 这说明后台进程中的 EngineCore 不需要外部同步调用 `step()`；它自己循环：
 
 ```text
 处理输入队列
+  → 发布 request counts（DP 负载均衡用）
   → 如果有请求或 batch queue，就 step
   → 把输出放进 output_queue
   → 输出线程通过 socket 发回前端
@@ -855,8 +877,6 @@ def run_busy_loop(self):
 self.input_queue.put_nowait((request_type, request))
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:1595` 到 `vllm/vllm/v1/engine/core.py:1596`
-
 busy loop 中 `_process_input_queue()` 会取出请求并分发：
 
 ```python
@@ -864,7 +884,7 @@ req = self.input_queue.get(block=block)
 self._handle_client_request(*req)
 ```
 
-位置：`vllm/vllm/v1/engine/core.py:1294` 到 `vllm/vllm/v1/engine/core.py:1296`
+在真正 step 前，`_process_input_queue()` 还会先处理上一轮 step 期间被延后的输入（`_deferred_inputs`），并在空闲时清理 `aborts_queue`、上报 idle 状态。
 
 ### 8.3 client request 分发
 
@@ -875,15 +895,19 @@ ADD：添加请求；
 ABORT：取消请求；
 UTILITY：profile / reset / sleep / LoRA 等工具调用；
 EXECUTOR_FAILED：executor 异常；
-WAKEUP：唤醒 loop。
+WAKEUP：唤醒 loop；
+FT_PAUSE：进入故障恢复暂停点。
 ```
 
 关键代码：
 
 ```python
-if request_type == EngineCoreRequestType.ADD:
+if request_type == EngineCoreRequestType.WAKEUP:
+    return
+elif request_type == EngineCoreRequestType.ADD:
     req, request_wave = request
-    ...
+    if self._reject_add_in_shutdown(req) or self._reject_add_while_paused(req):
+        return
     self.add_request(req, request_wave)
 elif request_type == EngineCoreRequestType.ABORT:
     self.abort_requests(request)
@@ -892,8 +916,6 @@ elif request_type == EngineCoreRequestType.UTILITY:
 elif request_type == EngineCoreRequestType.EXECUTOR_FAILED:
     raise RuntimeError("Executor failed.")
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:1381` 到 `vllm/vllm/v1/engine/core.py:1410`
 
 ### 8.4 step 输出如何返回前端
 
@@ -904,9 +926,10 @@ outputs, model_executed = self.step_fn()
 for output in outputs.items() if outputs else ():
     self.output_queue.put_nowait(output)
 self.post_step(model_executed)
-```
 
-位置：`vllm/vllm/v1/engine/core.py:1309` 到 `vllm/vllm/v1/engine/core.py:1318`
+if not model_executed and self.scheduler.has_requests():
+    time.sleep(0.001)
+```
 
 输出线程再从 `output_queue` 取出，序列化后通过 ZMQ 发回前端：
 
@@ -914,10 +937,10 @@ self.post_step(model_executed)
 client_index, outputs = output
 outputs.engine_index = engine_index
 ...
-tracker = sockets[client_index].send_multipart(...)
+tracker = self._send_msg_tracking_payload(
+    sockets[client_index], buffers
+)
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:1633` 到 `vllm/vllm/v1/engine/core.py:1657`
 
 所以后台进程模式下：
 
@@ -933,15 +956,14 @@ EngineCoreProc = EngineCore + ZMQ 输入输出 + busy loop + 生命周期管理�
 
 外层 Engine 传给 EngineCoreClient 的是 `EngineCoreRequest`。
 
-EngineCore 内部会通过：
+EngineCore 内部会通过 `preprocess_add_request()` 把外部请求对象转成 Scheduler 使用的内部 `Request`：
 
 ```python
-req = Request.from_engine_core_request(request, self.request_block_hasher)
+frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)
+req = Request.from_engine_core_request(
+    request, self.request_block_hasher, frontend_hashes
+)
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:878`
-
-把它转成 Scheduler 使用的内部 `Request`。
 
 如果请求使用结构化输出，还会初始化 grammar：
 
@@ -949,8 +971,6 @@ req = Request.from_engine_core_request(request, self.request_block_hasher)
 if req.use_structured_output:
     self.structured_output_manager.grammar_init(req)
 ```
-
-位置：`vllm/vllm/v1/engine/core.py:879` 到 `vllm/vllm/v1/engine/core.py:885`
 
 所以输入边界是：
 
@@ -975,8 +995,6 @@ EngineCoreProc 会把这些 `(client_index, EngineCoreOutputs)` 放入 output qu
 ```python
 return outputs and outputs.get(0) or EngineCoreOutputs()
 ```
-
-位置：`vllm/vllm/v1/engine/core_client.py:289` 到 `vllm/vllm/v1/engine/core_client.py:292`
 
 外层 `LLMEngine` / `AsyncLLM` 再用 `OutputProcessor` 把 `EngineCoreOutputs` 转为用户可见输出。
 
@@ -1120,7 +1138,7 @@ EngineCore.step()
   → scheduler.schedule()
   → model_executor.execute_model(scheduler_output, non_block=True)
   → scheduler.get_grammar_bitmask(scheduler_output)
-  → future.result()
+  → _wait_for_output(future)
   → model_executor.sample_tokens(grammar_output)  # 如果 model_output is None
   → _process_aborts_queue()
   → scheduler.update_from_output(scheduler_output, model_output)

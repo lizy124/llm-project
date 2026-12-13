@@ -2,13 +2,14 @@
 
 源码位置：
 
-- `code/vllm/vllm/model_executor/layers/linear.py`
-- `code/vllm/vllm/model_executor/layers/vocab_parallel_embedding.py`
-- `code/vllm/vllm/model_executor/layers/quantization/base_config.py`
-- `code/vllm/vllm/model_executor/layers/quantization/fp8.py`
-- `code/vllm/vllm/model_executor/layers/quantization/auto_awq.py`
-- `code/vllm/vllm/model_executor/layers/quantization/auto_gptq.py`
-- `code/vllm/vllm/model_executor/model_loader/utils.py`
+- `vllm/model_executor/layers/linear.py`
+- `vllm/model_executor/layers/vocab_parallel_embedding.py`
+- `vllm/model_executor/layers/quantization/base_config.py`
+- `vllm/model_executor/layers/quantization/fp8.py`
+- `vllm/model_executor/layers/quantization/auto_awq.py`
+- `vllm/model_executor/layers/quantization/auto_gptq.py`
+- `vllm/model_executor/kernels/linear/__init__.py`
+- `vllm/model_executor/model_loader/utils.py`
 
 本问题关注：vLLM 里的 `ColumnParallelLinear`、`RowParallelLinear`、`QKVParallelLinear`、`MergedColumnParallelLinear`、`ReplicatedLinear` 等 Linear 层，如何在不改变模型 forward 语义的前提下，根据 `QuantizationConfig` 创建量化参数，并在 forward 中调用量化 kernel。
 
@@ -22,7 +23,7 @@ vLLM 的 QuantizedLinear 通常不是把模型里的 Linear 替换成另一个�
 
 ```text
 模型构造 Linear layer
-  → LinearBase 根据 quant_config 选择 quant_method
+  → LinearBase 调用 resolve_quant_method(quant_config, layer, prefix)
   → quant_method.create_weights() 注册 weight / qweight / scales / qzeros 等参数
   → weight_loader 按 TP / fused shard / packed dim 加载 checkpoint 权重
   → model_loader.process_weights_after_loading()
@@ -66,7 +67,6 @@ AWQ / GPTQ：
   qweight
   qzeros
   scales
-  g_idx  # GPTQ desc_act / act_order 场景
 ```
 
 但调用 Linear 的上层模型通常不需要关心这些细节。
@@ -75,7 +75,7 @@ AWQ / GPTQ：
 
 ## 3. QuantizationConfig 和 QuantizeMethodBase 的边界
 
-抽象接口在：`base_config.py`
+抽象接口在：`vllm/model_executor/layers/quantization/base_config.py`
 
 ### 3.1 QuantizationConfig 负责选择方法
 
@@ -86,8 +86,6 @@ def get_quant_method(
     self, layer: torch.nn.Module, prefix: str
 ) -> QuantizeMethodBase | None:
 ```
-
-位置：`base_config.py:157` 到 `base_config.py:170`
 
 它根据：
 
@@ -103,6 +101,8 @@ checkpoint 量化格式；
 
 返回一个具体的 `QuantizeMethodBase` 子类。
 
+同一个文件里还有 `resolve_quant_method(quant_config, layer, prefix)`：它先调用 `quant_config.get_quant_method()` 得到 checkpoint 方法，再根据 `quant_config.online_quantization_config` 决定是否换成 online 量化方法，或在两层都量化时把 checkpoint 方法作为 `requantization_source` 挂到 online 方法上。Linear 层初始化时调用的就是它。
+
 ### 3.2 QuantizeMethodBase 负责层内量化行为
 
 `QuantizeMethodBase` 定义了两个必需方法：
@@ -112,17 +112,16 @@ def create_weights(self, layer, *weight_args, **extra_weight_attrs)
 def apply(self, layer, *args, **kwargs) -> torch.Tensor
 ```
 
-位置：`base_config.py:27` 到 `base_config.py:41`
-
 还有几个可选方法：
 
 ```python
 def embedding(...)
 def tie_weights(...)
 def process_weights_after_loading(...)
+def dequantize_weight(...)
 ```
 
-位置：`base_config.py:43` 到 `base_config.py:62`
+类属性 `requires_device_loading`、`uses_meta_device`、`supports_pre_processed_weights` 描述后加载处理的前提条件。
 
 可以理解为：
 
@@ -144,26 +143,24 @@ embedding / tie_weights：
 
 ## 4. LinearBase 如何选择 quant_method
 
-入口在：`linear.py:228`
+入口在：`vllm/model_executor/layers/linear.py` 的 `LinearBase.__init__()`
 
-`LinearBase.__init__()` 中的关键逻辑是：
+关键逻辑是：
 
 ```python
 if quant_config is None:
     self.quant_method = UnquantizedLinearMethod()
-elif quant_method := quant_config.get_quant_method(self, prefix=prefix):
+elif quant_method := resolve_quant_method(quant_config, self, prefix=prefix):
     self.quant_method = quant_method
 else:
     raise ValueError("All linear layers should support quant method.")
 ```
 
-位置：`linear.py:269` 到 `linear.py:274`
-
 这说明：
 
 ```text
 1. 没有 quant_config：使用 UnquantizedLinearMethod；
-2. 有 quant_config：让具体 QuantizationConfig 根据 layer/prefix 返回方法；
+2. 有 quant_config：由 resolve_quant_method 结合 checkpoint 方法与 online 配置返回方法；
 3. Linear 层本身不硬编码 AWQ、GPTQ、FP8 等格式。
 ```
 
@@ -177,9 +174,7 @@ self.quant_method
 
 ## 5. LinearMethodBase 的接口
 
-`LinearMethodBase` 继承自 `QuantizeMethodBase`。
-
-位置：`linear.py:138`
+`LinearMethodBase` 继承自 `QuantizeMethodBase`，定义在 `linear.py`。
 
 核心接口：
 
@@ -195,8 +190,6 @@ def create_weights(
     **extra_weight_attrs,
 )
 ```
-
-位置：`linear.py:141` 到 `linear.py:165`
 
 这些参数非常关键：
 
@@ -224,8 +217,6 @@ extra_weight_attrs：
 def apply(self, layer, x, bias=None) -> torch.Tensor
 ```
 
-位置：`linear.py:167` 到 `linear.py:176`
-
 ---
 
 ## 6. 未量化路径也是 quant_method
@@ -248,8 +239,6 @@ weight = ModelWeightParameter(
 layer.register_parameter("weight", weight)
 ```
 
-位置：`linear.py:182` 到 `linear.py:209`
-
 它创建普通权重：
 
 ```text
@@ -258,11 +247,23 @@ weight shape = [sum(output_partition_sizes), input_size_per_partition]
 
 ### 6.2 apply
 
+`UnquantizedLinearMethod.__init__()` 按 `kernel_config.linear_backend` 选择实现：
+
 ```python
-return dispatch_unquantized_gemm()(layer, x, layer.weight, bias)
+self._gemm_impl = dispatch_unquantized_gemm(linear_backend)
 ```
 
-位置：`linear.py:217` 到 `linear.py:225`
+`apply()` 中：
+
+```python
+if envs.VLLM_BATCH_INVARIANT and (
+    current_platform.is_cuda_alike() or current_platform.is_xpu()
+):
+    return linear_batch_invariant(x, layer.weight, bias)
+return self._gemm_impl(layer, x, layer.weight, bias)
+```
+
+`process_weights_after_loading()` 只在特定平台做打包/对齐：CPU 走 `dispatch_cpu_unquantized_gemm`，ROCm 走 `maybe_pad_weight_avoid_cache_aliasing`，CUDA 的 `cuda_unquantized_gemm` 走 `maybe_use_skinny_gemm`。
 
 因此未量化路径和量化路径的抽象完全一致：
 
@@ -280,8 +281,6 @@ process_weights_after_loading()
 
 `ColumnParallelLinear` 表示按输出维度切分权重。
 
-位置：`linear.py:392`
-
 ### 7.1 初始化分片大小
 
 ```python
@@ -289,8 +288,6 @@ self.input_size_per_partition = input_size
 self.output_size_per_partition = divide(output_size, self.tp_size)
 self.output_partition_sizes = [self.output_size_per_partition]
 ```
-
-位置：`linear.py:435` 到 `linear.py:439`
 
 如果是 QKV 或 MergedColumn，则会把多个逻辑矩阵的输出大小分别记录下来：
 
@@ -301,11 +298,20 @@ if hasattr(self, "output_sizes"):
     ]
 ```
 
-位置：`linear.py:441` 到 `linear.py:444`
-
 ### 7.2 创建量化权重
 
 ```python
+quant_method = self.quant_method
+if (
+    isinstance(quant_method, OnlineLinearBase)
+    and quant_method.requantization_source is not None
+):
+    quant_method = quant_method.requantization_source
+weight_loader = (
+    self.weight_loader_v2
+    if quant_method.__class__.__name__ in WEIGHT_LOADER_V2_SUPPORTED
+    else self.weight_loader
+)
 self.quant_method.create_weights(
     layer=self,
     input_size_per_partition=self.input_size_per_partition,
@@ -313,27 +319,28 @@ self.quant_method.create_weights(
     input_size=self.input_size,
     output_size=self.output_size,
     params_dtype=self.params_dtype,
-    weight_loader=(
-        self.weight_loader_v2
-        if self.quant_method.__class__.__name__ in WEIGHT_LOADER_V2_SUPPORTED
-        else self.weight_loader
-    ),
+    weight_loader=weight_loader,
 )
 ```
-
-位置：`linear.py:461` 到 `linear.py:473`
 
 这里的关键点是：
 
 ```text
 ColumnParallelLinear 不知道 qweight/scales/qzeros 怎么创建；
 它只把分片信息和 weight_loader 交给 quant_method。
+
+weight_loader 的版本由 quant_method 的类名是否在
+WEIGHT_LOADER_V2_SUPPORTED 中决定。
 ```
+
+`self._maybe_allow_fp8_block_shape_mismatch()` 还会在 block FP8 且 fused 输出宽度不能被 block_n 整除时，把 `allow_fp8_block_shape_mismatch` 置为 True。
 
 ### 7.3 forward
 
 ```python
-output_parallel = self.quant_method.apply(self, input_, bias)
+bias = self.bias if not self.skip_bias_add else None
+apply = partial(self.quant_method.apply, self, bias=bias)
+output_parallel = apply_flattened(apply, input_)
 
 if self.gather_output and self.tp_size > 1:
     output = tensor_model_parallel_all_gather(output_parallel)
@@ -341,7 +348,7 @@ else:
     output = output_parallel
 ```
 
-位置：`linear.py:548` 到 `linear.py:566`
+`apply_flattened()` 会在不产生拷贝的前提下把 3D 输入压成 2D 再调用，避免 kernel 需要自己处理任意前导维度。
 
 所以 ColumnParallel 的 forward 可以拆成：
 
@@ -357,8 +364,6 @@ else:
 
 `RowParallelLinear` 表示按输入维度切分权重。
 
-位置：`linear.py:1491`
-
 ### 8.1 初始化分片大小
 
 ```python
@@ -367,9 +372,9 @@ self.output_size_per_partition = output_size
 self.output_partition_sizes = [output_size]
 ```
 
-位置：`linear.py:1543` 到 `linear.py:1548`
-
 ### 8.2 创建量化权重
+
+与 ColumnParallel 相同，先处理 online 方法的 `requantization_source`，再按 `WEIGHT_LOADER_V2_SUPPORTED` 选择 `weight_loader_v2` 或 `weight_loader`，最后调用：
 
 ```python
 self.quant_method.create_weights(
@@ -379,15 +384,9 @@ self.quant_method.create_weights(
     input_size=self.input_size,
     output_size=self.output_size,
     params_dtype=self.params_dtype,
-    weight_loader=(
-        self.weight_loader_v2
-        if self.quant_method.__class__.__name__ in WEIGHT_LOADER_V2_SUPPORTED
-        else self.weight_loader
-    ),
+    weight_loader=weight_loader,
 )
 ```
-
-位置：`linear.py:1565` 到 `linear.py:1577`
 
 ### 8.3 forward
 
@@ -401,16 +400,13 @@ else:
     input_parallel = split_input[self.tp_rank].contiguous()
 ```
 
-位置：`linear.py:1628` 到 `linear.py:1639`
-
 然后执行量化 GEMM：
 
 ```python
 bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
-output_parallel = self.quant_method.apply(self, input_parallel, bias_)
+apply = partial(self.quant_method.apply, self, bias=bias_)
+output_parallel = apply_flattened(apply, input_parallel)
 ```
-
-位置：`linear.py:1640` 到 `linear.py:1644`
 
 最后按需 all-reduce：
 
@@ -420,8 +416,6 @@ if self.reduce_results and self.tp_size > 1:
 else:
     output = output_parallel
 ```
-
-位置：`linear.py:1646` 到 `linear.py:1650`
 
 所以 RowParallel 的 forward 是：
 
@@ -438,8 +432,6 @@ else:
 
 `ReplicatedLinear` 不做 TP 切分，每个 rank 持有完整权重。
 
-位置：`linear.py:287`
-
 创建权重时传入的是完整尺寸：
 
 ```python
@@ -454,15 +446,12 @@ self.quant_method.create_weights(
 )
 ```
 
-位置：`linear.py:338` 到 `linear.py:346`
-
 forward 也最简单：
 
 ```python
-output = self.quant_method.apply(self, x, bias)
+bias = self.bias if not self.skip_bias_add else None
+output = apply_flattened(partial(self.quant_method.apply, self, bias=bias), x)
 ```
-
-位置：`linear.py:372` 到 `linear.py:383`
 
 它可以理解为：
 
@@ -474,9 +463,7 @@ output = self.quant_method.apply(self, x, bias)
 
 ## 10. QKVParallelLinear 的特殊性
 
-`QKVParallelLinear` 继承自 `ColumnParallelLinear`。
-
-位置：`linear.py:914`
+`QKVParallelLinear` 继承自 `StackedColumnParallelLinear`，后者继承 `ColumnParallelLinear`。
 
 它特殊在于一个物理 Linear 中包含三个逻辑矩阵：
 
@@ -484,6 +471,12 @@ output = self.quant_method.apply(self, x, bias)
 q_proj
 k_proj
 v_proj
+```
+
+类属性 `shard_ids` 为：
+
+```python
+shard_ids: tuple[str, ...] = ("q", "k", "v")
 ```
 
 ### 10.1 output_sizes
@@ -496,15 +489,23 @@ self.output_sizes = [
     self.num_kv_heads * self.head_size * tp_size,
     self.num_kv_heads * self.v_head_size * tp_size,
 ]
+output_size = sum(self.output_sizes)
 ```
 
-位置：`linear.py:980` 到 `linear.py:984`
-
-然后交给 `ColumnParallelLinear.__init__()`，最终变成：
+然后交给父类 `__init__()`，最终变成：
 
 ```text
 output_partition_sizes = [q_width_per_rank, k_width_per_rank, v_width_per_rank]
 ```
+
+当 `tp_size >= total_num_kv_heads` 时：
+
+```python
+self.num_kv_heads = 1
+self.num_kv_head_replicas = divide(tp_size, self.total_num_kv_heads)
+```
+
+即 K/V head 被复制而不是继续切分。
 
 ### 10.2 weight_loader 识别 q/k/v shard
 
@@ -522,16 +523,14 @@ v_proj.weight
 qkv_proj.weight
 ```
 
-因此 `QKVParallelLinear.weight_loader()` 支持 `loaded_shard_id`：
+因此 `QKVParallelLinear` 通过 `_get_shard_offset_mapping()` / `_get_shard_size_mapping()` 计算每个 shard 的偏移和大小，并支持：
 
 ```text
-"q"
-"k"
-"v"
-None  # checkpoint 已经 fused
+loaded_shard_id = "q" / "k" / "v"
+loaded_shard_id = None  # checkpoint 已经 fused
 ```
 
-位置：`linear.py:1125` 到 `linear.py:1303`
+`validate_shard_id()` 会校验 `loaded_shard_id` 是否在 `shard_ids` 中（基类为 `("q", "k", "v")`）。`_load_fused_module_from_checkpoint()` 负责把 fused 权重拆成 q/k/v 三段分别加载。
 
 量化参数加载时还要处理：
 
@@ -542,12 +541,14 @@ packed_dim == output_dim：
 BlockQuantScaleParameter：
   scale 的 shard 要按 block size 调整。
 
-bitsandbytes 4bit：
-  offset/size 要按量化后张量形状换算。
+marlin_tile_size：
+  marlin 权重按 tile 尺寸换算 offset/size。
 
 KV heads 少于 TP size：
   K/V shard_rank 使用 num_kv_head_replicas 处理复制。
 ```
+
+`weight_loader_v2` 则把切分工作交给参数对象自己的 `load_qkv_weight()`。
 
 ### 10.3 对量化方法的意义
 
@@ -565,9 +566,7 @@ KV heads 少于 TP size：
 
 ## 11. MergedColumnParallelLinear 的特殊性
 
-`MergedColumnParallelLinear` 也继承自 `ColumnParallelLinear`。
-
-位置：`linear.py:577`
+`MergedColumnParallelLinear` 也继承自 `StackedColumnParallelLinear`。
 
 常见用途是 MLP 的 fused gate/up projection：
 
@@ -581,7 +580,7 @@ gate_proj + up_proj
 self.output_sizes = output_sizes
 ```
 
-位置：`linear.py:603` 到 `linear.py:633`
+`_checkpoint_output_sizes()` 返回 checkpoint 中每个逻辑矩阵的宽度；`_zero_output_padding()` 负责把 kernel padding 出来的输出段清零。
 
 它的 `weight_loader()` 支持：
 
@@ -596,7 +595,7 @@ loaded_shard_id = None：
   checkpoint 本身已经 fused。
 ```
 
-位置：`linear.py:662` 到 `linear.py:805`
+`validate_shard_id()` 和 `_get_shard_size_mapping()` 负责校验并定位每个 shard。
 
 量化场景下，MergedColumn 的 loader 同样要处理：
 
@@ -604,7 +603,7 @@ loaded_shard_id = None：
 PackedColumnParameter / PackedvLLMParameter：按 packed_factor 调整 shard；
 BlockQuantScaleParameter：按 weight_block_size 调整 scale shard；
 PerTensorScaleParameter：把单个 scalar scale 填进 fused array；
-bitsandbytes 4bit：按量化后形状换算 offset/size。
+marlin_tile_size：按 tile 尺寸换算 offset/size。
 ```
 
 这就是为什么 `create_weights()` 需要 `output_partition_sizes` 而不是只给一个总输出大小。
@@ -613,7 +612,7 @@ bitsandbytes 4bit：按量化后形状换算 offset/size。
 
 ## 12. 权重加载为什么要知道 input_dim / output_dim / packed_dim
 
-vLLM 的量化参数通常不是裸 `torch.nn.Parameter`，而是带属性的参数类，例如：
+vLLM 的量化参数通常不是裸 `torch.nn.Parameter`，而是带属性的参数类，定义在 `vllm/model_executor/parameter.py`：
 
 ```text
 ModelWeightParameter
@@ -641,6 +640,9 @@ packed_dim：
 packed_factor：
   一个 int32 中打包多少个低 bit 元素。
 
+marlin_tile_size：
+  Marlin 权重的 tile 尺寸，加载和切分时要一起换算。
+
 weight_loader：
   checkpoint tensor 应该如何切给当前参数。
 ```
@@ -660,19 +662,22 @@ fused QKV / gate_up 还会多一层 logical shard。
 
 ## 13. process_weights_after_loading 在哪里调用
 
-权重加载完成后，统一入口在：`model_loader/utils.py:100`
+权重加载完成后，统一入口是 `vllm/model_executor/model_loader/utils.py` 的 `process_weights_after_loading()`。
 
 核心逻辑：
 
 ```python
-for _, module in model.named_modules():
+for name, module in model.named_modules():
     quant_method = getattr(module, "quant_method", None)
     if isinstance(quant_method, QuantizeMethodBase):
-        with device_loading_context(module, target_device):
+        loading_context = (
+            device_loading_context(module, target_device)
+            if quant_method.requires_device_loading
+            else nullcontext()
+        )
+        with loading_context:
             quant_method.process_weights_after_loading(module)
 ```
-
-位置：`model_loader/utils.py:100` 到 `model_loader/utils.py:115`
 
 这一步发生在：
 
@@ -693,6 +698,8 @@ checkpoint 权重已 copy 到参数；
 - 替换 layer 上的 Parameter。
 ```
 
+如果走的是 `weights_already_processed` 路径（权重缓存），方法必须声明 `supports_pre_processed_weights`，否则这里直接抛 `RuntimeError`；声明后则跳过张量变换。
+
 这一步是理解量化 Linear 的关键：
 
 ```text
@@ -704,9 +711,11 @@ process_weights_after_loading() 转成“适合运行时 kernel 的参数形态�
 
 ## 14. FP8 Linear 例子
 
-FP8 实现在：`fp8.py`
+FP8 实现在：`vllm/model_executor/layers/quantization/fp8.py`
 
 ### 14.1 get_quant_method
+
+`Fp8Config.__init__()` 要求 `is_checkpoint_fp8_serialized=True`，否则直接抛 `ValueError` 并提示改用 `--quantization fp8_per_tensor`。也就是说 `fp8` 这个方法本身只处理原生 FP8 checkpoint，加载时量化走 `online/` 路径。
 
 `Fp8Config.get_quant_method()` 对 Linear 层的逻辑是：
 
@@ -714,53 +723,59 @@ FP8 实现在：`fp8.py`
 if isinstance(layer, LinearBase):
     if is_layer_skipped(...):
         return UnquantizedLinearMethod()
-    if not self.is_checkpoint_fp8_serialized:
-        return Fp8PerTensorOnlineLinearMethod()
-    else:
-        return Fp8LinearMethod(self)
+    return Fp8LinearMethod(self)
 ```
-
-位置：`fp8.py:179` 到 `fp8.py:200`
 
 含义：
 
 ```text
-FP8 checkpoint 已经序列化：
-  加载 FP8 权重和 scale。
-
-checkpoint 不是 FP8：
-  使用 online quantization，在加载后把 FP16/BF16 权重量化成 FP8。
-
 ignored layer：
   回退 UnquantizedLinearMethod。
+
+其他 Linear：
+  一律 Fp8LinearMethod；static / dynamic activation、block FP8
+  都在 Fp8LinearMethod.__init__() 里区分。
 ```
 
 ### 14.2 create_weights
 
-`Fp8LinearMethod.create_weights()` 会创建：
+`Fp8LinearMethod.create_weights()` 会：
 
 ```text
+记录 layer.logical_widths / input_size_per_partition /
+output_size_per_partition / orig_dtype；
+
+block FP8 时记录 layer.weight_block_size，并调用 validate_fp8_block_shape()；
+
 weight：FP8 weight parameter；
-weight_scale 或 weight_scale_inv：权重量化 scale；
-input_scale：静态 activation scale 场景才有；
-fp8_linear：根据 activation_quant_key / weight_quant_key 选择 kernel。
+
+weight_scale：per-tensor scale（非 block）；
+weight_scale_inv：block-wise scale（block FP8，BlockQuantScaleParameter）；
+
+input_scale：只有 static activation scheme 才创建；
+
+self.fp8_linear = init_fp8_linear_kernel(...)：
+  把 activation_quant_key / weight_quant_key / weight_shape /
+  input_dtype / out_dtype 交给 kernel 选择器；
+
+self.use_marlin = isinstance(self.fp8_linear, MarlinFp8LinearKernel)；
+
+block FP8 时调用 expose_input_quant_key(layer, self.fp8_linear)，
+让上游融合算子可以直接喂 QuantizedActivation。
 ```
 
-核心位置：`fp8.py:322` 到 `fp8.py:395`
-
-其中 block-wise FP8 会使用：
+quant key 的选择在 `Fp8LinearMethod.__init__()`：
 
 ```text
-BlockQuantScaleParameter
-weight_scale_inv
-weight_block_size
-```
+block FP8：
+  weight_quant_key = create_fp8_quant_key(static=True, group_shape=GroupShape(*weight_block_size))
+  activation_quant_key = create_fp8_quant_key(static=False, group_shape=GroupShape(1, weight_block_size[0]))
 
-per-tensor FP8 会使用：
-
-```text
-PerTensorScaleParameter
-weight_scale
+非 block：
+  weight_quant_key = kFp8StaticTensorSym
+  static activation → kFp8StaticTensorSym
+  dynamic 且 (cutlass_fp8_supported() 或 XPU) → kFp8DynamicTokenSym
+  否则 → kFp8DynamicTensorSym
 ```
 
 ### 14.3 process_weights_after_loading
@@ -768,20 +783,23 @@ weight_scale
 `Fp8LinearMethod.process_weights_after_loading()` 会处理：
 
 ```text
-Marlin 路径：
-  可能把 weight 转置成 kernel 需要的形态，再调用 fp8_linear.process_weights_after_loading。
+weights_already_processed：
+  跳过张量变换，只为 dynamic activation 补上 layer.input_scale = None。
 
-非 block quant：
-  对 fused module 的多 scale 做规整；
-  必要时把 checkpoint 权重转成统一 tensor strategy；
-  weight 转置；
-  replace_parameter 更新 layer.weight / layer.weight_scale。
+Marlin 路径（self.use_marlin）：
+  非 block 时先把 weight 转置成 (K, N)；
+  再调用 self.fp8_linear.process_weights_after_loading(layer)。
+
+非 block 的普通路径：
+  process_fp8_weight_tensor_strategy() 把 fused module 的多个 logical shard
+  重新量化为单个 weight / weight_scale；
+  static activation 时 input_scale 取 max；
+  replace_parameter 更新 layer.weight / layer.weight_scale；
+  记录 layer.processed_weight_dims = (0, 1)。
 
 最后：
-  调用 self.fp8_linear.process_weights_after_loading(layer)。
+  self.fp8_linear.process_weights_after_loading(layer)。
 ```
-
-位置：`fp8.py:398` 到 `fp8.py:444`
 
 ### 14.4 apply
 
@@ -789,15 +807,24 @@ Marlin 路径：
 return self.fp8_linear.apply_weights(layer, x, bias)
 ```
 
-位置：`fp8.py:446` 到 `fp8.py:489`
+`VLLM_BATCH_INVARIANT` 下另有分支：
 
-特殊地，`VLLM_BATCH_INVARIANT` 下可能优先走直接 FP8 路径或 BF16 dequant fallback。
+```text
+block FP8：
+  直接走 fp8_linear.apply_weights。
+
+非 block 且 fp8_scaled_mm_is_batch_invariant(self.fp8_linear)：
+  直接走 fp8_linear.apply_weights。
+
+非 block 且不满足：
+  把 weight 反量化成 BF16，再做 torch.nn.functional.linear。
+```
 
 ---
 
 ## 15. AWQ Linear 例子
 
-AWQ 实现在：`auto_awq.py`
+AWQ 实现在：`vllm/model_executor/layers/quantization/auto_awq.py`
 
 ### 15.1 get_quant_method
 
@@ -809,18 +836,16 @@ ParallelLMHead 且 lm_head_quantized=True；
 RoutedExperts。
 ```
 
-位置：`auto_awq.py:284` 到 `auto_awq.py:357`
-
 对 Linear 层，它会根据平台选择：
 
 ```text
-XPU：AutoAWQXPULinearMethod；
-CPU：AutoAWQMarlinLinearMethod；
-CUDA + Marlin 可用：AutoAWQMarlinLinearMethod；
+CPU / XPU：AutoAWQMarlinLinearMethod；
+CUDA + 非 batch invariant + check_marlin_supported() 且
+  check_marlin_supports_layer(allow_tile_padding=True)：AutoAWQMarlinLinearMethod；
 否则：AutoAWQLinearMethod。
 ```
 
-位置：`auto_awq.py:287` 到 `auto_awq.py:332`
+Marlin 可用但 layer shape 不被支持时，会打印 warning 并回退到 `AutoAWQLinearMethod`。
 
 ### 15.2 AWQ 参数形态
 
@@ -831,49 +856,67 @@ CUDA + Marlin 可用：AutoAWQMarlinLinearMethod；
 ```text
 qweight：int32 packed weight；
 qzeros：int32 packed zero points；
-scales：group quant scales。
+scales：GroupQuantScaleParameter。
 ```
 
-位置：`auto_awq.py:827` 到 `auto_awq.py:900`
-
-参数形状大致是：
+参数形状是：
 
 ```text
 qweight:
-  [input_size_per_partition, output_size_per_partition / pack_factor]
+  [input_size_per_partition, output_size_per_partition // pack_factor]
+  packed_dim=1
 
 qzeros:
-  [num_groups, output_size_per_partition / pack_factor]
+  [num_groups, output_size_per_partition // pack_factor]
+  packed_dim=1
 
 scales:
   [num_groups, output_size_per_partition]
 ```
+
+创建前会校验：
+
+```text
+input_size_per_partition % group_size == 0
+output_size_per_partition % pack_factor == 0
+```
+
+`AutoAWQConfig.TYPE_MAP` 当前只有：
+
+```text
+4 → scalar_types.uint4
+```
+
+`pack_factor = 32 // weight_bits`。
 
 ### 15.3 AutoAWQLinearMethod apply
 
 普通 AWQ Triton 路径：
 
 ```python
-if num_tokens >= 256 or VLLM_BATCH_INVARIANT:
+FP16_MATMUL_HEURISTIC_CONDITION = x.shape[:-1].numel() >= 256
+if FP16_MATMUL_HEURISTIC_CONDITION or envs.VLLM_BATCH_INVARIANT:
     out = ops.awq_dequantize(qweight, scales, qzeros, 0, 0, 0)
     out = torch.matmul(reshaped_x, out)
 else:
     out = ops.awq_gemm(reshaped_x, qweight, scales, qzeros, pack_factor)
+if bias is not None:
+    out.add_(bias)
+return out.reshape(out_shape)
 ```
-
-位置：`auto_awq.py:915` 到 `auto_awq.py:939`
 
 含义：
 
 ```text
 token 较多时：先 dequant 再 matmul 可能更快；
 token 较少时：直接 AWQ GEMM kernel；
+batch invariant 模式强制走 matmul 路径；
 最后按需加 bias 并 reshape 回原 batch 形状。
 ```
 
 ### 15.4 AutoAWQMarlinLinearMethod
 
-Marlin 路径会先创建 AWQ checkpoint 形态的参数：
+Marlin 路径同样先创建 AWQ checkpoint 形态的参数：
 
 ```text
 qweight packed along output dim；
@@ -881,7 +924,17 @@ qzeros packed along output dim；
 scales。
 ```
 
-位置：`auto_awq.py:436` 到 `auto_awq.py:524`
+然后在 `create_weights()` 里构造 `MPLinearLayerConfig`，调用：
+
+```python
+kernel_type = choose_mp_linear_kernel(mp_linear_kernel_config)
+self.kernel = kernel_type(
+    mp_linear_kernel_config,
+    w_q_param_name="qweight",
+    w_s_param_name="scales",
+    w_zp_param_name="qzeros",
+)
+```
 
 加载后再转换格式：
 
@@ -892,15 +945,16 @@ _convert_awq_to_standard_format(
 self.kernel.process_weights_after_loading(layer)
 ```
 
-位置：`auto_awq.py:525` 到 `auto_awq.py:533`
-
 原因是：
 
 ```text
 AWQ checkpoint 的 int4 packing 顺序和 kernel 期望格式不同；
 AWQ checkpoint qweight 沿 output dim 打包；
-MPLinearKernel / Marlin 更偏向 GPTQ-like 标准格式。
+MPLinearKernel 期望 GPTQ-like 标准格式，沿 input dim 打包。
 ```
+
+`_convert_awq_to_standard_format()` 会反转 AWQ 特有 bit 顺序，并把 qweight 从
+`(K, N // pack)`、packed_dim=1 重排为 `(K // pack, N)`、packed_dim=0；qzeros 重排为 packed_dim=0。
 
 forward 时：
 
@@ -908,24 +962,25 @@ forward 时：
 return self.kernel.apply_weights(layer, x, bias)
 ```
 
-位置：`auto_awq.py:535` 到 `auto_awq.py:541`
-
 ---
 
 ## 16. GPTQ Linear 例子
 
-GPTQ 实现在：`auto_gptq.py`
+GPTQ 实现在：`vllm/model_executor/layers/quantization/auto_gptq.py`
 
 ### 16.1 get_quant_method
 
 `AutoGPTQConfig.get_quant_method()` 会：
 
 ```text
-RoutedExperts：选择 MoE GPTQ / WNA16 方法；
-其他 Linear：通过 get_linear_quant_method(...) 选择 AutoGPTQLinearMethod 或跳过。
-```
+RoutedExperts：
+  先按 dynamic 负向规则和 modules_in_block_to_quantize 判断是否跳过；
+  Marlin MoE 不支持该 layer 时回退 MoeWNA16Config；
+  否则 get_moe_quant_method(..., AutoGPTQMoEMethod)。
 
-位置：`auto_gptq.py:240` 到 `auto_gptq.py:268`
+其他 Linear：
+  通过 get_linear_quant_method(self, layer, prefix, AutoGPTQLinearMethod) 选择。
+```
 
 GPTQ 还支持 dynamic 配置，可以按 regex 对模块做：
 
@@ -934,44 +989,46 @@ GPTQ 还支持 dynamic 配置，可以按 regex 对模块做：
 负向匹配：跳过某些模块量化。
 ```
 
-位置：`auto_gptq.py:121` 到 `auto_gptq.py:145`
-
 ### 16.2 create_weights
 
 `AutoGPTQLinearMethod.create_weights()` 创建：
 
 ```text
-qweight：packed quantized weight；
-g_idx：activation order / desc_act 用的 group index；
-scales：group/channel scales；
-qzeros：zero points。
+qweight：PackedvLLMParameter，int32 packed，packed_dim=0；
+scales：ChannelQuantScaleParameter 或 GroupQuantScaleParameter；
+qzeros：PackedColumnParameter 或 PackedvLLMParameter。
 ```
 
-位置：`auto_gptq.py:324` 到 `auto_gptq.py:451`
+当前实现不注册 `g_idx`：checkpoint 的 `.g_idx` 会被
+`QuantizationConfig.get_checkpoint_weight_mapper()` 丢弃。
 
 它还会根据 layer 是否 row parallel 决定 scale 是否在 TP rank 间复制：
 
 ```python
 is_row_parallel = input_size != input_size_per_partition
-...
-if marlin_repeat_scales_on_all_ranks(...):
+if marlin_repeat_scales_on_all_ranks(self.quant_config.group_size, is_row_parallel):
     scales_and_zp_input_dim = None
+    scales_and_zp_size = input_size // group_size
 else:
     scales_and_zp_input_dim = 0
+    scales_and_zp_size = input_size_per_partition // group_size
 ```
-
-位置：`auto_gptq.py:334` 到 `auto_gptq.py:377`
 
 ### 16.3 kernel 选择
 
 GPTQ 使用：
 
 ```python
-mp_linear_kernel_config = MPLinearLayerConfig(...)
+mp_linear_kernel_config = MPLinearLayerConfig(
+    full_weight_shape=(input_size, output_size),
+    partition_weight_shape=(input_size_per_partition, output_size_per_partition),
+    weight_type=self.quant_config.quant_type,
+    act_type=params_dtype,
+    group_size=self.quant_config.group_size,
+    zero_points=False,
+)
 kernel_type = choose_mp_linear_kernel(mp_linear_kernel_config)
 ```
-
-位置：`auto_gptq.py:339` 到 `auto_gptq.py:352`
 
 这说明 GPTQ 不是固定一个 kernel，而是根据：
 
@@ -980,36 +1037,41 @@ weight_type；
 activation dtype；
 group_size；
 zero_points；
-has_g_idx；
 full / partition weight shape；
 平台能力。
 ```
 
 选择合适的 mixed-precision linear kernel。
 
+`VLLM_BATCH_INVARIANT` 模式下不选 kernel：`kernel_type = None`，apply 走 `gptq_linear_batch_invariant()`。
+
 ### 16.4 process 和 apply
 
 加载后处理：
 
 ```python
+if self.use_batch_invariant:
+    for name in ("qweight", "scales", "qzeros"):
+        replace_parameter(layer, name, getattr(layer, name).data)
+    return
 self.kernel.process_weights_after_loading(layer)
 ```
-
-位置：`auto_gptq.py:453` 到 `auto_gptq.py:454`
 
 forward：
 
 ```python
+if self.use_batch_invariant:
+    return gptq_linear_batch_invariant(
+        x, layer.qweight, layer.scales, num_bits=..., group_size=..., zero_bias=..., bias=bias
+    )
 return self.kernel.apply_weights(layer, x, bias)
 ```
-
-位置：`auto_gptq.py:456` 到 `auto_gptq.py:462`
 
 ---
 
 ## 17. Embedding 和 LM Head 是否支持量化
 
-Embedding / LM Head 在：`vocab_parallel_embedding.py`
+Embedding / LM Head 在：`vllm/model_executor/layers/vocab_parallel_embedding.py`
 
 ### 17.1 VocabParallelEmbedding
 
@@ -1017,30 +1079,29 @@ Embedding / LM Head 在：`vocab_parallel_embedding.py`
 
 ```python
 quant_method = None
-if quant_config is not None:
-    quant_method = quant_config.get_quant_method(self, prefix=prefix)
+if quant_method is None and quant_config is not None:
+    quant_method = resolve_quant_method(quant_config, self, prefix=prefix)
 if quant_method is None:
     quant_method = UnquantizedEmbeddingMethod()
 ```
 
-位置：`vocab_parallel_embedding.py:276` 到 `vocab_parallel_embedding.py:280`
-
 但真正的 embedding layer 要求 quant method 实现 `embedding()`：
 
 ```python
+quant_method_implements_embedding = method_has_implemented_embedding(
+    type(quant_method)
+)
 if is_embedding_layer and not quant_method_implements_embedding:
     raise NotImplementedError(...)
 ```
 
-位置：`vocab_parallel_embedding.py:282` 到 `vocab_parallel_embedding.py:293`
+`method_has_implemented_embedding()` 通过比较 `embedding` 是否仍等于 `QuantizeMethodBase.embedding` 来判断。
 
 forward 时调用：
 
 ```python
 output_parallel = self.quant_method.embedding(self, masked_input.long())
 ```
-
-位置：`vocab_parallel_embedding.py:472` 到 `vocab_parallel_embedding.py:492`
 
 所以：
 
@@ -1052,8 +1113,6 @@ Embedding 是否能量化，取决于 quant_method 是否实现 embedding()。
 
 `ParallelLMHead` 继承 `VocabParallelEmbedding`。
 
-位置：`vocab_parallel_embedding.py:503`
-
 它自己的 forward 不用于普通模型 forward：
 
 ```python
@@ -1061,21 +1120,16 @@ def forward(self, input_):
     raise RuntimeError("LMHead's weights should be used in the sampler.")
 ```
 
-位置：`vocab_parallel_embedding.py:562` 到 `vocab_parallel_embedding.py:564`
-
 但它可以通过 quant_config 创建量化权重，并在采样 / logits 相关路径中被使用。
 
-例如 AWQ / GPTQ 都有：
+例如 AWQ 支持：
 
 ```text
-lm_head_quantized=True 时，ParallelLMHead 也可以返回对应 quant_method。
+isinstance(layer, ParallelLMHead) and self.lm_head_quantized
+  → 返回对应 quant_method。
 ```
 
-AWQ 位置：`auto_awq.py:287` 到 `auto_awq.py:289`
-
 GPTQ 配置中也有 `lm_head_quantized` 字段。
-
-位置：`auto_gptq.py:112` 到 `auto_gptq.py:154`
 
 ---
 
@@ -1096,7 +1150,7 @@ hidden_states
 ```text
 Linear.forward(x)
   → 准备 bias
-  → quant_method.apply(layer, x, bias)
+  → apply_flattened(quant_method.apply)
   → ColumnParallel：可选 all-gather
   → RowParallel：可选 all-reduce
   → skip_bias_add：可选返回 bias 给后续融合算子
@@ -1162,8 +1216,6 @@ if is_layer_skipped(...):
     return UnquantizedLinearMethod()
 ```
 
-位置：`fp8.py:182` 到 `fp8.py:188`
-
 AWQ：
 
 ```python
@@ -1171,11 +1223,9 @@ if is_layer_skipped(...):
     return UnquantizedLinearMethod()
 ```
 
-位置：`auto_awq.py:290` 到 `auto_awq.py:296`
+两者的差异在于匹配模式：FP8 使用 `ignored_layers` 与可配置的 `ignored_layers_match_mode`（默认 `exact`），AWQ 使用 `modules_to_not_convert` 和 `substring` 匹配。
 
 GPTQ 则可以通过 dynamic 负向匹配跳过模块。
-
-位置：`auto_gptq.py:121` 到 `auto_gptq.py:145`
 
 这说明同一个模型里可以混合：
 
@@ -1245,6 +1295,8 @@ per-tensor scale 在 fused module 中可能需要保存成：
 相关逻辑出现在：
 
 ```text
+parameter.py 的 PackedColumnParameter / PackedvLLMParameter.adjust_shard_indexes_for_packing()
+linear.py 的 adjust_marlin_shard / adjust_block_scale_shard
 QKVParallelLinear.weight_loader
 MergedColumnParallelLinear.weight_loader
 ```
@@ -1282,13 +1334,13 @@ QuantizedLinear 的完整关系可以压缩成：
 
 ```text
 QuantizationConfig
-  → get_quant_method(layer, prefix)
+  → resolve_quant_method(quant_config, layer, prefix)
   → LinearBase.quant_method
   → quant_method.create_weights(layer, shard sizes, weight_loader)
   → checkpoint weight_loader 按 TP/fused/packed 规则加载
   → quant_method.process_weights_after_loading(layer)
   → Linear.forward()
-  → quant_method.apply(layer, x, bias)
+  → apply_flattened(quant_method.apply)
   → TP gather/reduce + bias 协议
 ```
 
@@ -1303,6 +1355,7 @@ vLLM 的 QuantizedLinear 不是替换模型语义，而是让同一套并行 Lin
 ```text
 Linear 层管结构和并行；
 QuantizationConfig 管选择；
+resolve_quant_method 管 checkpoint / online 方法的合成；
 quant_method 管参数和 kernel；
 weight_loader 管 checkpoint 到当前 rank 的切片；
 process_weights_after_loading 管运行时格式转换；

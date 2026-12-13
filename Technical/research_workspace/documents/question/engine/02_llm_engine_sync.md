@@ -455,7 +455,7 @@ prompt_text, _, _ = extract_prompt_components(self.model_config, prompt)
 2. 校验 LoRA 是否启用；
 3. 校验 data_parallel_rank 范围；
 4. 如果输入已经是 EngineInput，直接使用；
-5. 如果是 raw prompt，通过 InputPreprocessor 预处理；
+5. 如果是 raw prompt，通过 renderer 渲染成 EngineInput；
 6. 调用 current_platform.validate_request()；
 7. 拆分 encoder / decoder inputs；
 8. 校验模型输入长度和类型；
@@ -725,7 +725,7 @@ if req_state is not None:
     return
 ```
 
-位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.request_states`。
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.add_request`。
 
 普通新请求会创建 `RequestState`：
 
@@ -737,13 +737,13 @@ req_state = RequestState.from_new_request(
     parent_req=parent_req,
     request_index=request_index,
     queue=queue,
-    log_stats=self.log_stats,
+    collect_stats=self.collect_stats,
     stream_interval=self.stream_interval,
 )
 self.request_states[request_id] = req_state
 ```
 
-位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.tokenizer`。
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.add_request`。
 
 然后记录 external id 到 internal id 的映射：
 
@@ -969,7 +969,7 @@ with record_function_or_nullcontext("llm_engine step: get_output"):
     outputs = self.engine_core.get_output()
 ```
 
-位置：`vllm/v1/engine/llm_engine.py` 中的 `EngineCoreOutputs.engine_core`。
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.step`。
 
 ### 16.1 InprocClient.get_output()
 
@@ -979,10 +979,11 @@ with record_function_or_nullcontext("llm_engine step: get_output"):
 def get_output(self) -> EngineCoreOutputs:
     outputs, model_executed = self.engine_core.step_fn()
     self.engine_core.post_step(model_executed=model_executed)
+    self.last_step_model_executed = model_executed
     return outputs and outputs.get(0) or EngineCoreOutputs()
 ```
 
-位置：`vllm/v1/engine/core_client.py` 中的 `EngineCoreOutputs.get_output`。
+位置：`vllm/v1/engine/core_client.py` 中的 `InprocClient.get_output`。
 
 也就是说：
 
@@ -1011,7 +1012,7 @@ def get_output(self) -> EngineCoreOutputs:
     return outputs
 ```
 
-位置：`vllm/v1/engine/core_client.py` 中的 `EngineCoreOutputs.get_output`。
+位置：`vllm/v1/engine/core_client.py` 中的 `SyncMPClient.get_output`。
 
 也就是说：
 
@@ -1040,16 +1041,20 @@ outputs = self.engine_core.get_output()
 拿到 `EngineCoreOutputs` 后，`LLMEngine.step()` 调用：
 
 ```python
-iteration_stats = IterationStats() if self.log_stats else None
+iteration_stats = (
+    IterationStats() if self.collect_stats and outputs.outputs else None
+)
 processed_outputs = self.output_processor.process_outputs(
     outputs.outputs,
     engine_core_timestamp=outputs.timestamp,
     iteration_stats=iteration_stats,
+    weight_version=outputs.weight_version,
+    packed_logprobs=outputs.packed_logprobs,
 )
 self.output_processor.update_scheduler_stats(outputs.scheduler_stats)
 ```
 
-位置：`vllm/v1/engine/llm_engine.py` 中的 `OutputProcessor.log_stats`。
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.step`。
 
 `OutputProcessor.process_outputs()` 的入口：
 
@@ -1059,6 +1064,9 @@ def process_outputs(
     engine_core_outputs: list[EngineCoreOutput],
     engine_core_timestamp: float | None = None,
     iteration_stats: IterationStats | None = None,
+    weight_version: str | None = None,
+    packed_logprobs: LogprobsLists | None = None,
+    first_output_idx: int = 0,
 ) -> OutputProcessorOutput:
 ```
 
@@ -1076,7 +1084,7 @@ Process the EngineCoreOutputs:
 """
 ```
 
-位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor`。
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.process_outputs`。
 
 更完整的流程是：
 
@@ -1113,7 +1121,7 @@ kv_transfer_params = engine_core_output.kv_transfer_params
 ec_transfer_params = engine_core_output.ec_transfer_params
 ```
 
-位置：`vllm/v1/engine/output_processor.py` 中的 `LLMEngine`。
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.process_outputs`。
 
 如果是 generation 输出，会先 detokenize：
 
@@ -1126,7 +1134,7 @@ if stop_string:
     stop_reason = stop_string
 ```
 
-位置：`vllm/v1/engine/output_processor.py` 中的 `LLMEngine`。
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.process_outputs`。
 
 然后更新 logprobs：
 
@@ -1134,7 +1142,7 @@ if stop_string:
 req_state.logprobs_processor.update_from_output(engine_core_output)
 ```
 
-位置：`vllm/v1/engine/output_processor.py` 中的 `LLMEngine`。
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.process_outputs`。
 
 最后创建外部输出：
 
@@ -1150,7 +1158,7 @@ if request_output := req_state.make_request_output(
     ...
 ```
 
-位置：`vllm/v1/engine/output_processor.py` 中的 `LLMEngine`。
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.process_outputs`。
 
 同步 `LLMEngine` 没有 queue，所以会加入返回列表：
 
@@ -1158,7 +1166,7 @@ if request_output := req_state.make_request_output(
 request_outputs.append(request_output)
 ```
 
-位置：`vllm/v1/engine/output_processor.py` 中的 `LLMEngine`。
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.process_outputs`。
 
 `RequestState.make_request_output()` 里会根据类型返回：
 
@@ -1173,7 +1181,7 @@ parent_req is not None：
   通过 ParentRequest 合并多个 child outputs。
 ```
 
-关键位置：`vllm/v1/engine/output_processor.py` 中的 `LLMEngine`。
+关键位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.process_outputs`。
 
 ---
 
@@ -1186,7 +1194,7 @@ with record_function_or_nullcontext("llm_engine step: abort_requests"):
     self.engine_core.abort_requests(processed_outputs.reqs_to_abort)
 ```
 
-位置：`vllm/v1/engine/llm_engine.py` 中的 `EngineCore.engine_core`。
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.step`。
 
 `reqs_to_abort` 来自 OutputProcessor：
 
@@ -1197,7 +1205,7 @@ if not engine_core_output.finished:
     reqs_to_abort.append(req_id)
 ```
 
-位置：`vllm/v1/engine/output_processor.py` 中的 `EngineCore`。
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.process_outputs`。
 
 为什么需要这样？
 
@@ -1251,7 +1259,7 @@ internal=True：
   也可能是 parent request id。
 ```
 
-位置：`vllm/v1/engine/output_processor.py` 中的 `LLMEngine`。
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.abort_requests`。
 
 取消时还会给异步 queue 生成 abort final output：
 
@@ -1259,7 +1267,7 @@ internal=True：
 req_state.queue.put(request_output)
 ```
 
-位置：`vllm/v1/engine/output_processor.py` 中的 `LLMEngine`。
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.abort_requests`。
 
 同步路径没有 queue，主要是清理状态并返回需要 EngineCore abort 的内部 ids。
 
@@ -1295,7 +1303,7 @@ def has_unfinished_requests(self) -> bool:
     return len(self.request_states) > 0
 ```
 
-位置：`vllm/v1/engine/output_processor.py` 中的 `LLMEngine.has_unfinished_requests`。
+位置：`vllm/v1/engine/output_processor.py` 中的 `OutputProcessor.has_unfinished_requests`。
 
 所以同步 API 视角的 unfinished 是：
 
@@ -1316,7 +1324,7 @@ def get_num_unfinished_requests(self) -> int:
     return self.output_processor.get_num_unfinished_requests()
 ```
 
-位置：`vllm/v1/engine/llm_engine.py` 中的 `OutputProcessor.get_num_unfinished_requests`。
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.get_num_unfinished_requests`。
 
 `OutputProcessor` 返回：
 
@@ -1342,20 +1350,18 @@ Scheduler 内部可能还有 finished 但等待 deferred free / connector cleanu
 `LLMEngine.step()` 处理完输出和 abort 后，会记录 stats：
 
 ```python
-if (
-    self.logger_manager is not None
-    and outputs.scheduler_stats is not None
-    and len(outputs.outputs) > 0
-):
+if self.logger_manager is not None and outputs.scheduler_stats is not None:
+    # Record even when this step produced no request outputs.
     self.logger_manager.record(
         scheduler_stats=outputs.scheduler_stats,
         iteration_stats=iteration_stats,
         mm_cache_stats=self.renderer.stat_mm_cache(),
     )
-    self.do_log_stats_with_interval()
+    if outputs.outputs:
+        self.do_log_stats_with_interval()
 ```
 
-位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.logger_manager`。
+位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.step`。
 
 这里的 stats 来源包括：
 
@@ -1379,8 +1385,18 @@ mm_cache_stats：
 `LLMEngine` 还有一批管理方法，例如：
 
 ```python
-def start_profile(self, profile_prefix: str | None = None):
-    self.engine_core.profile(True, profile_prefix)
+def start_profile(
+    self,
+    profile_prefix: str | None = None,
+    *,
+    delay_iterations: int | None = None,
+    max_iterations: int | None = None,
+    profiler_kwargs: dict | None = None,
+):
+    self.engine_core.profile(
+        True, profile_prefix, delay_iterations, max_iterations,
+        profiler_kwargs=profiler_kwargs,
+    )
 
 def stop_profile(self):
     self.engine_core.profile(False)
@@ -1392,6 +1408,7 @@ def stop_profile(self):
 
 ```python
 def reset_mm_cache(self):
+    self.renderer._join_mm_warmup()
     self.renderer.clear_mm_cache()
     self.engine_core.reset_mm_cache()
 ```
@@ -1410,10 +1427,12 @@ def reset_prefix_cache(...):
 sleep / wake up：
 
 ```python
-def sleep(self, level: int = 1, mode: PauseMode = "abort"):
+def sleep(
+    self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
+):
     if level >= 1:
         self.renderer.clear_mm_cache()
-    self.engine_core.sleep(level, mode)
+    self.engine_core.sleep(level, mode, reset_connector)
 ```
 
 位置：`vllm/v1/engine/llm_engine.py` 中的 `LLMEngine.sleep`。
@@ -1422,6 +1441,7 @@ LoRA：
 
 ```python
 def add_lora(self, lora_request: LoRARequest) -> bool:
+    self._register_lora(lora_request)
     return self.engine_core.add_lora(lora_request)
 ```
 
@@ -1504,8 +1524,9 @@ Worker 管模型执行。
 
 ```text
 self.waiting
+self.kv_holding_waiting
+self.async_kv_waiting
 self.running
-self.skipped_waiting
 ```
 
 这些是 Scheduler 的职责。

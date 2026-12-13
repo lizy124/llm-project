@@ -2,19 +2,19 @@
 
 源码位置：
 
-- `code/vllm/vllm/v1/core/kv_cache_manager.py`
-- `code/vllm/vllm/v1/core/block_pool.py`
-- `code/vllm/vllm/v1/core/kv_cache_coordinator.py`
-- `code/vllm/vllm/v1/core/single_type_kv_cache_manager.py`
-- `code/vllm/vllm/v1/core/sched/scheduler.py`
-- `code/vllm/vllm/v1/core/sched/output.py`
-- `code/vllm/vllm/v1/outputs.py`
-- `code/vllm/vllm/v1/worker/gpu_worker.py`
-- `code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `code/vllm/vllm/v1/worker/gpu/model_runner.py`
-- `code/vllm/vllm/v1/worker/kv_connector_model_runner_mixin.py`
-- `code/vllm/vllm/distributed/kv_transfer/`
-- `code/vllm/vllm/distributed/ec_transfer/`
+- `vllm/v1/core/kv_cache_manager.py`
+- `vllm/v1/core/block_pool.py`
+- `vllm/v1/core/kv_cache_coordinator.py`
+- `vllm/v1/core/single_type_kv_cache_manager.py`
+- `vllm/v1/core/sched/scheduler.py`
+- `vllm/v1/core/sched/output.py`
+- `vllm/v1/outputs.py`
+- `vllm/v1/worker/gpu_worker.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/kv_connector.py`
+- `vllm/v1/worker/gpu/input_batch.py`
+- `vllm/distributed/kv_transfer/`
+- `vllm/distributed/ec_transfer/`
 
 本文按“先定角色，再走主链路，再拆 load / save / failure / free”的方式，梳理 vLLM V1 中 KV Cache、Prefix Cache、KV Connector、外部 KV Cache / KVPool、KV load / save、invalid blocks、deferred free 等逻辑。
 
@@ -87,8 +87,7 @@ Scheduler 侧决定“哪些 KV 已经可用、哪些 block 要分配、哪些 t
 ```text
 Request
   → Scheduler.schedule()
-  → KVCacheManager.get_computed_blocks()
-  → KV Connector get_num_new_matched_tokens()
+  → KVCacheManager.get_computed_blocks()  → KV Connector get_num_new_matched_tokens()
   → KVCacheManager.allocate_slots()
   → KV Connector update_state_after_alloc()
   → SchedulerOutput.kv_connector_metadata
@@ -120,19 +119,19 @@ KVPool hit
 
 `KVCacheManager` 是 Scheduler 侧的 KV block 管理入口。
 
-源码位置：`code/vllm/vllm/v1/core/kv_cache_manager.py:114`
+源码位置：`vllm/v1/core/kv_cache_manager.py` 中的 `KVCacheManager`
 
 它负责：
 
 ```text
 - 创建并持有 KV cache coordinator；
-- 暴露本地 prefix cache 查询接口 get_computed_blocks()；
+- 暴露本地 prefix cache 查询接口 get_computed_blocks()，返回 blocks / 命中 token 数 / shared_prefix_boundary；
 - 暴露 block 分配接口 allocate_slots()；
 - 把 local prefix hit、external KV hit、本轮 new tokens、lookahead tokens 统一放进 block 布局；
 - 根据 request 进度维护 request_id → KVCacheBlock 列表；
 - 提供 block ids 给 SchedulerOutput / KV Connector / Worker；
 - 在请求结束、抢占、reset、deferred free 场景中释放或弹出 blocks；
-- 在 prefix caching 开启时把 full blocks 写入 prefix cache；
+- 在 prefix caching 开启时把 full blocks（含 partial entry）写入 prefix cache；
 - 提供 usage、prefix cache stats、KV cache events。
 ```
 
@@ -157,7 +156,7 @@ KVCacheManager 负责“把调度语义翻译成 KV block 账本”。
 
 `BlockPool` 是 Scheduler 侧的 KV block 元数据资源池。
 
-源码位置：`code/vllm/vllm/v1/core/block_pool.py:143`
+源码位置：`vllm/v1/core/block_pool.py` 中的 `BlockPool`
 
 它管理的是：
 
@@ -165,9 +164,10 @@ KVCacheManager 负责“把调度语义翻译成 KV block 账本”。
 KVCacheBlock 元数据：
   block_id
   ref_cnt
-  block_hash
+  block_hash / block_hash_num_tokens
   free list 链表指针
   null block 标记
+  pool（所属 BlockPool 弱引用）
 ```
 
 它不直接管理：
@@ -215,12 +215,14 @@ BlockPool 管“单个 KV block 的状态、空闲队列和 prefix cache 索引�
 - full attention；
 - sliding window attention；
 - chunked local attention；
+- circular buffer（Mamba 混合）；
 - hybrid KV cache；
 - Mamba / attention 混合；
 - 多 KV cache group；
 - encoder-decoder cross-attention blocks；
-- DCP / PCP；
-- EAGLE / speculative lookahead。
+- DCP sharding；
+- num_hash_lookahead_tokens 前瞻哈希与 partial hash hit / CoW；
+- HiSparse host 池。
 ```
 
 `SingleTypeKVCacheManager` 则维护每个 group 内的请求账本：
@@ -280,12 +282,12 @@ Worker 侧 KV Connector 是真实 KV 传输执行者。
 ```text
 - 在 worker 初始化阶段创建 role=WORKER 的 connector；
 - 在 KV cache 初始化完成后注册本地 paged KV cache tensor；
-- 每轮 execute_model() 前绑定 Scheduler 下发的 kv_connector_metadata；
-- 在 forward 前 start_load_kv()；
+- 每轮 pre_forward() 绑定 Scheduler 下发的 kv_connector_metadata；
+- 同步 load（has_sync_kv_loads）在 forward 前 start_load_kv()，异步 load 推迟到 post_forward() 前发起；
 - 在 attention layer entry wait_for_layer_load()；
 - 在 attention layer exit save_kv_layer()；
-- forward 结束后 wait_for_save()；
-- 通过 get_finished() 回传 finished_recving / finished_sending；
+- forward 结束后 wait_for_save()（defer_finalize 时由 finalize_step() 补上）；
+- 通过 get_transfer_results() 回传 finished_recving / finished_sending；
 - 通过 get_block_ids_with_load_errors() 回传 invalid_block_ids；
 - 通过 build_connector_worker_meta() 回传 connector 自定义状态。
 ```
@@ -303,7 +305,7 @@ Scheduler 是整条链路的状态机中心。
 它负责：
 
 ```text
-- 管理 waiting / running / skipped_waiting 队列；
+- 管理 waiting / running 队列，以及异步 KV load 单独的 async_kv_waiting 队列；
 - 查询本地 prefix cache 和外部 KV hit；
 - 计算 num_computed_tokens / num_new_tokens；
 - 调用 KVCacheManager.allocate_slots()；
@@ -330,7 +332,7 @@ Worker / ModelRunner 是设备侧执行层。
 ```text
 - 初始化真实 GPU KV cache tensor；
 - 接收 SchedulerOutput 中的 block ids；
-- 更新 InputBatch.block_table；
+- 更新 GPU block table（`BlockTables.append_block_ids()`）；
 - 构造 positions / slot mapping / attention metadata；
 - 在 forward 中让 attention backend 读写 KV；
 - 根据 new_block_ids_to_zero 清零新 block；
@@ -354,7 +356,7 @@ Scheduler 管 KV block 账本；Worker 管 KV block 内容。
 Scheduler 要处理：
 
 ```text
-- waiting / running / skipped_waiting；
+- waiting / running / async_kv_waiting；
 - token budget；
 - prefix cache hit；
 - external KV hit；
@@ -434,9 +436,9 @@ Scheduler 初始化时，如果配置了 `kv_transfer_config`：
 Scheduler.__init__()
   → KVConnectorFactory.create_connector(role=SCHEDULER)
   → KVCacheManager(...)
-  → connector.bind_gpu_block_pool(kv_cache_manager.block_pool)
+  → connector.bind_kv_cache_manager(kv_cache_manager)
   → 根据 kv_load_failure_policy 设置 recompute / fail
-  → 根据 KV consumer + max_concurrent_batches 设置 defer_block_free
+  → 根据 KV consumer / has_unordered_loads + max_concurrent_batches 设置 defer_block_free
 ```
 
 Worker 初始化时，如果当前 worker 是 KV transfer instance：
@@ -446,10 +448,10 @@ GPUWorker.initialize_from_config(kv_cache_config)
   → ensure_kv_transfer_initialized(vllm_config, kv_cache_config)
   → KVConnectorFactory.create_connector(role=WORKER)
   → GPUModelRunner.initialize_kv_cache(kv_cache_config)
-  → register_kv_caches(...) / register_cross_layers_kv_cache(...)
+  → register_kv_caches(...)
 ```
 
-注意新版 `v1/worker/gpu/kv_connector.py` 的 `ActiveKVConnector` 当前只调用 `register_kv_caches(kv_caches_dict)`，cross-layer KV cache 支持在该路径仍是 TODO；legacy GPU model runner 路径包含 `register_cross_layers_kv_cache(...)` 分支。
+注意 `v1/worker/gpu/kv_connector.py` 的 `ActiveKVConnector` 当前只调用 `register_kv_caches(kv_caches_dict)`。
 
 关键边界：
 
@@ -476,10 +478,10 @@ waiting 请求首次进入运行前，Scheduler 先查本地 prefix cache：
 
 ```text
 KVCacheManager.get_computed_blocks(request)
-  → max_cache_hit_length = request.num_tokens - 1
-  → coordinator.find_longest_cache_hit(request.block_hashes, max_cache_hit_length)
+  → max_cache_hit_length = request.get_max_cache_hit_length(...)
+  → coordinator.find_longest_cache_hit(request.block_hashes, max_cache_hit_length, request.num_tokens)
   → BlockPool.get_cached_block(block_hash, kv_cache_group_ids)
-  → new_computed_blocks + num_new_local_computed_tokens
+  → blocks + num_new_local_computed_tokens + shared_prefix_boundary
 ```
 
 为什么最多命中 `request.num_tokens - 1`：
@@ -502,7 +504,7 @@ full prompt cached ≠ 本轮 0 token forward；
 ```text
 connector.get_num_new_matched_tokens(
   request,
-  num_new_local_computed_tokens,
+  block_aligned_local,
 )
   → ext_tokens, load_kv_async
 ```
@@ -656,7 +658,7 @@ Worker 本轮可以 load external KV 并 forward 剩余 tokens。
 
 ```text
 request.status = WAITING_FOR_REMOTE_KVS；
-request 放入 skipped_waiting；
+request 被跳过主 waiting 队列（进入 async_kv_waiting）；
 request.num_computed_tokens 先设置为 local + external 的预期完成进度；
 本轮不进入 running，不 forward；
 SchedulerOutput 仍可携带 kv_connector_metadata，让 Worker 发起 load。
@@ -679,13 +681,15 @@ num_scheduled_tokens
 total_num_scheduled_tokens
 scheduled_spec_decode_tokens
 scheduled_encoder_inputs
-num_common_prefix_blocks
 finished_req_ids
 free_encoder_mm_hashes
 kv_connector_metadata
+has_sync_kv_loads
+has_pending_kv_transfers
 ec_connector_metadata
 new_block_ids_to_zero
 kv_cache_block_copies
+mamba_prefill_checkpoints
 ```
 
 其中和 KV transfer 最相关的是：
@@ -696,7 +700,8 @@ num_computed_tokens：Worker 知道哪些 prefix 已经可用；
 kv_connector_metadata：Worker connector 知道本轮 load / save 计划；
 finished_req_ids：Worker connector 可据此推进 finished_sending / finished_recving；
 new_block_ids_to_zero：Worker 清零新分配的 KV blocks；
-kv_cache_block_copies：Worker 在 forward 前执行 CoW block copy。
+kv_cache_block_copies：Worker 在 forward 前执行 CoW block copy；
+has_sync_kv_loads / has_pending_kv_transfers：提示 Worker 本轮有同步 load 或在途 transfer。
 ```
 
 ---
@@ -714,56 +719,47 @@ GPUModelRunner.execute_model(scheduler_output)
 主线仍是执行层常规链路：
 
 ```text
-_update_states()
-  → _prepare_inputs()
-  → _build_attention_metadata()
-  → _preprocess()
-  → _model_forward()
+finish_requests() / add_requests() / update_requests()
+  → prepare_inputs()
+  → prepare_attn()
+  → model(**model_inputs)
   → logits / pooling / sample_tokens
 ```
 
-KV connector 的核心插入点是 forward context 及其前后钩子：
+KV connector 的核心插入点是 forward context 及其前后钩子（`ActiveKVConnector`）：
 
 ```text
-legacy:
-  set_forward_context(attn_metadata, ...)
-    + maybe_get_kv_connector_output(scheduler_output)
-    → _model_forward(...)
-
-新版:
-  0-token step → kv_connector.no_forward(scheduler_output)
-  set_forward_context(attn_metadata, ...)
-    → kv_connector.pre_forward(scheduler_output)
-    → model forward
-    → sample_tokens() / pool() 中 kv_connector.post_forward(finished_req_ids)
+0-token step → kv_connector.no_forward(scheduler_output)
+set_forward_context(attn_metadata, ...)
+  → kv_connector.pre_forward(scheduler_output)
+  → model forward
+  → sample_tokens() / pool() 中 kv_connector.post_forward(finished_req_ids)
 ```
 
 ### 5.2 Worker connector 生命周期
 
-legacy `maybe_get_kv_connector_output()` 进入 context 时：
+`ActiveKVConnector.pre_forward()` 会：
 
 ```text
-KVConnectorOutput()
-  → get_kv_transfer_group()
-  → bind_connector_metadata(scheduler_output.kv_connector_metadata)
-  → start_load_kv(get_forward_context())
+bind_connector_metadata(scheduler_output.kv_connector_metadata)
+_build_load_kwargs(scheduler_output, input_batch, attn_metadata)
+has_sync_kv_loads 为真时立即 _start_load_kv()（同步 load 要先于 forward）
+否则把 load 推迟到 post_forward() 前再发起，避开关键路径
 ```
 
-legacy context 退出时，或新版 `ActiveKVConnector.post_forward()` 中，普通 forward 路径通常是：
+`ActiveKVConnector.post_forward()` 中，普通 forward 路径通常是：
 
 ```text
-wait_for_save()
-  → get_finished(scheduler_output.finished_req_ids)
-  → get_block_ids_with_load_errors()
-  → get_kv_connector_stats()
-  → get_kv_connector_kv_cache_events()
-  → build_connector_worker_meta()
-  → clear_connector_metadata()
+（若 load 还没发起）_start_load_kv()
+wait_for_save()（defer_finalize=True 时跳过，交给 finalize_step()）
+get_transfer_results(finished_req_ids)
+build_connector_worker_meta()
+get_kv_connector_stats()
+get_kv_connector_kv_cache_events()
+clear_connector_metadata()（defer_finalize=True 时跳过）
 ```
 
-新版 `ActiveKVConnector.pre_forward()` 则把 `handle_preemptions()`、`bind_connector_metadata()` 和 `start_load_kv()` 合并在 forward 前执行。
-
-但这不是无条件顺序：0-token `kv_connector_no_forward()` 会传 `wait_for_save=False`；speculative decoding 下 `defer_finalize=True` 会延后 `wait_for_save()` 和 `clear_connector_metadata()`，但仍在 context 退出时收集 finished / invalid / stats / events / worker_meta。
+`handle_preemptions()` 由 ModelRunner 在 forward 前单独调用；speculative decoding 下 `defer_finalize=True` 会把 `wait_for_save()` 和 `clear_connector_metadata()` 推迟到 `finalize_step()`，但 finished / invalid / stats / events / worker_meta 仍在这一步收集。
 
 这说明 Worker connector 生命周期包住一次模型执行：
 
@@ -806,7 +802,7 @@ if not num_scheduled_tokens:
   if no KV transfer group:
     return EMPTY_MODEL_RUNNER_OUTPUT
   else:
-    return kv_connector_no_forward(...)
+    return kv_connector.no_forward(scheduler_output)
 ```
 
 这用于推进：
@@ -886,8 +882,8 @@ else if req already finished:
 真正恢复发生在下一轮 `schedule()`：
 
 ```text
-_try_promote_blocked_waiting_request(request)
-  → 如果 req_id 不在 finished_recving_kv_req_ids：继续 blocked
+_handle_blocked_waiting_request(request)
+  → 如果 req_id 不在 finished_recving_kv_req_ids：本轮跳过该请求
   → 如果已 finished_recving：_update_waiting_for_remote_kv(request)
   → status = WAITING 或 PREEMPTED
   → 继续走普通 waiting 调度逻辑
@@ -901,6 +897,8 @@ if request.num_computed_tokens == request.num_tokens:
   request.num_computed_tokens = request.num_tokens - 1
 remove req_id from finished_recving_kv_req_ids
 ```
+
+失败路径（`failed_recving_kv_req_ids`）则只用仍然有效的前缀 `cache_blocks()`，必要时 `record_blocks_for_zeroing()` 或直接 `free(request)`，再走 SWA bounded replay。
 
 含义：
 
@@ -996,7 +994,7 @@ sync load 失败：
   非 recompute policy 下可能 evict prefix cache blocks。
 
 async load 失败：
-  请求在 skipped_waiting / WAITING_FOR_REMOTE_KVS；
+  请求在 async_kv_waiting / WAITING_FOR_REMOTE_KVS；
   invalid blocks 先回退 num_computed_tokens；
   recompute 下记录 failed_recving_kv_req_ids；
   仍等待 finished_recving；
@@ -1077,20 +1075,19 @@ block 进入 prefix cache 的入口：
 KVCacheManager.cache_blocks(request, num_computed_tokens)
   → coordinator.cache_blocks(...)
   → BlockPool.cache_full_blocks(...)
-  → blk.block_hash = BlockHashWithGroupId(...)
-  → cached_block_hash_to_block.insert(...)
+  → BlockPool._insert_block_hash(BlockHashWithGroupId(block_hash + group_suffix), blk, num_tokens)
 ```
 
 只 cache：
 
 ```text
-完整 full blocks。
+完整 full blocks；
+group block_size 大于 hash_block_size 时，prompt 末尾的 sub-block 边界还会通过 BlockPool.cache_partial_block() 登记为 partial entry。
 ```
 
 不 cache：
 
 ```text
-不足一个 block 的 tail tokens；
 spec decode 中还可能被拒绝的 draft / lookahead tokens；
 async external KV load 尚未 finished_recving 的 blocks。
 ```
@@ -1103,7 +1100,7 @@ async external KV load 尚未 finished_recving 的 blocks。
 Scheduler._free_blocks(request)
   → _free_request_blocks(request)
   → kv_cache_manager.free(request)
-  → coordinator.free(request_id)
+  → coordinator.free(request)
   → SingleTypeKVCacheManager.free(request_id)
   → block_pool.free_blocks(reversed(req_blocks))
 ```
@@ -1113,8 +1110,9 @@ Scheduler._free_blocks(request)
 ```text
 ref_cnt--；
 如果 ref_cnt > 0，说明还有其他请求引用，不进 free queue；
-如果 ref_cnt == 0 且 block_hash is None，prepend 到 free queue 头部；
-如果 ref_cnt == 0 且 block_hash exists，append 到 free queue 尾部，保留 prefix cache 价值。
+如果 ref_cnt == 0 且 block_hash is None（或 evict_first=True），prepend 到 free queue 头部；
+如果 ref_cnt == 0 且 block_hash exists，append 到 free queue 尾部，保留 prefix cache 价值；
+block.pool 指向别的 pool 时，把释放转交给那个 pool。
 ```
 
 关键结论：
@@ -1217,7 +1215,7 @@ Scheduler:
   request.status = WAITING_FOR_REMOTE_KVS
 
 Worker:
-  kv_connector_no_forward()
+  kv_connector.no_forward(scheduler_output)
   start_load_kv()
   get_finished() → finished_recving={req_id}
 
@@ -1272,9 +1270,10 @@ finished_recving
 
 ```text
 _connector_finished(request)
+  → finalize_partial_tail_offloads(request)（KV producer）
   → remove_skipped_blocks(request)
-  → get_block_ids(request_id)
-  → connector.request_finished(request, block_ids)
+  → get_block_ids_for_computed_tokens(request_id, num_computed_tokens)
+  → connector.request_finished(request, block_ids[0])
      或 connector.request_finished_all_groups(request, block_ids)
 ```
 
@@ -1309,7 +1308,7 @@ Scheduler.update_from_output()
   → Worker / ModelRunner execute_model()
       → bind_connector_metadata()
       → save_kv_layer() / wait_for_save()
-      → get_finished(finished_req_ids)
+      → get_transfer_results(finished_req_ids)
       → KVConnectorOutput.finished_sending
   → Scheduler.update_from_output()
       → _update_from_kv_xfer_finished()
@@ -1484,8 +1483,8 @@ Scheduler 逻辑上已经决定释放某个 request 的 KV blocks；
 
 ```text
 kv_transfer_config 存在；
-当前实例是 KV consumer；
-max_concurrent_batches > 1。
+max_concurrent_batches > 1；
+且（当前实例是 KV consumer 或 connector.has_unordered_loads）。
 ```
 
 ### 11.2 核心状态
@@ -1513,13 +1512,14 @@ request finished / preempted / transfer done
       → 否则：pop_blocks_for_free()，放入 deferred_frees
 
 KV block CoW copy
-  → retained source/destination blocks 按 sched_step_seq + 1 建 fence
-  → 复用 deferred_frees 等待执行 copy 的 step 完成
+  → retained source/destination blocks 按 fence_seq 放入 deferred_frees（_free_cow_retained_blocks）
 
-update_from_output() 处理非空 step
+update_from_output() 处理非空 step（且 defer_block_free 开启）
   → processed_step_seq += 1
   → _drain_deferred_frees()
-      → fence <= processed_step_seq 的 blocks 真正 free_blocks()
+      → fence <= processed_step_seq 的 blocks 真正 free_blocks(reversed(blocks))
+  → _drain_deferred_loads()
+      → fence 已过的 deferred async load 才真正 update_state_after_alloc()
 ```
 
 ### 11.4 deferred free 和 connector delayed-free 的区别
@@ -1662,9 +1662,10 @@ last_sched_seq
 ```text
 block_id
 ref_cnt
-block_hash
-prev / next
+block_hash / block_hash_num_tokens
+prev_free_block / next_free_block
 is_null
+pool（所属 BlockPool 弱引用）
 ```
 
 ### 13.3 KVCacheBlocks
@@ -1692,10 +1693,15 @@ scheduled_new_reqs
 scheduled_cached_reqs
 num_scheduled_tokens
 total_num_scheduled_tokens
+scheduled_spec_decode_tokens
+scheduled_encoder_inputs
 finished_req_ids
+free_encoder_mm_hashes
 new_block_ids_to_zero
 kv_cache_block_copies
 kv_connector_metadata
+has_sync_kv_loads
+has_pending_kv_transfers
 ```
 
 ### 13.5 KVConnectorMetadata
@@ -1792,11 +1798,11 @@ SchedulerOutput.kv_connector_metadata
   → GPUModelRunner.execute_model()
   → handle_preemptions()
   → set_forward_context()
-  → legacy maybe_get_kv_connector_output() 或新版 kv_connector.pre_forward()
+  → kv_connector.pre_forward()
   → start_load_kv()
   → attention layer wait_for_layer_load() / save_kv_layer()
-  → legacy context exit 或新版 kv_connector.post_forward()
-  → get_finished() / invalid_block_ids
+  → kv_connector.post_forward() / finalize_step()
+  → get_transfer_results() / invalid_block_ids
   → ModelRunnerOutput.kv_connector_output
 ```
 

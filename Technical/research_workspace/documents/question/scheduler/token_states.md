@@ -9,7 +9,10 @@
 - `vllm/v1/core/sched/scheduler.py`：`update_from_output()` 回收 in-flight、处理 sampled token 与 spec reject。
 - `vllm/v1/core/sched/scheduler.py`：`_preempt_request()` 标记 stale output，
   `update_from_output()` 负责交付或丢弃这些返回帧。
-- `vllm/v1/core/sched/async_scheduler.py`：async scheduling 的 output placeholder 与 spec placeholder 更新。
+- `vllm/v1/core/sched/async_scheduler.py`：async scheduling 的 output placeholder、
+  `num_output_placeholder_steps` 与 spec placeholder 更新。
+- `vllm/v1/outputs.py`：`ModelRunnerOutput.num_drafted_tokens_per_req` 与
+  `num_verified_tokens_per_req`，即 Worker 报送的 draft / verified token 计数。
 
 本文不只解释 speculative decoding，而是从头梳理 vLLM Scheduler 里 token 的完整状态。重点解释这些字段为什么同时存在、各自代表什么、什么时候增长、什么时候回退。
 
@@ -165,6 +168,10 @@ spec decode 有 4 个 draft 时，通常加：
 4 个 draft + 1 个 target-sampled token = 5
 ```
 
+与它配套的还有 `num_output_placeholder_steps`：记录“有多少个已调度 step 增加过
+placeholder”。`_needs_no_more_steps()` 和 `_min_in_flight_output_tokens()` 用它推算
+这些在途 step 至少会产出多少 output token，从而判断是否还需要再调度一步。
+
 ---
 
 ## 3. Request 里常见 token 字段总览
@@ -182,6 +189,7 @@ spec decode 有 4 个 draft 时，通常加：
 | `num_computed_tokens` | Scheduler 认为已计算到的位置 | 不是 token 列表，是进度 | schedule 后前进，spec reject / invalid KV block 后回退 |
 | `num_in_flight_tokens` | 已调度但尚未被 `update_from_output()` 回收的 token 数 | 否，是 in-flight 计数 | schedule 后增加，worker output 回来后扣减 |
 | `num_output_placeholders` | async in-flight 输出占位 | 否，是输出位置数量 | async schedule 后增加，output 返回后减少，spec reject 时也会回退 |
+| `num_output_placeholder_steps` | 增加过 output placeholder 的已调度 step 数 | 否，是 step 计数 | 有输出的 step 返回时减 1，preempt / resumable 收尾时清零 |
 | `num_stale_output_tokens` | preempt 后仍在途的 stale output token 数 | 否，是 stale token 计数 | `_preempt_request()` 设置，`update_from_output()` 按本轮返回量递减 |
 | `drop_stale_output` | 是否丢弃 stale output，而不是交付给客户端 | 否，是行为开关 | reset 或 connector 场景的 preempt 时设置 |
 | `num_scheduled_tokens[req_id]` | 某轮给该请求安排的 token 数 | 不是 token 列表，是本轮工作量 | 每次 `schedule()` 生成 |
@@ -195,9 +203,12 @@ spec decode 有 4 个 draft 时，通常加：
 请求创建时，prompt token 会进入：
 
 ```python
-self.prompt_token_ids = prompt_token_ids
-self.num_prompt_tokens = len(prompt_token_ids)
-self._all_token_ids = self.prompt_token_ids.copy()
+self.prompt_token_ids = TokenBuffer(prompt_token_ids)
+self.num_prompt_tokens = length_from_prompt_token_ids_or_embeds(
+    self.prompt_token_ids, prompt_embeds
+)
+self._output_token_ids: list[int] = []
+self._all_token_ids = TokenBuffer(self.prompt_token_ids)
 ```
 
 此时：
@@ -944,20 +955,30 @@ scheduled_spec_token_ids = scheduler_output.scheduled_spec_decode_tokens.get(req
 会计算：
 
 ```python
-num_draft_tokens = len(scheduled_spec_token_ids)
+num_draft_tokens = num_drafted_tokens_per_req[req_index]
+num_verified = num_verified_tokens_per_req[req_index]
 num_sampled = self.num_sampled_tokens_per_step
 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
-num_rejected = num_draft_tokens - num_accepted
+num_rejected = len(scheduled_spec_token_ids) - num_accepted
 ```
+
+其中 `num_drafted_tokens_per_req` / `num_verified_tokens_per_req` 来自
+`ModelRunnerOutput`；如果 Worker 没有报送（例如 out-of-tree model runner），
+就退回 `num_draft_tokens = num_verified = len(scheduled_spec_token_ids)`。
 
 含义：
 
 ```text
-num_draft_tokens：本轮发出去验证的 draft 数
+num_draft_tokens：drafter 本轮产出的 draft 数
+num_verified：真正进入 target forward 的 draft 数
 num_sampled：target model 自己采样的 token 数，普通 AR 是 1
 num_accepted：最终输出里有多少 token 是 accepted draft
-num_rejected：有多少 draft 被拒绝
+num_rejected：本轮 scheduled 的 spec 位置里有多少没有变成 accepted draft
 ```
+
+`num_draft_tokens` / `num_accepted` / `num_verified` 会进入
+`make_spec_decoding_stats()` 与 per-request spec decode metrics；
+状态回退则仍以本轮 `scheduled_spec_decode_tokens` 的长度为准。
 
 如果有 rejected：
 
@@ -982,10 +1003,10 @@ request.num_output_placeholders -= num_rejected
 
 ## 23. async 返回后 placeholder 怎么减少
 
-在 async scheduler 的输出更新中：
+在 `_update_request_with_output()` 中：
 
 ```python
-request.num_output_placeholders -= len(new_token_ids)
+request.num_output_placeholders -= num_new_tokens
 ```
 
 含义：
@@ -1016,7 +1037,9 @@ num_output_placeholders -= 5 → 0
 d1 d2 x  # 3 个真实输出 token
 ```
 
-那么 spec reject 逻辑会先扣 rejected draft 数；随后 `AsyncScheduler._update_request_with_output()` 再按真实 append 的 `new_token_ids` 数量扣减。总扣减量仍是 rejected + returned tokens，最终让状态和真实输出对齐。
+那么 spec reject 逻辑会先扣 rejected draft 数；随后 `Scheduler._update_request_with_output()`
+再按真实 append 的 `new_token_ids` 数量扣减。总扣减量仍是 rejected + returned tokens，
+最终让状态和真实输出对齐。
 
 如果 reset prefix cache 或 connector 场景在 async 输出返回前强制 preempt，Scheduler
 会把当时仍在途的计算输出记录为 stale：
@@ -1024,6 +1047,7 @@ d1 d2 x  # 3 个真实输出 token
 ```python
 request.num_stale_output_tokens = request.num_in_flight_tokens
 request.num_output_placeholders = 0
+request.num_output_placeholder_steps = 0
 ```
 
 如果 `drop_stale_output` 为真，stale frame 会被直接丢弃；否则 stale token
@@ -1129,6 +1153,7 @@ num_tokens_with_spec 是真实 token 加上当前准备验证的 draft token；
 num_computed_tokens 是 Scheduler 认为计算进度已经推进到哪里；
 num_in_flight_tokens 是这条乐观进度里尚未被 update_from_output() 回收的 token 数；
 num_output_placeholders 是 async 下已经发出去但还没写回 request 的输出占位；
+num_output_placeholder_steps 是这些占位来自多少个已调度 step；
 num_stale_output_tokens 是 reset / force-preempt 后仍在途的 stale output token 数；
 drop_stale_output 决定这些 token 是交付还是丢弃；
 num_scheduled_tokens 是本轮实际安排给 Worker 的工作量；

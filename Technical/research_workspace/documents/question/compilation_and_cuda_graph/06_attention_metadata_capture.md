@@ -2,14 +2,17 @@
 
 源码位置：
 
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\worker\gpu_model_runner.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\attention\backend.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\worker\gpu\attn_utils.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\attention\backends\flash_attn.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\attention\backends\triton_attn.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\attention\backends\flashinfer.py`
-- `D:\lzy\project\kv_pool\code\vllm\vllm\v1\attention\backends\mla\`
-- `D:\lzy\project\kv_pool\code\vllm\docs\design\cuda_graphs.md`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/attn_utils.py`
+- `vllm/v1/worker/gpu/cudagraph_utils.py`
+- `vllm/v1/worker/gpu/model_states/`
+- `vllm/v1/worker/gpu/block_table.py`
+- `vllm/v1/attention/backend.py`
+- `vllm/v1/attention/backends/flash_attn.py`
+- `vllm/v1/attention/backends/triton_attn.py`
+- `vllm/v1/attention/backends/flashinfer.py`
+- `vllm/v1/attention/backends/mla/`
+- `vllm/v1/worker/utils.py`
 
 本问题关注：`GPUModelRunner` 在 CUDA Graph capture / replay 场景下如何构造 attention metadata；哪些字段需要按 padded shape 固定；哪些字段可以每轮更新；为什么 full cudagraph 对 attention metadata 的要求比 piecewise cudagraph 更高；不同 attention backend 如何通过 `build_for_cudagraph_capture()` 和 `AttentionCGSupport` 表达自己的能力边界。
 
@@ -23,27 +26,28 @@ CUDA Graph replay 要求 kernel launch 形态、输入 tensor 地址和关键 me
 
 ```text
 GPUModelRunner.execute_model()
-  → _determine_batch_execution_and_padding()
-      → 决定 cudagraph_mode 和 BatchDescriptor
-      → FULL 时得到 num_tokens_padded / num_reqs_padded
-  → _get_slot_mappings()
-      → 按 padded shape 准备 slot_mapping
-      → padding token slot 填 -1
-  → _build_attention_metadata()
+  → dispatch_cg_and_sync_dp()
+      → 得到 BatchExecutionDescriptor（cg_mode / num_tokens / num_reqs）
+  → prepare_inputs()
+      → 按 padded 尺寸写 input buffer、query_start_loc、seq_lens
+  → prepare_attn()
+      → gather_block_tables(num_reqs_padded=...)
+      → compute_slot_mappings(num_tokens_padded=...)
+  → model_state.prepare_attn() 或 UBatchRunner.prepare()
+      → build_attn_metadata()
       → 构造 CommonAttentionMetadata
-      → capture 时设置 for_cudagraph_capture=True
+      → capture 时 for_cudagraph_capture=True
       → 每个 AttentionMetadataBuilder 生成 backend metadata
-  → set_forward_context(attn_metadata, cudagraph_runtime_mode, batch_descriptor, ...)
-  → _model_forward()
-      → attention layer 从 ForwardContext 取 metadata
-      → replay 已 capture 的 full / piecewise graph
+  → FULL: run_fullgraph()
+    其他: set_forward_context(attn_metadata, cudagraph_runtime_mode, batch_descriptor, ...)
+          → attention layer 从 ForwardContext 取 metadata
 ```
 
 所以可以把核心结论压缩成：
 
 ```text
-CUDAGraphDispatcher 决定要不要固定 shape；
-_build_attention_metadata() 把固定后的 shape 翻译成 attention metadata；
+CudaGraphManager 决定要不要固定 shape；
+build_attn_metadata() 把固定后的 shape 翻译成 attention metadata；
 AttentionMetadataBuilder 决定某个 backend 如何在 capture/replay 下保持 metadata 可复用。
 ```
 
@@ -51,9 +55,7 @@ AttentionMetadataBuilder 决定某个 backend 如何在 capture/replay 下保持
 
 ## 2. 先给结论：哪些字段最关键
 
-`CommonAttentionMetadata` 是所有 backend metadata 的公共输入，定义在 `backend.py`。
-
-位置：`code/vllm/vllm/v1/attention/backend.py:361`
+`CommonAttentionMetadata` 是所有 backend metadata 的公共输入，定义在 `vllm/v1/attention/backend.py`。
 
 关键字段可以分成六类。
 
@@ -70,9 +72,10 @@ max_seq_len
 
 含义：
 
-- `query_start_loc`：每个 request 的 query token 在本轮 token buffer 里的起止位置
+- `query_start_loc`：每个 request 的 query token 在本轮 token buffer 里的起止位置（GPU）
+- `query_start_loc_cpu`：CPU 副本，`token_to_req_indices()` 等需要它
 - `num_reqs`：本轮 request 数；full cudagraph 下可能是 padded request 数
-- `num_actual_tokens`：名字叫 actual，但在 full cudagraph 下可能是 padded token 数
+- `num_actual_tokens`：名字叫 actual，但在 full cudagraph 下可能是 padded token 数（字段注释里已标注 “rename to num_tokens since it may be padded”）
 - `max_query_len`：区分 decode / spec decode / prefill 的关键字段
 - `max_seq_len`：很多 backend 用它选 kernel 或 plan workspace
 
@@ -82,6 +85,7 @@ max_seq_len
 block_table_tensor
 slot_mapping
 seq_lens
+seq_lens_cpu_upper_bound
 ```
 
 含义：
@@ -89,13 +93,15 @@ seq_lens
 - `block_table_tensor`：request → KV block id 映射
 - `slot_mapping`：token → KV cache slot 映射
 - `seq_lens`：每个 request 当前上下文长度
+- `seq_lens_cpu_upper_bound`：CPU 上的上界；prefill 行与异步 spec decode 之外的行是精确值
 
 在 cudagraph padding 下：
 
 ```text
-padding request 的 block_table 要填 NULL_BLOCK_ID；
-padding token 的 slot_mapping 要填 -1；
-seq_lens / query_start_loc 的切片长度要和 padded request 数一致。
+padding request 的 block_table 行是 0（NULL_BLOCK_ID）；
+padding token 的 slot_mapping 是 PAD_SLOT_ID（-1）；
+seq_lens / query_start_loc 的切片长度要和 padded request 数一致；
+padding request 的 seq_lens 是 0，query_start_loc 尾部非递减到 padded token 数。
 ```
 
 ### 2.3 控制 attention 行为的字段
@@ -105,14 +111,16 @@ causal
 is_prefilling
 mm_req_doc_ranges
 positions
+rswa_prefix_lens
 ```
 
 含义：
 
-- `causal`：是否因果 attention，PrefixLM / mm prefix 可能局部非因果
-- `is_prefilling`：Mamba / GDN 等 backend 区分 prefill 和 decode
-- `mm_req_doc_ranges`：多模态 PrefixLM bidirectional range
-- `positions`：某些 backend 会预计算 position-dependent metadata
+- `causal`：是否因果 attention；PrefixLM / 多模态 prefix 可能局部非因果，也可以是按 KV cache group 的 tensor
+- `is_prefilling`：Mamba / linear 等 backend 用它区分真实 decode 与短 extend
+- `mm_req_doc_ranges`：多模态 PrefixLM 的 bidirectional token 区间
+- `positions`：某些 backend 用来预计算 position-dependent metadata
+- `rswa_prefix_lens`：R-SWA 的每请求 prefix 长度
 
 ### 2.4 encoder / cross attention 字段
 
@@ -123,26 +131,29 @@ encoder_seq_lens_cpu
 
 只在 cross attention / encoder-decoder 相关 KV cache group 中使用。
 
-capture 时 encoder length 不能随便为空，因为 backend 可能用它确定 `max_seqlen_k` 或 plan 形态。
+capture 时 encoder length 不能随便为空，因为 backend 可能用它确定 `max_seqlen_k` 或 plan 形态（见第 12 节）。
 
-### 2.5 DCP 字段
+### 2.5 DCP / PCP 字段
 
 ```text
 dcp_local_seq_lens
-dcp_local_seq_lens_cpu
+dcp_local_seq_lens_cpu_upper_bound
+req_idx
 ```
 
-Decode Context Parallelism 下，每个 rank 看到本地 shard 的 context length。capture/replay 时它也必须按 padded request 数切片并拷到 GPU。
+Decode Context Parallelism 下，每个 rank 看到本地 shard 的 context length；capture/replay 时它也必须按 padded request 数切片并拷到 GPU。`req_idx` 标记每行请求在 runner 请求表里的下标，PCP 切片共享同一行的多个 chunk 会相邻。
 
-### 2.6 spec decode / fast prefill 辅助字段
+### 2.6 spec decode / fast prefill / Mamba 辅助字段
 
 ```text
 logits_indices_padded
 num_logits_indices
-seq_lens_cpu_upper_bound
+max_logits_per_req
+mamba_prefill_checkpoints
 ```
 
-这些字段不一定每个 backend 都用，但会影响 spec decode、KV sharing fast prefill 或 async spec decode 下 metadata 的安全性。
+- 前三个由 `FastPrefillHelper.prepare()` 填充，用于 KV-sharing fast prefill（此时 backend 只需要 logits 行的 metadata）
+- `mamba_prefill_checkpoints` 是 Mamba 的 per-group 显式 prefill checkpoint 映射
 
 ---
 
@@ -157,7 +168,7 @@ CUDA Graph capture 记录的是一段 GPU work graph。
 2. 参与 kernel 的 tensor shape 是否稳定；
 3. wrapper / plan 对象是否复用同一类执行路径；
 4. kernel 内部读取的 metadata tensor 地址是否稳定；
-5. prefill / decode / cascade / DCP / encoder 分支是否和 capture 时一致。
+5. prefill / decode / DCP / encoder 分支是否和 capture 时一致。
 ```
 
 attention metadata 正好决定这些东西。
@@ -175,7 +186,9 @@ max_query_len = 1
 spec decode 验证步：
 
 ```text
-max_query_len = 1 + num_speculative_tokens
+max_query_len = decode_query_len
+              = num_spec_tokens_for_verification
+                + num_new_sampled_tokens_per_step
 ```
 
 mixed prefill-decode：
@@ -184,9 +197,9 @@ mixed prefill-decode：
 max_query_len = 本轮最长 prefill chunk 长度
 ```
 
-`docs/design/cuda_graphs.md` 明确说明，full cudagraph capture 时会通过设置 `max_query_len` 区分 uniform decode 和 non-uniform mixed batch。
+capture 侧，`CudaGraphManager` 把这个上界写进 `BatchExecutionDescriptor.max_query_len`；dispatch 时 `_is_compatible()` 要求 `desc.max_query_len >= 实际 max_query_len`，因此“为 1 token decode 录的图”不会被拿去 replay 一个长 prefill。
 
-位置：`code/vllm/docs/design/cuda_graphs.md:145`
+`AttentionMetadataBuilder.get_varlen_cudagraph_max_query_len()` 让 backend 声明自己能 replay 的最大每请求 query 长度：`ALWAYS` 之外需要显式上界，`NEVER` 视为不可 replay。
 
 ### 3.2 block_table 和 slot_mapping 决定 KV cache 写读位置
 
@@ -202,8 +215,8 @@ attention forward 通常会：
 因此：
 
 ```text
-padding token 的 slot_mapping 必须是 -1，避免写入真实 KV cache；
-padding request 的 block_table 必须是 NULL_BLOCK_ID，避免读到旧 request 的 block。
+padding token 的 slot_mapping 必须是 PAD_SLOT_ID（-1），避免写入真实 KV cache；
+padding request 的 block_table 行必须是 0（NULL_BLOCK_ID），避免读到旧 request 的 block。
 ```
 
 ### 3.3 metadata Python 对象结构也要稳定
@@ -224,8 +237,7 @@ MambaAttentionMetadata
 wrapper 对象
 scheduler_metadata tensor
 workspace buffer
-prefix/suffix metadata
-cascade metadata
+prefix metadata
 ```
 
 如果 capture 时 metadata 有某个字段，replay 时换成另一种结构，就可能导致：
@@ -239,60 +251,68 @@ graph replay 不再安全。
 
 ---
 
-## 4. _build_attention_metadata() 的整体职责
+## 4. build_attn_metadata() 的整体职责
 
-入口：`GPUModelRunner._build_attention_metadata()`。
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2208`
+入口：`vllm/v1/worker/gpu/attn_utils.py` 的 `build_attn_metadata()`，由 `model_state.prepare_attn()` 调用。
 
 它不是某一个 backend 的逻辑，而是统一做四层转换：
 
 ```text
-1. 从 ModelRunner 的持久状态取出本轮公共 batch 信息；
-2. 构造 CommonAttentionMetadata；
-3. 按 KV cache group / attention group / ubatch 派发给 builder；
+1. 接收入参里的本轮公共 batch 信息（num_reqs / num_tokens / query_start_loc / seq_lens / ...）；
+2. 每个 KV cache group 构造一份 CommonAttentionMetadata；
+3. 按 attention group（backend + kv_cache_spec + num_heads_q 去重）派发给 builder；
 4. 返回 per-layer attn_metadata，放入 ForwardContext。
 ```
 
 整体伪代码：
 
 ```text
-_build_attention_metadata(...):
-  num_tokens_padded = num_tokens_padded or num_tokens
-  num_reqs_padded = num_reqs_padded or num_reqs
+build_attn_metadata(...):
+  seq_lens = seq_lens[:num_reqs]
+  rswa_prefix_lens → 不足 num_reqs 时补 0（FULL graph 的 padded request 必须 prompt_len = 0）
+  dcp_local_seq_lens / dcp_local_seq_lens_cpu_upper_bound / seq_lens_cpu_upper_bound 都切到 num_reqs
 
-  max_seq_len = max_model_len if for_cudagraph_capture else max(seq_lens)
+  for i in range(num_kv_cache_groups):
+      groups = groups_with_metadata_builders(attn_groups[i])
+      common_attn_metadata = CommonAttentionMetadata(
+          query_start_loc      = query_start_loc_gpu,
+          query_start_loc_cpu  = query_start_loc_cpu,
+          seq_lens             = seq_lens,
+          seq_lens_cpu_upper_bound = seq_lens_cpu_upper_bound,
+          max_seq_len          = max_seq_len,
+          num_reqs             = num_reqs,
+          num_actual_tokens    = num_tokens,
+          max_query_len        = max_query_len,
+          block_table_tensor   = block_tables[i],
+          slot_mapping         = slot_mappings[i],
+          causal               = group_causal,
+          ...  # dcp / positions / is_prefilling / mm_req_doc_ranges / rswa_prefix_lens / req_idx
+          **model_specific_attn_metadata.get_extra_common_attn_kwargs(i, num_reqs),
+      )
 
-  block_table_gid_0 = _get_block_table(0)
-  slot_mapping_gid_0 = slot_mappings[0]
-
-  cm_base = CommonAttentionMetadata(
-      query_start_loc = self.query_start_loc.gpu[:num_reqs_padded + 1],
-      seq_lens = self.seq_lens[:num_reqs_padded],
-      num_reqs = num_reqs_padded,
-      num_actual_tokens = num_tokens_padded,
-      max_query_len = max_query_len,
-      max_seq_len = max_seq_len,
-      block_table_tensor = block_table_gid_0,
-      slot_mapping = slot_mapping_gid_0,
-      positions = self.positions[:num_tokens_padded],
-      ...
-  )
-
-  for each kv_cache_group:
-      cm = shallow copy of cm_base
-      cm.encoder_seq_lens = _get_encoder_seq_lens(...)
-      cm.block_table_tensor = group block table
-      cm.slot_mapping = group slot mapping
-
-      for each attention group:
-          if for_cudagraph_capture:
-              builder.build_for_cudagraph_capture(cm)
-          elif cached and supports_update_block_table:
-              builder.update_block_table(cached, cm.block_table, cm.slot_mapping)
+      for attn_group in groups:
+          builder = attn_group.get_metadata_builder(ubatch_idx)
+          if 可复用（MambaSpec 且 supports_update_block_table 且无 prefill checkpoint）:
+              metadata = builder.update_block_table(cached, block_table, slot_mapping)
+          elif for_cudagraph_capture:
+              metadata = attn_group.build_metadata_for_cudagraph_capture(cm, ubatch_idx)
           else:
-              builder.build(common_prefix_len, cm, ...)
+              metadata = attn_group.build_metadata(cm, ubatch_idx, **extra_kwargs)
+          for layer_name in attn_group.layer_names:
+              attn_metadata[layer_name] = metadata
 ```
+
+`AttentionGroup.build_metadata_for_cudagraph_capture()`（`vllm/v1/worker/utils.py`）只是把调用转给 `builder.build_for_cudagraph_capture()`，并在 backend 需要 kernel block size 时先把 block table 映射成 kernel block table。
+
+`build_attn_metadata()` 里的 `causal` 支持三种形态：
+
+```text
+bool                    → 所有 group 共用
+torch.Tensor            → 所有 group 共用
+Mapping[int, bool]      → 按 KV cache group id 取，默认 True
+```
+
+用于 hybrid drafter（混合 SWA / full attention）这类模型。
 
 ---
 
@@ -300,33 +320,30 @@ _build_attention_metadata(...):
 
 ### 5.1 capture 时 max_seq_len 用 max_model_len
 
-`_build_attention_metadata()` 中：
+`model_state.prepare_attn()` 中：
 
 ```text
-if for_cudagraph_capture:
+if for_capture:
+    # Capture with worst-case max_seq_len so the graph is valid at any replay.
     max_seq_len = self.max_model_len
 else:
-    max_seq_len = max(self.optimistic_seq_lens_cpu[:num_reqs])
+    max_seq_len = seq_lens_cpu_upper_bound[:num_reqs].max().item()
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2239`
-
-这样做是为了让某些 backend 在 capture 时看到足够大的 `max_seq_len`，尤其是 sliding window 模型或会按 `max_seq_len` 选择 kernel 的 backend。
+这样做是为了让某些 backend 在 capture 时看到足够大的 `max_seq_len`，尤其是 sliding window 模型或会按 `max_seq_len` 选择 kernel / 划分 workspace 的 backend。
 
 注意：这并不表示真实 replay 时所有 request 的 `seq_lens` 都等于 `max_model_len`；它只是让 metadata 中的上界足够覆盖目标执行路径。
 
 ### 5.2 capture 时调用 build_for_cudagraph_capture()
 
-核心分支：
+核心分支在 `build_attn_metadata()`：
 
 ```text
 if for_cudagraph_capture:
-    attn_metadata_i = builder.build_for_cudagraph_capture(common_attn_metadata)
+    metadata = attn_group.build_metadata_for_cudagraph_capture(common_attn_metadata, ubatch_idx)
 else:
-    attn_metadata_i = builder.build(...)
+    metadata = attn_group.build_metadata(common_attn_metadata, ubatch_idx, **extra_kwargs)
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2417`
 
 `AttentionMetadataBuilder` 的默认实现是：
 
@@ -335,8 +352,6 @@ build_for_cudagraph_capture(cm):
     return build(common_prefix_len=0, common_attn_metadata=cm)
 ```
 
-位置：`code/vllm/vllm/v1/attention/backend.py:634`
-
 所以：
 
 ```text
@@ -344,222 +359,210 @@ build_for_cudagraph_capture(cm):
 重写的 backend，可以专门调整 capture 下的 seq_lens / wrapper / workspace / scheduler metadata。
 ```
 
-### 5.3 capture 时禁用 cascade common_prefix
+`build()` 的 `common_prefix_len` 参数已标注为 deprecated、恒为 0，只为兼容树外 builder 保留。
 
-默认 `build_for_cudagraph_capture()` 调用 `build(common_prefix_len=0)`。
+### 5.3 普通路径可以复用 metadata 并更新 block table
 
-这意味着 capture metadata 不走 cascade attention 路径。
-
-原因是 cascade attention 依赖本轮请求的 common prefix 结构，属于动态分支；真实 dispatch 里如果使用 cascade attention，也会禁用 `FULL`，退到 `PIECEWISE` 或 `NONE`。
-
-### 5.4 普通路径可以复用 metadata 并更新 block table
-
-非 capture 路径中，`_build_attention_metadata()` 有一个缓存：
+非 capture 路径中，`build_attn_metadata()` 有一个 `cached_metadata` 缓存，但复用条件很窄：
 
 ```text
-cached_attn_metadata[(kv_cache_spec, builder_type)]
+builder.supports_update_block_table
+且 isinstance(attn_group.kv_cache_spec, MambaSpec)
+且 common_attn_metadata.mamba_prefill_checkpoints is None
 ```
 
-如果另一个 KV cache group 使用相同 builder 和 spec，并且 builder 支持：
+满足时：
 
 ```text
-supports_update_block_table = True
+metadata = builder.update_block_table(cached_metadata, block_table, slot_mapping)
 ```
 
-就可以：
-
-```text
-builder.update_block_table(cached_metadata, new_block_table, new_slot_mapping)
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2421`
-
-这和 cudagraph capture 是两个层面的优化：
-
-```text
-capture 关注 graph replay 的固定 shape；
-update_block_table 关注同一轮内多个 group metadata 构建的复用。
-```
+也就是说，当前主路径里“同 spec 同 builder 的多个 group 只差 block table”的复用只服务 Mamba 状态索引；其它 backend（如 FlashAttention、GDN、ShortConv）虽然声明了 `supports_update_block_table`，但 `build_attn_metadata()` 的这个分支不会对它们生效。
 
 ---
 
 ## 6. FULL cudagraph 下为什么要 padded attention metadata
 
-在 `execute_model()` 中：
+在 `model_state.prepare_attn()` 中：
 
 ```text
-pad_attn = cudagraph_mode == CUDAGraphMode.FULL
+if cudagraph_mode == CUDAGraphMode.FULL:
+    num_reqs  = input_batch.num_reqs_after_padding
+    num_tokens = input_batch.num_tokens_after_padding
+else:
+    num_reqs  = input_batch.num_reqs
+    num_tokens = input_batch.num_tokens
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4196`
 
 如果本轮 dispatch 到 `FULL`，attention 也在完整 graph 内，因此 attention metadata 必须按 captured shape 准备。
 
 ### 6.1 slot_mapping 使用 padded token 数
 
-`_get_slot_mappings()` 在 full graph 或 separate KV update 场景下会按 padded token 数构造：
-
-```text
-num_tokens_padded if pad_attn or has_separate_kv_update else num_tokens_unpadded
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4244`
-
-然后：
-
-```text
-slot_mapping[num_tokens_unpadded:num_tokens_padded].fill_(-1)
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4008`
+`prepare_attn()` 调用 `BlockTables.compute_slot_mappings(..., num_tokens_padded=input_batch.num_tokens_after_padding)`，内核把真实 token 数之后的 slot 全填 `PAD_SLOT_ID`。
 
 ### 6.2 block_table 使用 padded request 数
 
-`_get_block_table()` 内部：
+`prepare_attn()` 调用：
 
 ```text
-blk_table_tensor = block_table.get_device_tensor(num_reqs_padded)
-blk_table_tensor[num_reqs:num_reqs_padded].fill_(NULL_BLOCK_ID)
+block_tables.gather_block_tables(idx_mapping,
+                                num_reqs_padded=input_batch.num_reqs_after_padding,
+                                num_computed_tokens=...)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2249`
-
-这保证 padding request 不会继承旧 request 的 block id。
+内核把 `batch_idx >= num_reqs` 的行整行写 0，保证 padding request 不会继承旧 request 的 block id。
 
 ### 6.3 CommonAttentionMetadata 使用 padded 长度
 
-`cm_base` 中：
+`cm` 中：
 
 ```text
-query_start_loc = self.query_start_loc.gpu[:num_reqs_padded + 1]
-seq_lens = self.seq_lens[:num_reqs_padded]
-num_reqs = num_reqs_padded
-num_actual_tokens = num_tokens_padded
-positions = self.positions[:num_tokens_padded]
+query_start_loc   = input_batch.query_start_loc[:num_reqs + 1]
+seq_lens          = input_batch.seq_lens[:num_reqs]
+num_reqs          = num_reqs
+num_actual_tokens = num_tokens
+positions         = input_batch.positions
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2330`
+其中 `num_reqs` / `num_tokens` 在 FULL 下是 after_padding 值。
 
 注意 `num_actual_tokens` 在 full cudagraph 下实际表达的是“metadata 要暴露给 kernel 的 token 数”，可能已经包含 padding。
 
 ---
 
-## 7. _dummy_run() 中 capture metadata 如何被创建
+## 7. capture metadata 如何被创建
 
-CUDA Graph capture 主要由 `_dummy_run()` 触发。
+CUDA Graph capture 的 metadata 由 `prepare_inputs_to_capture()`（`vllm/v1/worker/gpu/cudagraph_utils.py`）创建，由 `CudaGraphManager.capture()` / `ModelCudaGraphManager.capture()` 在录每张图前调用。
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5657`
-
-### 7.1 dummy run 先构造可控 batch shape
-
-`_dummy_run()` 会根据参数构造：
+### 7.1 先构造可控的 dummy batch
 
 ```text
-num_scheduled_tokens_list
-num_reqs
-max_query_len
-uniform_decode
+num_reqs   = desc.dummy_num_reqs(max_num_reqs)
+num_tokens = desc.num_tokens
+max_query_len = desc.max_query_len or desc.uniform_token_count
+                （FULL 且两者都为 None 时取 num_tokens）
+input_batch = InputBatch.make_dummy(num_reqs, num_tokens, input_buffers, max_query_len=...)
 ```
 
-其中：
+`InputBatch.make_dummy()` 会把：
 
 ```text
-uniform_decode=True  → max_query_len = uniform_decode_query_len
-uniform_decode=False → max_query_len = num_tokens
+seq_lens[num_reqs:] = 0
+query_start_loc[num_reqs + 1:] = num_tokens
+input_ids / positions 前 num_tokens 清零
+is_padding.fill_(True)
 ```
 
-这一步直接影响 attention backend capture 到 decode routine 还是 mixed/prefill routine。
+其中 `uniform_token_count` 不为空时，会保留 `num_tokens // uniform_token_count` 个真实行，其余作为 padding 行。
 
-### 7.2 dummy run 也走 dispatch 和 padding
+### 7.2 dummy block table / slot mapping
 
 ```text
-_determine_batch_execution_and_padding(
-  num_tokens=num_tokens_unpadded,
-  num_reqs=num_reqs,
-  max_num_scheduled_tokens=max_query_len,
-  force_uniform_decode=uniform_decode,
-  force_has_lora=...,
+input_block_tables = block_tables.get_dummy_block_tables(num_reqs)  # 行清零
+slot_mappings      = block_tables.get_dummy_slot_mappings(num_tokens)  # 全部 PAD_SLOT_ID
+```
+
+两者的注释都强调：必须返回 **forward 时同一个持久 tensor**，不能新分配，否则 capture 记录的地址与运行时不一致。
+
+### 7.3 用 for_capture 区分 FULL 与 PIECEWISE
+
+```text
+attn_metadata = model_state.prepare_attn(
+    input_batch,
+    CUDAGraphMode.NONE,
+    input_block_tables,
+    slot_mappings,
+    attn_groups,
+    kv_cache_config,
+    for_capture=full_cudagraph,
 )
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5762`
-
-这样 capture 的 `BatchDescriptor` 与真实 dispatch 的 key 保持一致。
-
-### 7.3 FULL capture 会强制构造 attention metadata
-
-`_dummy_run()` 中：
+`prepare_inputs_to_capture()` 里有一大段注释解释为什么两种图都要建 metadata、但只有 FULL 用 `for_capture=True`：
 
 ```text
-if force_attention or cudagraph_runtime_mode == CUDAGraphMode.FULL:
-    _build_attention_metadata(..., for_cudagraph_capture=is_graph_capturing)
+FULL：attention 在 graph 内，必须生成 capture-safe 的 metadata；
+PIECEWISE：break 点的 attention 在 capture 时 eager 执行，
+           某些 backend（如 linear attention）无法为 prefill 生成 capturable metadata，
+           所以必须 for_capture=False；
+           但 attention-like op（如 sconv / compressor）仍需要 metadata 才能执行。
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5831`
+### 7.4 padding 行在 dummy run 中也要安全
 
-含义是：
+dummy run 没有真实 KV slot，所以：
 
 ```text
-FULL graph capture 必须包含 attention metadata；
-PIECEWISE graph capture 通常可以不 capture attention；
-warmup 即使 mode=NONE，也可以 force_attention 预热 attention backend。
+slot_mappings 全部 PAD_SLOT_ID
+block_tables 行清零（写到保留的 null block）
+is_padding 整块 True
 ```
-
-### 7.4 padding slot 在 dummy run 中也要安全
-
-dummy run 没有真实 KV slot，所以会：
-
-```text
-slot_mappings_by_group.values(): fill_(-1)
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:5821`
 
 这保证 capture / warmup 不会把 dummy token 写入真实 KV cache。
+
+### 7.5 运行时 warmup 走的是同一套路径
+
+`GPUModelRunner._dummy_run()` 通过 `execute_model(dummy_run=True)` 走完整的 dispatch → prepare_inputs → prepare_attn → forward 链路，其中 `for_capture` 条件是：
+
+```text
+for_capture = dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL
+```
+
+所以 warmup 时 FULL 图的 metadata 会被重新 stage，PIECEWISE 图则按普通路径构建。
 
 ---
 
 ## 8. AttentionCGSupport：backend 如何声明能力
 
-`AttentionMetadataBuilder` 用 `_cudagraph_support` 声明 full cudagraph 支持级别。
-
-位置：`code/vllm/vllm/v1/attention/backend.py:516`
-
-枚举含义：
+`AttentionMetadataBuilder` 用 `_cudagraph_support` 声明 full cudagraph 支持级别，定义在 `vllm/v1/attention/backend.py` 的 `AttentionCGSupport`：
 
 ```text
-ALWAYS
+ALWAYS (=3)
   支持 mixed prefill-decode 和 uniform decode 的 full cudagraph。
 
-UNIFORM_BATCH
+UNIFORM_BATCH (=2)
   只支持所有 request query length 一致的 batch。
   普通 decode 和 spec decode 验证步通常属于这个场景。
 
-UNIFORM_SINGLE_TOKEN_DECODE
+UNIFORM_SINGLE_TOKEN_DECODE (=1)
   只支持 query_len == 1 的 decode。
 
-NEVER
+NEVER (=0)
   不支持 full cudagraph attention。
 ```
 
-`init_attn_backend()` 会遍历所有 attention group，取最小能力：
+不要直接读 `_cudagraph_support`，要调用 classmethod：
+
+```text
+builder.get_cudagraph_support(vllm_config, kv_cache_spec)
+```
+
+因为部分 backend 会按配置动态返回（例如 FlashInfer 在 DCP / fa2 native decode / trtllm 可用性之间切换）。
+
+`init_attn_backend()` 建好每个 `AttentionGroup` 的 metadata builder 之后，调用 `get_attn_cg_support()` 取最弱能力：
 
 ```text
 min_cg_support = min(all builder.get_cudagraph_support(...))
+min_cg_attn_backend = 报出最弱能力的 backend 名
+→ AttentionCGSupportInfo(min_cg_support, min_cg_attn_backend)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu/attn_utils.py:118`
+`AttentionCGSupportInfo.narrow()` 允许在 `init_attn_backend()` 之外建立的 group（例如 encoder-only 层）继续收紧这个结论。
 
-然后 `GPUModelRunner._check_and_update_cudagraph_mode()` 会据此修正最终 `cudagraph_mode`。
-
-这解释了为什么某些模型虽然配置了 `FULL`，最终也可能退到：
+随后 `GPUModelRunner` 调用 `compilation_config.resolve_cudagraph_mode_and_sizes(min_cg_support, ...)` 修正最终 `cudagraph_mode`：
 
 ```text
-FULL_AND_PIECEWISE
-FULL_DECODE_ONLY
-PIECEWISE
-NONE
+mixed FULL 但 backend 不是 ALWAYS
+  → 有 piecewise 切分就 FULL_AND_PIECEWISE，否则 FULL_DECODE_ONLY
+decode FULL 但 backend NEVER
+  → 有 piecewise 编译就 PIECEWISE，否则 NONE
+spec decode（uniform_decode_query_len > 1）但 backend 弱于 UNIFORM_BATCH
+  → PIECEWISE 或 NONE
+没有 compiled 子模块也没有 breakable cudagraph
+  → without_piecewise()
 ```
+
+`NEVER` 且配置了 mixed FULL 时会直接 `ValueError` 提示改用 `PIECEWISE`。
 
 ---
 
@@ -573,9 +576,8 @@ NONE
 
 ```text
 _cudagraph_support = ALWAYS
+supports_draft_decode_metadata_update = True（R-SWA 时为 False）
 ```
-
-位置：`code/vllm/vllm/v1/attention/backends/triton_attn.py:98`
 
 它重写了 `build_for_cudagraph_capture()`：
 
@@ -584,8 +586,6 @@ attn_metadata = self.build(0, common_attn_metadata)
 attn_metadata.seq_lens.fill_(1)
 return attn_metadata
 ```
-
-位置：`code/vllm/vllm/v1/attention/backends/triton_attn.py:173`
 
 注释说明：
 
@@ -603,36 +603,43 @@ capture metadata 不一定等于真实请求 metadata；
 
 ### 9.2 FlashAttention
 
-`FlashAttentionMetadataBuilder` 支持 `update_block_table`：
+`FlashAttentionMetadataBuilder` 的 `_cudagraph_support` 按 FA 版本决定：
+
+```text
+FA3 / FA4 或 XPU → ALWAYS
+其它（FA2）      → UNIFORM_BATCH
+```
+
+并且：
 
 ```text
 supports_update_block_table = True
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/flash_attn.py:318`
+FlashAttention metadata 中比较特殊的是 `scheduler_metadata`。
 
-它会根据 FA 版本声明 cudagraph 能力：
-
-```text
-FA3 / XPU → 更强的 full cudagraph 支持
-FA2      → 通常限制到 UNIFORM_BATCH
-```
-
-位置：`code/vllm/vllm/v1/attention/backends/flash_attn.py:294`
-
-FlashAttention metadata 中比较特殊的是 `scheduler_metadata`：
+当 `use_full_cuda_graph and aot_schedule` 时，builder 会预分配固定大小：
 
 ```text
-scheduler_metadata
-prefix_scheduler_metadata
-max_num_splits
+self.scheduler_metadata = zeros(1 + round_up(max_batch_size, 4) * 4)
+max_batch_size = max(max_num_seqs, max_cudagraph_size)
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/flash_attn.py:265`
+大小里的 `+1` 是 tile_count_semaphore，每 batch 元素 4 个 slot 分别是 prepare_varlen / dynamic_split / sort_batches / head_swizzle。
 
-在 FA3 + full cudagraph 下，builder 会预分配固定大小的 `self.scheduler_metadata`，build 时把本轮 scheduler metadata copy 进去，并把剩余部分置 0。
+同时设定 split 上界：
 
-位置：`code/vllm/vllm/v1/attention/backends/flash_attn.py:562`
+```text
+self.max_num_splits = attention_config.flash_attn_max_num_splits_for_cuda_graph
+```
+
+`_store_scheduler_metadata()` 在 build 时把本轮 scheduler metadata 拷到固定 buffer 的前 n 项，并把剩余部分置 0：
+
+```text
+self.scheduler_metadata[:n] = scheduler_metadata
+self.scheduler_metadata[n:] = 0
+return self.scheduler_metadata[:n]
+```
 
 目的：
 
@@ -643,15 +650,21 @@ max_num_splits
 
 ### 9.3 FlashInfer
 
-`FlashInferMetadataBuilder` 的特殊点是 wrapper / plan 对象。
-
-它在 full cudagraph decode 启用时会为不同 batch size 准备独立 decode wrapper：
+`FlashInferMetadataBuilder.get_cudagraph_support()` 是动态的：
 
 ```text
-_decode_wrappers_cudagraph: dict[int, BatchDecodeWithPagedKVCacheWrapper]
+decode_context_parallel_size > 1 → UNIFORM_SINGLE_TOKEN_DECODE
+fa2 native decode + causal          → UNIFORM_BATCH
+fa2 native decode + non-causal      → UNIFORM_SINGLE_TOKEN_DECODE
+trtllm attention 可用（且 XQA 头维度/量化满足）→ UNIFORM_BATCH
+否则                                → NEVER
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/flashinfer.py:597`
+它的特殊点是 wrapper / plan 对象。`_get_decode_wrapper()` 在 `use_cudagraph=True` 时按 batch size 和 `q_len_per_req` 缓存独立 wrapper：
+
+```text
+_decode_wrappers_cudagraph[(batch_size, q_len_per_req)]
+```
 
 构造 cudagraph decode wrapper 时会传：
 
@@ -662,74 +675,64 @@ paged_kv_indices_buffer=...
 paged_kv_last_page_len_buffer=...
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/flashinfer.py:808`
-
 这说明 FlashInfer 的 CUDA Graph 兼容性不只依赖 tensor shape，还依赖 FlashInfer wrapper 内部 plan 是否使用固定 buffer。
-
-在 `build()` 中，decode path 会根据是否使用 cudagraph，选择 cudagraph wrapper 或普通 wrapper，并调用 `fast_plan_decode()` 准备 decode plan。
-
-位置：`code/vllm/vllm/v1/attention/backends/flashinfer.py:1243`
 
 ### 9.4 MLA backend
 
-MLA 系列 backend 多数声明：
+MLA 系列 backend 的能力分布（当前代码）：
 
 ```text
-UNIFORM_BATCH
+FlashInferMLAMetadataBuilder        ALWAYS
+FlashAttnMLAMetadataBuilder         UNIFORM_BATCH
+FlashMLAMetadataBuilder             UNIFORM_BATCH
+TritonMLAMetadataBuilder            UNIFORM_BATCH
+AiterMLAMetadataBuilder             UNIFORM_BATCH
+TokenspeedMLAMetadataBuilder        UNIFORM_BATCH
+FlashInferMLASparse*Builder         UNIFORM_BATCH
+FlashMLASparseMetadataBuilder       UNIFORM_BATCH
+ROCMAiterMLASparseMetadataBuilder   UNIFORM_BATCH
+DeepseekSparseSWAMetadataBuilder    UNIFORM_BATCH
+CutlassMLAMetadataBuilder           UNIFORM_SINGLE_TOKEN_DECODE
+XPUMLASparseMetadataBuilder         NEVER
+KpoolTailMetadataBuilder            ALWAYS
 ```
-
-例如：
-
-- `FlashInferMLAMetadataBuilder`：`code/vllm/vllm/v1/attention/backends/mla/flashinfer_mla.py:33`
-- `FlashMLAMetadataBuilder`：`code/vllm/vllm/v1/attention/backends/mla/flashmla.py:110`
-- `TritonMLAMetadataBuilder`：`code/vllm/vllm/v1/attention/backends/mla/triton_mla.py:32`
 
 含义是：
 
 ```text
-MLA full cudagraph 通常只覆盖 uniform decode / spec decode 验证这类 query length 一致场景；
-mixed prefill-decode 要退到 PIECEWISE 或 NONE。
+多数 MLA full cudagraph 只覆盖 uniform decode / spec decode 验证这类 query length 一致场景；
+mixed prefill-decode 要退到 PIECEWISE 或 NONE；
+Cutlass MLA 只覆盖单 token decode。
 ```
-
-某些 MLA backend 只支持：
-
-```text
-UNIFORM_SINGLE_TOKEN_DECODE
-```
-
-例如 Cutlass MLA。
-
-位置：`code/vllm/vllm/v1/attention/backends/mla/cutlass_mla.py:32`
 
 ### 9.5 Mamba / GDN / Linear 类 backend
 
 这类 backend 不一定是传统 attention，但仍通过同一套 attention metadata builder 接口参与 dispatch。
 
-例如 Mamba 声明：
+`BaseMambaAttentionMetadataBuilder`：
 
 ```text
 _cudagraph_support = UNIFORM_BATCH
+supports_update_block_table = True（有 spec decode 时关闭）
 ```
 
-位置：`code/vllm/vllm/v1/attention/backends/mamba_attn.py:81`
-
-`_build_attention_metadata()` 还会在 spec decode 下给 Mamba2 / GDN builder 传额外字段：
+它重写的 `build_for_cudagraph_capture()` 明确只支持 decode：
 
 ```text
-num_accepted_tokens
-num_decode_draft_tokens_cpu
-prev_last_scheduled_idx
+assert max_query_len <= 1 + num_spec_tokens
+assert num_reqs <= decode_cudagraph_max_bs
+assert max_query_len == 1 + num_spec_tokens
+num_accepted_tokens = diff(query_start_loc)（有 spec token 时）
+return self.build(0, cm, num_accepted_tokens=num_accepted_tokens)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2398`
-
-这些字段也要按 `num_reqs_padded` 切片，否则 full graph 下 shape 不一致。
+`GDN`、`ShortConv`、`LinearAttention` 等状态类 backend 也是 `UNIFORM_BATCH` 或 `UNIFORM_SINGLE_TOKEN_DECODE`，同样需要按 padded request 数切片，否则 full graph 下 shape 不一致。
 
 ---
 
 ## 10. block_table / slot_mapping 的可更新性
 
-### 10.1 为什么要 update_block_table()
+### 10.1 update_block_table()
 
 在 hybrid KV cache 或多个 KV cache group 场景中，不同 group 的 metadata 可能完全相同，只是：
 
@@ -752,7 +755,7 @@ supports_update_block_table = True
 update_block_table(metadata, blk_table, slot_mapping)
 ```
 
-接口位置：`code/vllm/vllm/v1/attention/backend.py:619`
+接口在 `vllm/v1/attention/backend.py`，注释说明只有 `supports_update_block_table=True` 时才需要实现。
 
 ### 10.2 它和 cudagraph replay 的关系
 
@@ -766,192 +769,204 @@ metadata 对象结构可以复用；
 不要每轮创建完全不同的 Python 对象结构和 kernel 分支。
 ```
 
-### 10.3 FlashAttention 的例子
+### 10.3 当前主路径的复用范围
 
-FlashAttention 支持 `supports_update_block_table=True`。
-
-因此同一轮多个 KV group 如果只差 block table，就可以复用 metadata，再替换：
+如第 5.3 节所述，`build_attn_metadata()` 里的复用只对满足以下条件的 group 生效：
 
 ```text
-block_table
-slot_mapping
+supports_update_block_table
+且 kv_cache_spec 是 MambaSpec
+且 mamba_prefill_checkpoints is None
 ```
 
-这对 hybrid model / KV sharing 场景很重要。
+注释说明：同 spec 同 builder 的 Mamba group 只差 state 索引，后面的 group 从第一个 group 的 metadata 重新 gather 即可；capture 时也这样做，让 FULL graph 共享 batch 级 buffer。
 
 ---
 
-## 11. spec decode 下为什么要 unpadded metadata
+## 11. spec decode：drafter 有自己的 cudagraph manager
 
-`_build_attention_metadata()` 返回两个对象：
+主模型 metadata 的 padded 形态不会被 drafter 复用。当前代码里 drafter / speculator 有独立的一套：
 
 ```text
-attn_metadata
-spec_decode_common_attn_metadata
+SpeculatorCudaGraphManager（vllm/v1/worker/gpu/spec_decode/autoregressive/cudagraph_utils.py）
+DFlashCudaGraphManager（vllm/v1/worker/gpu/spec_decode/dflash/cudagraph.py）
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2222`
+各自维护自己的 `BatchExecutionDescriptor` 候选和 capture 循环，并在 `propose()` 中自己调用 `dispatch_cg_and_sync_dp()`（见 `spec_decode/autoregressive/speculator.py`）。
 
-`attn_metadata` 给主模型 forward 使用；`spec_decode_common_attn_metadata` 会给 drafter / proposer 使用。
-
-如果 full cudagraph 导致 metadata 被 padding：
+几个值得注意的点：
 
 ```text
-num_reqs != num_reqs_padded
-或
-num_tokens != num_tokens_padded
+1. SpeculatorCudaGraphManager.capture() 每次 warmup / capture 都重新构建 dummy 输入
+   和 attention metadata（prepare_inputs_to_capture(..., slot_mappings_buffer=...)），
+   因为共享持久 buffer 里的 query_start_loc / seq_lens / FA3 scheduler metadata
+   内容必须与被 capture 的 descriptor 一致；
+2. SpeculatorBatchDescriptor 在 BatchExecutionDescriptor 上加了 num_speculative_tokens，
+   动态 spec decode 会为每个 draft token 数展开一张图；
+3. AttentionMetadataBuilder.supports_draft_decode_metadata_update
+   表示 update_draft_decode_metadata() 可以用 capture-safe 算子从持久 device buffer
+   重建全部 decode metadata，从而把“刷新 metadata”录进 draft decode graph，
+   步骤之间与批次之间都不需要再 eager build。
 ```
 
-则会：
+也就是说：
 
 ```text
-spec_decode_common_attn_metadata = spec_decode_common_attn_metadata.unpadded(
-    num_tokens, num_reqs
-)
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2499`
-
-原因注释也写得很直接：
-
-```text
-drafter 目前仍只使用 piecewise cudagraph，并且会直接修改 attention metadata；
-因此它不想使用 padded attention metadata。
-```
-
-这说明：
-
-```text
-主模型 full graph 需要 padded metadata；
-draft/spec 路径可能仍需要真实 unpadded metadata；
-两者不能混用。
+主模型 FULL graph 需要 padded metadata；
+drafter 需要的是“按自己 dispatch 出来的 descriptor”固定的 metadata；
+两者各自独立，不共享同一个 metadata 对象的 shape 语义。
 ```
 
 ---
 
 ## 12. encoder / cross attention 的 capture 处理
 
-`_build_attention_metadata()` 会按 KV cache group 调用：
+`_get_encoder_seq_lens()`（`vllm/v1/worker/gpu/model_states/encoder_decoder.py`）按 KV cache group 生成 encoder seq lens：
 
 ```text
-_get_encoder_seq_lens(..., for_cudagraph_capture=for_cudagraph_capture)
+for_capture=False → encoder_seq_lens 只填真实调度到的行
+for_capture=True  → 全部填 self.max_encoder_len
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2455`
+注释说明 capture 时要用足够大的 encoder length，让 `max_seqlen_k` 以正确的值被录进 cross-attention。
 
-如果是 `CrossAttentionSpec`，encoder seq lens 会进入 common metadata。
+只有 `CrossAttentionManager` 类型的 KV cache group 会拿到这份 seq lens；写入时还会把 `encoder_seq_lens_gpu[num_reqs:]` 置 0，保证 padding 行安全。
 
-capture 时有专门处理：
+真实 runtime 中，encoder-decoder 首轮带 encoder inputs 时走 eager：
 
 ```text
-During CUDA graph capture, we need to use realistic encoder lengths
-so that max_seqlen_k is captured with the correct value.
+skip_compiled = is_encoder_decoder and scheduler_output.scheduled_encoder_inputs
+need_eager    = is_profile or skip_compiled
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:1873`
-
-但真实 runtime dispatch 中，encoder-decoder 首轮有 encoder output 时会禁用 `FULL`，并且 `set_forward_context(skip_compiled=has_encoder_input)`。
 
 这两层一起保证：
 
 ```text
 可预测的 decoder step 可以走 cudagraph；
-带 encoder input/output 的动态首轮不强行走 full graph。
+带 encoder input 的动态首轮既不走 compiled，也不走 cudagraph。
 ```
 
 ---
 
 ## 13. ubatch / DBO 下的 metadata 切分
 
-如果启用 microbatching / DBO，`_build_attention_metadata()` 的输出不是一个 dict，而是：
+如果启用 microbatching / DBO，attention metadata 不是一个 dict，而是每个 microbatch 一份。
+
+### 13.1 每个 ubatch 一套 metadata builder
+
+`init_attn_backend()` 里：
 
 ```text
-list[dict[layer_name, AttentionMetadata]]
+num_metadata_builders = get_num_ubatches(vllm_config.parallel_config)
 ```
 
-初始化：
+注释说明原因：
 
 ```text
-attn_metadata = [dict() for _ in range(len(ubatch_slices))]
+microbatch 并发构建 metadata，部分 builder 把准备好的 metadata 存在自己身上
+（MLA 存在 prefill backend 上），因此每个 ubatch 需要自己的 builder。
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2235`
+同时 microbatches 共享同一个 attention backend workspace（它们都在同一条 compute stream 上串行发 attention），所以除了第一个 builder 用 `_get_workspace_buffer()` 之外，其余 builder 都 `set_workspace_buffer()` 复用同一块。
 
-每个 ubatch 会调用：
+### 13.2 每个 ubatch 用 ubatch_idx 构建
+
+`UBatchRunner.prepare()`（`vllm/v1/worker/gpu/ubatch_utils.py`）：
 
 ```text
-split_attn_metadata(ubatch_slices, cm)
+for i, ubatch_slice in enumerate(ubatch_slices):
+    ubatch = _slice_input_batch(input_batch, ubatch_slice, ...)
+    ubatch_slot_mappings = slot_mappings[:, ubatch_slice.token_slice]
+    ubatch_block_tables = block_tables[:, ubatch_slice.request_slice]
+    model_state.prepare_attn(ubatch, cg_mode, ubatch_block_tables, ubatch_slot_mappings,
+                             attn_groups, kv_cache_config,
+                             ubatch_idx=i,
+                             for_capture=for_capture)
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2491`
+`ubatch_idx` 一路传到 `build_attn_metadata()` → `attn_group.get_metadata_builder(ubatch_idx)`。
 
-对 full cudagraph 来说，ubatch 也必须和 padded shape 对齐，所以 `execute_model()` 会区分：
+### 13.3 padded / unpadded 的边界
+
+`_slice_input_batch()` 里明确区分：
 
 ```text
-ubatch_slices
-ubatch_slices_padded
+num_reqs_padded / num_tokens_padded：slice 的完整跨度（含 CUDA graph padding）
+num_reqs / num_tokens：截断到真实 request / token 的部分
 ```
 
-并在 `pad_attn=True` 时使用 padded slices。
+所以 trailing microbatch 即使整段落在 padding 里，也能得到一个“0 个 query token”的合法 batch，和 dummy run 的形状一致。
 
 ---
 
-## 14. cascade attention 为什么和 FULL cudagraph 冲突
+## 14. decode 图与 prefill 图的 metadata 差异
 
-cascade attention 会把 attention 拆成：
+当前 capture 网格把两类图分开录，metadata 形态也不同。
+
+### 14.1 request-keyed decode 图（uniform decode）
 
 ```text
-common prefix kernel
-suffix kernel
+BatchExecutionDescriptor(num_tokens = num_reqs * q,
+                         num_reqs    = num_reqs,
+                         uniform_token_count = q)
 ```
 
-其 metadata 包含：
+metadata 特点：
 
 ```text
-common_prefix_len
-cu_prefix_query_lens
-prefix_kv_lens
-suffix_kv_lens
-prefix_scheduler_metadata
+num_reqs / num_tokens 都是固定值；
+每请求 query 长度恒为 q，backend 可以选 decode routine；
+FA3 这类 backend 会按 q 预分配 scheduler metadata / split 上界。
 ```
 
-这些字段取决于本轮请求之间共享 prefix 的长度。
-
-`_compute_cascade_attn_prefix_lens()` 会按当前 batch 动态计算 common prefix。
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:2511`
-
-因此真实 dispatch 时，如果使用 cascade attention：
+### 14.2 token-keyed prefill / mixed 图
 
 ```text
-invalid_modes={CUDAGraphMode.FULL}
+BatchExecutionDescriptor(num_tokens = N,
+                         num_reqs    = None（PIECEWISE）或 min(N, max_num_reqs)（FULL）,
+                         uniform_token_count = None,
+                         max_query_len = 可能为 None)
 ```
 
-也就是说：
+metadata 特点：
 
 ```text
-cascade attention 可以和 PIECEWISE 或 eager 共存；
-但不进入 full cudagraph capture/replay。
+只固定 token 数；
+query 长度分布可以变化，所以 capture 时用 num_tokens 作为 max_query_len 上界
+（prepare_inputs_to_capture 里 full_cudagraph 且 max_query_len 为 None 时）；
+PIECEWISE 下 num_reqs 不做 padding，attention 按真实 shape 执行。
 ```
 
 ---
 
 ## 15. ForwardContext 中 metadata 的作用
 
-`_build_attention_metadata()` 生成的结果不会直接作为参数传给每个 attention layer，而是放入 `ForwardContext`：
+`build_attn_metadata()` 生成的结果不会直接作为参数传给每个 attention layer。
+
+PIECEWISE / eager：
 
 ```text
 set_forward_context(
   attn_metadata,
   vllm_config,
+  num_tokens=...,
   cudagraph_runtime_mode=cudagraph_mode,
-  batch_descriptor=batch_desc,
-  slot_mapping=slot_mappings,
-  ubatch_slices=ubatch_slices_padded,
+  num_tokens_across_dp=...,
+  batch_descriptor=BatchDescriptor(...),
+  ubatch_slices=...,
+  slot_mapping=slot_mappings_by_layer,
+  skip_compiled=...,
+  is_padding=...,
 )
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:4303`
+FULL：
+
+```text
+metadata 直接用于写回 capture 时固定的持久 buffer，
+随后 cudagraph_manager.run_fullgraph(batch_desc) replay；
+这条路径不重新 set_forward_context。
+```
 
 `ForwardContext` 中的关键字段：
 
@@ -961,10 +976,10 @@ slot_mapping
 cudagraph_runtime_mode
 batch_descriptor
 ubatch_slices
+dp_metadata
 skip_compiled
+is_padding
 ```
-
-位置：`code/vllm/vllm/forward_context.py:128`
 
 attention layer 在 forward 时从 context 中按 layer name 取自己的 metadata。
 
@@ -988,15 +1003,15 @@ metadata dataclass 类型
 关键 tensor shape
 kernel routine 分支
 wrapper / plan 类型
-batch_descriptor 对应的 padded num_tokens / num_reqs
-max_query_len 对应的 decode/prefill routine
+descriptor 对应的 num_tokens / num_reqs / uniform_token_count
+max_query_len 对应的 decode / prefill routine
 ```
 
 例如：
 
 ```text
 capture 是 uniform decode，replay 不能突然变成 mixed prefill-decode；
-capture 是 FULL metadata，replay 不能换成 cascade metadata；
+capture 是 FULL metadata，replay 不能换成 PIECEWISE 的 metadata 布局；
 FlashInfer cudagraph decode wrapper 不能换成普通 decode wrapper。
 ```
 
@@ -1016,19 +1031,20 @@ paged_kv_last_page_len 内容
 
 ```text
 tensor 地址和 shape 稳定；
-backend 允许用同一 metadata 对象/同一 wrapper 表达这些变化；
+backend 允许用同一 metadata 对象 / 同一 wrapper 表达这些变化；
 padding 区域被安全填充。
 ```
 
 ### 16.3 需要特殊防护的内容
 
 ```text
-padding request 的 block_table
-padding token 的 slot_mapping
-FA scheduler_metadata 未使用区域
+padding request 的 block_table 行（必须为 0）
+padding token 的 slot_mapping（必须为 PAD_SLOT_ID）
+FA scheduler_metadata 未使用区域（必须清零）
 FlashInfer paged_kv buffers
-async spec decode 下 CPU/GPU seq_lens 权威来源
-DCP local seq_lens
+DCP local seq_lens / 上界
+rswa_prefix_lens 的 padding 行（必须为 0）
+cross attention 的 encoder_seq_lens padding 行（必须为 0）
 ```
 
 这些字段如果处理不好，常见错误不是“无法 capture”，而是：
@@ -1048,81 +1064,80 @@ CPU/GPU metadata 不一致。
 ### 17.1 普通 decode + FULL cudagraph
 
 ```text
-uniform_decode=True
-max_query_len=1
-num_tokens_padded = captured size
-num_reqs_padded = captured request count
-pad_attn=True
+uniform_token_count = 1
+max_query_len = 1
+num_tokens_after_padding = captured num_tokens
+num_reqs_after_padding  = captured num_reqs
+cg_mode = FULL
 ```
 
 metadata 特点：
 
 ```text
 query_start_loc / seq_lens 按 padded req 数切片；
-slot_mapping 按 padded token 数切片，padding 部分为 -1；
-block_table padding rows 为 NULL_BLOCK_ID；
+slot_mapping 按 padded token 数，尾部为 PAD_SLOT_ID；
+block_table padding 行为 0；
 backend build 出 decode routine 对应 metadata；
-ForwardContext 中 cudagraph_runtime_mode=FULL。
+运行时 manager 直接 replay，不再 set_forward_context。
 ```
 
 ### 17.2 spec decode 验证步 + FULL cudagraph
 
 ```text
-uniform_decode=True
-max_query_len=1 + num_speculative_tokens
+uniform_token_count = decode_query_len
+max_query_len = decode_query_len
 ```
 
 metadata 特点：
 
 ```text
-主模型可以用 padded metadata；
-drafter/proposer 可能需要 unpadded spec_decode_common_attn_metadata；
-backend 必须至少支持 UNIFORM_BATCH。
+主模型用 padded metadata（num_tokens = num_reqs * decode_query_len）；
+drafter 用自己的 SpeculatorCudaGraphManager / DFlashCudaGraphManager dispatch 和 capture；
+backend 至少需要 UNIFORM_BATCH，否则初始化阶段就被降级。
 ```
 
 ### 17.3 mixed prefill-decode + FULL_AND_PIECEWISE
 
 ```text
-uniform_decode=False
-max_query_len=最长 prefill chunk
+uniform_token_count = None
+max_query_len = 最长 prefill chunk
 ```
 
 典型 dispatch：
 
 ```text
-FULL decode key 不匹配；
-PIECEWISE key 命中；
+FULL decode 图不匹配（uniform_token_count 对不上）；
+token-keyed PIECEWISE 图命中；
 attention 不进入 full graph；
-metadata 按真实 token/requires 构造，或只为 eager attention 构造。
+metadata 按真实 token / request 数构造（for_capture=False）。
 ```
 
-### 17.4 cascade attention
+### 17.4 有 padding request 的 FULL 图
 
 ```text
-common_prefix_len > 0
+num_reqs = 13，captured num_reqs = 16
 ```
 
 metadata 特点：
 
 ```text
-会生成 prefix/suffix 相关字段；
-FULL 被禁用；
-不会作为 full cudagraph capture 的 metadata 形态。
+14..16 行的 seq_lens = 0
+14..16 行的 block_table = 0
+13..16 的 slot_mapping = PAD_SLOT_ID
+rswa_prefix_lens / encoder_seq_lens 的 padding 行 = 0
 ```
 
 ### 17.5 encoder-decoder 首轮
 
 ```text
-has_encoder_input=True
-has_encoder_output=True
+scheduled_encoder_inputs 非空
 ```
 
 metadata 特点：
 
 ```text
 cross attention group 需要 encoder_seq_lens；
-FULL 被禁用；
-skip_compiled=True；
+skip_compiled = True → need_eager → cg_mode = NONE；
 后续纯 decoder step 才可能进入 cudagraph。
 ```
 
@@ -1133,59 +1148,73 @@ skip_compiled=True；
 ### 18.1 execute_model 中的 attention metadata
 
 ```text
-cudagraph_mode, batch_desc, should_ubatch, num_tokens_across_dp, _ = \
-    _determine_batch_execution_and_padding(...)
+batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(...)
+cg_mode = batch_desc.cg_mode
 
-pad_attn = cudagraph_mode == CUDAGraphMode.FULL
+input_batch = prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
+block_tables, slot_mappings = prepare_attn(input_batch)
+#   gather_block_tables(..., num_reqs_padded=num_reqs_after_padding)
+#   compute_slot_mappings(..., num_tokens_padded=num_tokens_after_padding)
 
-slot_mappings_by_group, slot_mappings = _get_slot_mappings(
-    num_tokens_padded = num_tokens_padded if pad_attn else num_tokens_unpadded,
-    num_reqs_padded = num_reqs_padded if pad_attn else num_reqs,
-    num_tokens_unpadded = num_tokens_unpadded,
-)
+if batch_desc.num_ubatches > 1:
+    ubatch_state = ubatch_runner.prepare(input_batch, block_tables, slot_mappings,
+                                        batch_desc, dp_sync_state, for_capture=...)
+else:
+    slot_mappings_by_layer = build_slot_mappings_by_layer(slot_mappings, kv_cache_config)
+    attn_metadata = model_state.prepare_attn(
+        input_batch,
+        cg_mode,
+        block_tables,
+        slot_mappings,
+        attn_groups,
+        kv_cache_config,
+        for_capture=(dummy_run and cg_mode == CUDAGraphMode.FULL),
+    )
 
-attn_metadata, spec_common = _build_attention_metadata(
-    num_tokens = num_tokens_unpadded,
-    num_tokens_padded = num_tokens_padded if pad_attn else None,
-    num_reqs = num_reqs,
-    num_reqs_padded = num_reqs_padded if pad_attn else None,
-    max_query_len = max_num_scheduled_tokens,
-    slot_mappings = slot_mappings_by_group,
-)
-
-with set_forward_context(attn_metadata, cudagraph_runtime_mode=cudagraph_mode, ...):
-    self.model(...)
+if cg_mode == FULL:
+    model_output = cudagraph_manager.run_fullgraph(batch_desc)
+else:
+    with set_forward_context(attn_metadata, vllm_config, ...):
+        model_output = ...
 ```
 
-### 18.2 capture 中的 attention metadata
+### 18.2 model_state.prepare_attn 里的尺寸选择
 
 ```text
-_dummy_run(..., cudagraph_runtime_mode=FULL, is_graph_capturing=True):
-  max_query_len = uniform_decode_query_len if uniform_decode else num_tokens
-  cudagraph_mode, batch_desc = _determine_batch_execution_and_padding(...)
+if cudagraph_mode == FULL:
+    num_reqs, num_tokens = input_batch.num_reqs_after_padding, input_batch.num_tokens_after_padding
+else:
+    num_reqs, num_tokens = input_batch.num_reqs, input_batch.num_tokens
 
-  attn_metadata = _build_attention_metadata(
-      num_tokens = num_tokens_unpadded,
-      num_tokens_padded = batch_desc.num_tokens,
-      num_reqs = num_reqs,
-      num_reqs_padded = batch_desc.num_reqs,
-      max_query_len = max_query_len,
-      for_cudagraph_capture = True,
-  )
+max_seq_len = self.max_model_len if for_capture else seq_lens_cpu_upper_bound[:num_reqs].max()
 
-  with set_forward_context(..., cudagraph_runtime_mode=FULL, batch_descriptor=batch_desc):
-      self.model(...)
+attn_metadata = build_attn_metadata(
+    attn_groups=attn_groups,
+    num_reqs=num_reqs,
+    num_tokens=num_tokens,
+    query_start_loc_gpu=input_batch.query_start_loc[:num_reqs + 1],
+    query_start_loc_cpu=torch.from_numpy(input_batch.query_start_loc_np[:num_reqs + 1]),
+    max_query_len=max_query_len,
+    seq_lens=input_batch.seq_lens,
+    max_seq_len=max_seq_len,
+    block_tables=block_tables,
+    slot_mappings=slot_mappings,
+    kv_cache_config=kv_cache_config,
+    for_cudagraph_capture=for_capture,
+    ...
+)
 ```
 
 ### 18.3 builder 分支
 
 ```text
-if for_cudagraph_capture:
-    metadata = builder.build_for_cudagraph_capture(cm)
-elif can_reuse_metadata_and_update_block_table:
-    metadata = builder.update_block_table(cached, cm.block_table, cm.slot_mapping)
+if can_reuse_metadata_and_update_block_table:
+    metadata = attn_group.get_metadata_builder(ubatch_idx).update_block_table(
+        cached, block_table, slot_mapping)
+elif for_cudagraph_capture:
+    metadata = attn_group.build_metadata_for_cudagraph_capture(cm, ubatch_idx)
 else:
-    metadata = builder.build(common_prefix_len, cm, ...)
+    metadata = attn_group.build_metadata(cm, ubatch_idx, **extra_kwargs)
 ```
 
 ---

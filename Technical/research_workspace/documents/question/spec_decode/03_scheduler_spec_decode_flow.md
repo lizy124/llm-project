@@ -2,13 +2,15 @@
 
 源码位置：
 
-- `code/vllm/vllm/v1/core/sched/scheduler.py`
-- `code/vllm/vllm/v1/core/sched/output.py`
-- `code/vllm/vllm/v1/request.py`
-- `code/vllm/vllm/v1/engine/core.py`
-- `code/vllm/vllm/v1/outputs.py`
+- `vllm/v1/core/sched/scheduler.py`
+- `vllm/v1/core/sched/async_scheduler.py`
+- `vllm/v1/core/sched/output.py`
+- `vllm/v1/request.py`
+- `vllm/v1/engine/core.py`
+- `vllm/v1/outputs.py`
+- `vllm/config/vllm.py`
 
-本问题关注：Scheduler 在 speculative decoding 中到底做什么；它如何把 `Request.spec_token_ids` 转成 `SchedulerOutput.scheduled_spec_decode_tokens`；`token_budget`、`num_computed_tokens`、`num_tokens_with_spec`、`num_lookahead_tokens` 如何共同决定本轮验证多少 draft tokens；KV block 分配、preemption、structured output、async scheduling、batch queue 和 `update_from_output()` 又如何修正接受 / 拒绝后的请求状态。
+本问题关注：Scheduler 在 speculative decoding 中到底做什么；它如何把 `Request.spec_token_ids` 转成 `SchedulerOutput.scheduled_spec_decode_tokens`；`token_budget`、`input_budget`、`draft_slots`、`num_computed_tokens`、`num_tokens_with_spec`、`num_lookahead_tokens` 如何共同决定本轮验证多少 draft tokens；KV block 分配、preemption、structured output、async scheduling、batch queue 和 `update_from_output()` 又如何修正接受 / 拒绝后的请求状态。
 
 ---
 
@@ -43,7 +45,7 @@
   → 09_output_recovery_and_scheduler_update.md
 ```
 
-本篇只聚焦 Scheduler 侧，不展开 `GPUModelRunner` 如何构造 `SpecDecodeMetadata` 或 `RejectionSampler` 如何采样；那些内容放在后续专题。
+本篇只聚焦 Scheduler 侧，不展开 `GPUModelRunner` 如何把 draft 拼进 input_ids 或 `RejectionSampler` 如何采样；那些内容放在后续专题。
 
 ---
 
@@ -120,7 +122,8 @@ Request.spec_token_ids
   → Request.output_token_ids
 
 产生下一轮 draft：
-ModelRunner.propose_draft_token_ids()
+speculator.propose()
+  → RequestState.draft_tokens
   → DraftTokenIds
   → Scheduler.update_draft_token_ids()
   → Request.spec_token_ids
@@ -130,29 +133,30 @@ ModelRunner.propose_draft_token_ids()
 
 ## 3. Request 上的 spec decode 状态
 
-`Request` 定义在：`code/vllm/vllm/v1/request.py:59`
+`Request` 定义在：`vllm/v1/request.py`。
 
 和 spec decode 直接相关的字段：
 
 ```python
 self.num_output_placeholders = 0
-self.async_tokens_to_discard = 0
+self.num_output_placeholder_steps = 0
+self.num_in_flight_tokens = 0
 self.spec_token_ids: list[int] = []
 self.num_computed_tokens = 0
 ```
 
-位置：`code/vllm/vllm/v1/request.py:150` 到 `code/vllm/vllm/v1/request.py:168`
+位置：`vllm/v1/request.py` 的 `Request.__init__()`。
 
 ### 3.1 `spec_token_ids`
 
 ```text
-Request.spec_token_ids 是 Scheduler 侧暂存的 draft tokens。
+Request.spec_token_ids 是 Scheduler 侧暂存的 draft 槽位。
 ```
 
-这些 token 来自上一轮 Worker / ModelRunner 的 proposer，经由：
+它来自上一轮 Worker / ModelRunner 的 speculator，经由：
 
 ```text
-ModelRunner.take_draft_token_ids()
+GPUModelRunner.take_draft_token_ids()
   → Executor.take_draft_token_ids()
   → EngineCore.post_step()
   → Scheduler.update_draft_token_ids()
@@ -164,7 +168,7 @@ ModelRunner.take_draft_token_ids()
 
 ```text
 spec_token_ids 不是最终输出；
-它只是等待 target model 验证的候选 token。
+它只标记等待 target model 验证的槽位（structured output 时才带真实 ids）。
 ```
 
 ### 3.2 `num_tokens` vs `num_tokens_with_spec`
@@ -177,7 +181,7 @@ def num_tokens(self) -> int:
     return len(self._all_token_ids)
 ```
 
-位置：`code/vllm/vllm/v1/request.py:261` 到 `code/vllm/vllm/v1/request.py:263`
+位置：`vllm/v1/request.py` 的 `Request.num_tokens`。
 
 `Request.num_tokens_with_spec`：
 
@@ -187,7 +191,7 @@ def num_tokens_with_spec(self) -> int:
     return len(self._all_token_ids) + len(self.spec_token_ids)
 ```
 
-位置：`code/vllm/vllm/v1/request.py:265` 到 `code/vllm/vllm/v1/request.py:267`
+位置：`vllm/v1/request.py` 的 `Request.num_tokens_with_spec`。
 
 区别：
 
@@ -206,42 +210,44 @@ Scheduler 初始化时读取 speculative 配置：
 
 ```python
 speculative_config = vllm_config.speculative_config
-self.use_eagle = False
-self.num_spec_tokens = vllm_config.num_speculative_tokens
-self.num_lookahead_tokens = 0
+self.num_spec_tokens = vllm_config.num_scheduled_spec_tokens
+self.num_lookahead_tokens = vllm_config.num_lookahead_tokens
+self.num_prefill_lookahead = vllm_config.num_prefill_lookahead_tokens
+self.can_skip_drafts = self.num_lookahead_tokens > 0
 self.dynamic_sd_lookup: list[int] | None = None
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:232` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:236`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.__init__()`。
 
 如果开启 dynamic speculative decoding：
 
 ```python
-if speculative_config.num_speculative_tokens_per_batch_size:
-    self.dynamic_sd_lookup = build_dynamic_sd_schedule_lookup(...)
+if (
+    speculative_config is not None
+    and speculative_config.num_speculative_tokens_per_batch_size
+):
+    self.dynamic_sd_lookup = build_dynamic_sd_schedule_lookup(
+        speculative_config.num_speculative_tokens_per_batch_size,
+        vllm_max_batch_size=self.scheduler_config.max_num_seqs,
+        vllm_num_speculative_tokens=self.num_spec_tokens,
+    )
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:237` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:243`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.__init__()`；`build_dynamic_sd_schedule_lookup()` 在 `vllm/v1/spec_decode/dynamic/utils.py`。
 
-不同方法会设置不同 lookahead：
+不同方法对 lookahead 的差异不再由 Scheduler 手写分支，而是由各自的 `SpeculatorConfig` 给出，Scheduler 只读 `VllmConfig` 的 property：
 
-```python
-if speculative_config.use_eagle():
-    self.use_eagle = True
-    self.num_lookahead_tokens = self.num_spec_tokens
-if speculative_config.uses_draft_model():
-    self.num_lookahead_tokens = self.num_spec_tokens
-if speculative_config.use_dflash():
-    self.num_lookahead_tokens = self.num_spec_tokens + 1
-if speculative_config.use_dspark():
-    self.num_lookahead_tokens = self.num_spec_tokens
+```text
+VllmConfig.num_scheduled_spec_tokens = min(num_spec_tokens_for_verification, speculator_config.num_scheduled_spec_tokens)
+VllmConfig.num_lookahead_tokens       = speculator_config.num_lookahead_tokens
+VllmConfig.num_prefill_lookahead_tokens = speculator_config.num_prefill_lookahead_tokens
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:244` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:258`
+位置：`vllm/config/vllm.py` 的 `VllmConfig`。
 
 ### 4.1 `num_spec_tokens`
 
-`num_spec_tokens` 表示配置层允许的最大 draft token 数。
+`num_spec_tokens` 表示 Scheduler 每轮实际可调度的 draft token 数。
 
 它用于：
 
@@ -263,7 +269,7 @@ if speculative_config.use_dspark():
 3. 支持 EAGLE / draft model / DFlash 等需要多 token 前瞻的方式。
 ```
 
-DFlash 多一个 lookahead，而 DSpark 使用正好 `num_spec_tokens` 个 lookahead。DFlash 注释说明：
+只有真正有独立 forward 的 drafter 才会预留 lookahead，所以 `can_skip_drafts = num_lookahead_tokens > 0`：没有 lookahead 的 speculator 可以安全跳过 proposal。DFlash 的 lookahead 比 K 多 1：
 
 ```text
 DFlash 使用 in-fill-style decoding，
@@ -275,18 +281,18 @@ DFlash 使用 in-fill-style decoding，
 
 ## 5. schedule() 的统一 token 模型
 
-`schedule()` 入口：`code/vllm/vllm/v1/core/sched/scheduler.py:433`
+`schedule()` 入口：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.schedule()`。
 
 开头注释非常关键：
 
 ```text
-There is no "decoding phase" nor "prefill phase" in the scheduler.
-Each request just has num_computed_tokens and num_tokens_with_spec.
-num_tokens_with_spec =
-  len(prompt_token_ids) + len(output_token_ids) + len(spec_token_ids).
+There's no "decoding phase" nor "prefill phase" in the scheduler.
+Each request just has the num_computed_tokens and
+num_tokens_with_spec. num_tokens_with_spec =
+len(prompt_token_ids) + len(output_token_ids) + len(spec_token_ids).
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:435` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:444`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.schedule()` 开头注释。
 
 这说明 Scheduler 没有单独设计一个 “spec decode phase”。
 
@@ -310,27 +316,32 @@ num_tokens_with_spec =
 
 ```python
 scheduled_new_reqs: list[Request] = []
-scheduled_resumed_reqs: list[Request] = []
 scheduled_running_reqs: list[Request] = []
 preempted_reqs: list[Request] = []
 
 req_to_new_blocks: dict[str, KVCacheBlocks] = {}
 num_scheduled_tokens: dict[str, int] = {}
 token_budget = self.max_num_scheduled_tokens
+spec = self.vllm_config.speculative_config
+draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
+input_budget = self.scheduler_config.max_num_batched_tokens
 ...
 scheduled_spec_decode_tokens: dict[str, list[int]] = {}
+drafts_needed = not self.can_skip_drafts
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:446` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:462`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.schedule()` 开头。
 
 `scheduled_spec_decode_tokens` 是本轮 spec decode 的核心输出容器：
 
 ```text
 key：request_id；
-value：本轮实际要交给 target model 验证的 draft token ids。
+value：本轮实际要交给 target model 验证的 draft token 槽位。
 ```
 
 只有当请求本轮真的被调度，并且它有可验证的 spec tokens 时，才会写入这个 dict。
+
+`draft_slots` 是每个请求为 drafter 输入额外预留的 token 数（`SpeculativeConfig.max_num_new_slots_for_drafting`，大多数 speculator 为 0，自回归 draft model 为 1），它从 `input_budget` 里按请求扣减，与目标模型的 `token_budget` 分开记账。
 
 ---
 
@@ -348,7 +359,7 @@ num_new_tokens = (
 )
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:510` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:514`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.schedule()` 中 RUNNING 请求调度分支。
 
 这条公式非常重要。
 
@@ -374,15 +385,17 @@ spec_token_ids 非空，num_new_tokens 可能包含多个待验证 draft tokens�
 
 ### 7.1 token budget 限制
 
-随后会受 token budget 限制：
+随后会受 token budget 与 input budget 限制（`draft_slots` 额外留给 drafter）：
 
 ```python
-num_new_tokens = min(num_new_tokens, token_budget)
+num_new_tokens = min(
+    num_new_tokens, token_budget, input_budget - draft_slots
+)
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:515` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:517`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.schedule()` 中 RUNNING 请求调度分支。
 
-如果 batch token budget 不够，本轮只能验证一部分 draft tokens。
+如果 batch token budget 或 input budget 不够，本轮只能验证一部分 draft tokens。
 
 ### 7.2 max_model_len 限制
 
@@ -397,7 +410,7 @@ num_new_tokens = min(
 )
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:519` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:526`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.schedule()` 中 RUNNING 请求调度分支。
 
 注释明确说：
 
@@ -414,7 +427,7 @@ This is necessary when using spec decoding.
 ```text
 long_prefill_token_threshold；
 encoder input scheduling；
-EAGLE 下 encoder window shift；
+prefill lookahead（num_prefill_lookahead）预留；
 Mamba block aligned split；
 KV / encoder cache capacity。
 ```
@@ -439,7 +452,7 @@ new_blocks = self.kv_cache_manager.allocate_slots(
 )
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:570` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:576`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.schedule()`；`allocate_slots()` 定义在 `vllm/v1/core/kv_cache_manager.py`。
 
 这里的重点是：
 
@@ -463,7 +476,7 @@ KVCacheManager 如果无法分配，会触发 preemption：
 scheduled_spec_decode_tokens.pop(preempted_req_id, None)
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:590` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:596`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.schedule()` 中的 preemption 分支。
 
 这避免了：
 
@@ -483,9 +496,15 @@ request_id = request.request_id
 req_to_new_blocks[request_id] = new_blocks
 num_scheduled_tokens[request_id] = num_new_tokens
 token_budget -= num_new_tokens
+input_budget -= num_new_tokens + draft_slots
+drafts_needed = drafts_needed or not self._drafts_unused(
+    request, request.num_computed_tokens, num_new_tokens
+)
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:621` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:628`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.schedule()` 中 RUNNING 请求调度成功后的分支。
+
+注意 `drafts_needed`：只要还有一个请求本轮之后的 draft 会被用到，就保持为真；它最终决定 `SchedulerOutput.skip_drafts`。
 
 然后进入 spec decode 专门逻辑：
 
@@ -503,10 +522,12 @@ if request.spec_token_ids:
             spec_token_ids = spec_token_ids[:num_scheduled_spec_tokens]
         scheduled_spec_decode_tokens[request.request_id] = spec_token_ids
 
+    # New spec tokens will be set in `update_draft_token_ids` before the
+    # next step when applicable.
     request.spec_token_ids = []
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:630` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:646`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.schedule()`。
 
 ### 9.1 公式含义
 
@@ -576,12 +597,29 @@ spec decode tokens 通常来自已经执行过一轮 decode 的 running request�
 
 ```text
 1. 还没有 target model 输出；
-2. 还没有 drafter 基于该请求生成下一轮 draft tokens；
+2. 还没有 speculator 基于该请求生成下一轮 draft tokens；
 3. Request.spec_token_ids 通常为空；
 4. 本轮更多是 prefill / chunked prefill。
 ```
 
 因此 Scheduler 的 spec decode 逻辑主要出现在 RUNNING 请求调度段。
+
+不过新请求首次以 decode 身份入场时（`num_new_tokens == 1`，且本轮没有 prefill），Scheduler 会把它 pad 到统一的 spec 尺寸，以便走 uniform decode 的 CUDA graph：
+
+```python
+if (
+    (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
+    and self.num_sampled_tokens_per_step > 0
+    and num_new_tokens == 1
+    and not prefill_scheduled
+    and (scheduled_running_reqs or num_computed_tokens > 0)
+):
+    ...
+    num_new_tokens = padded_num_tokens
+    pad_spec_decode = True
+```
+
+被 pad 的请求会写入 `scheduled_spec_decode_tokens[request_id] = [-1] * self.num_spec_tokens`，此时这些槽位只是占位，不携带真实 draft。
 
 如果某个请求仍是 prefill chunk，`update_draft_token_ids()` 也会忽略它的 draft tokens：
 
@@ -592,7 +630,7 @@ if request.is_prefill_chunk:
     continue
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2015` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2019`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.update_draft_token_ids()`。
 
 这说明：
 
@@ -615,17 +653,18 @@ if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
     ]
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1135` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1140`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.schedule()` 中构造 `SchedulerOutput` 之前。
 
 这个字段写入：
 
 ```python
 SchedulerOutput(...,
     num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
+    skip_drafts=not drafts_needed,
 )
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1142` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1160`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.schedule()` 末尾。
 
 语义是：
 
@@ -640,37 +679,30 @@ Scheduler 根据当前 batch size 决定下一轮 proposer 最多 draft 多少 t
 | 字段 | 含义 |
 |---|---|
 | `scheduled_spec_decode_tokens` | 本轮要验证的 draft tokens |
-| `num_spec_tokens_to_schedule` | 本轮执行后 proposer 为下一轮应该生成的 K |
+| `num_spec_tokens_to_schedule` | 本轮执行后 speculator 为下一轮应该生成的 K |
+| `skip_drafts` | 本轮之后没有请求能用到新 draft，worker 可按 K=0 跳过 proposal |
 
 ---
 
 ## 12. SchedulerOutput 中的 spec decode 字段
 
-`SchedulerOutput` 定义在：`code/vllm/vllm/v1/core/sched/output.py:183`
+`SchedulerOutput` 定义在：`vllm/v1/core/sched/output.py`。
 
 核心字段：
 
 ```python
 scheduled_spec_decode_tokens: dict[str, list[int]]
-num_invalid_spec_tokens: dict[str, int] | None = None
 num_spec_tokens_to_schedule: int = 0
-```
-
-位置：
-
-```text
-scheduled_spec_decode_tokens：output.py:199 到 output.py:202
-num_invalid_spec_tokens：output.py:231 到 output.py:232
-num_spec_tokens_to_schedule：output.py:248 到 output.py:250
+skip_drafts: bool = False
 ```
 
 字段含义：
 
 | 字段 | Scheduler 侧来源 | Worker / 后续用途 |
 |---|---|---|
-| `scheduled_spec_decode_tokens` | 从 `Request.spec_token_ids` 截断而来 | Worker 写入 InputBatch，target model 验证 |
-| `num_invalid_spec_tokens` | structured output / batch queue 修正时填入 | spec decode acceptance rate 统计修正 |
-| `num_spec_tokens_to_schedule` | dynamic SD lookup 或默认 K | ModelRunner proposer 生成下一轮 draft tokens |
+| `scheduled_spec_decode_tokens` | 从 `Request.spec_token_ids` 截断而来 | Worker 取其长度算 draft 数，并供 grammar bitmask 使用 |
+| `num_spec_tokens_to_schedule` | dynamic SD lookup 或默认 K | ModelRunner 交给 speculator 决定下一轮 draft 数 |
+| `skip_drafts` | `_drafts_unused()` 的结果取反 | ModelRunner 把 K 置 0，跳过 proposal |
 
 还有一些字段会间接受 spec decode 影响：
 
@@ -681,6 +713,8 @@ num_spec_tokens_to_schedule：output.py:248 到 output.py:250
 | `scheduled_cached_reqs` | 携带 cached request 的 token / block diff |
 | `new_block_ids_to_zero` | spec decode 分配的新 KV blocks 也可能需要 zero |
 | `has_structured_output_requests` | grammar bitmask 要知道 spec tokens |
+| `has_structured_output_spec_decode` | async 下需要真实 draft ids 才能算 bitmask |
+| `pending_structured_output_tokens` | async 下还在等输出 token 才能算 bitmask |
 
 ---
 
@@ -691,14 +725,14 @@ Scheduler 构造 cached request data：
 ```python
 cached_reqs_data = self._make_cached_request_data(
     scheduled_running_reqs,
-    scheduled_resumed_reqs,
     num_scheduled_tokens,
     scheduled_spec_decode_tokens,
     req_to_new_blocks,
+    iteration_details=iteration_details,
 )
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1104` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1111`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.schedule()`；实现是 `Scheduler._make_cached_request_data()`。
 
 `_make_cached_request_data()` 中一个和 spec decode 相关的细节是 PP 非 async 路径：
 
@@ -711,7 +745,7 @@ token_ids = req.all_token_ids[
 ]
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1324` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1342`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler._make_cached_request_data()`。
 
 这说明：
 
@@ -737,7 +771,7 @@ SchedulerOutput 构造完成后，会调用：
 self._update_after_schedule(scheduler_output)
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1175` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1178`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.schedule()` 末尾。
 
 核心逻辑：
 
@@ -745,6 +779,8 @@ self._update_after_schedule(scheduler_output)
 for req_id, num_scheduled_token in num_scheduled_tokens.items():
     request = self.requests[req_id]
     request.num_computed_tokens += num_scheduled_token
+    request.num_in_flight_tokens += num_scheduled_token
+    ...
     request.is_prefill_chunk = request.num_computed_tokens < (
         request.num_tokens + request.num_output_placeholders
     )
@@ -753,7 +789,7 @@ for req_id, num_scheduled_token in num_scheduled_tokens.items():
     )
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1225` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1238`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler._update_after_schedule()`。
 
 注释解释了关键点：
 
@@ -762,8 +798,6 @@ for req_id, num_scheduled_token in num_scheduled_tokens.items():
 2. schedule 后先推进 num_computed_tokens，允许 prefill 请求下一轮继续被调度；
 3. 如果后续 spec tokens 被拒绝，再在 update_from_output() 中回滚。
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1215` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1224`
 
 这就是 spec decode 下的“乐观记账”：
 
@@ -784,7 +818,7 @@ def get_grammar_bitmask(
 ) -> GrammarOutput | None:
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1527`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.get_grammar_bitmask()`。
 
 调用 grammar manager 时会传入：
 
@@ -796,7 +830,7 @@ bitmask = self.structured_output_manager.grammar_bitmask(
 )
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1544` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1549`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.get_grammar_bitmask()`；`grammar_bitmask()` 在 `vllm/v1/structured_output/__init__.py`。
 
 原因：
 
@@ -818,14 +852,14 @@ engine_core_outputs = self.scheduler.update_from_output(
 )
 ```
 
-位置：`code/vllm/vllm/v1/engine/core.py:513` 到 `code/vllm/vllm/v1/engine/core.py:515`
+位置：`vllm/v1/engine/core.py` 的 `EngineCore.step()`。
 
-Scheduler 入口：`code/vllm/vllm/v1/core/sched/scheduler.py:1551`
+Scheduler 入口：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.update_from_output()`。
 
 对每个本轮调度的请求：
 
 ```python
-req_index = model_runner_output.req_id_to_index[req_id]
+req_index = req_indices[req_id]
 generated_token_ids = (
     sampled_token_ids[req_index] if sampled_token_ids else []
 )
@@ -835,32 +869,33 @@ scheduled_spec_token_ids = (
 )
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1632` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1639`
-
 如果本轮有 spec tokens：
 
 ```python
-if (
-    scheduled_spec_token_ids
-    and (generated_token_ids or self.num_sampled_tokens_per_step == 0)
-    and request.async_tokens_to_discard == 0
+if scheduled_spec_token_ids and (
+    generated_token_ids or self.num_sampled_tokens_per_step == 0
 ):
-    num_draft_tokens = len(scheduled_spec_token_ids)
+    if num_drafted_tokens_per_req is not None:
+        num_draft_tokens = num_drafted_tokens_per_req[req_index]
+        num_verified = num_verified_tokens_per_req[req_index]
+    else:
+        num_draft_tokens = num_verified = len(scheduled_spec_token_ids)
     num_sampled = self.num_sampled_tokens_per_step
     num_accepted = max(len(generated_token_ids) - num_sampled, 0)
-    num_rejected = num_draft_tokens - num_accepted
+    num_rejected = len(scheduled_spec_token_ids) - num_accepted
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1640` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1650`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.update_from_output()`。
 
 ### 16.1 accepted / rejected 怎么算
 
 ```text
-num_draft_tokens：本轮 target model 验证了多少 draft tokens；
+num_draft_tokens：worker 报告的实际产出 draft 数（只用于统计）；
+num_verified：真正进了 target forward 的 draft 数（只用于统计）；
 num_sampled：正常每步采样 token 数，通常是 1；
 generated_token_ids：RejectionSampler 输出的最终 token 列表；
 num_accepted = max(len(generated_token_ids) - num_sampled, 0)；
-num_rejected = num_draft_tokens - num_accepted。
+num_rejected = len(scheduled_spec_token_ids) - num_accepted。
 ```
 
 为什么要减 `num_sampled`？
@@ -885,7 +920,7 @@ if request.num_computed_tokens > 0:
     request.num_computed_tokens -= num_rejected
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1651` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1657`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.update_from_output()`（stale 输出不回滚）。
 
 原因：
 
@@ -904,7 +939,7 @@ if request.num_output_placeholders > 0:
     request.num_output_placeholders -= num_rejected
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1658` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1661`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.update_from_output()`。
 
 因为：
 
@@ -922,14 +957,15 @@ spec_decoding_stats = self.make_spec_decoding_stats(
     spec_decoding_stats,
     num_draft_tokens=num_draft_tokens,
     num_accepted_tokens=num_accepted,
-    num_invalid_spec_tokens=scheduler_output.num_invalid_spec_tokens,
-    request_id=req_id,
+    num_verified_tokens=num_verified,
 )
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1662` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1668`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.update_from_output()` 与 `Scheduler.make_spec_decoding_stats()`；统计对象定义在 `vllm/v1/spec_decode/metrics.py`。
 
-这里的 `num_invalid_spec_tokens` 用于 structured output 等场景下修正统计。
+这里的 `num_draft_tokens / num_verified_tokens` 用来区分“产出了多少 draft”和“实际验证了多少 draft”。
+
+开启 `--per-request-spec-decode-metrics` 时，还会写到 `request.spec_decode_metrics`（`RequestSpecDecodeMetrics`）。
 
 ---
 
@@ -946,7 +982,7 @@ if new_token_ids:
     )
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1674` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1687`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.update_from_output()`。
 
 `_update_request_with_output()` 最终会把 token append 到 request 的正式输出状态。
 
@@ -961,13 +997,13 @@ _update_request_with_output()：把真实输出写入 Request.output_token_ids�
 如果 structured output 开启，还会推进 grammar：
 
 ```python
-if new_token_ids and self.structured_output_manager.should_advance(request):
-    ...
-    if not struct_output_request.grammar.accept_tokens(req_id, new_token_ids):
-        request.status = RequestStatus.FINISHED_ERROR
+if new_token_ids and not self.structured_output_manager.accept_tokens(
+    request, new_token_ids
+):
+    request.status = RequestStatus.FINISHED_ERROR
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1693` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1717`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.update_from_output()`；`accept_tokens()` 在 `vllm/v1/structured_output/__init__.py`。
 
 这表示：
 
@@ -978,34 +1014,31 @@ if new_token_ids and self.structured_output_manager.should_advance(request):
 
 ---
 
-## 18. routed experts：spec decode 输出位置不同
+## 18. routed experts：由 aux output connector 取本轮输出
 
-如果开启 routed experts 返回，Scheduler 要从 routing data 里取本轮输出 token 对应的 experts。
-
-spec decode 下有特殊处理：
+如果开启 routed experts 返回，Scheduler 不再自己按 scheduled range 切片，而是交给 aux output connector：
 
 ```python
-if scheduled_spec_token_ids:
-    # Spec decode: accepted tokens at the START of
-    # the scheduled range, rejected at the end.
-    routed_experts = routing_data[
-        req_offset : req_offset + len(new_token_ids)
-    ]
-else:
-    # Normal decode / re-prefill: token(s) at the END.
-    routed_experts = routing_data[end - len(new_token_ids) : end]
+routed_experts = None
+should_emit_output = bool(
+    new_token_ids or pooler_output is not None or stopped
+)
+if self.aux_output_connector is not None and should_emit_output:
+    routed_experts = self.aux_output_connector.take_output(
+        request, model_runner_output.aux_output_connector_output
+    )
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1749` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1757`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.update_from_output()`。
 
-差异：
+差异由 connector 自己按 batch 布局处理：
 
 ```text
 普通 decode：输出 token 通常对应 scheduled range 的末尾；
 spec decode：accepted tokens 位于 scheduled range 的开头，rejected tokens 在末尾。
 ```
 
-这说明 spec decode 不仅影响 token 数，还影响“输出 token 对应 scheduled range 中哪几行”。
+这说明 spec decode 不仅影响 token 数，还影响“输出 token 对应 scheduled range 中哪几行”；这个对齐现在封装在 aux output connector 里。
 
 ---
 
@@ -1020,7 +1053,7 @@ if self.check_for_draft_tokens and not self.async_scheduling and model_executed:
         self.scheduler.update_draft_token_ids(draft_token_ids)
 ```
 
-位置：`code/vllm/vllm/v1/engine/core.py:519` 到 `code/vllm/vllm/v1/engine/core.py:526`
+位置：`vllm/v1/engine/core.py` 的 `EngineCore.post_step()`。
 
 Scheduler 入口：
 
@@ -1028,7 +1061,7 @@ Scheduler 入口：
 def update_draft_token_ids(self, draft_token_ids: DraftTokenIds) -> None:
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2005`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.update_draft_token_ids()`。
 
 核心逻辑：
 
@@ -1046,20 +1079,17 @@ for req_id, spec_token_ids in zip(
             request.spec_token_ids = []
         continue
 
-    if self.structured_output_manager.should_advance(request):
-        metadata = request.structured_output_request
-        spec_token_ids = metadata.grammar.validate_tokens(spec_token_ids)
-    request.spec_token_ids = spec_token_ids
+    request.spec_token_ids = self.structured_output_manager.trim_spec_tokens(
+        request, spec_token_ids
+    )
 ```
-
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2005` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2025`
 
 这一步的语义：
 
 ```text
 1. finished request：忽略 draft tokens；
 2. prefill chunk：清空/忽略 draft tokens；
-3. structured output：先 grammar.validate_tokens()；
+3. structured output：按 grammar 校验结果裁剪；
 4. 合法 tokens 写入 Request.spec_token_ids，等待下一轮 schedule() 消费。
 ```
 
@@ -1067,30 +1097,31 @@ for req_id, spec_token_ids in zip(
 
 ## 20. update_draft_token_ids_in_output：batch queue / structured output 的特殊路径
 
-在 `EngineCore.step_with_batch_queue()` 中，如果存在 deferred scheduler output，需要先处理 draft tokens 再计算 grammar bitmask：
+在 `EngineCore.step_with_batch_queue()` 中，如果存在 deferred scheduler output 且它带 structured output + spec decode，需要先处理 draft tokens 再计算 grammar bitmask：
 
 ```python
-if deferred_scheduler_output:
-    if self.check_for_draft_tokens:
-        draft_token_ids = self.model_executor.take_draft_token_ids()
-        if draft_token_ids is not None:
-            self.scheduler.update_draft_token_ids_in_output(
-                draft_token_ids, deferred_scheduler_output
-            )
-    grammar_output = self.scheduler.get_grammar_bitmask(
-        deferred_scheduler_output
-    )
-    future = self.model_executor.sample_tokens(grammar_output, non_block=True)
+if deferred_scheduler_output.has_structured_output_spec_decode:
+    draft_token_ids = self.model_executor.take_draft_token_ids()
+    if draft_token_ids is not None:
+        # Update the draft token ids in the scheduler output while
+        # preserving the worker-provided draft slots.
+        self.scheduler.update_draft_token_ids_in_output(
+            draft_token_ids, deferred_scheduler_output
+        )
+grammar_output = self.scheduler.get_grammar_bitmask(
+    deferred_scheduler_output
+)
+future = self.model_executor.sample_tokens(grammar_output, non_block=True)
 ```
 
-位置：`code/vllm/vllm/v1/engine/core.py:623` 到 `code/vllm/vllm/v1/engine/core.py:638`
+位置：`vllm/v1/engine/core.py` 的 `EngineCore.step_with_batch_queue()`。
 
 为什么要这样？
 
 ```text
 batch queue 场景下，某个 SchedulerOutput 可能已经被调度并进入 deferred 状态；
-structured output 的 grammar bitmask 需要知道本轮 scheduled spec tokens；
-但 draft tokens 可能刚从 worker 产生，需要先过滤/修正这个 deferred SchedulerOutput。
+structured output 的 grammar bitmask 需要知道本轮 scheduled spec tokens 的真实 ids；
+但 draft tokens 可能刚从 worker 产生，需要先修正这个 deferred SchedulerOutput。
 ```
 
 Scheduler 侧入口：
@@ -1101,7 +1132,7 @@ def update_draft_token_ids_in_output(
 ) -> None:
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2027`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.update_draft_token_ids_in_output()`。
 
 核心逻辑：
 
@@ -1114,38 +1145,30 @@ for req_id, spec_token_ids in zip(...):
 
     orig_num_spec_tokens = len(placeholder_spec_tokens)
     del spec_token_ids[orig_num_spec_tokens:]
-
-    if self.structured_output_manager.should_advance(request):
-        spec_token_ids = metadata.grammar.validate_tokens(spec_token_ids)
-
-    num_invalid_tokens = orig_num_spec_tokens - len(spec_token_ids)
-    if num_invalid_tokens:
-        spec_token_ids.extend([-1] * num_invalid_tokens)
-        num_invalid_spec_tokens[req_id] = num_invalid_tokens
+    # Preserve draft slots; rejection sampling handles grammar violations.
+    spec_token_ids.extend([-1] * (orig_num_spec_tokens - len(spec_token_ids)))
 
     sched_spec_tokens[req_id] = spec_token_ids
-
-scheduler_output.num_invalid_spec_tokens = num_invalid_spec_tokens
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:2030` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2063`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.update_draft_token_ids_in_output()`。
 
 ### 20.1 为什么要 pad `-1`
 
-如果 grammar 过滤掉部分 draft tokens，长度会变短。
+draft 比已调度槽位短时（例如 chunked prefill），长度会不够。
 
-但 deferred `SchedulerOutput` 中本轮已经按原 spec token 数调度了位置。
+但 deferred `SchedulerOutput` 中本轮已经按原 spec 槽位数调度了位置。
 
 所以需要：
 
 ```text
-1. 保持原 scheduled spec token 数量；
-2. 用 -1 占位非法 token；
-3. grammar bitmask / worker 侧可以跳过这些 invalid token；
-4. 用 num_invalid_spec_tokens 修正 acceptance rate 统计。
+1. 保持原 scheduled spec 槽位数；
+2. 用 -1 填空槽；
+3. grammar bitmask / worker 侧跳过这些无效位置；
+4. grammar violations 留给 rejection sampling 处理，不再单独统计。
 ```
 
-这是一种“保持 shape / 位置稳定，同时标记非法 draft tokens”的设计。
+这是一种“保持 shape / 位置稳定，同时标记无效 draft”的设计。
 
 ---
 
@@ -1163,7 +1186,7 @@ if request.spec_token_ids:
 request.num_preemptions += 1
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1191` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:1207`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler._preempt_request()`。
 
 原因：
 
@@ -1179,7 +1202,7 @@ preempt 后请求需要重新计算 / 恢复；
 scheduled_spec_decode_tokens.pop(preempted_req_id, None)
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:590` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:596`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler.schedule()` 中 preemption 分支。
 
 ---
 
@@ -1192,14 +1215,14 @@ elif (
     start_pos + num_tokens
     <= request.num_computed_tokens - request.num_output_placeholders
 ):
-    # The encoder output is already processed and stored in the
-    # decoder's KV cache, and progress is far enough past the
-    # placeholder range that no pending draft-token rejection can
-    # roll num_computed_tokens back into it.
-    self.encoder_cache_manager.free_encoder_input(request, input_id)
+    # Processed, stored in the decoder KV cache, and past the
+    # placeholder range with no pending rejection that could roll
+    # back into it. The drafter only reads ahead of
+    # num_computed_tokens, so it cannot reference this input either.
+    self._free_encoder_input(request, input_id)
 ```
 
-位置：`code/vllm/vllm/v1/core/sched/scheduler.py:1972` 到 `code/vllm/vllm/v1/core/sched/scheduler.py:2003`
+位置：`vllm/v1/core/sched/scheduler.py` 的 `Scheduler._free_encoder_inputs()`。
 
 这里的关键是：
 
@@ -1231,12 +1254,12 @@ accepted / rejected 后的 num_computed_tokens 修正；
 ### ModelRunner 负责
 
 ```text
-根据 scheduled_spec_decode_tokens 更新 InputBatch；
-构造 SpecDecodeMetadata；
+根据 scheduled_spec_decode_tokens 的长度算出 num_draft_tokens_per_req；
+把 RequestState.draft_tokens 拼进 input_ids 并算 cu_num_logits；
 执行 target model forward；
 调用 RejectionSampler；
 产生 sampled_token_ids；
-生成下一轮 DraftTokenIds。
+让 speculator.propose() 生成下一轮 draft。
 ```
 
 边界一句话：
@@ -1372,17 +1395,19 @@ update_from_output() 再把 rejected 数量减回来。
 
 ```text
 本轮验证数量：len(scheduled_spec_decode_tokens[req_id])；
-下一轮 proposer 应生成数量：num_spec_tokens_to_schedule。
+下一轮 speculator 应生成数量：num_spec_tokens_to_schedule。
 ```
 
-### 25.5 structured output 为什么会把 invalid tokens pad 成 -1？
+`skip_drafts=True` 时，后者在 worker 侧被置 0。
+
+### 25.5 structured output 为什么会把空槽 pad 成 -1？
 
 因为 batch queue / deferred output 中，调度 shape 已经确定。
 
 ```text
-过滤非法 draft tokens 会变短；
-为了保持原 scheduled spec token 数，
-用 -1 占位，并记录 num_invalid_spec_tokens。
+draft 比已调度槽位短时长度不够；
+为了保持原 scheduled spec 槽位数，
+用 -1 填空，grammar violations 交给 rejection sampling。
 ```
 
 ### 25.6 prefill chunk 能使用 draft tokens 吗？
@@ -1408,20 +1433,20 @@ Scheduler 如何调度 spec decode？
 ```text
 Scheduler 把 spec decode 融入统一 token 调度模型中。
 
-每个 Request 不只看正式 token 数 num_tokens，还看 num_tokens_with_spec，也就是正式 token 加上待验证的 spec_token_ids。schedule() 计算 num_new_tokens 时会把 spec tokens 纳入待计算范围，并受 token budget、max_model_len、encoder / Mamba 限制和 KV allocation 约束。请求成功调度后，Scheduler 会计算本轮 scheduled range 中有多少 token 落在 spec 区间，把对应前缀写入 SchedulerOutput.scheduled_spec_decode_tokens，然后清空 Request.spec_token_ids。
+每个 Request 不只看正式 token 数 num_tokens，还看 num_tokens_with_spec，也就是正式 token 加上待验证的 spec 槽位。schedule() 计算 num_new_tokens 时会把 spec 槽位纳入待计算范围，并受 token_budget、input_budget - draft_slots、max_model_len、encoder / Mamba 限制和 KV allocation 约束。请求成功调度后，Scheduler 会计算本轮 scheduled range 中有多少 token 落在 spec 区间，把对应前缀写入 SchedulerOutput.scheduled_spec_decode_tokens，然后清空 Request.spec_token_ids。
 
-schedule 后 Scheduler 先乐观推进 num_computed_tokens；模型返回后，update_from_output() 根据 generated_token_ids 和 scheduled_spec_decode_tokens 计算 accepted / rejected 数量，把 rejected tokens 从 num_computed_tokens 和 async placeholders 中减掉，再把真正接受的 generated_token_ids 写入 Request.output_token_ids。下一轮 draft tokens 则通过 update_draft_token_ids() 写回 Request.spec_token_ids，形成循环。
+schedule 后 Scheduler 先乐观推进 num_computed_tokens；模型返回后，update_from_output() 根据 generated_token_ids 和 scheduled_spec_decode_tokens 计算 accepted / rejected 数量，把 rejected tokens 从 num_computed_tokens 和 async placeholders 中减掉，再把真正接受的 generated_token_ids 写入 Request.output_token_ids。下一轮 draft 槽位则通过 update_draft_token_ids()（或 async 下的 AsyncScheduler._update_after_schedule()）写回 Request.spec_token_ids，形成循环。
 ```
 
 职责关系可以概括为：
 
 ```text
-Request.spec_token_ids：下一轮候选；
+Request.spec_token_ids：下一轮候选槽位；
 Scheduler.schedule()：决定本轮验证哪些候选；
 SchedulerOutput.scheduled_spec_decode_tokens：发给 Worker 的候选；
 ModelRunnerOutput.sampled_token_ids：验证后的真实输出；
 Scheduler.update_from_output()：接受 / 拒绝后落账；
-Scheduler.update_draft_token_ids()：写回下一轮候选。
+Scheduler.update_draft_token_ids()：写回下一轮候选槽位。
 ```
 
 ---
@@ -1431,8 +1456,9 @@ Scheduler.update_draft_token_ids()：写回下一轮候选。
 ```text
 上一轮结束
 
-ModelRunner.propose_draft_token_ids()
-  → DraftTokenIds(req_ids, draft_token_ids)
+GPUModelRunner.sample_tokens()
+  → speculator.propose() → RequestState.draft_tokens
+  → take_draft_token_ids() → DraftTokenIds(req_ids, draft_token_ids)
   → EngineCore.post_step()
   → Scheduler.update_draft_token_ids()
   → Request.spec_token_ids
@@ -1447,7 +1473,7 @@ Scheduler.schedule()
   │    + request.num_output_placeholders
   │    - request.num_computed_tokens
   │
-  ├─ apply token_budget / max_model_len / encoder / mamba limits
+  ├─ apply token_budget / input_budget - draft_slots / max_model_len / encoder / mamba limits
   │
   ├─ KVCacheManager.allocate_slots(
   │    num_new_tokens,
@@ -1463,10 +1489,14 @@ Scheduler.schedule()
   │    ├─ scheduled_spec_decode_tokens[req_id] = prefix(spec_token_ids)
   │    └─ request.spec_token_ids = []
   │
-  ├─ SchedulerOutput(... scheduled_spec_decode_tokens ...)
+  ├─ SchedulerOutput(
+  │    ... scheduled_spec_decode_tokens ...
+  │    num_spec_tokens_to_schedule=K, skip_drafts=...
+  │  )
   │
   └─ _update_after_schedule()
        └─ request.num_computed_tokens += num_scheduled_tokens[req_id]
+          request.num_in_flight_tokens += num_scheduled_tokens[req_id]
 ```
 
 ```text
@@ -1477,9 +1507,9 @@ Scheduler.update_from_output()
   ├─ scheduled_spec_token_ids = scheduler_output.scheduled_spec_decode_tokens[req_id]
   │
   ├─ if scheduled_spec_token_ids:
-  │    ├─ num_draft_tokens = len(scheduled_spec_token_ids)
+  │    ├─ num_draft_tokens = num_drafted_tokens_per_req[req_index]
   │    ├─ num_accepted = max(len(generated_token_ids) - num_sampled, 0)
-  │    ├─ num_rejected = num_draft_tokens - num_accepted
+  │    ├─ num_rejected = len(scheduled_spec_token_ids) - num_accepted
   │    ├─ request.num_computed_tokens -= num_rejected
   │    └─ request.num_output_placeholders -= num_rejected
   │
@@ -1493,10 +1523,10 @@ Scheduler.update_from_output()
 
 ```text
 Request.spec_token_ids
-  Scheduler 侧暂存的下一轮 draft token 候选。
+  Scheduler 侧暂存的下一轮 draft 槽位。
 
 Request.num_tokens_with_spec
-  正式 tokens + pending spec tokens，是 schedule() 统一调度公式的核心。
+  正式 tokens + pending spec 槽位，是 schedule() 统一调度公式的核心。
 
 Scheduler.num_lookahead_tokens
   KV allocation 时为 spec decode 预留的额外 token slots。
@@ -1505,13 +1535,16 @@ SchedulerOutput.scheduled_spec_decode_tokens
   本轮真正交给 Worker / target model 验证的 draft tokens。
 
 SchedulerOutput.num_spec_tokens_to_schedule
-  dynamic speculative decoding 给下一轮 proposer 的 draft token 数。
+  dynamic speculative decoding 给下一轮 speculator 的 draft token 数。
 
-SchedulerOutput.num_invalid_spec_tokens
-  structured output 过滤非法 draft tokens 后，用于统计修正。
+SchedulerOutput.skip_drafts
+  本轮之后没有请求能用到新 draft，worker 按 K=0 跳过 proposal。
 
 ModelRunnerOutput.sampled_token_ids
   RejectionSampler 后真正被接受 / 采出的 token ids。
+
+ModelRunnerOutput.num_drafted_tokens_per_req / num_verified_tokens_per_req
+  worker 报告的 draft 产出数 / 实际验证数，用于 acceptance 统计。
 
 Request.num_computed_tokens
   schedule 后乐观推进，update_from_output 后按 rejected tokens 回滚。

@@ -266,6 +266,8 @@ processed_outputs = self.output_processor.process_outputs(
     outputs.outputs,
     engine_core_timestamp=outputs.timestamp,
     iteration_stats=iteration_stats,
+    weight_version=outputs.weight_version,
+    packed_logprobs=outputs.packed_logprobs,
 )
 ```
 
@@ -360,13 +362,14 @@ AsyncMPClient / DPAsyncMPClient / DPLBAsyncMPClient
 
 ### 4.2 异步请求入口 add_request()
 
-普通请求在 `AsyncLLM.add_request()` 中也会先走：
+普通请求在 `AsyncLLM.add_request()` 中也会先走 `InputProcessor`：已渲染的 `EngineInput` 调用 `process_inputs()`，raw prompt 调用 `process_inputs_async()`：
 
 ```python
 request = self.input_processor.process_inputs(...)
+request = await self.input_processor.process_inputs_async(...)
 ```
 
-位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.input_processor`。
+位置：`vllm/v1/engine/async_llm.py` 中的 `AsyncLLM.add_request`。
 
 然后：
 
@@ -392,7 +395,7 @@ await self.engine_core.add_request_async(request)
 ```text
 AsyncLLM.generate()
   → AsyncLLM.add_request()
-  → InputProcessor.process_inputs()
+  → InputProcessor.process_inputs() / process_inputs_async()
   → EngineCoreRequest
   → InputProcessor.assign_request_id()
   → _run_output_handler()
@@ -494,12 +497,12 @@ self.scheduler_config = vllm_config.scheduler_config
 self.speculative_config = vllm_config.speculative_config
 self.structured_outputs_config = vllm_config.structured_outputs_config
 self.observability_config = vllm_config.observability_config
-self.use_v2_model_runner = vllm_config.use_v2_model_runner
+self.diffusion_config = vllm_config.diffusion_config
 ```
 
-位置：`vllm/v1/engine/input_processor.py` 中的 `InputProcessor.vllm_config`。
+位置：`vllm/v1/engine/input_processor.py` 中的 `InputProcessor.__init__`。
 
-它还会根据多模态能力初始化 `mm_encoder_cache_size` / `skip_prompt_length_check`，并创建 `InputPreprocessor`：
+它还会根据多模态能力初始化 `mm_encoder_cache_size` / `skip_prompt_length_check`，并为 raw prompt / 多模态输入分别准备异步执行器：
 
 ```python
 if self.supports_mm_inputs:
@@ -507,20 +510,25 @@ if self.supports_mm_inputs:
     self.mm_encoder_cache_size = mm_budget.encoder_cache_size
     self.skip_prompt_length_check = mm_budget.processor.info.skip_prompt_length_check
 ...
-self.input_preprocessor = InputPreprocessor(...)
+self._process_text_inputs_async = make_async(
+    self.process_inputs, executor=self.renderer._executor
+)
+self._process_mm_inputs_async = make_async(
+    self.process_inputs, executor=self.renderer._mm_executor
+)
 ```
 
-位置：`vllm/v1/engine/input_processor.py` 中的 `InputProcessor.supports_mm_inputs`。
+位置：`vllm/v1/engine/input_processor.py` 中的 `InputProcessor.__init__`。
 
 ### 5.2 process_inputs()
 
 `process_inputs()` 会做：
 
 ```text
-校验 SamplingParams / PoolingParams；
+校验 SamplingParams / PoolingParams，并解析 watermarking；
 校验 LoRA；
 校验 data_parallel_rank；
-预处理 raw prompt；
+raw prompt 通过 renderer 渲染成 EngineInput；
 校验平台和模型输入；
 拆分 encoder / decoder input；
 提取 prompt_token_ids / prompt_embeds；
@@ -545,7 +553,7 @@ return EngineCoreRequest(...)
 InputProcessor.assign_request_id(request)
 ```
 
-它会把用户 request id 保存为 external id；默认追加 8 位随机后缀生成内部 request id，但如果启用了 `VLLM_DISABLE_REQUEST_ID_RANDOMIZATION`，源码只告警且不改写 `request_id`：
+它会把用户 request id 保存为 external id；默认追加 8 位随机后缀生成内部 request id，但如果启用了 `VLLM_DISABLE_REQUEST_ID_RANDOMIZATION`，源码只告警且不改写 `request_id`。传入的 `EngineCoreRequest` 若已经设置 `external_req_id`，会直接报错：
 
 ```python
 request.external_req_id = request.request_id
@@ -737,7 +745,7 @@ DP + internal load balancer：DPLBAsyncMPClient
 self.engine_core = EngineCore(*args, **kwargs)
 ```
 
-位置：`vllm/v1/engine/core_client.py` 中的 `EngineCoreClient.engine_core`。
+位置：`vllm/v1/engine/core_client.py` 中的 `InprocClient.__init__`。
 
 添加请求时：
 
@@ -746,7 +754,7 @@ req, request_wave = self.engine_core.preprocess_add_request(request)
 self.engine_core.add_request(req, request_wave)
 ```
 
-位置：`vllm/v1/engine/core_client.py` 中的 `EngineCoreClient.engine_core`。
+位置：`vllm/v1/engine/core_client.py` 中的 `InprocClient.add_request`。
 
 拉输出时：
 
@@ -755,7 +763,7 @@ outputs, model_executed = self.engine_core.step_fn()
 self.engine_core.post_step(model_executed=model_executed)
 ```
 
-位置：`vllm/v1/engine/core_client.py` 中的 `EngineCoreClient.engine_core`。
+位置：`vllm/v1/engine/core_client.py` 中的 `InprocClient.get_output`。
 
 ### 7.4 MPClient / AsyncMPClient
 
@@ -886,7 +894,7 @@ Executor.get_class(vllm_config)
 ```text
 uni → UniProcExecutor
 mp → MultiprocExecutor
-ray → RayDistributedExecutor / RayExecutorV2
+ray → RayExecutorV2
 external_launcher → ExecutorWithExternalLauncher
 自定义 qualname → 自定义 Executor
 ```
@@ -976,7 +984,7 @@ LLMEngine.add_request()
 ```text
 AsyncLLM.generate()
   → AsyncLLM.add_request()
-  → InputProcessor.process_inputs()
+  → InputProcessor.process_inputs() / process_inputs_async()
   → EngineCoreRequest
   → assign_request_id()
   → _run_output_handler()
@@ -1019,7 +1027,7 @@ Request
 ```text
 requests；
 waiting；
-skipped_waiting；
+kv_holding_waiting / async_kv_waiting；
 running；
 finished_req_ids / finished_req_ids_dict；
 _free_request() / _free_blocks() 释放路径。
@@ -1399,7 +1407,7 @@ LLMEngine.step()
 ```text
 AsyncLLM.generate()
   → AsyncLLM.add_request()
-  → InputProcessor.process_inputs()
+  → InputProcessor.process_inputs() / process_inputs_async()
   → InputProcessor.assign_request_id()
   → _run_output_handler()
   → RequestOutputCollector

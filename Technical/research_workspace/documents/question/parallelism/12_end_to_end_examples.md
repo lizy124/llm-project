@@ -2,20 +2,24 @@
 
 源码位置：
 
-- `D:/lzy/project/kv_pool/code/vllm/vllm/config/parallel.py`
-- `D:/lzy/project/kv_pool/code/vllm/vllm/distributed/parallel_state.py`
-- `D:/lzy/project/kv_pool/code/vllm/vllm/distributed/communication_op.py`
-- `D:/lzy/project/kv_pool/code/vllm/vllm/v1/engine/core.py`
-- `D:/lzy/project/kv_pool/code/vllm/vllm/v1/executor/abstract.py`
-- `D:/lzy/project/kv_pool/code/vllm/vllm/v1/executor/multiproc_executor.py`
-- `D:/lzy/project/kv_pool/code/vllm/vllm/v1/worker/gpu_worker.py`
-- `D:/lzy/project/kv_pool/code/vllm/vllm/v1/worker/gpu_model_runner.py`
-- `D:/lzy/project/kv_pool/code/vllm/vllm/model_executor/models/utils.py`
-- `D:/lzy/project/kv_pool/code/vllm/vllm/model_executor/layers/linear.py`
-- `D:/lzy/project/kv_pool/code/vllm/vllm/model_executor/layers/attention/attention.py`
-- `D:/lzy/project/kv_pool/code/vllm/vllm/model_executor/layers/logits_processor.py`
-- `D:/lzy/project/kv_pool/code/vllm/vllm/model_executor/layers/fused_moe/`
-- `D:/lzy/project/kv_pool/code/vllm/vllm/v1/attention/`
+- `vllm/config/parallel.py`
+- `vllm/config/model.py`
+- `vllm/distributed/parallel_state.py`
+- `vllm/distributed/communication_op.py`
+- `vllm/distributed/pp_transport/`
+- `vllm/v1/engine/core.py`
+- `vllm/v1/executor/abstract.py`
+- `vllm/v1/executor/multiproc_executor.py`
+- `vllm/v1/worker/gpu_worker.py`
+- `vllm/v1/worker/gpu/model_runner.py`
+- `vllm/v1/worker/gpu/pp_utils.py`
+- `vllm/v1/worker/gpu/dp_utils.py`
+- `vllm/model_executor/models/utils.py`
+- `vllm/model_executor/layers/linear.py`
+- `vllm/model_executor/layers/attention/attention.py`
+- `vllm/model_executor/layers/logits_processor.py`
+- `vllm/model_executor/layers/fused_moe/`
+- `vllm/v1/attention/`
 
 本问题关注：通过几个具体配置，把前面 TP / PP / DP / EP / PCP / DCP、通信原语、KV cache、attention backend、Executor / Worker / ModelRunner 串成完整执行链路，用端到端案例检验并行体系是否闭环。
 
@@ -73,8 +77,6 @@ Scheduler.schedule()
   → scheduler.update_from_output(scheduler_output, model_output)
 ```
 
-位置：`code/vllm/vllm/v1/engine/core.py:499`
-
 这说明：
 
 ```text
@@ -89,23 +91,20 @@ ModelRunnerOutput 是本轮模型侧结果；
 
 ```text
 Executor.execute_model(scheduler_output)
-  → collective_rpc("execute_model", args=(scheduler_output,))
+  → collective_rpc("execute_model", args=(scheduler_output,), non_block=...)
 ```
 
-位置：`code/vllm/vllm/v1/executor/abstract.py:221`
-
-多进程 executor 中也一样，只是它通过 message queue 广播命令，并且只从一个 rank 收用户侧输出：
+多进程 executor 中同样通过 message queue 广播命令，并且只从一个 rank 收用户侧输出：
 
 ```text
 MultiprocExecutor.execute_model()
   → collective_rpc(
         "execute_model",
         unique_reply_rank=self.output_rank,
-        kv_output_aggregator=...
+        kv_output_aggregator=...,
+        ec_output_aggregator=...,
     )
 ```
-
-位置：`code/vllm/vllm/v1/executor/multiproc_executor.py:307`
 
 `output_rank` 的规则是：
 
@@ -113,42 +112,37 @@ MultiprocExecutor.execute_model()
 只从最后一个 PP stage 的第一个 TP rank 返回 ModelRunnerOutput。
 ```
 
-源码注释：`code/vllm/vllm/v1/executor/multiproc_executor.py:499`
-
 计算逻辑：
 
 ```text
 output_rank = world_size - tensor_parallel_size * prefill_context_parallel_size
 ```
 
-位置：`code/vllm/vllm/v1/executor/multiproc_executor.py:508`
+源码注释举例：TP=8、PP=4、world_size=32 时，`32 - 8 = 24` 就是最后一个 PP stage 的第一个 TP rank。
 
 ### 2.3 ModelRunner 是并行真正落地的位置
 
 `GPUModelRunner.execute_model()` 的内部链路可以抽象成：
 
 ```text
-_update_states(scheduler_output)
-  → _prepare_inputs(...)
-  → _build_attention_metadata(...)
-  → _preprocess(...)
-  → _model_forward(...)
-  → logits / pooling / IntermediateTensors
-  → sample_tokens(...)
-  → ModelRunnerOutput 或 None
+kv_connector.handle_preemptions(scheduler_output)
+  → 更新请求状态：
+      update_pp_decode_requests / finish_requests / free_states /
+      add_requests / update_requests
+  → gather_batch_req_state(...)
+  → dispatch_cg_and_sync_dp(...)（DP 同步执行形态）
+  → prepare_inputs(...)
+  → prepare_attn(...)（block table / slot mapping / attention metadata）
+  → model forward（含 PP intermediate tensors）
+  → last PP stage 保存 hidden_states
+  → sample_tokens(...) → sample(...) → ModelRunnerOutput 或 None
 ```
-
-相关位置：
-
-- `_update_states()`：`code/vllm/vllm/v1/worker/gpu_model_runner.py:1127`
-- `_prepare_inputs()`：`code/vllm/vllm/v1/worker/gpu_model_runner.py:1889`
-- `execute_model_state`：`code/vllm/vllm/v1/worker/gpu_model_runner.py:897`
 
 并行维度不是在这里统一 `if TP/PP/EP` 判断，而是分散在不同模块：
 
 ```text
 TP：parallel linear / vocab parallel / logits processor 查询 TP group；
-PP：模型层构造、intermediate_tensors、PP group send/recv；
+PP：模型层构造、intermediate_tensors、PPTransport send/recv、PPHandler broadcast；
 DP：Executor / scheduler / worker 以 replica 为边界处理不同请求；
 EP：MoE layer 内 router、token dispatch、expert compute、combine；
 PCP / DCP：attention backend 和 context parallel group；
@@ -171,8 +165,6 @@ all_ranks = torch.arange(world_size).reshape(
 )
 ```
 
-位置：`code/vllm/vllm/distributed/parallel_state.py:1788`
-
 可以理解为：
 
 ```text
@@ -183,26 +175,17 @@ all_ranks[external_dp, dp, pp, pcp, tp]
 
 ```text
 TP group  ：固定 external_dp / dp / pp / pcp，沿 tp 维取 rank
-DCP group ：复用 TP 相关 rank 按 decode_context_parallel_size 成组
+DCP group ：复用已有 rank；dcp>1 时先转置到 PCP 维再按 dcp_size 切组，组内排序
 PCP group ：固定 external_dp / dp / pp / tp，沿 pcp 维取 rank
 PP group  ：固定 external_dp / dp / pcp / tp，沿 pp 维取 rank
 DP group  ：固定 external_dp / pp / pcp / tp，沿 dp 维取 rank
 EP group  ：MoE 模型中固定 external_dp / pp，合并 dp * pcp * tp
 ```
 
-对应位置：
-
-- TP group：`code/vllm/vllm/distributed/parallel_state.py:1757`
-- DCP group：`code/vllm/vllm/distributed/parallel_state.py:1774`
-- PCP group：`code/vllm/vllm/distributed/parallel_state.py:1796`
-- PP group：`code/vllm/vllm/distributed/parallel_state.py:1815`
-- DP group：`code/vllm/vllm/distributed/parallel_state.py:1833`
-- EP group：`code/vllm/vllm/distributed/parallel_state.py:1850`
-
 需要特别记住：
 
 ```text
-DCP 不增加 world_size，而是在 TP group 内复用 rank；
+DCP 不增加 world_size，而是在已有 rank 上成组；PCP 关闭时复用 TP ranks；
 EP 不增加 world_size，而是在 MoE layer 所在 PP stage 内复用 DP / PCP / TP rank；
 PP 和 TP 会直接改变单个 replica 的 worker 数；
 DP 会复制模型并处理不同请求。
@@ -270,7 +253,7 @@ rank0 / rank1 分别持有部分权重、部分 attention heads、部分中间�
 
 ### 4.3 QKV projection 如何分片
 
-QKV 用 `QKVParallelLinear`，它继承 `ColumnParallelLinear`。
+QKV 用 `QKVParallelLinear`，它继承 `StackedColumnParallelLinear`。
 
 关键规则：
 
@@ -280,12 +263,14 @@ QKV 权重沿输出维 / head 维切分；
 gather_output=False，所以 QKV projection 后不立刻 all-gather。
 ```
 
-源码依据：
+KV head 分配规则：
 
-- QKV 按 head 维并行：`code/vllm/vllm/model_executor/layers/linear.py:914`
-- `num_heads = total_num_heads / tp_size`：`code/vllm/vllm/model_executor/layers/linear.py:966`
-- KV heads 少于 TP size 时会复制 KV head：`code/vllm/vllm/model_executor/layers/linear.py:968`
-- `gather_output=False`：`code/vllm/vllm/model_executor/layers/linear.py:986`
+```text
+如果 tp_size >= total_num_kv_heads：
+  num_kv_heads = 1，并记录 num_kv_head_replicas
+否则：
+  num_kv_heads = total_num_kv_heads // tp_size
+```
 
 例如：
 
@@ -343,7 +328,7 @@ tensor_model_parallel_all_reduce()
   → get_tp_group().all_reduce(...)
 ```
 
-位置：`code/vllm/vllm/distributed/communication_op.py:12`
+位置：`vllm/distributed/communication_op.py`。
 
 ### 4.6 logits / sampling 在哪里
 
@@ -440,17 +425,15 @@ modules =
   + [PPMissingLayer() for end_layer..num_hidden_layers)
 ```
 
-位置：`code/vllm/vllm/model_executor/models/utils.py:640`
+位置：`vllm/model_executor/models/utils.py` 的 `make_layers()`。
 
 `PPMissingLayer` 是占位层：
 
 ```text
 不持有真实参数；
-forward 时直接返回输入；
+forward 时直接返回输入（继承 torch.nn.Identity）；
 用于让不同 PP stage 的模块命名和层号保持一致。
 ```
-
-位置：`code/vllm/vllm/model_executor/models/utils.py:627`
 
 例如 32 层、PP=2：
 
@@ -483,7 +466,7 @@ else:
     self.norm = PPMissingLayer()
 ```
 
-示例位置：`code/vllm/vllm/model_executor/models/afmoe.py:394`
+示例位置：`vllm/model_executor/models/afmoe.py` 的模型类。
 
 ### 5.4 stage 0 如何把 hidden states 发给 stage 1
 
@@ -503,9 +486,7 @@ stage 1:
   → norm / logits / sampling
 ```
 
-模型 forward 示例中，非 first rank 会要求 `intermediate_tensors is not None`，并从中取 `hidden_states` 和 `residual`。
-
-示例位置：`code/vllm/vllm/model_executor/models/afmoe.py:432`
+模型 forward 中，非 first rank 会要求 `intermediate_tensors is not None`，并从中取 `hidden_states` 和 `residual`。
 
 非 last rank 返回 `IntermediateTensors`：
 
@@ -514,15 +495,13 @@ if not get_pp_group().is_last_rank:
     return IntermediateTensors({"hidden_states": hidden_states, "residual": residual})
 ```
 
-示例位置：`code/vllm/vllm/model_executor/models/afmoe.py:457`
-
-在 ModelRunner 侧也有缓存字段：
+在 ModelRunner 侧有持久化字段：
 
 ```text
 self.intermediate_tensors: IntermediateTensors | None = None
 ```
 
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:791`
+由 `PPHandler.allocate_intermediate_tensors(...)` 分配。
 
 ### 5.5 每个 stage 内部的 TP=2 如何通信
 
@@ -674,7 +653,7 @@ DP group 不用于普通 dense layer 的矩阵分片合并。它更多用于：
 
 ```text
 1. 多 replica 调度协调；
-2. 某些 cudagraph / padding / batch shape 决策同步；
+2. cudagraph / padding / batch shape 决策同步；
 3. 外部 DP / 负载均衡 / EPLB 等场景；
 4. MoE EP 组构造时把 DP 维并入 expert parallel group。
 ```
@@ -693,11 +672,9 @@ DP 是“多个模型副本分别算不同请求”。
 每个 worker 会在自己的设备上初始化 KV cache。Worker 初始化 cache 的入口是：
 
 ```text
-GPUWorker.initialize_from_config(kv_cache_config)
-  → model_runner.initialize_kv_cache(kv_cache_config)
+Worker.initialize_from_config(kv_cache_config)
+  → model_runner.initialize_kv_cache(kv_cache_config, ...)
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:563`
 
 因此：
 
@@ -706,8 +683,6 @@ GPUWorker.initialize_from_config(kv_cache_config)
 请求 B 的 KV blocks 属于 replica 1 的 rank2/3；
 两个 replica 的 KV cache 不共享。
 ```
-
-如果请求迁移到另一个 replica，需要依赖更高层的调度或 KV transfer 机制，而不是普通 DP 自动共享 KV cache。
 
 ### 6.6 logits / sampling 在哪里
 
@@ -726,8 +701,6 @@ PP=1，TP=2
 请求 A：rank0 返回输出；
 请求 B：rank2 返回输出。
 ```
-
-具体是否由一个主进程聚合多个 DP replica 的结果，取决于 DP 部署方式和 executor / frontend 组织方式；但模型执行语义上，两个 replica 是独立执行不同请求。
 
 ### 6.7 Case 3 总链路
 
@@ -773,8 +746,6 @@ EP 不额外增加 worker。
 ```text
 固定 external_dp / pp，合并 data_parallel_size * pcp_size * tensor_parallel_size
 ```
-
-位置：`code/vllm/vllm/distributed/parallel_state.py:1850`
 
 也就是说，EP group 通常横跨：
 
@@ -830,16 +801,24 @@ hidden_states
   → MoE output
 ```
 
-源码目录：`code/vllm/vllm/model_executor/layers/fused_moe/`
+源码目录：`vllm/model_executor/layers/fused_moe/`。
 
 其中 all-to-all 的语义是：
 
 ```text
 每个 rank 一开始持有一批 token；
 router 决定 token 应该去哪些 expert；
-如果 expert 不在本 rank，就通过 EP group 发给目标 rank；
+如果 expert 不在本 rank，就通过 EP 通信发给目标 rank；
 目标 rank 对本地 expert 的 token 做 MLP；
 输出再按原 token / top-k 路径送回并合并。
+```
+
+具体通信由 `all2all_manager` 实现：
+
+```text
+AgRs：all-gatherv dispatch + reduce-scatterv combine
+DeepEP / MoRI / NIXL / FlashInfer / MoonEP：各自的 dispatch / combine kernel
+passthrough：MoE backend 自己完成 dispatch / combine
 ```
 
 ### 7.4 all-to-all 的输入输出是什么
@@ -935,6 +914,7 @@ TP = 4
 DCP = 2
 PP = 1
 DP = 1
+PCP = 1
 ```
 
 ### 8.1 DCP rank 拓扑
@@ -944,12 +924,10 @@ DCP 不增加 world size。
 源码注释明确说明：
 
 ```text
-DCP must not exceed TP size;
-DCP reuses GPUs of TP group;
-it splits one TP group into tp_size // dcp_size DCP groups.
+DCP reuses the TP ranks when PCP is disabled.
 ```
 
-位置：`code/vllm/vllm/distributed/parallel_state.py:1774`
+对应校验是 `tp_size % dcp_size == 0`；PCP 开启时，DCP size 必须是 1、PCP，或 TP * PCP。
 
 例如：
 
@@ -966,9 +944,11 @@ DCP groups 可以理解为：
 
 ```text
 TP 决定 head / tensor 分片；
-DCP 复用 TP 相关 rank，让 decode attention 的 context 计算分摊；
+DCP 复用已有 rank，让 decode attention 的 context 计算分摊；
 world_size 仍然是 TP * PP * PCP，不乘 DCP。
 ```
+
+当 PCP > 1 时，DCP 还可以先跨 PCP 维成组，或覆盖完整 TP x PCP 集合。
 
 ### 8.2 DCP 要解决什么问题
 
@@ -1037,33 +1017,34 @@ output = output_prefix * exp(lse_prefix - global_lse)
 
 源码：
 
-- `merge_attn_states()`：`code/vllm/vllm/v1/attention/ops/triton_merge_attn_states.py:14`
-- kernel 中计算 `max_lse` / `out_lse`：`code/vllm/vllm/v1/attention/ops/triton_merge_attn_states.py:134`
+```text
+merge_attn_states()
+  → vllm/v1/attention/ops/merge_attn_states.py
+```
 
 ### 8.5 DCP 通信如何发生
 
-当前代码里 DCP 有两种常见理解路径：
+`vllm/v1/attention/ops/dcp.py` 提供两条路径：
 
 ```text
-AG + RS：
-  all-gather query 或中间状态
-  各 rank 算 partial output
-  reduce-scatter / combine 回每个 rank 需要的输出
+AG + RS（cp_lse_ag_out_rs）：
+  all-gather partial LSE
+  各 rank 用 LSE 修正自己的 partial output
+  reduce-scatter 回每个 rank 需要的 head 分片
 
-A2A：
+A2A（dcp_a2a_lse_reduce）：
   把 partial output 和 LSE 打包
-  all-to-all 交换
-  每个 rank 本地做 LSE-weighted combine
+  一次 all-to-all 交换
+  每个 rank 本地 unpack 并做 LSE-weighted combine
 ```
 
 A2A 相关源码说明：
 
 ```text
-A2A exchanges partial attention outputs and their LSE values across ranks,
-then combines them with exact LSE-weighted reduction.
+Combine partial attention outputs across DCP ranks using All-to-All.
+The output and LSE are packed into a single output-dtype buffer, sent
+with one All-to-All, then unpacked and combined with exact LSE weighting.
 ```
-
-位置：`code/vllm/vllm/v1/attention/ops/dcp_alltoall.py:6`
 
 ### 8.6 哪些 backend 支持这个路径
 
@@ -1076,13 +1057,15 @@ then combines them with exact LSE-weighted reduction.
 4. DCP 通信 backend 需要的张量布局。
 ```
 
+兼容性由 `vllm/v1/worker/cp_utils.py` 的 `check_attention_cp_compatibility()` 检查，核心断言是 `need_to_return_lse_for_decode`。
+
 例如 FlashMLA op 会返回：
 
 ```text
 out, softmax_lse
 ```
 
-位置：`code/vllm/vllm/v1/attention/ops/flashmla.py:140`
+位置：`vllm/v1/attention/ops/flashmla.py`。
 
 普通 FlashAttention / paged attention backend 是否走某条 DCP 路径，要看具体 backend 的 capability 和配置选择，不能只看 `DCP > 1` 就认为所有 attention backend 都支持。
 
@@ -1141,20 +1124,10 @@ stage 1 持有 stage 0 layer 的完整 KV cache。
 Worker 初始化 KV cache 的入口是：
 
 ```text
-GPUWorker.initialize_from_config(kv_cache_config)
+Worker.initialize_from_config(kv_cache_config)
   → ensure_kv_transfer_initialized(...)
-  → model_runner.initialize_kv_cache(kv_cache_config)
+  → model_runner.initialize_kv_cache(kv_cache_config, ...)
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_worker.py:563`
-
-ModelRunner 内部有：
-
-```text
-self.kv_caches: list[torch.Tensor] = []
-```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:525`
 
 所以每个 worker 进程 / 设备都有自己的 cache 张量集合。
 
@@ -1180,21 +1153,15 @@ KV cache 内容不是跨 stage 复制的一整份完整模型 KV。
 
 ### 9.4 PP stage 如何更新 token 状态
 
-PP 下非 last rank 没有采样结果，所以它要通过调度器或 GPU broadcast 得到新 token。
+PP 下非 last rank 没有采样结果，所以它要等 last rank 把 sampled token 广播回来。
 
-`_update_states()` 中有相关逻辑：
+当前实现是 `PPHandler` 的环形队列：
 
 ```text
-is_last_rank = get_pp_group().is_last_rank
-
-if not is_last_rank:
-    如果没有 req_data.new_token_ids：
-        Async scheduled PP 下 sampled tokens 通过 GPU broadcast 传播；
-    否则：
-        Scheduler 把 sampled token ids 发回，因为 first-stage worker 和 last-stage worker 没有直接通信。
+last rank：PPHandler.broadcast(...)
+非 last rank：PPHandler.receive(input_batch, recv_drafts=...)
+              → pp_size 步后 get_prev_sampled_outputs()
 ```
-
-位置：`code/vllm/vllm/v1/worker/gpu_model_runner.py:1262`
 
 这说明：
 
@@ -1240,7 +1207,7 @@ PP stage 1
   → 写 layer 16..31 的 KV cache
   → forward 后半 layers
   → logits / sampling
-  → sampled token 回传给 Scheduler / 非 last stage 状态
+  → sampled token 通过 PPHandler 广播回非 last stage
 
 下一轮 decode
   → 所有 stage 都知道新增 token
@@ -1254,11 +1221,11 @@ PP stage 1
 | Case | rank 合作边界 | 权重分布 | KV cache 分布 | 主要通信 | 输出 rank |
 | --- | --- | --- | --- | --- | --- |
 | TP=2 | 同一请求跨两个 TP rank | head / tensor 分片 | 每个 TP rank 持有本地 heads 的 KV | TP all-reduce / all-gather | PP last stage 的 TP rank0 |
-| TP=2, PP=2 | stage 内 TP，stage 间 PP | layers 按 PP 切，每 stage 内再 TP 切 | 每 stage 只持有本 stage layers 的 KV | TP 通信 + PP send/recv | last PP stage 的 TP rank0 |
+| TP=2, PP=2 | stage 内 TP，stage 间 PP | layers 按 PP 切，每 stage 内再 TP 切 | 每 stage 只持有本 stage layers 的 KV | TP 通信 + PP transport send/recv | last PP stage 的 TP rank0 |
 | DP=2, TP=2 | 每个 DP replica 独立处理请求 | 每个 replica 一份模型，内部 TP 切 | replica-local | replica 内 TP，必要 DP 协调 | 每个 replica 的输出 rank |
-| MoE + EP | token 按 expert 跨 EP rank | dense 走 TP，experts 按 EP/runner 分布 | attention KV 仍按 layer/head/rank | EP all-to-all + TP 通信 | 不变，仍看 PP/TP |
+| MoE + EP | token 按 expert 跨 EP rank | dense 走 TP，experts 按 EP 分布 | attention KV 仍按 layer/head/rank | EP all-to-all + TP 通信 | 不变，仍看 PP/TP |
 | DCP + attention | decode context 在 DCP group 分担 | 不改变权重分布 | CP-aware slot mapping 让每个 rank 只读写本地 context KV 分片 | DCP AG+RS 或 A2A + LSE merge | 不变，仍看 PP/TP |
-| PP + KV cache | layers 按 stage 分段 | 每 stage 只持有部分 layers | 每 stage 只缓存本 stage attention layers | PP intermediate + token 状态同步 | last PP stage |
+| PP + KV cache | layers 按 stage 分段 | 每 stage 只持有部分 layers | 每 stage 只缓存本 stage attention layers | PP intermediate + sampled token 同步 | last PP stage |
 
 ---
 
@@ -1281,8 +1248,8 @@ PP stage 只持有自己 layers 的 KV cache；
 ### 11.3 不要以为 DCP 会增加 worker 数
 
 ```text
-DCP 复用 TP 相关 rank；
-DCP size 不能超过 TP size；
+DCP 复用已有 rank；
+DCP size 不能超过可用的 TP / PCP 组合空间；
 它改变的是 decode attention context 计算方式，不是模型层数或权重切分方式。
 ```
 
