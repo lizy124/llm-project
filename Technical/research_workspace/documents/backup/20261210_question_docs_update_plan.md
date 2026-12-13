@@ -6,7 +6,7 @@
 - 分支：`main`
 - 基线 commit：`39f7b0ba2983b422da546a79e728b67e3009d7b6`（2026-12-10）
 - 目标目录：`documents/question/`
-- 原文档备份：`documents/backup/question_20261210_preupdate/`
+- 原文档备份：更新完成后已删除（216 个文件的内容均可在 git 历史中找回，见 `29552c7`、`4254c3c` 等提交）
 
 ## 更新规则
 
