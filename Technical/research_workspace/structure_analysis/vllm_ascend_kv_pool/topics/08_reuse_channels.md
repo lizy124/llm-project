@@ -94,7 +94,7 @@ dspark-prefix-v1@{identity}@pp{pp_size-1}@tp{tp_rank}@{block_hash}
 - [hisparse/admission.py](../../../../../../code/vllm-ascend/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/hisparse/admission.py)：`AscendStoreHiSparseResidentManager`
 - [hisparse/draft_host_mirror.py](../../../../../../code/vllm-ascend/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/hisparse/draft_host_mirror.py)：Host 镜像钩子
 - [dspark_prefix_cache.py](../../../../../../code/vllm-ascend/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/dspark_prefix_cache.py)：`DSparkPrefixKeys`、`DSparkPrefixCache`
-- [dspark_prefix_layout.py](../../../../../../code/vllm-ascend/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/dspark_prefix_layout.py)：`draft_only_group_ids`
+- `dspark_prefix_layout.py`（当前代码快照未收录）：`draft_only_group_ids`
 - [ascend_store_connector.py](../../../../../../code/vllm-ascend/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/ascend_store_connector.py)：HiSparse 校验、`configure_dspark_prefix_cache`
 
 ## 8. 自测

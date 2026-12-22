@@ -17,7 +17,7 @@
 | 轴 | 来源 | 作用 |
 |---|---|---|
 | 哈希块 `hash_block_size` | `kv_cache_config.hash_block_size` | 请求哈希的粒度，决定 `block_hashes` 的长度 |
-| 传输块 `cache_transfer_granularity` | 各组 block size 与 `lcm_block_size` 的最小公倍数 | 一次 save/load 承诺与去重的粒度 |
+| 传输块 `cache_transfer_granularity` | 各组 block size 与 `lcm_block_size` 的最小公倍数 | 一次 save/load 的加载单位与去重粒度 |
 | 物理块 `block_size` | 每组 `spec.block_size`（token-sharded 组再乘 DCP） | 真实 tensor 的索引单位 |
 
 两条强制约束，违反即 `assert`：
@@ -90,7 +90,7 @@ layerwise 一次 step 要处理几十层、每层多个组，如果每层都重�
 - 键在 Scheduler 与 Worker 两侧必须可独立重建且完全一致；任何并行轴漏进键，表现为命中 0 或跨 rank 读到错误分片。
 - 地址只能由注册后的 worker 生成；`ReqMeta` 不带地址。
 - `save_end_token` 与 `target_token_len` 必须区分：前者是“本步结束时已可保存到的位置”，后者是“本步计算到的位置”。混用会把未提交的 draft 页标成已保存。
-- 传输块是承诺单位，哈希块是查找单位；`num_saved_tokens` 只能按传输块前进。
+- 传输块是可加载单位，哈希块是查找单位；`num_saved_tokens` 只能按传输块前进。
 
 ## 8. 失效模式
 

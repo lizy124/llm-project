@@ -1,16 +1,16 @@
 # vLLM Ascend KV Pool 源码知识体系
 
-本目录按 **2026-12-06 的 vllm-ascend 快照**重建，替代 2026-10-19 的旧版。基线、变化与证据规则见 [00 基线](00_baseline.md)。
+本目录以 **2026-12-06 的 vllm-ascend 快照**为基线。基线、结论分级、证据规则与术语见 [00 基线](00_baseline.md)。
 
 目标不是“把代码翻成中文”，而是让读者建立一套可迁移的判断力：看到一个新开关、新 backend 或一次异常命中，能立刻判断它落在哪一层、受哪条不变量约束。
 
 ## 1. 三条阅读路线
 
 **新接手：从模型到闭环。**
-[01 心智模型](01_mental_model.md) → [02 查询与承诺](lifecycle/02_lookup_and_commit.md) → [03 描述与布局](lifecycle/03_metadata_and_layout.md) → [04 执行](lifecycle/04_execution.md) → [05 回收](lifecycle/05_release_and_safety.md)。
+[01 心智模型](01_mental_model.md) → [02 查询与裁剪](lifecycle/02_lookup_and_commit.md) → [03 描述与布局](lifecycle/03_metadata_and_layout.md) → [04 执行](lifecycle/04_execution.md) → [05 回收](lifecycle/05_release_and_safety.md)。
 
 **要改代码：先找边界。**
-[00 基线](00_baseline.md) 的术语与勘误 → [06 键与身份](topics/06_key_and_identity.md) → [07 数据面](topics/07_data_planes.md) → 对应专题 → [13 测试地图](reference/13_test_map.md)。
+[00 基线](00_baseline.md) 的术语 → [06 键与身份](topics/06_key_and_identity.md) → [07 数据面](topics/07_data_planes.md) → 对应专题 → [13 测试地图](reference/13_test_map.md)。
 
 **排障：从症状入口。**
 [14 失效模式](reference/14_failure_modes.md) → [12 配置矩阵](reference/12_config_matrix.md) → [11 符号索引](reference/11_symbol_index.md)。
@@ -19,10 +19,10 @@
 
 ```text
 vllm_ascend_kv_pool/
-├── 00_baseline.md                  快照、证据规则、术语、旧结论勘误
+├── 00_baseline.md                  快照、结论分级、证据规则、术语
 ├── 01_mental_model.md              角色、进程、四条不变量、三个正交维度
 ├── lifecycle/                      一条请求的横向流程
-│   ├── 02_lookup_and_commit.md     命中长度如何算、如何裁剪、如何承诺
+│   ├── 02_lookup_and_commit.md     命中长度如何算、如何裁剪、如何变成可加载长度
 │   ├── 03_metadata_and_layout.md   三个 token 轴、键与地址、任务对象、布局
 │   ├── 04_execution.md             bind 预排、逐层 load/save、发布与门控
 │   └── 05_release_and_safety.md    完成上报、块保活、会话/租约、关闭顺序
@@ -68,17 +68,10 @@ vllm_ascend_kv_pool/
 
 ## 5. 维护
 
-1. 新快照先改 [00](00_baseline.md) 第 1 节的 HEAD 与 verified 配对；
+1. `kv_pool/` 代码变动时，先改 [00](00_baseline.md) 第 1 节的 HEAD 与 verified 配对；
 2. diff 只看 `kv_pool/`、`kv_transfer/__init__.py`、`ascend_multi_connector.py`，先看增删文件；
 3. 键或地址变化，同步改 03、06、07 三处；
 4. 新增校验补进 [14](reference/14_failure_modes.md)；
 5. 最后跑链接与符号校验。
 
-## 6. 版本记录
-
-| 版本 | 基线 | 说明 |
-|---|---|---|
-| 本版 | vllm-ascend `8d122f462`（2026-12-06） | 重建为四层骨架；覆盖 `layerwise/` 拆包、`simple` offload 删除、HiSparse 与 DSpark |
-| 旧版 | `2982425c`（2026-10-19） | 按文件组织的 01–09；已删除，结论勘误见 [00](00_baseline.md) 第 5 节 |
-
-本目录是静态源码分析，未在本轮运行 NPU、后端服务或精度测试。
+本目录是静态源码分析，未运行 NPU、后端服务或精度测试。

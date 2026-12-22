@@ -10,7 +10,7 @@
 
 ## 1. 一句话模型
 
-AscendStore 做的事，是把 vLLM Core 分配的 **HBM block** 按“外部对象”存进一个共享池；需要时先把外部对象的命中长度**承诺**回 Core，再由 worker 在真正消费前把数据搬回指定的 block。Core 只信承诺，数据是否到位由 connector 自己用 session / lease / fence 保证。
+AscendStore 做的事，是把 vLLM Core 分配的 **HBM block** 按“外部对象”存进一个共享池；需要时先把外部对象的可加载长度**报**回 Core，再由 worker 在真正消费前把数据搬回指定的 block。Core 只认这个数，数据是否到位由 connector 自己用 session / lease / fence 保证。
 
 ## 2. 五个角色
 
@@ -22,7 +22,7 @@ AscendStore 做的事，是把 vLLM Core 分配的 **HBM block** 按“外部对
 | Backend | 调度与执行进程各一份客户端 | `backend/` 下的 `MooncakeBackend` / `MemcacheBackend` / `YuanrongBackend` | 池内对象的键、元数据、可读性 | 本地 block 的生命周期 |
 | 存储服务 / 传输引擎 | 独立进程或设备侧 | Mooncake Master、MemCache、元数据服务 | 对象与分片 | 请求语义 |
 
-关键分界：**调度进程只做承诺，执行进程才碰数据**。两者通过 vLLM 原生的 `scheduler_output.kv_connector_metadata` 传递 `AscendConnectorMetadata`，不存在第二条 RPC 通道。
+关键分界：**调度进程只报可加载长度，执行进程才碰数据**。两者通过 vLLM 原生的 `scheduler_output.kv_connector_metadata` 传递 `AscendConnectorMetadata`，不存在第二条 RPC 通道。
 
 ```text
 调度进程                                  执行进程（每个 TP/PP rank）
@@ -60,7 +60,7 @@ layerwise 路径不经过这条 ZMQ：Scheduler 直接用 backend 的 `batch_is_
 
 这四条是后面所有“为什么”的根。任何一条被破坏，症状都在别处出现。
 
-**I1 承诺 ≠ 数据。**
+**I1 可加载长度 ≠ 数据已就位。**
 `get_num_new_matched_tokens` 返回的是“可以恢复多少 token”，Core 据此跳过计算；数据要等 worker 的 load 完成才在 HBM 里。因此所有等待点必须挂在真正消费之前，而不是方法返回时。
 
 **I2 对外可见性只有两种来源。**

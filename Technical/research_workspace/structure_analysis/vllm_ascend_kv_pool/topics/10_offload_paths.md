@@ -31,7 +31,7 @@
 
 ## 3. preempt offload
 
-**它保存真实 KV。** 这一点是旧版文档的纠错重点：不是只存 metadata。`PreemptOffloadWorker` 在 `handle_preemptions` 里阻塞执行 D2H，把被抢占请求的 KV 与 Mamba conv 状态拷到 CPU block；恢复时 `start_load_kv` 执行 H2D。
+**它保存真实 KV。** `PreemptOffloadWorker` 在 `handle_preemptions` 里阻塞执行 D2H，把被抢占请求的 KV 与 Mamba conv 状态拷到 CPU block；恢复时 `start_load_kv` 执行 H2D。
 
 **账本。** `PreemptOffloadScheduler` 维护一个 CPU `BlockPool`，分配与释放按 block 计；`get_num_new_matched_tokens` 只在请求 `ready` 后返回可恢复长度，`update_state_after_alloc` 建立 CPU→NPU 映射。
 

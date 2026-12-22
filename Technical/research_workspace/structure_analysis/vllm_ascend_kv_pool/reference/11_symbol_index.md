@@ -34,7 +34,7 @@
 |---|---|---|---|
 | `metadata.py` | `KeyMetadata`、`PoolKey` | 整块键 | [06](../topics/06_key_and_identity.md) |
 | `metadata.py` | `ChunkedTokenDatabase` | 键/地址/分段 | [03](../lifecycle/03_metadata_and_layout.md) |
-| `metadata.py` | `LoadSpec` | 命中承诺 | [02](../lifecycle/02_lookup_and_commit.md) |
+| `metadata.py` | `LoadSpec` | 命中后可加载范围 | [02](../lifecycle/02_lookup_and_commit.md) |
 | `metadata.py` | `ReqMeta` | 单请求传输描述 | [03](../lifecycle/03_metadata_and_layout.md) |
 | `metadata.py` | `AscendConnectorMetadata` | 一步的 metadata 容器 | [03](../lifecycle/03_metadata_and_layout.md) |
 | `metadata.py` | `infer_group_block_sizes` | DCP 对块大小的作用 | [03](../lifecycle/03_metadata_and_layout.md) |

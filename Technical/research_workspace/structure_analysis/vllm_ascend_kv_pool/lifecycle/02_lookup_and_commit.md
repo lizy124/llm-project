@@ -1,4 +1,4 @@
-# 02 查询与承诺：命中长度是怎么算出来的
+# 02 查询与裁剪：可加载长度是怎么算出来的
 
 读完本篇应能回答：
 
@@ -59,13 +59,13 @@ Scheduler 自己就能构造键（`backend.bind_layerwise_keys` 返回的 `Layer
 
 ## 4. 执行：命中长度如何被裁剪
 
-查询结果不是最终承诺，接下来要过四道裁剪，顺序不能换：
+查询结果不是最终的可加载长度，接下来要过四道裁剪，顺序不能换：
 
 | 裁剪 | 触发条件 | 目的 |
 |---|---|---|
 | EAGLE 末块 | `use_eagle and not enable_partial_hash_hits`，且命中伸进最后一个粒度块 | 保证 MTP draft/verify 会重写的那块 KV 不在命中范围内 |
 | 末 token | `hit == request.num_tokens` | 至少留一个 token 给引擎重算，避免“整段命中但无 logits” |
-| 粒度对齐 | `discard_partial_chunks` 或存在不可缓存组 | 只承诺完整传输页；压缩状态必须整页重建 |
+| 粒度对齐 | `discard_partial_chunks` 或存在不可缓存组 | 只计入完整传输页；压缩状态必须整页重建 |
 | 本地前缀 | `num_external_tokens < num_computed_tokens` | 不能比 Core 已经算完的还少 |
 
 裁剪之后写 `LoadSpec`：
@@ -76,14 +76,14 @@ Scheduler 自己就能构造键（`backend.bind_layerwise_keys` 返回的 `Layer
 - `can_load`：`_process_hit_without_alloc` 的结果。基类返回 `False`；layerwise 返回 `store_skip_tokens > 0`，允许“没有新块可分配但仍有命中”的步骤保留恢复计划；
 - `tail_key_boundaries`：分组尾页边界。
 
-注意 `kvpool_cached_tokens` 与 `kvpool_store_skip_tokens` 必须分开：前者是给调度的承诺，后者是给保存的去重依据。把两者混用，会导致 EAGLE 场景下把不该重存的前缀又写一遍。
+注意 `kvpool_cached_tokens` 与 `kvpool_store_skip_tokens` 必须分开：前者是报给调度的可加载长度，后者是给保存的去重依据。把两者混用，会导致 EAGLE 场景下把不该重存的前缀又写一遍。
 
 ## 5. 收尾：Core 分配后的一致性校验
 
 `update_state_after_alloc` 做三件事：
 
 1. 记录本请求的 block 表（`_unfinished_requests`），即使 `num_external_tokens == 0` 也要记录，因为 layerwise 可能仍需要命中元数据；
-2. 若 `num_external_tokens > 0`，断言它恰好等于 `kvpool_cached_tokens - vllm_cached_tokens`。不一致直接抛 `Mismatch in number of tokens`，这是 Core 与 connector 对“承诺”理解不一致的最早暴露点；
+2. 若 `num_external_tokens > 0`，断言它恰好等于 `kvpool_cached_tokens - vllm_cached_tokens`。不一致直接抛 `Mismatch in number of tokens`，这是 Core 与 connector 对“可加载长度”理解不一致的最早暴露点；
 3. 置 `can_load = True`，并在 `load_async` 时把请求加入 `_async_loading_req_ids`。
 
 `num_external_tokens == 0` 时不清 `LoadSpec`，这是有意为之：Core 可能因为本地 prefix 已覆盖而不分配新块，但 layerwise 仍要用命中信息决定是否复用已有层数据。
