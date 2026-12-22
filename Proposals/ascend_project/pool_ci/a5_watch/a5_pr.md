@@ -2,7 +2,7 @@
 
 > 更新时间：2026-11-23（可直接照抄修改现有 PR #22953；精度/性能口径对齐 #22849 合入版）
 > 范围：**只覆盖 PR-A5**。`kv_pool_watch.py` 已随 #22849 合入，本 PR **不新增、不修改**该文件，直接 import。
-> 总纲：[pool_pr_nightly_weekly.md](./pool_pr_nightly_weekly.md) §0.4、§3.2；PR 分析：[pr_level_pool_watch.md](../01_pr/pr_level_pool_watch.md) §5。
+> 总纲：`pool_pr_nightly_weekly.md` §0.4、§3.2；PR 分析：`pr_level_pool_watch.md` §5（这些文件当前未随仓库收录）。
 > 编号：本文统一用 **Px**（P1–P11，与总纲 §3.2 一致）。
 > 目标：作者按本文新增 4 个测试文件 + 3 个 `__init__.py` + 改 4 个 CI 配置即可完成 PR；E2E 由我们触发和判定。
 > 2026-11-23 实测修正：4 卡 a5-4 上权重占满 119.8/123.25 GiB，P4 暂缓；权重统一改为 **`deepseek-ai/DeepSeek-V4.1-Flash-1017`（FP8）**。**P2 = DP8×TP1**（对齐 #22258），**P7/P8 = TP8**，均走 a5-8；`quantization=deepseek_v4_fp8`、`tokenizer_mode=deepseek_v41`、`engram_config` 同步调整。证据见 §10.4。

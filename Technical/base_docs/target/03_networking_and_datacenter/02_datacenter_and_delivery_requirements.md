@@ -31,7 +31,7 @@
 | 超平面光纤 | 800G SR8，MPO，φ3.5mm，≤50m |
 
 > 典型布局：1024 卡超节点 = 16 计算柜 + 4 灵衢互联柜，按列布置；源文档 p26 为布局示意图，施工以机房工程 CheckList 为准。
-> 流量口径：35℃ 进水推荐计算柜 ~108lpm、互联柜 ~16lpm；40℃ 工况源文档写 ~128lpm / ~24lpm（见 [01/02 §4](../01_products_and_chips/02_product_forms_and_specifications.md)）。
+> 流量口径：35℃ 进水推荐计算柜 ~108lpm、互联柜 ~16lpm；40℃ 工况源文档写 ~128lpm / ~24lpm（见 [01/02 §4](../01_product/02_Product_Forms_and_Specifications.md)）。
 
 ## 3. 850E 机柜要求
 
@@ -128,4 +128,4 @@
 ## 8. 相关文件
 
 - 组网方案：[01_cluster_networking_solution.md](01_cluster_networking_solution.md)
-- RAS 特性：[../04_inference_solutions/05_quantization_and_ras_operations.md](../04_inference_solutions/05_quantization_and_ras_operations.md)
+- RAS 特性：见 04_inference_solutions/05_quantization_and_ras_operations.md（资料暂缺）

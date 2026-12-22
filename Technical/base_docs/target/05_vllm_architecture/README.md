@@ -17,5 +17,5 @@
 
 ## 与其他目录的关系
 
-- 上层的 PD 分离 / 大 EP 部署形态：[../04_inference_solutions/02_large_ep_and_pd_disaggregation.md](../04_inference_solutions/02_large_ep_and_pd_disaggregation.md)
-- KV 池化在引擎中的位置：[../04_inference_solutions/03_kv_cache_multi_tier_pooling.md](../04_inference_solutions/03_kv_cache_multi_tier_pooling.md)
+- 上层的 PD 分离 / 大 EP 部署形态：见 04_inference_solutions/02_large_ep_and_pd_disaggregation.md（资料暂缺）
+- KV 池化在引擎中的位置：见 04_inference_solutions/03_kv_cache_multi_tier_pooling.md（资料暂缺）

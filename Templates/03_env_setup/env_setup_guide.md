@@ -5,8 +5,8 @@
 >
 > - 适用：**任何服务器**（51 / 112 / 未来新机）从零搭建 vllm-ascend 验证环境
 > - 具体服务器实例（选了哪个镜像、容器名、实测结果）→ 对应 `map_XX/PREP.md` 与 `map_XX/README.md`
-> - 流程总入口：[../AGENTS.md](../AGENTS.md) §2 七阶段（本指南 = Step4 建容器 + Step5 部署代码 的细化）
-> - 版本配对表：见 [../AGENTS.md](../AGENTS.md) §2 Step5
+> - 流程总入口：[../AGENTS.md](../../AGENTS.md) §2 七阶段（本指南 = Step4 建容器 + Step5 部署代码 的细化）
+> - 版本配对表：见 [../AGENTS.md](../../AGENTS.md) §2 Step5
 
 ---
 
@@ -52,7 +52,7 @@ Step 6  装 vllm-ascend → vllm-ascend 安装（checkout 目标分支 → edita
 - 没容器装不了包（Step2→4/5/6）
 - 没网络 fetch 不了代码（Step3→5/6）
 - 不查版本就不知道要不要重装、不卸干净就会新旧混装（Step4→5/6）
-- **vllm 版本必须先于 vllm-ascend 确定**（配对关系见 [../AGENTS.md](../AGENTS.md) §2 Step5）
+- **vllm 版本必须先于 vllm-ascend 确定**（配对关系见 [../AGENTS.md](../../AGENTS.md) §2 Step5）
 
 ### 0.4 通用已知事实
 
@@ -118,8 +118,8 @@ docker ps --format '{{.Names}}|{{.Image}}'
 
 ### 2.4 实例参考
 
-- 51（2026-08-25）：`dev-26.2.0.day20260819`（最新 day-build + 3 个容器在用）→ [../map_51/README.md](../map_51/README.md)
-- 112（2026-08-25）：主流为 `dev-26.2.0.day20260821-openEuler24.03`，同系有 `dev-26.1.0.cann9.1.0.day20260730-...Ubuntu24.04` → 建 112 容器时按规则权衡，见 [../map_112/PREP.md](../map_112/PREP.md)
+- 51（2026-08-25）：`dev-26.2.0.day20260819`（最新 day-build + 3 个容器在用）→ 原 `map_51/README.md`（历史路径，当前仓库无此目录）
+- 112（2026-08-25）：主流为 `dev-26.2.0.day20260821-openEuler24.03`，同系有 `dev-26.1.0.cann9.1.0.day20260730-...Ubuntu24.04` → 建 112 容器时按规则权衡，见原 `map_112/PREP.md`（历史路径，当前仓库无此目录）
 
 ---
 
@@ -191,7 +191,7 @@ ls /usr/local/Ascend/                   # CANN 目录
 
 ### 3.6 实例参考
 
-- 51 `kv_metrics_51`（PR14912 验证）：[../map_51/start/create_kv_metrics_51.sh](../map_51/start/create_kv_metrics_51.sh)
+- 51 `kv_metrics_51`（PR14912 验证）：原 `map_51/start/create_kv_metrics_51.sh`（历史路径，当前仓库无此目录）
 
 ---
 
@@ -283,7 +283,7 @@ python3 -c "import vllm_ascend; print(vllm_ascend.__file__)"
 
 ### 5.2 对照目标版本，决定是否重装
 
-目标版本由验证任务决定（vllm↔vllm-ascend 配对表见 [../AGENTS.md](../AGENTS.md) §2 Step5）。
+目标版本由验证任务决定（vllm↔vllm-ascend 配对表见 [../AGENTS.md](../../AGENTS.md) §2 Step5）。
 
 **经验：容器预装版本大概率不符**——day-build 镜像带的是构建当日的 main 快照，不是你要的 tag/分支。
 

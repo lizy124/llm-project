@@ -29,7 +29,7 @@
 | 刀片间（64 卡，1 计算柜） | CLOS（全电互联） | 896GB/s（8 × 112GB/s） |
 | 跨柜（1024 卡） | 光互联 | 448GB/s（4 × 112GB/s） |
 
-> 单位口径：源胶片用 GB/s 表述；按 UB 端口定义 `1 Port = 4 × 112Gbps = 448Gbps` 换算，15 个数据口双向约 `1.68TB/s`。两种口径并存，引用时不要混算，详见 [tips/A5_UB_Port_18口说明.md](../../tips/A5_UB_Port_18口说明.md) §6。
+> 单位口径：源胶片用 GB/s 表述；按 UB 端口定义 `1 Port = 4 × 112Gbps = 448Gbps` 换算，15 个数据口双向约 `1.68TB/s`。两种口径并存，引用时不要混算，详见 [A5 18 口说明](../../../analysis/a5_ub_18port_spec_clarification.md) §6。
 
 结果：**1024 个 NPU 无收敛全互联**。
 
@@ -88,7 +88,7 @@
 | 散热 | 冷板式液冷 + 去 oDSP | 整柜 100kW，128lpm |
 | 光模块 | 液冷光模块 | 壳温 55℃ |
 
-> 流量口径：`128lpm` 为 40℃ 工况；35℃ 进水推荐约 `108lpm`（见 [03/02 §2](../03_组网与机房/02_机房与交付要求.md)）。
+> 流量口径：`128lpm` 为 40℃ 工况；35℃ 进水推荐约 `108lpm`（见 [03/02 §2](../03_networking_and_datacenter/02_datacenter_and_delivery_requirements.md)）。
 
 1024 超节点总功耗 = 16 × 计算柜（100kW）+ 4 × 互联柜（21kW）。
 按每 kW 配电 1000 元估算，可减少市电配电建设约 40 万（源文档口径"40W"）。
@@ -109,4 +109,4 @@
 
 - [02_Atlas950_SuperPoD.md](02_Atlas950_SuperPoD.md)
 - [03_Atlas850E_Air_Cooled_SuperPoD.md](03_Atlas850E_Air_Cooled_SuperPoD.md)
-- 集群组网：[../03_组网与机房/01_集群组网方案.md](../03_组网与机房/01_集群组网方案.md)
+- 集群组网：[../03_networking_and_datacenter/01_cluster_networking_solution.md](../03_networking_and_datacenter/01_cluster_networking_solution.md)

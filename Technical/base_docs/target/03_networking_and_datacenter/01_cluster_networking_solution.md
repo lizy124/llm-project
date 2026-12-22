@@ -12,7 +12,7 @@
 | 业务面 | 业务流量、推理请求 | 2 × 25GE | 25G 交换机 |
 | 管理面 | 带内/带外管理 | 带内 2×10GE，带外 GE | CE6857F 等 |
 
-> 单位口径：超平面 `448GB/s`、刀片内 `784GB/s`、刀片间 `896GB/s` 为源胶片写法；按 `1 Port = 4 × 112Gbps = 448Gbps` 换算，15 个数据口双向约 `1.68TB/s`。两种口径并存，引用时不要混算，详见 [tips/A5_UB_Port_18口说明.md](../../tips/A5_UB_Port_18口说明.md) §6。
+> 单位口径：超平面 `448GB/s`、刀片内 `784GB/s`、刀片间 `896GB/s` 为源胶片写法；按 `1 Port = 4 × 112Gbps = 448Gbps` 换算，15 个数据口双向约 `1.68TB/s`。两种口径并存，引用时不要混算，详见 [A5 18 口说明](../../../analysis/a5_ub_18port_spec_clarification.md) §6。
 
 ## 2. 参数面组网
 
@@ -121,5 +121,5 @@ NPU → 200G 口 → 1825 网卡 → 2 × 400G → 2 × 800G 光模块 → 双�
 
 ## 8. 相关文件
 
-- 超节点架构：[../02_superpod_and_interconnect/01_superpod_architecture_and_lingqu_bus.md](../02_superpod_and_interconnect/01_superpod_architecture_and_lingqu_bus.md)
+- 超节点架构：[../02_super/01_SuperPoD_Architecture_and_LingQu_Bus.md](../02_super/01_SuperPoD_Architecture_and_LingQu_Bus.md)
 - 机房要求：[02_datacenter_and_delivery_requirements.md](02_datacenter_and_delivery_requirements.md)

@@ -72,4 +72,4 @@
 ## 6. 相关文件
 
 - 部署模式与 IPC：[02_multi_process_deployment_and_ipc.md](02_multi_process_deployment_and_ipc.md)
-- 推理方案中的位置：[../04_inference_solutions/02_large_ep_and_pd_disaggregation.md](../04_inference_solutions/02_large_ep_and_pd_disaggregation.md)
+- 推理方案中的位置：见 04_inference_solutions/02_large_ep_and_pd_disaggregation.md（资料暂缺）

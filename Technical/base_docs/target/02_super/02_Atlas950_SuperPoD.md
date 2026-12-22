@@ -27,7 +27,7 @@ NPU 1-64                NPU 961-1024
 
 ## 3. 典配（机头/管理节点）
 
-> 说明：本节的“机头”指超节点的管理/机头节点配置；850E 语境下的“机头”指 host 侧 CPU 抽屉（见 [06 §2](../06_索引与术语/README.md)），两者含义不同。
+> 说明：本节的“机头”指超节点的管理/机头节点配置；850E 语境下的“机头”指 host 侧 CPU 抽屉（见 06 索引与术语 §2，该目录资料暂缺），两者含义不同。
 
 ### 通用配置
 | 部件 | 规格 |
@@ -90,4 +90,4 @@ NPU 1-64                NPU 961-1024
 ## 7. 相关文件
 
 - 架构原理：[01_SuperPoD_Architecture_and_LingQu_Bus.md](01_SuperPoD_Architecture_and_LingQu_Bus.md)
-- 组网：[../03_组网与机房/01_集群组网方案.md](../03_组网与机房/01_集群组网方案.md)
+- 组网：[../03_networking_and_datacenter/01_cluster_networking_solution.md](../03_networking_and_datacenter/01_cluster_networking_solution.md)

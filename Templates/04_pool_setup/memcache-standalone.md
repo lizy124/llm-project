@@ -2,7 +2,7 @@
 # Memcache KV 池 standalone（分离部署）模式：配置与验证（Ascend 800I-A3）
 
 > 适用对象：在 Ascend 800I-A3 上，把 **memcache LocalService 从 vllm 进程里剥离成独立进程**（贡献池），vllm 以 `dram.size=0GB` 接入已有池的部署模式。
-> 与 [01_memcache_kv_pool_setup.md](01_memcache_kv_pool_setup.md) 的关系：01 = **co-located（共置）**——vllm 内嵌 LocalService 每 rank 贡献 DRAM；本文 = **standalone（分离）**——独立进程先起、预留池，vllm 后起只接入。
+> 与 [memcache-colocated.md](memcache-colocated.md) 的关系：memcache-colocated = **co-located（共置）**——vllm 内嵌 LocalService 每 rank 贡献 DRAM；本文 = **standalone（分离）**——独立进程先起、预留池，vllm 后起只接入。
 > 实测环境：135（80.5.9.135）pr15367_135 容器，2026-09-09 验证通过。
 
 ---
@@ -213,7 +213,7 @@ curl -s http://127.0.0.1:8001/metrics | grep -E "segment_capacity|total_capacity
 
 ## 7. 相关文档
 
-- co-located 完整手册：[01_memcache_kv_pool_setup.md](01_memcache_kv_pool_setup.md)
+- co-located 完整手册：[memcache-colocated.md](memcache-colocated.md)
 - 官方依据：vllm-ascend kv_pool.md §3.7 Separated Deployment of MemCache and vLLM（仅 A3 HCCS）
 - 独立进程模式参考：memcache 源码 `example/benchmark/`（mutil_process.py / bench_start.sh 多进程 LocalService）
 - 135 证据：`results/latest/bench_standalone_{single,multi}.log` + `memcache_logs/standalone_ls_*.log`

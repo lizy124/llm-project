@@ -19,9 +19,9 @@
 | 单计算柜 | 64 × 950DT，35P FP16，100kW |
 | 灵衢互联柜 | 512 × 800G 端口，409.6T 交换容量 |
 
-> 单位口径：以上 GB/s 为源胶片写法；按 1 Port = 4 × 112Gbps = 448Gbps 换算，15 个数据口双向约 1.68TB/s。详见 [tips/A5_UB_Port_18口说明.md](../../tips/A5_UB_Port_18口说明.md) 与 [03/01 §1](../03_组网与机房/01_集群组网方案.md)。
+> 单位口径：以上 GB/s 为源胶片写法；按 1 Port = 4 × 112Gbps = 448Gbps 换算，15 个数据口双向约 1.68TB/s。详见 [A5 18 口说明](../../../analysis/a5_ub_18port_spec_clarification.md) 与 [03/01 §1](../03_networking_and_datacenter/01_cluster_networking_solution.md)。
 
 ## 与其他目录的关系
 
 - 往上：芯片与产品规格见 [../01_product/](../01_product/README.md)
-- 往下：五平面组网与机房交付见 [../03_组网与机房/](../03_组网与机房/README.md)
+- 往下：五平面组网与机房交付见 [../03_networking_and_datacenter/](../03_networking_and_datacenter/README.md)

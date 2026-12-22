@@ -20,5 +20,5 @@
 
 ## 与其他目录的关系
 
-- 上层：超节点架构见 [../02_superpod_and_interconnect/](../02_superpod_and_interconnect/README.md)
-- 下层：推理业务对网络的使用见 [../04_inference_solutions/](../04_inference_solutions/README.md)
+- 上层：超节点架构见 [../02_super/](../02_super/README.md)
+- 下层：推理业务对网络的使用见 04_inference_solutions（资料暂缺）

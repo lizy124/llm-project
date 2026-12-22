@@ -10,8 +10,8 @@
 
 | 目录             | 机型                               | 状态       | 说明                                    |
 | -------------- | -------------------------------- | -------- | ------------------------------------- |
-| [128G/](128G/) | A3 560T 128G（每卡 128GB，整机 1024GB） | **优先执行** | 当前手上有 128G 机器；135 已确认可用作 Phase 1 单机基线 |
-| [64G/](64G/)   | A3 560T 64G                      | 待启动      | 机型口径待确认 + 机器未到位                       |
+| [128G_TEST/](128G_TEST/) | A3 560T 128G（每卡 128GB，整机 1024GB） | **优先执行** | 当前手上有 128G 机器；135 已确认可用作 Phase 1 单机基线 |
+| [64G_TEST/](64G_TEST/)   | A3 560T 64G                      | 待启动      | 机型口径待确认 + 机器未到位                       |
 
 ## 机型口径速查（避免混淆）
 
@@ -45,9 +45,9 @@ A3 是一卡双 die 封装（npu-smi 可见 16 chip），两种常见计数口�
 | mooncake | 19.47s（warm0） | 1.78s | 96.88% | ~10.9x | 126.2K |
 
 > 存/取/去重三维证据链 + HBM PrefixCache 关闭（计数器恒 0）均留证；mooncake A 首灌 137.4s 为 store 惰性初始化一次性成本。
-> 详细报告：test_pool/01（co-located）、01b（standalone）、01c（mooncake）；进度与证据索引见 [128G/stage_summary.md](128G/stage_summary.md)，结果表见 [128G/verification_plan.md](128G/verification_plan.md) §5.1。
-> **Phase 1 Round 1 成套报告**：[128G/phase1_round1_report.md](128G/phase1_round1_report.md) + evidence_round1/（12 份原始证据）。
-> **Phase 1 Round 2 复验 PASS**：[128G/phase1_round2_report.md](128G/phase1_round2_report.md) + evidence_round2/（三形态清池重启重跑 14 份证据；命中率 96.88% 六次一致、KV 条目 9455 复现、TTFT 偏差 <1.5%）—— **Phase 1 关闭**。
+> 详细报告：test_pool/01（co-located）、01b（standalone）、01c（mooncake）；完整总览见 [128G_TEST/verification_full_report.md](128G_TEST/verification_full_report.md)（原 `128G/stage_summary.md`、`128G/verification_plan.md`、`128G/phase1_round1_report.md`、`128G/phase1_round2_report.md` 未随仓库收录）。
+> **Phase 1 Round 1 成套报告**：`128G/phase1_round1_report.md` + evidence_round1/（12 份原始证据）。
+> **Phase 1 Round 2 复验 PASS**：`128G/phase1_round2_report.md` + evidence_round2/（三形态清池重启重跑 14 份证据；命中率 96.88% 六次一致、KV 条目 9455 复现、TTFT 偏差 <1.5%）—— **Phase 1 关闭**。
 > 下一阻塞：Phase 2 双机 HCCS（等第二台 128G 机器）；200K 口径数据属 Phase 4 待采集。
 
 ## 引用知识库

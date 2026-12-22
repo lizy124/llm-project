@@ -41,7 +41,7 @@
 - NPU 支持 2 卡 / 4 卡经桥接板 UB 互联，**不支持直出 RoCE**
 - 4P UB Mesh、跨 PCIe-SW、跨 CPU 三种机内通信路径
 - 标卡形态：前置/后置安装到标卡服务器底座；NPU 板 + 金手指转接板分板设计，GenZ / MirrorMezz 连接器；NPU 板 PCB 3.6mm、转接板 1.57mm；支持 UB 2/4 卡互连（0320 p21）
-- 8 卡标准机 Port 分配：UDIE1 侧 Port0=H2D(N)、Port1-7=X 轴 FM、Port8=H2D/参数面；UDIE0 侧 Port0=H2D、Port1-8=FM 或出框（其中 6 口可作出框参数面）（0320 p24，与 [tips 18 口说明](../../tips/A5_UB_Port_18口说明.md) 对应）
+- 8 卡标准机 Port 分配：UDIE1 侧 Port0=H2D(N)、Port1-7=X 轴 FM、Port8=H2D/参数面；UDIE0 侧 Port0=H2D、Port1-8=FM 或出框（其中 6 口可作出框参数面）（0320 p24，与 [18 口说明](../../../analysis/a5_ub_18port_spec_clarification.md) 对应）
 - 集合通信支持状态：
   - 4P UB 集合通信：**已支持**
   - PCIe 集合通信（Ring）：开发中
@@ -61,8 +61,8 @@
 | 单柜算力 | 35P FP16 / 58-66P FP8 / 114-128P mxFP4 | — |
 | 片上内存 | 6TB 或 9TB | — |
 
-> 重量口径：计算柜 `≤1700kg` 为规格页写法；源文档另一页写 `1700kg+`。机房承重与运输按 `≥1700kg` 预留（见 [03/02 §1](../03_组网与机房/02_机房与交付要求.md)）。
-> 流量口径：表中 `128lpm / 24lpm` 为 40℃ 工况；35℃ 进水推荐值约 `108lpm / 16lpm`（见 [03/02 §2](../03_组网与机房/02_机房与交付要求.md)）。
+> 重量口径：计算柜 `≤1700kg` 为规格页写法；源文档另一页写 `1700kg+`。机房承重与运输按 `≥1700kg` 预留（见 [03/02 §1](../03_networking_and_datacenter/02_datacenter_and_delivery_requirements.md)）。
+> 流量口径：表中 `128lpm / 24lpm` 为 40℃ 工况；35℃ 进水推荐值约 `108lpm / 16lpm`（见 [03/02 §2](../03_networking_and_datacenter/02_datacenter_and_delivery_requirements.md)）。
 
 典型配置：
 - 64 卡超节点 = 1 计算柜

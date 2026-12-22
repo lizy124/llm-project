@@ -2,7 +2,7 @@
 
 > 更新时间：2026-11-15
 > 方案：**A/B 两腿对照**（A 开池化关本地缓存、B 关池化开本地缓存），判定与标签见总纲 §2.8。
-> 范围：**只覆盖 PR-A3**（base，先合，即 PR #20757）。PR-A5 与 Nightly 的文档见 [pr_level_pool_watch.md](../01_pr/pr_level_pool_watch.md)、[analysis.md](../analysis.md)、[nightly_level_pool_watch.md §0.1](../02_nightly/nightly_level_pool_watch.md)。
+> 范围：**只覆盖 PR-A3**（base，先合，即 PR #20757）。PR-A5 与 Nightly 的文档见原 `pr_level_pool_watch.md`、`analysis.md`、`nightly_level_pool_watch.md §0.1`（这些文件当前未随仓库收录）。
 > 目标：作者按本文改代码、自检、提交 PR；E2E 触发与判定由我们负责，作者不需要先跑通 NPU E2E。
 > 作者阅读路径：§0.0.1 → §3–§11 → §13 → §14；§12、§15 为内部判据与排障，可跳过。
 

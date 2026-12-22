@@ -1,0 +1,4 @@
+# 换行符约定：文本文件按仓库规则自动处理，Markdown / shell 脚本固定 LF
+* text=auto
+*.md text eol=lf
+*.sh text eol=lf

@@ -1,7 +1,7 @@
 
 # 01 适用条件与验证方案
 
-本套流程说明如何在 FM16 A3 64G 双机上拉起 DeepSeek-V4-Flash 的 PD 分离服务，接入 memcache 的 DRAM/SSD 池，并检查保存与命中是否发生。它从 [pool_64g_a3_profiling](../../ascend_project/pool_64g_a3_profiling) 提取实际使用的配置、启动入口和测试方法；原目录名中的 profiling 不属于本流程。
+本套流程说明如何在 FM16 A3 64G 双机上拉起 DeepSeek-V4-Flash 的 PD 分离服务，接入 memcache 的 DRAM/SSD 池，并检查保存与命中是否发生。它从 `pool_64g_a3_profiling`（来源目录当前未收录）提取实际使用的配置、启动入口和测试方法；原目录名中的 profiling 不属于本流程。
 
 本文档集记录操作方法和必要条件，不收录历史测试成绩，不代表整理后的入口已经重新实测。源目录及其中的配置、日志、归档和其他验证材料全部保留。本目录只维护五份文档；配置和脚本全文见 [03](03_verification_scripts.md)，顺序操作见 [04](04_verification_env_and_launch.md)，测试观察与判定见 [05](05_verification_process_and_results.md)。
 

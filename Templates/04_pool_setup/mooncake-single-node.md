@@ -1,7 +1,7 @@
 # Mooncake KV 池单机基线：配置与验证（Ascend 800I-A3 128G）
 
 > 适用对象：在 Ascend 800I-A3 **128G** 单机上，用 **mooncake-transfer-engine-npu** 作为 KV Cache 池后端（非 layerwise），验证 存/取/去重 + 命中率/TTFT/TPS 基线。
-> 与 [01_memcache_kv_pool_setup.md](01_memcache_kv_pool_setup.md) / [01b_memcache_standalone.md](01b_memcache_standalone.md) 的关系：同一 vllm `AscendStoreConnector` 框架，仅 `kv_connector_extra_config.backend` 不同（mooncake vs memcache）。
+> 与 [memcache-colocated.md](memcache-colocated.md) / [memcache-standalone.md](memcache-standalone.md) 的关系：同一 vllm `AscendStoreConnector` 框架，仅 `kv_connector_extra_config.backend` 不同（mooncake vs memcache）。
 > 实测环境：135（80.5.9.135）pr15367_135 容器，2026-09-09 验证通过。属 A3_HCCS 128G Phase 1.1（见 `A3_HCCS/128G/verification_plan.md` §5.1.1）。
 
 ---

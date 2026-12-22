@@ -1,4 +1,3 @@
-01_memcache_kv_pool_setup.md
 # Memcache KV 池：配置与拉起手册（Ascend 800I-A3）
 
 > 适用对象：在 Ascend 800I-A3 环境（openEuler 宿主机 + Ubuntu 容器）上，从零拉起 **memcache_hybrid MetaService + vllm KV 池** 的完整操作指引。

@@ -28,11 +28,11 @@
 |---|---|---|
 | [client.py](scripts/client.py) | 负载客户端：`warmup` 发 1 条，`load` 按 4 并发发 20 条 | `python3 scripts/client.py load --url http://<IP>:8000/v1/chat/completions` |
 | [start_vllm.sh](scripts/start_vllm.sh) | 启动 TP8 服务并挂 profiler | `HOST_IP=<IP> RUN_DIR=<RUN_DIR> bash scripts/start_vllm.sh` |
-| [start_meta.sh](scripts/start_meta.sh) | 启动独占 MetaService | `RUN_DIR=<RUN_DIR> bash scripts/start_meta.sh` |
-| [meta.conf](scripts/meta.conf) / [mmc-local.conf](scripts/mmc-local.conf) | MetaService / 客户端池配置（`device_uboe`） | 复制到 `$RUN_DIR/conf/` |
-| [sample.sh](scripts/sample.sh) | 记录 T0 并执行 start → 等待 → stop | `HOST_IP=<IP> RUN_DIR=<RUN_DIR> WINDOW=5 bash scripts/sample.sh` |
-| [parse.py](scripts/parse.py) | 按 rank 串行离线解析 | `python3 scripts/parse.py <RUN_DIR>/raw` |
-| [kernel_summary.py](scripts/kernel_summary.py) | 聚合 `kernel_details.csv` 热点 | `python3 scripts/kernel_summary.py <kernel_details.csv>` |
+| [start_meta.sh](../pool_ci/05_verification_process_and_results/runs/20261207_qwen38_profile_27/files/start_meta.sh) | 启动独占 MetaService | `RUN_DIR=<RUN_DIR> bash scripts/start_meta.sh` |
+| [meta.conf](../pool_ci/05_verification_process_and_results/runs/20261207_qwen38_profile_27/files/meta.conf) / [mmc-local.conf](../pool_ci/05_verification_process_and_results/runs/20261207_qwen38_profile_27/files/mmc-local.conf) | MetaService / 客户端池配置（`device_uboe`） | 复制到 `$RUN_DIR/conf/` |
+| [sample.sh](../pool_ci/05_verification_process_and_results/runs/20261207_qwen38_profile_27/files/sample.sh) | 记录 T0 并执行 start → 等待 → stop | `HOST_IP=<IP> RUN_DIR=<RUN_DIR> WINDOW=5 bash scripts/sample.sh` |
+| [parse.py](../pool_ci/05_verification_process_and_results/runs/20261207_qwen38_profile_27/files/parse.py) | 按 rank 串行离线解析 | `python3 scripts/parse.py <RUN_DIR>/raw` |
+| [kernel_summary.py](../pool_ci/05_verification_process_and_results/runs/20261207_qwen38_profile_27/files/kernel_summary.py) | 聚合 `kernel_details.csv` 热点 | `python3 scripts/kernel_summary.py <kernel_details.csv>` |
 
 `RUN_DIR` 约定包含 `raw/`、`logs/`、`conf/` 三个子目录。
 
@@ -113,7 +113,7 @@ HOST_IP=195.121.10.26 RUN_DIR=/home/dsv41-pd/profile_runs/20261207_qwen38 bash s
 HOST_IP=195.121.11.27 RUN_DIR=/home/dsv41-pd/profile_runs/20261207_qwen38_27 bash scripts/start_vllm.sh
 ```
 
-MetaService 用 [scripts/start_meta.sh](scripts/start_meta.sh) 起，`RUN_DIR` 与上面一致；`meta.conf`、`mmc-local.conf` 放在 `$RUN_DIR/conf/`。
+MetaService 用 [scripts/start_meta.sh](../pool_ci/05_verification_process_and_results/runs/20261207_qwen38_profile_27/files/start_meta.sh) 起，`RUN_DIR` 与上面一致；`meta.conf`、`mmc-local.conf` 放在 `$RUN_DIR/conf/`。
 
 ## 4. 采集步骤
 
@@ -221,7 +221,7 @@ Incorrect schedule: Stop profiler while current state is RECORD which may result
 
 ## 7. 离线解析
 
-daemon 内自动解析不可用（见第 2 节），在相同 CANN/NPU 环境里按 rank 串行解析。直接把本轮 raw 目录传给 [scripts/parse.py](scripts/parse.py)：
+daemon 内自动解析不可用（见第 2 节），在相同 CANN/NPU 环境里按 rank 串行解析。直接把本轮 raw 目录传给 [scripts/parse.py](../pool_ci/05_verification_process_and_results/runs/20261207_qwen38_profile_27/files/parse.py)：
 
 ```bash
 python3 scripts/parse.py <RUN_DIR>/raw
@@ -252,7 +252,7 @@ python3 scripts/parse.py <RUN_DIR>/raw
 - 计算类与 26 基本一致：`QuantBatchMatmulV3` 约 50 ms、`MatMulV3` 约 43 ms、`DynamicMxQuant` 约 22 ms、`AddRmsNorm` 约 15 ms；
 - rank7 的 `HcclLaunch` 累计明显高于 rank0，值得结合 `trace_view.json` 看该 rank 的通信排队/调度差异。
 
-热点聚合可以直接用 [scripts/kernel_summary.py](scripts/kernel_summary.py)：
+热点聚合可以直接用 [scripts/kernel_summary.py](../pool_ci/05_verification_process_and_results/runs/20261207_qwen38_profile_27/files/kernel_summary.py)：
 
 ```bash
 python3 scripts/kernel_summary.py <RUN_DIR>/raw/<rank>_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv

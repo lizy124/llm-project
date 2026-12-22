@@ -1,7 +1,7 @@
 
 # 02 软件身份、依赖与提取说明
 
-本流程是纯验证流程提取，没有产品代码开发或 PR。本次只编写新目录的五份文档，不改动 `ascend_project` 下的原验证材料，也不操作远端服务。场景配置与测试方法来源是 [pool_64g_a3_profiling](../../ascend_project/pool_64g_a3_profiling)；其中 `profiler_128k_1_archive` 的名称仅用作来源定位。通用 DP 启动工具直接引用 vllm-ascend 代码仓，接口与配置见 03 第 3 节。
+本流程是纯验证流程提取，没有产品代码开发或 PR。本次只编写新目录的五份文档，不改动 `ascend_project` 下的原验证材料，也不操作远端服务。场景配置与测试方法来源是 `pool_64g_a3_profiling`（来源目录当前未收录）；其中 `profiler_128k_1_archive` 的名称仅用作来源定位。通用 DP 启动工具直接引用 vllm-ascend 代码仓，接口与配置见 03 第 3 节。
 
 ## 1. 需要固定的软件与模型
 

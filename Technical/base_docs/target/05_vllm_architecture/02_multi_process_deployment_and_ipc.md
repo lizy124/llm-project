@@ -153,4 +153,4 @@ EngineCore (XSUB/PUSH) ◄──► DPCoordinator       订阅/上报
 ## 6. 相关文件
 
 - 整体架构：[01_overall_architecture.md](01_overall_architecture.md)
-- PD 分离中的部署形态：[../04_inference_solutions/02_large_ep_and_pd_disaggregation.md](../04_inference_solutions/02_large_ep_and_pd_disaggregation.md)
+- PD 分离中的部署形态：见 04_inference_solutions/02_large_ep_and_pd_disaggregation.md（资料暂缺）
