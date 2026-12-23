@@ -16,12 +16,6 @@ Technical/transfer_data/**/*.pid
 Technical/transfer_data/**/latest
 Proposals/**/runs/**/raw/*.log
 
-# Obsidian vault local state
-Technical/obsidian-vllm/.obsidian/workspace.json
-Technical/obsidian-vllm/.obsidian/workspace-mobile.json
-Technical/obsidian-vllm/.obsidian/cache/
-Technical/obsidian-vllm/.obsidian/.trash/
-
 # Local scratch files
 *.tmp
 *.swp

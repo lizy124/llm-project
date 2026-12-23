@@ -12,7 +12,6 @@
 | `Technical/analysis` | A5 UB / Port / EID / URMA 等底层硬件与通信专题分析 |
 | `Technical/base_docs` | 昇腾 950 / 超节点 / 组网 / vLLM 架构基础资料（`target/`） |
 | `Technical/llm_knowledge_base` | 长期知识沉淀 |
-| `Technical/obsidian-vllm` | Obsidian 图版笔记（渲染副本，源文档仍在 `research_workspace/`） |
 | `Technical/research_workspace` | 研究问答 + 源码结构分析 |
 | `Technical/transfer_data` | 技术记录与证据文档（含少量方案边角，见下） |
 | `Technical/draft` | 阶段性技术草稿（根因分析、验证报告等） |
@@ -67,4 +66,3 @@
 - 方案 → 落地互斥：方案/规划放 `Proposals/`，落地记录与技术证据放 `Technical/`（+ `assets/`）。
 - 公共非 md 资产（图片、基线数据、跨项目复用的脚本）统一放 `assets/`，文档内引用 assets 使用相对路径 `../assets/...`；专项目录自带的复现脚本、配置与 `runs/` 证据保留在专项目录内，不再强制搬迁。
 - `Proposals/ascend_project/` 已有历史目录名保持不动；新增专项目录统一使用小写 snake_case 命名。
-- `Technical/obsidian-vllm` 只存放 Obsidian 渲染图版笔记，不替代 `Technical/research_workspace` 中的源文档。

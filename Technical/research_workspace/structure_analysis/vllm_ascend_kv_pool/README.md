@@ -21,6 +21,7 @@
 vllm_ascend_kv_pool/
 ├── 00_baseline.md                  快照、结论分级、证据规则、术语
 ├── 01_mental_model.md              角色、进程、四条不变量、三个正交维度
+├── 01_mental_model_diagram.md      01 的角色与进程图（mermaid 版）
 ├── lifecycle/                      一条请求的横向流程
 │   ├── 02_lookup_and_commit.md     命中长度如何算、如何裁剪、如何变成可加载长度
 │   ├── 03_metadata_and_layout.md   三个 token 轴、键与地址、任务对象、布局

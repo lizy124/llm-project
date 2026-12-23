@@ -14,6 +14,8 @@ AscendStore 做的事，是把 vLLM Core 分配的 **HBM block** 按“外部对
 
 ## 2. 五个角色
 
+（mermaid 版角色图见 [01_mental_model_diagram.md](01_mental_model_diagram.md)）
+
 | 角色 | 所在进程 | 代码入口 | 它能看见什么 | 它看不见什么 |
 |---|---|---|---|---|
 | Core Scheduler | 调度进程 | 上游 `Scheduler`、`KVCacheManager` | token、block 分配、prefix cache、请求状态 | pool 对象、HBM 地址、传输线程 |
