@@ -8,6 +8,9 @@ mooncake_master.log
 __pycache__/
 *.py[cod]
 
+# Obsidian vault local state
+.obsidian/
+
 # Generated validation output
 Technical/transfer_data/**/results/
 Technical/transfer_data/**/runs/

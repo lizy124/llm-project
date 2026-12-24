@@ -11,6 +11,7 @@
 |------|------|
 | `Technical/analysis` | A5 UB / Port / EID / URMA 等底层硬件与通信专题分析 |
 | `Technical/base_docs` | 昇腾 950 / 超节点 / 组网 / vLLM 架构基础资料（`target/`） |
+| `Technical/diagrams` | Obsidian Excalidraw 架构图 / 流程图（按专题分层，`.excalidraw.md`） |
 | `Technical/llm_knowledge_base` | 长期知识沉淀 |
 | `Technical/research_workspace` | 研究问答 + 源码结构分析 |
 | `Technical/transfer_data` | 技术记录与证据文档（含少量方案边角，见下） |

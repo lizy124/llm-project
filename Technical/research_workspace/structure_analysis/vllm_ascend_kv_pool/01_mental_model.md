@@ -14,7 +14,7 @@ AscendStore 做的事，是把 vLLM Core 分配的 **HBM block** 按“外部对
 
 ## 2. 五个角色
 
-（mermaid 版角色图见 [01_mental_model_diagram.md](01_mental_model_diagram.md)）
+（Excalidraw 版角色图见 [01_mental_model.excalidraw.md](../../../diagrams/vllm_ascend_kv_pool/01_mental_model.excalidraw.md)）
 
 | 角色 | 所在进程 | 代码入口 | 它能看见什么 | 它看不见什么 |
 |---|---|---|---|---|
@@ -44,6 +44,8 @@ AscendStore 做的事，是把 vLLM Core 分配的 **HBM block** 按“外部对
 layerwise 路径不经过这条 ZMQ：Scheduler 直接用 backend 的 `batch_is_readable` 探测，因为 layerwise 的键由 backend 协议模块统一生成，调度侧本来就能构造。
 
 ## 3. 一次请求的十个动作
+
+（分阶段 Excalidraw 图见 [request_lifecycle_ten_actions.excalidraw.md](../../../diagrams/vllm_ascend_kv_pool/request_lifecycle_ten_actions.excalidraw.md)：1～5 是准备顺序，6/7 共享 attention 边界并跨层流水，8 触发 9/10 收尾。）
 
 | # | 动作 | 谁做 | 详见 |
 |---|---|---|---|

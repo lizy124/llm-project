@@ -96,6 +96,6 @@
 - 脚本按人类可读方式写：命名清楚、步骤直白、一行一件事，少用正则和转义技巧，必要处加注释。
 
 ### 6. 画图约定
-- **画图必须用 Obsidian + Excalidraw**：需要出图（架构图、流程图、示意图等）时，统一产出可编辑的 Excalidraw 图（`.excalidraw.md`，放入 Obsidian vault），框、文字、箭头等均为独立可编辑元素；不用 mermaid、SVG/PNG 或截图替代。
-- 插件环境、文件格式、生成脚本与踩坑见 `llm-project/utils/obsidian_excalidraw.md` 和 `llm-project/utils/obsidian_excalidraw_draw.ps1`；做完在 Obsidian 里打开确认渲染正常。
+- **画图必须用 Obsidian + Excalidraw**：需要出图（架构图、流程图、示意图等）时，统一产出可编辑的 Excalidraw 图（`.excalidraw.md`，存入 `llm-project/Technical/diagrams/`，按专题分层），用 Obsidian 打开该目录编辑；框、文字、箭头等均为独立可编辑元素，不用 mermaid、SVG/PNG 或截图替代。
+- 插件环境、文件格式、生成脚本与踩坑见 `llm-project/utils/obsidian_excalidraw.md` 和 `llm-project/utils/obsidian_excalidraw_draw.ps1`；图索引见 `llm-project/Technical/diagrams/README.md`；做完在 Obsidian 里打开确认渲染正常。
 - 例外：用户明确指定其他形式（如 mermaid）时才照办。

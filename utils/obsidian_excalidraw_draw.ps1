@@ -7,7 +7,7 @@
 
 $ErrorActionPreference = "Stop"
 
-$outPath = "D:\vllm_work_space\data\vllm-images\vllm-images\Atlas 整体架构与协作.excalidraw.md"
+$outPath = "D:\vllm_work_space\project\llm-project\Technical\diagrams\atlas\architecture_and_collaboration.excalidraw.md"
 
 $script:elements = New-Object System.Collections.ArrayList
 $script:counter = 0

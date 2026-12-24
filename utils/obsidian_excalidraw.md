@@ -6,13 +6,16 @@
 
 | 项 | 值 |
 |---|---|
-| Obsidian vault | `D:\vllm_work_space\data\vllm-images\vllm-images` |
-| vault 配置目录 | `<vault>\.obsidian\` |
+| 图库目录（作为 Obsidian vault） | `D:\vllm_work_space\project\llm-project\Technical\diagrams` |
+| vault 配置目录 | `<vault>\.obsidian\`（已在 `.gitignore` 忽略，不提交） |
 | Excalidraw 插件 | `obsidian-excalidraw-plugin` 2.30.1 |
 | 插件文件目录 | `<vault>\.obsidian\plugins\obsidian-excalidraw-plugin\`（`main.js` / `manifest.json` / `styles.css`） |
 | 启用插件清单 | `<vault>\.obsidian\community-plugins.json`，内容 `["obsidian-excalidraw-plugin"]` |
 | 生成脚本 | [obsidian_excalidraw_draw.ps1](obsidian_excalidraw_draw.ps1) |
-| 示例成品 | `<vault>\Atlas 整体架构与协作.excalidraw.md` |
+| 示例成品 | `Technical/diagrams/atlas/architecture_and_collaboration.excalidraw.md`、`Technical/diagrams/vllm_ascend_kv_pool/01_mental_model.excalidraw.md` |
+| 图库索引 | `Technical/diagrams/README.md` |
+
+图文件按专题分层存放在 `Technical/diagrams/<topic>/<name>.excalidraw.md`；在 Obsidian 里把 `Technical/diagrams` 作为 vault 打开即可编辑。
 
 ### 1.1 插件安装步骤（手动安装）
 
@@ -154,7 +157,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "D:\vllm_work_space\project\
 
 ## 5. 示例记录：Atlas 整体架构与协作
 
-- 成品文件：`D:\vllm_work_space\data\vllm-images\vllm-images\Atlas 整体架构与协作.excalidraw.md`
+- 成品文件：`D:\vllm_work_space\project\llm-project\Technical\diagrams\atlas\architecture_and_collaboration.excalidraw.md`
 - 来源：用户提供的架构图截图（四列分层 + 底部 atlas-core 底座）
 - 画布规模：宽约 1570 px、高约 1070 px
 - 元素统计（生成时未压缩场景）：共 183 个 —— 文字 125、矩形 23、箭头 21、分隔线 8、徽章圆 6
